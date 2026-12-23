@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -940,11 +941,272 @@ def server_ib_ports(links: list[ExtractedLink], rules: RuleSet,
     return resolved
 
 
+_BD_SU_EXPLICIT_RE = re.compile(r"^(su|pod)\s*[-_ ]?\s*0*([0-9]+)$", re.IGNORECASE)
+_BD_PHASE_RE = re.compile(r"^phase\s*[-_ ]?\s*0*([0-9]+)$", re.IGNORECASE)
+_BD_COMPOUND_SU_RE = re.compile(
+    r"^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)[\s_-]+(su|pod|phase)[\s_-]*0*([0-9]+)$",
+    re.IGNORECASE,
+)
+_BD_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+def _extract_strikethrough_style_ids(archive: zipfile.ZipFile) -> set[int]:
+    if "xl/styles.xml" not in archive.namelist():
+        return set()
+    try:
+        styles_root = ET.fromstring(archive.read("xl/styles.xml"))
+    except ET.ParseError:
+        return set()
+    strike_fonts: set[int] = set()
+    for font_idx, font_el in enumerate(styles_root.findall("m:fonts/m:font", NS)):
+        strike_el = font_el.find("m:strike", NS)
+        if strike_el is not None:
+            raw_v = strike_el.attrib.get("val")
+            if raw_v is None or raw_v.strip().casefold() not in {"0", "false", "off"}:
+                strike_fonts.add(font_idx)
+    if not strike_fonts:
+        return set()
+    strike_styles: set[int] = set()
+    for xf_idx, xf_el in enumerate(styles_root.findall("m:cellXfs/m:xf", NS)):
+        apply_font = xf_el.attrib.get("applyFont")
+        if apply_font is not None and apply_font.strip().casefold() in {"0", "false", "off"}:
+            continue
+        fid = xf_el.attrib.get("fontId", "")
+        if fid.isdigit() and int(fid) in strike_fonts:
+            strike_styles.add(xf_idx)
+    return strike_styles
+
+
+def _normalize_bd_su_pod(raw_val: str, loc_hdr: str) -> str:
+    text = clean(raw_val)
+    if not text or text.startswith("="):
+        return ""
+    low = text.casefold()
+    if low in {"true", "false", "#n/a", "#ref!", "#value!", "#name?", "#num!", "#div/0!", "#null!"}:
+        return ""
+    if low == "core":
+        return "Core"
+    m = _BD_SU_EXPLICIT_RE.fullmatch(text)
+    if m:
+        return f"{m.group(1).upper()}{int(m.group(2))}"
+    mp = _BD_PHASE_RE.fullmatch(text)
+    if mp:
+        return f"Phase{int(mp.group(1))}"
+    mc = _BD_COMPOUND_SU_RE.fullmatch(text)
+    if mc:
+        prefix = re.sub(r"[\s_]+", "-", mc.group(1).strip("-_ ")).upper()
+        kind = "Phase" if mc.group(2).casefold() == "phase" else mc.group(2).upper()
+        return f"{prefix}-{kind}{int(mc.group(3))}"
+    if _BD_DIGITS_RE.fullmatch(text):
+        prefix = "POD" if loc_hdr in {"pod", "pod/su"} else "SU"
+        return f"{prefix}{int(text)}"
+    return ""
+
+
+def _extract_basicdata_device_metadata(
+    input_path: Path,
+    *,
+    location_json_path: Optional[Path] = None,
+    expected_p2p_sha256: Optional[str] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+) -> dict[str, dict[str, str]]:
+    """Extract per-device `{rack, ru, floor, su_pod}` from `BasicData` and/or `<stem>-location.json`."""
+    raw_su_obs: dict[str, list[str]] = defaultdict(list)
+    meta_by_key: dict[str, dict[str, str]] = {}
+
+    def _ensure(k: str) -> dict[str, str]:
+        return meta_by_key.setdefault(k, {"rack": "", "ru": "", "floor": "", "su_pod": ""})
+
+    def _keys_for_device(raw_dev: str) -> list[str]:
+        out: list[str] = []
+        for cand in (clean(raw_dev).casefold(), device_name_key(raw_dev)):
+            if cand and cand not in out:
+                out.append(cand)
+        for eq in _alias_equiv_group(aliases, raw_dev):
+            for cand in (eq.casefold(), device_name_key(eq)):
+                if cand and cand not in out:
+                    out.append(cand)
+        return out
+
+    try:
+        with zipfile.ZipFile(input_path) as archive:
+            validate_xlsx_archive(archive)
+            bd_sheets = [
+                (name, part)
+                for name, part in workbook_sheets(archive)
+                if name.strip().casefold() == "basicdata"
+            ]
+            if len(bd_sheets) == 1:
+                shared = load_shared_strings(archive)
+                strike_style_ids = _extract_strikethrough_style_ids(archive)
+                root = ET.fromstring(archive.read(bd_sheets[0][1]))
+                active_name_cols: list[int] = []
+                active_loc_col: Optional[int] = None
+                active_loc_hdr = "su"
+                active_rack_col: Optional[int] = None
+                active_ru_col: Optional[int] = None
+                active_floor_col: Optional[int] = None
+
+                for row_el in root.findall(".//m:sheetData/m:row", NS):
+                    vals: dict[int, str] = {}
+                    formulas: set[int] = set()
+                    struck_cols: set[int] = set()
+                    row_s = row_el.attrib.get("s")
+                    row_cfmt = row_el.attrib.get("customFormat", "0").strip().casefold() not in {"0", "false", ""}
+                    for cell in row_el.findall("m:c", NS):
+                        col = column_index(cell.attrib.get("r", "A1"))
+                        if cell.find("m:f", NS) is not None:
+                            formulas.add(col)
+                        cell_s = cell.attrib.get("s")
+                        if cell_s is None and row_cfmt:
+                            cell_s = row_s
+                        if strike_style_ids and cell_s is not None and cell_s.isdigit() and int(cell_s) in strike_style_ids:
+                            struck_cols.add(col)
+                        v = clean(cell_value(cell, shared))
+                        if v:
+                            vals[col] = v
+                    if not vals:
+                        continue
+
+                    dev_cols: list[int] = []
+                    loc_cols: list[tuple[int, str]] = []
+                    rack_col: Optional[int] = None
+                    ru_col: Optional[int] = None
+                    floor_col: Optional[int] = None
+                    for c_idx, c_val in sorted(vals.items()):
+                        if c_idx in formulas or c_val.startswith("="):
+                            continue
+                        norm_slash = re.sub(r"\s*/\s*", "/", normalize_header(c_val))
+                        norm_words = re.sub(r"[\s_-]+", " ", clean(c_val)).strip().casefold()
+                        compact = norm_words.replace(" ", "")
+                        if norm_slash in {"su", "pod", "su/pod", "pod/su"}:
+                            loc_cols.append((c_idx, norm_slash))
+                        elif norm_words in {"rack", "rack name", "cabinet"} and rack_col is None:
+                            rack_col = c_idx
+                        elif norm_words in {"u", "ru", "unit", "rack unit"} and ru_col is None:
+                            ru_col = c_idx
+                        elif norm_words in {"floor", "datahall", "data hall"} and floor_col is None:
+                            floor_col = c_idx
+                        elif norm_words not in {"port name", "cable name", "model name", "rack name", "floor name"} and (
+                            "name" in norm_words or compact in {"device", "devices", "switch", "switches", "host", "node"}
+                        ):
+                            dev_cols.append(c_idx)
+
+                    if dev_cols and (loc_cols or rack_col is not None or ru_col is not None or floor_col is not None):
+                        active_name_cols = dev_cols
+                        if loc_cols:
+                            active_loc_col, active_loc_hdr = loc_cols[0]
+                        else:
+                            active_loc_col, active_loc_hdr = None, "su"
+                        active_rack_col = rack_col
+                        active_ru_col = ru_col
+                        active_floor_col = floor_col
+                        continue
+
+                    if not active_name_cols:
+                        continue
+
+                    su_val = ""
+                    loc_struck = active_loc_col is not None and active_loc_col in struck_cols and bool(vals.get(active_loc_col, ""))
+                    if active_loc_col is not None and active_loc_col not in formulas and not loc_struck:
+                        su_val = _normalize_bd_su_pod(vals.get(active_loc_col, ""), active_loc_hdr)
+                    r_val = vals.get(active_rack_col, "") if (active_rack_col is not None and active_rack_col not in formulas) else ""
+                    u_val = first_unit(vals.get(active_ru_col, "")) if (active_ru_col is not None and active_ru_col not in formulas) else ""
+                    f_val = vals.get(active_floor_col, "") if (active_floor_col is not None and active_floor_col not in formulas) else ""
+
+                    for nc in active_name_cols:
+                        if nc in formulas or nc in struck_cols or loc_struck:
+                            continue
+                        dev_raw = vals.get(nc, "")
+                        if not dev_raw or dev_raw.startswith("=") or dev_raw.casefold() in {"na", "n/a", "tbd", "-"}:
+                            continue
+                        for dk in _keys_for_device(dev_raw):
+                            entry = _ensure(dk)
+                            if r_val and not entry["rack"]:
+                                entry["rack"] = r_val
+                            if u_val and not entry["ru"]:
+                                entry["ru"] = u_val
+                            if f_val and not entry["floor"]:
+                                entry["floor"] = f_val
+                            if su_val:
+                                raw_su_obs[dk].append(su_val)
+    except Exception:
+        pass
+
+    for dk, obs in raw_su_obs.items():
+        non_core = sorted({x for x in obs if x != "Core"}, key=natural_key)
+        if len(non_core) == 1:
+            _ensure(dk)["su_pod"] = non_core[0]
+        elif len(non_core) > 1:
+            _ensure(dk)["su_pod"] = "Core"
+        elif obs:
+            _ensure(dk)["su_pod"] = "Core"
+
+    if location_json_path is not None and location_json_path.is_file() and not location_json_path.is_symlink():
+        try:
+            loc_doc = json.loads(location_json_path.read_text(encoding="utf-8"))
+            src_p2p = loc_doc.get("source_p2p") if isinstance(loc_doc, dict) else None
+            sha_ok = (
+                not expected_p2p_sha256
+                or not isinstance(src_p2p, dict)
+                or not src_p2p.get("sha256")
+                or str(src_p2p.get("sha256")) == expected_p2p_sha256
+            )
+            if isinstance(loc_doc, dict) and sha_ok:
+                locs = loc_doc.get("locations")
+                if isinstance(locs, dict):
+                    for k, v in locs.items():
+                        if isinstance(v, str) and v.strip():
+                            for dk in _keys_for_device(str(k)):
+                                _ensure(dk)["su_pod"] = v.strip()
+                scoped = loc_doc.get("scoped_locations")
+                if isinstance(scoped, dict):
+                    for sk, v in scoped.items():
+                        if isinstance(sk, str) and ":" in sk and isinstance(v, str) and v.strip():
+                            net_prefix, dev_k = sk.split(":", 1)
+                            if net_prefix in {"ib", "nvl"}:
+                                for dk in _keys_for_device(dev_k):
+                                    _ensure(dk)["su_pod"] = v.strip()
+                for extra_key in ("devices", "device_metadata"):
+                    extra_map = loc_doc.get(extra_key)
+                    if isinstance(extra_map, dict):
+                        for dev_k, info_obj in extra_map.items():
+                            if not isinstance(info_obj, dict):
+                                continue
+                            for dk in _keys_for_device(str(dev_k)):
+                                ent = _ensure(dk)
+                                if info_obj.get("rack") and not ent["rack"]:
+                                    ent["rack"] = clean(info_obj["rack"])
+                                if (info_obj.get("ru") or info_obj.get("unit")) and not ent["ru"]:
+                                    ent["ru"] = first_unit(str(info_obj.get("ru") or info_obj.get("unit")))
+                                if (info_obj.get("su_pod") or info_obj.get("su")) and not ent["su_pod"]:
+                                    ent["su_pod"] = clean(info_obj.get("su_pod") or info_obj.get("su"))
+        except Exception:
+            pass
+
+    return meta_by_key
+
+
 def build_nodes_and_layout(
-    links: list[ExtractedLink], rules: RuleSet, fabric_id: str
+    links: list[ExtractedLink],
+    rules: RuleSet,
+    fabric_id: str,
+    device_metadata: Optional[dict[str, dict[str, str]]] = None,
 ) -> tuple[list[list[str]], list[list[str]]]:
     """Build the CVT Nodes and DC Floor Layout rows from link endpoints."""
     devices: dict[str, dict[str, str]] = {}
+    meta_map = device_metadata or {}
+
+    def _lookup_meta(dev_name: str) -> dict[str, str]:
+        for cand in (dev_name.casefold(), device_name_key(dev_name)):
+            if cand and cand in meta_map:
+                return meta_map[cand]
+        for eq in _alias_equiv_group(rules.aliases, dev_name):
+            for cand in (eq.casefold(), device_name_key(eq)):
+                if cand and cand in meta_map:
+                    return meta_map[cand]
+        return {}
+
     for link in links:
         endpoints = (
             (link.source_device, link.source_port,
@@ -959,6 +1221,7 @@ def build_nodes_and_layout(
                 "floor": floor,
                 "rack": rack,
                 "unit": first_unit(unit),
+                "su_pod": "",
             })
             if not info["rack"] and rack:
                 info["rack"] = rack
@@ -967,8 +1230,20 @@ def build_nodes_and_layout(
             if not info["unit"] and unit:
                 info["unit"] = first_unit(unit)
 
+    for info in devices.values():
+        bd = _lookup_meta(info["name"])
+        if bd:
+            if not info["rack"] and bd.get("rack"):
+                info["rack"] = bd["rack"]
+            if not info["unit"] and bd.get("ru"):
+                info["unit"] = first_unit(bd["ru"])
+            if not info["floor"] and bd.get("floor"):
+                info["floor"] = bd["floor"]
+            if not info["su_pod"] and bd.get("su_pod"):
+                info["su_pod"] = bd["su_pod"]
+
     node_rows: list[list[str]] = []
-    racks: dict[str, dict[str, str]] = {}
+    racks: dict[str, dict[str, object]] = {}
     ordered_devices = sorted(
         devices.values(),
         key=lambda info: (
@@ -988,11 +1263,14 @@ def build_nodes_and_layout(
                 "name": rack,
                 "floor": info["floor"],
                 "type": "GPURack",
+                "su_set": set(),
             })
             if not rack_info["floor"] and info["floor"]:
                 rack_info["floor"] = info["floor"]
             if switch:
                 rack_info["type"] = "NetworkRack"
+            if info.get("su_pod"):
+                rack_info["su_set"].add(info["su_pod"])  # type: ignore[union-attr]
         node_rows.append([
             fabric_id,
             rack,
@@ -1008,9 +1286,26 @@ def build_nodes_and_layout(
             "",
         ])
 
+    def _resolve_rack_su(su_values: set[str]) -> str:
+        non_core = sorted({s for s in su_values if s and s.casefold() != "core"}, key=natural_key)
+        if len(non_core) == 1:
+            return non_core[0]
+        if len(non_core) > 1:
+            return ""
+        if su_values:
+            return "Core"
+        return ""
+
     layout_rows = [
-        [fabric_id, data_hall(racks[key]["floor"]), "", racks[key]["name"], racks[key]["type"], ""]
-        for key in sorted(racks, key=lambda item: natural_key(racks[item]["name"]))
+        [
+            fabric_id,
+            data_hall(str(racks[key]["floor"])),
+            _resolve_rack_su(racks[key]["su_set"]),  # type: ignore[arg-type]
+            str(racks[key]["name"]),
+            str(racks[key]["type"]),
+            "",
+        ]
+        for key in sorted(racks, key=lambda item: natural_key(str(racks[item]["name"])))
     ]
     return node_rows, layout_rows
 
@@ -1633,8 +1928,15 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
         ])
 
     unknown = sum(row[0] == "unknown" for row in output_rows)
+    loc_json_candidate = workbook_path.parent / f"{source_workbook_stem(input_path)}-location.json"
+    device_metadata = _extract_basicdata_device_metadata(
+        input_path,
+        location_json_path=loc_json_candidate,
+        expected_p2p_sha256=expected_sources["p2p"]["sha256"],
+        aliases=aliases,
+    )
     node_rows, layout_rows = build_nodes_and_layout(
-        extracted_links, rules, args.fabric_id
+        extracted_links, rules, args.fabric_id, device_metadata=device_metadata
     )
     if project is not None:
         try:

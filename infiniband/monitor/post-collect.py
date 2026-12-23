@@ -1528,6 +1528,22 @@ def _execute_ib_round(
     if status_dir is not None:
         _ACTIVE_LOG_FILE = status_dir / "post-collect.log"
     try:
+        if (
+            project is not None
+            and os.environ.get("HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY") != "1"
+        ):
+            try:
+                from tools.topology_refresh import ensure_project_p2p_converted
+                ensure_project_p2p_converted(
+                    project,
+                    output_dir,
+                    http_root=HTTP_ROOT,
+                    network="ib",
+                    environment=named.group("env"),
+                    log_fn=log,
+                )
+            except Exception as exc:
+                log(f"[P2P-HOT] WARN: {exc}")
         try:
             cvt = select_cvt(output_dir)
         except ValueError as exc:

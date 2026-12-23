@@ -440,7 +440,7 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         }
         cur_data = {
             ("air-ib-leaf01", "sw1p1"): ["air-ib-leaf01", "sw1p1", "1E-254", "0", "0", "0", "0", "up"],
-            ("ib-leaf02", "sw1p1"): ["ib-leaf02", "sw1p1", "1E-12", "5", "4", "0", "0", "up"],   # Bad BER + Flapping
+            ("ib-leaf02", "sw1p1"): ["ib-leaf02", "sw1p1", "2E-12", "5", "4", "0", "0", "up"],   # Bad BER (>= 1.5e-12) + Flapping
             ("ib-leaf02", "sw1p2"): ["ib-leaf02", "sw1p2", "1E-254", "0", "0", "0", "0", "down"], # Down
             ("ib-leaf10", "sw1p1"): ["ib-leaf10", "sw1p1", "1E-254", "0", "0", "0", "0", "up"],   # Healthy device!
         }
@@ -478,6 +478,14 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         link_meta = _extract_js_json_const(html_text, "MONITOR_LINK_META")
         ibl_meta = link_meta["ibl"]
         self.assertEqual(40, len(ibl_meta["export_headers"]))
+        self.assertEqual(
+            [
+                "Hostname", "Transceiver Temp", "Interface", "State",
+                "Signal", "Effective-BER", "Effective-Error", "Carrier-Down-Count",
+                "QP1-Drops-Receive", "QP1-Drops-Transmit",
+            ],
+            ibl_meta["export_headers"][:10],
+        )
         self.assertIn("Signal", ibl_meta["export_headers"])
         self.assertIn("UFM_Unhealthy", ibl_meta["export_headers"])
         self.assertIn("UFM_Condition", ibl_meta["export_headers"])
@@ -497,11 +505,11 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
             self.assertEqual(40, len(r), "strictly 1 column = 1 header")
         self.assertEqual(
             [("air-ib-leaf01", "sw1p1"), ("ib-leaf02", "sw1p1"), ("ib-leaf02", "sw1p2"), ("ib-leaf10", "sw1p1")],
-            [(r[0], r[3]) for r in all_rows[1:]],
+            [(r[0], r[2]) for r in all_rows[1:]],
         )
         self.assertEqual(
             [("ib-leaf02", "sw1p1"), ("ib-leaf02", "sw1p2")],
-            [(r[0], r[3]) for r in prob_rows[1:]],
+            [(r[0], r[2]) for r in prob_rows[1:]],
         )
 
         # 3) Independent sessionStorage, filter/collapse separation, B4 badge, 10m auto-refresh
@@ -662,11 +670,14 @@ ibl.restoreSessionState();
 ibl.applyFilters();
 
 const out = {{}};
-// 1) Default union view: r1 visible, r2 & r3 hidden; grp2 (0 issues) stays visible with B4 green badge!
+// 1) Default union view: r1 visible, r2 & r3 hidden; grp2 (0 issues) hidden by default (#41), visible with B4 green badge when Show Good toggled!
 out.default_r1_hidden = r1.classList.contains('hidden');
 out.default_r2_hidden = r2.classList.contains('hidden');
 out.default_r3_hidden = r3.classList.contains('hidden');
+out.default_grp2_hidden = grp2.classList.contains('hidden');
+ibl.toggleGoodDevices();
 out.b4_grp2_visible = !grp2.classList.contains('hidden') && grp2.classList.contains('grp-no-issue') && !b4Badge2.classList.contains('hidden');
+ibl.toggleGoodDevices();
 out.default_info = rowInfo.innerHTML;
 
 // 2) Collapse grp1: adds grp-hidden ONLY (never hidden!), vis count unchanged, CSV exports unchanged!
@@ -711,6 +722,7 @@ console.log(JSON.stringify(out));
         self.assertFalse(res["default_r1_hidden"])
         self.assertTrue(res["default_r2_hidden"])
         self.assertTrue(res["default_r3_hidden"])
+        self.assertTrue(res["default_grp2_hidden"])
         self.assertTrue(res["b4_grp2_visible"])
         self.assertIn('<span class="row-vis">1</span> / <span class="row-total">3</span> ports', res["default_info"])
         self.assertTrue(res["collapsed_r1_grp_hidden"])
@@ -1307,7 +1319,7 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
             (out / "ethernet/spx-link/20261201-0300.csv").write_text(
                 "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"
                 "tan-leaf01,swp1,up,1E-254,0,8,0,0,0,peer:swp1\n"
-                "tan-leaf01,swp2,polling,1E-12,3,1,0,0,0,peer:swp2\n",
+                "tan-leaf01,swp2,polling,2E-12,3,1,0,0,0,peer:swp2\n",
                 encoding="utf-8",
             )
 

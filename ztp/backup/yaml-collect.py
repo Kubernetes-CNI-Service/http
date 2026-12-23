@@ -42,6 +42,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -51,7 +52,7 @@ import time
 from pathlib import Path, PurePosixPath
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from threading import Lock
+from threading import Lock, local
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ZTP_DIR = os.path.dirname(SCRIPT_DIR)
@@ -212,12 +213,21 @@ def _hash_regular_file(path, expected):
         os.close(descriptor)
 
 
-def _validate_retention_known_hosts_directory(entry, root_device):
+def _maybe_fchown_as_root(fd, target_uid, target_gid):
+    """When running as root over an operator-owned backup tree, preserve operator ownership."""
+    if os.geteuid() == 0 and target_uid is not None and target_gid is not None:
+        cur = os.fstat(fd)
+        if cur.st_uid != target_uid or cur.st_gid != target_gid:
+            os.fchown(fd, target_uid, target_gid)
+
+
+def _validate_retention_known_hosts_directory(entry, root_device, *, owner_uid=None):
     """Validate the one managed non-batch directory retained beside batches."""
+    eff_uid = os.geteuid() if owner_uid is None else owner_uid
     metadata = entry.stat(follow_symlinks=False)
     if (
         not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()
+        or metadata.st_uid != eff_uid
         or metadata.st_dev != root_device
         or stat.S_IMODE(metadata.st_mode) != 0o700
     ):
@@ -228,7 +238,7 @@ def _validate_retention_known_hosts_directory(entry, root_device):
             _KNOWN_HOSTS_PIN_RE.fullmatch(pin.name) is None
             or not stat.S_ISREG(pin_metadata.st_mode)
             or pin_metadata.st_nlink != 1
-            or pin_metadata.st_uid != os.geteuid()
+            or pin_metadata.st_uid != eff_uid
             or pin_metadata.st_dev != root_device
             or stat.S_IMODE(pin_metadata.st_mode) != 0o600
         ):
@@ -237,13 +247,15 @@ def _validate_retention_known_hosts_directory(entry, root_device):
         _hash_regular_file(pin.path, identity)
 
 
-def _validate_retention_gitkeep(entry, root_device):
+def _validate_retention_gitkeep(entry, root_device, *, owner_uid=None):
     """Retain only the shipped skeleton marker, never an arbitrary hidden file."""
+    eff_uid = os.geteuid() if owner_uid is None else owner_uid
+    allowed_uids = {0, eff_uid} if os.geteuid() == 0 else {eff_uid}
     try:
         metadata = entry.stat(follow_symlinks=False)
         if (
             not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.geteuid()
+            or metadata.st_uid not in allowed_uids
             or metadata.st_dev != root_device
             or metadata.st_nlink != 1
             or stat.S_IMODE(metadata.st_mode) not in (0o600, 0o644)
@@ -272,10 +284,12 @@ def _validate_retention_gitkeep(entry, root_device):
         raise BackupRetentionError("cannot safely read .gitkeep skeleton marker") from exc
 
 
-def _verify_ignorable_ds_store_at(parent_fd, name=".DS_Store", *, root_device=None):
+def _verify_ignorable_ds_store_at(parent_fd, name=".DS_Store", *, root_device=None, owner_uid=None):
     """Verify one .DS_Store via O_NOFOLLOW + regular file identity check (FB4/5-R6)."""
     if name != ".DS_Store":
         return None
+    eff_uid = os.geteuid() if owner_uid is None else owner_uid
+    allowed_uids = {0, eff_uid} if os.geteuid() == 0 else {eff_uid}
     try:
         ds_meta = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -283,7 +297,7 @@ def _verify_ignorable_ds_store_at(parent_fd, name=".DS_Store", *, root_device=No
     if (
         not stat.S_ISREG(ds_meta.st_mode)
         or ds_meta.st_nlink != 1
-        or ds_meta.st_uid != os.geteuid()
+        or ds_meta.st_uid not in allowed_uids
         or (root_device is not None and ds_meta.st_dev != root_device)
         or (stat.S_IMODE(ds_meta.st_mode) & 0o022) != 0
     ):
@@ -303,7 +317,7 @@ def _verify_ignorable_ds_store_at(parent_fd, name=".DS_Store", *, root_device=No
     return expected
 
 
-def _verify_ignorable_ds_store_entry(dir_entry, root_device):
+def _verify_ignorable_ds_store_entry(dir_entry, root_device, *, owner_uid=None):
     """Verify a scandir DirEntry named .DS_Store using O_NOFOLLOW + regular file check."""
     if dir_entry.name != ".DS_Store":
         return None
@@ -312,7 +326,9 @@ def _verify_ignorable_ds_store_entry(dir_entry, root_device):
         os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
     )
     try:
-        return _verify_ignorable_ds_store_at(parent_fd, dir_entry.name, root_device=root_device)
+        return _verify_ignorable_ds_store_at(
+            parent_fd, dir_entry.name, root_device=root_device, owner_uid=owner_uid,
+        )
     finally:
         os.close(parent_fd)
 
@@ -321,28 +337,29 @@ def _scan_backup_tree(canonical_root):
     root_metadata = os.lstat(canonical_root)
     if (
         not stat.S_ISDIR(root_metadata.st_mode)
-        or root_metadata.st_uid != os.geteuid()
+        or (os.geteuid() != 0 and root_metadata.st_uid != os.geteuid())
         or stat.S_IMODE(root_metadata.st_mode) != 0o700
     ):
         raise BackupRetentionError("backup root must be an owned real 0700 directory")
     root_device = root_metadata.st_dev
+    owner_uid = root_metadata.st_uid
 
     batches = []
     for entry in sorted(os.scandir(canonical_root), key=lambda item: item.name):
         if entry.name == ".DS_Store":
-            _verify_ignorable_ds_store_entry(entry, root_device)
+            _verify_ignorable_ds_store_entry(entry, root_device, owner_uid=owner_uid)
             continue
         if entry.name == ".gitkeep":
-            _validate_retention_gitkeep(entry, root_device)
+            _validate_retention_gitkeep(entry, root_device, owner_uid=owner_uid)
             continue
         if entry.name == ".ssh-known-hosts":
-            _validate_retention_known_hosts_directory(entry, root_device)
+            _validate_retention_known_hosts_directory(entry, root_device, owner_uid=owner_uid)
             continue
         if entry.name.startswith(".partial-"):
             metadata = entry.stat(follow_symlinks=False)
             if (
                 not stat.S_ISDIR(metadata.st_mode) or metadata.st_dev != root_device
-                or metadata.st_uid != os.geteuid()
+                or metadata.st_uid != owner_uid
                 or stat.S_IMODE(metadata.st_mode) != 0o700
             ):
                 raise BackupRetentionError("unsafe partial backup entry")
@@ -354,7 +371,7 @@ def _scan_backup_tree(canonical_root):
         metadata = entry.stat(follow_symlinks=False)
         if (
             not stat.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != os.geteuid()
+            or metadata.st_uid != owner_uid
             or metadata.st_dev != root_device
             or stat.S_IMODE(metadata.st_mode) != 0o700
         ):
@@ -365,7 +382,7 @@ def _scan_backup_tree(canonical_root):
         }
         for child in sorted(os.scandir(entry.path), key=lambda item: item.name):
             if child.name == ".DS_Store":
-                ds_identity = _verify_ignorable_ds_store_entry(child, root_device)
+                ds_identity = _verify_ignorable_ds_store_entry(child, root_device, owner_uid=owner_uid)
                 batch["ds_store"].append({
                     "path": Path(child.path),
                     "relative": f"{entry.name}/.DS_Store",
@@ -373,7 +390,7 @@ def _scan_backup_tree(canonical_root):
                 })
                 continue
             child_metadata = child.stat(follow_symlinks=False)
-            if child_metadata.st_dev != root_device or child_metadata.st_uid != os.geteuid():
+            if child_metadata.st_dev != root_device or child_metadata.st_uid != owner_uid:
                 raise BackupRetentionError(f"backup child crosses authority: {entry.name}/{child.name}")
             if stat.S_ISDIR(child_metadata.st_mode):
                 if child.name not in _BACKUP_FAMILIES:
@@ -386,7 +403,7 @@ def _scan_backup_tree(canonical_root):
                 leaves = []
                 for leaf in sorted(os.scandir(child.path), key=lambda item: item.name):
                     if leaf.name == ".DS_Store":
-                        ds_identity = _verify_ignorable_ds_store_entry(leaf, root_device)
+                        ds_identity = _verify_ignorable_ds_store_entry(leaf, root_device, owner_uid=owner_uid)
                         batch["ds_store"].append({
                             "path": Path(leaf.path),
                             "relative": f"{entry.name}/{child.name}/.DS_Store",
@@ -400,7 +417,7 @@ def _scan_backup_tree(canonical_root):
                     if (
                         not stat.S_ISREG(leaf_metadata.st_mode)
                         or leaf_metadata.st_nlink != 1
-                        or leaf_metadata.st_uid != os.geteuid()
+                        or leaf_metadata.st_uid != owner_uid
                         or leaf_metadata.st_dev != root_device
                         or stat.S_IMODE(leaf_metadata.st_mode) != 0o600
                         or not leaf.name.endswith(".yaml")
@@ -734,6 +751,10 @@ def _validated_retention_relative(path, kind):
 @contextmanager
 def _held_retention_parent(root_fd, relative, kind):
     parts = _validated_retention_relative(relative, kind)
+    root_meta = os.fstat(root_fd)
+    if os.geteuid() != 0 and root_meta.st_uid != os.geteuid():
+        raise BackupRetentionError("retention deletion parent is unsafe")
+    owner_uid = root_meta.st_uid
     descriptor = os.dup(root_fd)
     try:
         for component in parts[:-1]:
@@ -745,7 +766,7 @@ def _held_retention_parent(root_fd, relative, kind):
             os.close(descriptor)
             descriptor = child
             metadata = os.fstat(descriptor)
-            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != owner_uid:
                 raise BackupRetentionError("retention deletion parent is unsafe")
         yield descriptor, parts[-1]
     finally:
@@ -837,6 +858,7 @@ def _recover_retention_journal(canonical_root, root_fd, journal):
                         )
                     ds_identity = _verify_ignorable_ds_store_at(
                         dir_fd, ".DS_Store", root_device=root_device,
+                        owner_uid=os.fstat(root_fd).st_uid,
                     )
                     if ds_identity is not None:
                         ds_relative = f"{row['path']}/.DS_Store"
@@ -912,16 +934,22 @@ def _delete_retention_batch(batch, journal, root_fd):
     _finish_retention_delete(journal, batch, transaction)
 
 
-def _open_private_retention_file(path):
+def _open_private_retention_file(path, *, expected_uid=None, expected_gid=None):
     flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    eff_uid = os.geteuid() if expected_uid is None else expected_uid
     try:
         descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         descriptor = os.open(path, flags)
+    if os.geteuid() == 0 and expected_uid is not None:
+        cur_meta = os.fstat(descriptor)
+        if cur_meta.st_uid in {0, eff_uid}:
+            _maybe_fchown_as_root(descriptor, eff_uid, expected_gid)
+            os.fchmod(descriptor, 0o600)
     metadata = os.fstat(descriptor)
     if (
         not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
-        or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o600
+        or metadata.st_uid != eff_uid or stat.S_IMODE(metadata.st_mode) != 0o600
     ):
         os.close(descriptor)
         raise BackupRetentionError(f"unsafe retention state file: {Path(path).name}")
@@ -929,8 +957,13 @@ def _open_private_retention_file(path):
 
 
 def _open_retention_lock(canonical_root):
+    root_meta = os.lstat(canonical_root)
+    if os.geteuid() != 0 and root_meta.st_uid != os.geteuid():
+        raise BackupRetentionError(f"unsafe retention state file: {Path(canonical_root).name}")
     lock_path = canonical_root.parent / f".{canonical_root.name}.retention.lock"
-    return _open_private_retention_file(lock_path)
+    return _open_private_retention_file(
+        lock_path, expected_uid=root_meta.st_uid, expected_gid=root_meta.st_gid,
+    )
 
 
 def _apply_backup_retention(output_root, current_batch_name, *, environment,
@@ -960,7 +993,11 @@ def _apply_backup_retention(output_root, current_batch_name, *, environment,
             raise BackupRetentionError("backup root changed during binding")
         if owns_lock:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        journal_fd = _open_private_retention_file(journal_path)
+        journal_fd = _open_private_retention_file(
+            journal_path,
+            expected_uid=root_metadata.st_uid,
+            expected_gid=root_metadata.st_gid,
+        )
         report = {
             "deduplicated": [], "version_pruned": [], "batch_pruned": [],
             "retention_blocked_by_last_copy": [], "events": [],
@@ -1050,7 +1087,7 @@ def _write_sensitive_backup_yaml(parent_directory, filename, text):
     if Path(filename).name != filename or not filename.endswith(".yaml"):
         raise ValueError("backup YAML filename is invalid")
     payload = text.encode("utf-8")
-    if len(payload) > MAX_SSH_OUTPUT_BYTES:
+    if len(payload) > MAX_YAML_OUTPUT_BYTES:
         raise ValueError("backup YAML exceeds the bounded SSH output limit")
     required = ("O_NOFOLLOW", "O_DIRECTORY", "O_CLOEXEC")
     if any(not hasattr(os, name) for name in required):
@@ -1064,9 +1101,11 @@ def _write_sensitive_backup_yaml(parent_directory, filename, text):
             not stat.S_ISDIR(directory_metadata.st_mode)
             or (directory_metadata.st_dev, directory_metadata.st_ino)
             != (named_metadata.st_dev, named_metadata.st_ino)
-            or directory_metadata.st_uid != os.geteuid()
+            or (os.geteuid() != 0 and directory_metadata.st_uid != os.geteuid())
         ):
             raise ValueError("backup YAML parent must be an owned, held directory")
+        owner_uid = directory_metadata.st_uid
+        owner_gid = directory_metadata.st_gid
         os.fchmod(
             directory_fd, stat.S_IMODE(directory_metadata.st_mode) & 0o700,
         )
@@ -1079,13 +1118,14 @@ def _write_sensitive_backup_yaml(parent_directory, filename, text):
         descriptor = os.open(filename, flags, 0o600, dir_fd=directory_fd)
         created_identity = None
         try:
+            _maybe_fchown_as_root(descriptor, owner_uid, owner_gid)
             os.fchmod(descriptor, 0o600)
             metadata = os.fstat(descriptor)
             created_identity = (metadata.st_dev, metadata.st_ino)
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_nlink != 1
-                or metadata.st_uid != os.geteuid()
+                or metadata.st_uid != owner_uid
                 or stat.S_IMODE(metadata.st_mode) != 0o600
             ):
                 raise ValueError("new backup YAML is not a single-link owned 0600 file")
@@ -1137,6 +1177,8 @@ def _create_private_backup_tree(output_root, batch_name):
             os.mkdir(requested_root.name, 0o700, dir_fd=parent_fd)
             os.fsync(parent_fd)
             root_fd = os.open(requested_root.name, flags, dir_fd=parent_fd)
+            parent_metadata = os.fstat(parent_fd)
+            _maybe_fchown_as_root(root_fd, parent_metadata.st_uid, parent_metadata.st_gid)
         else:
             if stat.S_ISLNK(root_entry.st_mode):
                 root = requested_root.resolve(strict=True)
@@ -1154,19 +1196,24 @@ def _create_private_backup_tree(output_root, batch_name):
             else:
                 root_fd = os.open(requested_root.name, flags, dir_fd=parent_fd)
         root_metadata = os.fstat(root_fd)
-        if not stat.S_ISDIR(root_metadata.st_mode) or root_metadata.st_uid != os.geteuid():
+        if not stat.S_ISDIR(root_metadata.st_mode) or (
+            os.geteuid() != 0 and root_metadata.st_uid != os.geteuid()
+        ):
             raise ValueError("backup root must be an owned real directory")
+        owner_uid = root_metadata.st_uid
+        owner_gid = root_metadata.st_gid
         os.fchmod(root_fd, stat.S_IMODE(root_metadata.st_mode) & 0o700)
         root_metadata = os.fstat(root_fd)
         if stat.S_IMODE(root_metadata.st_mode) != 0o700:
             raise ValueError("backup root could not be narrowed to 0700")
         os.mkdir(batch_name, 0o700, dir_fd=root_fd)
         batch_fd = os.open(batch_name, flags, dir_fd=root_fd)
+        _maybe_fchown_as_root(batch_fd, owner_uid, owner_gid)
         os.fchmod(batch_fd, 0o700)
         batch_metadata = os.fstat(batch_fd)
         if (
             not stat.S_ISDIR(batch_metadata.st_mode)
-            or batch_metadata.st_uid != os.geteuid()
+            or batch_metadata.st_uid != owner_uid
             or stat.S_IMODE(batch_metadata.st_mode) != 0o700
         ):
             raise ValueError("new backup batch is not an owned 0700 directory")
@@ -1174,11 +1221,12 @@ def _create_private_backup_tree(output_root, batch_name):
             os.mkdir(family, 0o700, dir_fd=batch_fd)
             family_fd = os.open(family, flags, dir_fd=batch_fd)
             try:
+                _maybe_fchown_as_root(family_fd, owner_uid, owner_gid)
                 os.fchmod(family_fd, 0o700)
                 metadata = os.fstat(family_fd)
                 if (
                     not stat.S_ISDIR(metadata.st_mode)
-                    or metadata.st_uid != os.geteuid()
+                    or metadata.st_uid != owner_uid
                     or stat.S_IMODE(metadata.st_mode) != 0o700
                 ):
                     raise ValueError("new backup family is not an owned 0700 directory")
@@ -1206,11 +1254,18 @@ def _stage_private_backup_tree(output_root, final_batch_name):
     return str(staging), staging.parent / final_batch_name
 
 
-def _fsync_backup_staging(staging_fd, root_device):
+def _fsync_backup_staging(staging_fd, root_device, *, expected_uid=None):
     """Validate and durably flush a private batch through held descriptors."""
     metadata = os.fstat(staging_fd)
+    eff_uid = (
+        metadata.st_uid
+        if (expected_uid is None and os.geteuid() == 0)
+        else (os.geteuid() if expected_uid is None else expected_uid)
+    )
     if (
-        not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != eff_uid
+        or (os.geteuid() != 0 and eff_uid != os.geteuid())
         or metadata.st_dev != root_device or stat.S_IMODE(metadata.st_mode) != 0o700
     ):
         raise BackupRetentionError("backup staging directory is unsafe")
@@ -1221,7 +1276,7 @@ def _fsync_backup_staging(staging_fd, root_device):
         raise BackupRetentionError("backup staging families are incomplete or unknown")
     for child in children:
         child_metadata = child.stat(follow_symlinks=False)
-        if child_metadata.st_dev != root_device or child_metadata.st_uid != os.geteuid():
+        if child_metadata.st_dev != root_device or child_metadata.st_uid != eff_uid:
             raise BackupRetentionError("backup staging child crosses authority")
         if stat.S_ISDIR(child_metadata.st_mode):
             directory_fd = os.open(
@@ -1240,7 +1295,7 @@ def _fsync_backup_staging(staging_fd, root_device):
                     leaf_metadata = leaf.stat(follow_symlinks=False)
                     if (
                         not stat.S_ISREG(leaf_metadata.st_mode) or leaf_metadata.st_nlink != 1
-                        or leaf_metadata.st_uid != os.geteuid() or leaf_metadata.st_dev != root_device
+                        or leaf_metadata.st_uid != eff_uid or leaf_metadata.st_dev != root_device
                         or stat.S_IMODE(leaf_metadata.st_mode) != 0o600
                     ):
                         raise BackupRetentionError("backup staging YAML is unsafe")
@@ -1269,7 +1324,7 @@ def _fsync_backup_staging(staging_fd, root_device):
             try:
                 opened = os.fstat(descriptor)
                 if (
-                    opened.st_uid != os.geteuid()
+                    opened.st_uid != eff_uid
                     or stat.S_IMODE(opened.st_mode) != 0o600
                     or _retention_identity(opened) != expected
                 ):
@@ -1342,7 +1397,7 @@ def _publish_and_retain_backup_batch(output_root, staging, final_batch_name, *,
             dir_fd=root_fd,
         )
         staging_identity = _retention_identity(os.fstat(staging_fd))
-        _fsync_backup_staging(staging_fd, root_metadata.st_dev)
+        _fsync_backup_staging(staging_fd, root_metadata.st_dev, expected_uid=root_metadata.st_uid)
         rebound = os.lstat(canonical_root)
         if (rebound.st_dev, rebound.st_ino) != (
             root_metadata.st_dev, root_metadata.st_ino,
@@ -1410,23 +1465,26 @@ def _private_output_text(parent_directory, filename, *, newline=None):
         directory_metadata = os.fstat(directory_fd)
         if (
             not stat.S_ISDIR(directory_metadata.st_mode)
-            or directory_metadata.st_uid != os.geteuid()
+            or (os.geteuid() != 0 and directory_metadata.st_uid != os.geteuid())
             or stat.S_IMODE(directory_metadata.st_mode) != 0o700
         ):
             raise ValueError("backup output parent must be owned 0700")
+        owner_uid = directory_metadata.st_uid
+        owner_gid = directory_metadata.st_gid
         descriptor = os.open(
             filename,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
             0o600,
             dir_fd=directory_fd,
         )
+        _maybe_fchown_as_root(descriptor, owner_uid, owner_gid)
         os.fchmod(descriptor, 0o600)
         metadata = os.fstat(descriptor)
         created_identity = (metadata.st_dev, metadata.st_ino)
         if (
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_nlink != 1
-            or metadata.st_uid != os.geteuid()
+            or metadata.st_uid != owner_uid
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
             raise ValueError("new backup output is not owned single-link 0600")
@@ -1995,6 +2053,8 @@ except Exception:
 
 
 MAX_SSH_OUTPUT_BYTES = 64 * 1024
+MAX_YAML_OUTPUT_BYTES = 64 * 1024 * 1024
+_SSH_TLS = local()
 
 
 def _bounded_ssh_text(value):
@@ -2176,11 +2236,23 @@ def _load_bounded_process():
 # Load once during collector initialization, before its worker pool. Every
 # later command still rereads and hashes both fixed source originals.
 _BOUNDED_PROCESS = _load_bounded_process()
+_BOUNDED_PROCESS_YAML = _load_bounded_process()
+_BOUNDED_PROCESS_YAML.OUTPUT_LIMIT = MAX_YAML_OUTPUT_BYTES
 
 
-def _run_bounded_process(argv, timeout, env=None, stdin_text=None):
+def _run_bounded_process(argv, timeout, env=None, stdin_text=None, *, max_output_bytes=None):
     _verify_bounded_sources()
-    observed = _BOUNDED_PROCESS.run_bounded_anchored(
+    limit = MAX_SSH_OUTPUT_BYTES if max_output_bytes is None else int(max_output_bytes)
+    if limit == MAX_SSH_OUTPUT_BYTES:
+        backend_module = _BOUNDED_PROCESS
+    else:
+        cached_yaml = globals().get("_BOUNDED_PROCESS_YAML")
+        if cached_yaml is not None and getattr(cached_yaml, "OUTPUT_LIMIT", None) == limit:
+            backend_module = cached_yaml
+        else:
+            backend_module = _load_bounded_process()
+            backend_module.OUTPUT_LIMIT = limit
+    observed = backend_module.run_bounded_anchored(
         argv, timeout, env=env, stdin_text=stdin_text,
     )
     stdout_bytes, stderr_bytes = observed.stdout, observed.stderr
@@ -2189,9 +2261,9 @@ def _run_bounded_process(argv, timeout, env=None, stdin_text=None):
     stderr = stderr_bytes.decode("utf-8", errors="ignore")
     if stop_reason == "overflow":
         returncode = 125
-        marker = b"\n[output exceeded 65536-byte limit]"
-        stdout = (stdout_bytes[:MAX_SSH_OUTPUT_BYTES - len(marker)] + marker).decode("utf-8", errors="ignore")
-        stderr = (stderr_bytes[:MAX_SSH_OUTPUT_BYTES - len(marker)] + marker).decode("utf-8", errors="ignore")
+        marker = f"\n[output exceeded {limit}-byte limit]".encode("ascii")
+        stdout = (stdout_bytes[:limit - len(marker)] + marker).decode("utf-8", errors="ignore")
+        stderr = (stderr_bytes[:limit - len(marker)] + marker).decode("utf-8", errors="ignore")
     elif stop_reason == "timeout":
         returncode = 124
         if not stderr:
@@ -2298,7 +2370,12 @@ def _trusted_known_hosts_command_helper():
 
 def _run_ssh(user, ip, cmd, timeout, extra_opts, env=None, stdin_text=None):
     argv = [_ssh_binary(env), "-C"] + SSH_OPTS + extra_opts + [f"{user}@{ip}", cmd]
-    return _run_bounded_process(argv, timeout, env=env, stdin_text=stdin_text)
+    max_out = getattr(_SSH_TLS, "max_output_bytes", None)
+    if max_out is None:
+        return _run_bounded_process(argv, timeout, env=env, stdin_text=stdin_text)
+    return _run_bounded_process(
+        argv, timeout, env=env, stdin_text=stdin_text, max_output_bytes=max_out,
+    )
 
 
 @contextmanager
@@ -2392,18 +2469,31 @@ def _pin_name(scope, target):
 
 
 def _validate_known_hosts_directory(path):
+    parent_meta = os.lstat(Path(path).parent)
     try:
         metadata = os.lstat(path)
     except FileNotFoundError:
         try:
             os.mkdir(path, 0o700)
-            os.chmod(path, 0o700)
+            if os.geteuid() == 0 and parent_meta.st_uid != 0:
+                kfd = os.open(
+                    path,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                )
+                try:
+                    _maybe_fchown_as_root(kfd, parent_meta.st_uid, parent_meta.st_gid)
+                    os.fchmod(kfd, 0o700)
+                finally:
+                    os.close(kfd)
+            else:
+                os.chmod(path, 0o700)
         except FileExistsError:
             pass
         metadata = os.lstat(path)
+    expected_uid = parent_meta.st_uid if os.geteuid() == 0 else os.geteuid()
     if (
         not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()
+        or metadata.st_uid != expected_uid
         or stat.S_IMODE(metadata.st_mode) != 0o700
         or Path(path).resolve(strict=True) != Path(path)
     ):
@@ -2427,10 +2517,15 @@ def _read_pin_records(path, target, dir_fd=None):
             metadata = os.stat(lookup, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return []
+    expected_uid = (
+        (os.fstat(dir_fd).st_uid if dir_fd is not None else os.lstat(Path(path).parent).st_uid)
+        if os.geteuid() == 0
+        else os.geteuid()
+    )
     if (
         not stat.S_ISREG(metadata.st_mode)
         or metadata.st_nlink != 1
-        or metadata.st_uid != os.geteuid()
+        or metadata.st_uid != expected_uid
         or stat.S_IMODE(metadata.st_mode) != 0o600
         or metadata.st_size > 64 * 1024
     ):
@@ -2500,10 +2595,11 @@ def _held_known_hosts_authority(project_output, scope, target):
     try:
         opened = os.fstat(descriptor)
         identity = (opened.st_dev, opened.st_ino)
+        expected_uid = metadata.st_uid if os.geteuid() == 0 else os.geteuid()
         if (
             identity != (metadata.st_dev, metadata.st_ino)
             or not stat.S_ISDIR(opened.st_mode)
-            or opened.st_uid != os.geteuid()
+            or opened.st_uid != expected_uid
             or stat.S_IMODE(opened.st_mode) != 0o700
         ):
             raise ValueError(".ssh-known-hosts 在打开期间发生变化")
@@ -2550,14 +2646,17 @@ def _persist_first_use_pin(directory_fd, name, record, target):
             raise ValueError("并发创建的 SSH pin 与扫描结果不一致")
         return None
     created_identity = None
+    dir_meta = os.fstat(directory_fd)
+    expected_uid = dir_meta.st_uid if os.geteuid() == 0 else os.geteuid()
     try:
+        _maybe_fchown_as_root(descriptor, dir_meta.st_uid, dir_meta.st_gid)
         os.fchmod(descriptor, 0o600)
         metadata = os.fstat(descriptor)
         created_identity = (metadata.st_dev, metadata.st_ino)
         if (
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_nlink != 1
-            or metadata.st_uid != os.geteuid()
+            or metadata.st_uid != expected_uid
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
             raise ValueError("新 SSH pin 身份不安全")
@@ -2857,7 +2956,7 @@ def _password_ssh_attempt(
 
 def _ssh(
     user, password, ip, cmd, timeout=30, stdin_text=None, project_output=None,
-    scope=None,
+    scope=None, max_output_bytes=None,
 ):
     """
     先用无副作用的 ``true`` 确定认证方式，再执行远端命令。
@@ -2912,18 +3011,41 @@ def _ssh(
     input_options = (
         {} if stdin_text is None else {"stdin_text": stdin_text}
     )
-    if mode == "key":
-        result = _run_ssh(
-            user, ip, cmd, timeout, _KEY_AUTH_OPTS, **input_options,
-        )
-    else:
-        result, safe_error, pin = _password_ssh_attempt(
-            user, password, ip, cmd, timeout,
-            project_output, selected_scope, stdin_text=stdin_text,
-        )
-        if safe_error is not None:
-            return result.stdout, safe_error, result.returncode
+    prev_limit = getattr(_SSH_TLS, "max_output_bytes", None)
+    _SSH_TLS.max_output_bytes = max_output_bytes
+    try:
+        if mode == "key":
+            result = _run_ssh(
+                user, ip, cmd, timeout, _KEY_AUTH_OPTS, **input_options,
+            )
+        else:
+            result, safe_error, pin = _password_ssh_attempt(
+                user, password, ip, cmd, timeout,
+                project_output, selected_scope, stdin_text=stdin_text,
+            )
+            if safe_error is not None:
+                return result.stdout, safe_error, result.returncode
+    finally:
+        _SSH_TLS.max_output_bytes = prev_limit
     return result.stdout, result.stderr.strip(), result.returncode
+
+def _sudo_stderr_needs_password(stderr_text: str) -> bool:
+    err_low = (stderr_text or "").lower()
+    if (
+        "exceed" in err_low
+        or "no such file" in err_low
+        or "not allowed" in err_low
+        or "sudoers" in err_low
+        or "permission denied" in err_low
+    ):
+        return False
+    return (
+        "password is required" in err_low
+        or "a terminal is required" in err_low
+        or "password for " in err_low
+        or "password:" in err_low
+    )
+
 
 def _compact_error(message, limit=180):
     """把 SSH/sudo 多行错误压缩成适合单行设备汇总的文本。"""
@@ -2947,6 +3069,22 @@ def _safe_ssh_diagnostic(message, secret, limit=120):
     return _compact_error(printable, limit=limit)
 
 
+def _parse_mgmt_default_gateway_route_output(route_out: str, iface: str) -> str:
+    candidate_lines = []
+    for line in (route_out or "").splitlines():
+        dev_match = re.search(r"\bdev\s+(\S+)", line)
+        if dev_match and dev_match.group(1) != iface:
+            continue
+        candidate_lines.append(line)
+    via_match = re.search(r"\bvia\s+(\S+)", "\n".join(candidate_lines))
+    if not via_match:
+        return ""
+    try:
+        return str(ipaddress.IPv4Address(via_match.group(1)))
+    except ValueError:
+        return ""
+
+
 def _read_mgmt_default_gateway(_read_fn, iface: str) -> str:
     """Read management interface default IPv4 gateway across VRF and non-VRF OSes."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", iface):
@@ -2963,19 +3101,80 @@ def _read_mgmt_default_gateway(_read_fn, iface: str) -> str:
         )
     else:
         route_out = _read_fn(f"ip route show default dev {iface} 2>/dev/null") or ""
-    candidate_lines = []
-    for line in route_out.splitlines():
-        dev_match = re.search(r"\bdev\s+(\S+)", line)
-        if dev_match and dev_match.group(1) != iface:
+    return _parse_mgmt_default_gateway_route_output(route_out, iface)
+
+
+_BATCH_NET_META_CMD = (
+    "printf '__HTTP_NET_META_BEGIN__\\n'; "
+    "printf 'ETH1_MAC=%s\\n' \"$(cat /sys/class/net/eth1/address 2>/dev/null)\"; "
+    "ip -4 addr show eth0 2>/dev/null | awk '/inet / {print \"ETH0_CIDR=\" $2; exit}'; "
+    "l0=$(ip -o link show dev eth0 2>/dev/null | head -n 1); "
+    "printf 'ETH0_LINK=%s\\n' \"$l0\"; "
+    "v0=$(printf '%s\\n' \"$l0\" | awk '{for(i=1;i<=NF;i++) if($i==\"master\"){print $(i+1); exit}}'); "
+    "printf '__ETH0_ROUTE_BEGIN__\\n'; "
+    "if [ -n \"$v0\" ] && printf '%s' \"$v0\" | grep -Eq '^[A-Za-z0-9_.-]{1,32}$'; then "
+    "ip route show vrf \"$v0\" default dev eth0 2>/dev/null; "
+    "else ip route show default dev eth0 2>/dev/null; fi; "
+    "printf '__ETH0_ROUTE_END__\\n'; "
+    "ip -4 addr show eth1 2>/dev/null | awk '/inet / {print \"ETH1_CIDR=\" $2; exit}'; "
+    "l1=$(ip -o link show dev eth1 2>/dev/null | head -n 1); "
+    "printf 'ETH1_LINK=%s\\n' \"$l1\"; "
+    "v1=$(printf '%s\\n' \"$l1\" | awk '{for(i=1;i<=NF;i++) if($i==\"master\"){print $(i+1); exit}}'); "
+    "printf '__ETH1_ROUTE_BEGIN__\\n'; "
+    "if [ -n \"$v1\" ] && printf '%s' \"$v1\" | grep -Eq '^[A-Za-z0-9_.-]{1,32}$'; then "
+    "ip route show vrf \"$v1\" default dev eth1 2>/dev/null; "
+    "else ip route show default dev eth1 2>/dev/null; fi; "
+    "printf '__ETH1_ROUTE_END__\\n'; "
+    "printf '__HTTP_NET_META_END__\\n'"
+)
+
+
+def _parse_batched_net_meta(text: str):
+    if "__HTTP_NET_META_BEGIN__" not in text or "__HTTP_NET_META_END__" not in text:
+        return None
+    body = text.split("__HTTP_NET_META_BEGIN__", 1)[1].split("__HTTP_NET_META_END__", 1)[0]
+    eth1_mac = ""
+    eth0_cidr = ""
+    eth1_cidr = ""
+    eth0_route_lines = []
+    eth1_route_lines = []
+    route_mode = ""
+    for line in body.splitlines():
+        if line == "__ETH0_ROUTE_BEGIN__":
+            route_mode = "eth0"
             continue
-        candidate_lines.append(line)
-    via_match = re.search(r"\bvia\s+(\S+)", "\n".join(candidate_lines))
-    if not via_match:
-        return ""
-    try:
-        return str(ipaddress.IPv4Address(via_match.group(1)))
-    except ValueError:
-        return ""
+        if line == "__ETH0_ROUTE_END__":
+            route_mode = ""
+            continue
+        if line == "__ETH1_ROUTE_BEGIN__":
+            route_mode = "eth1"
+            continue
+        if line == "__ETH1_ROUTE_END__":
+            route_mode = ""
+            continue
+        if route_mode == "eth0":
+            eth0_route_lines.append(line)
+            continue
+        if route_mode == "eth1":
+            eth1_route_lines.append(line)
+            continue
+        if line.startswith("ETH1_MAC="):
+            eth1_mac = line.split("=", 1)[1].strip()
+        elif line.startswith("ETH0_CIDR="):
+            eth0_cidr = line.split("=", 1)[1].strip()
+        elif line.startswith("ETH1_CIDR="):
+            eth1_cidr = line.split("=", 1)[1].strip()
+    e0_ip, _, e0_pfx = eth0_cidr.partition("/") if "/" in eth0_cidr else (eth0_cidr, "", "")
+    e1_ip, _, e1_pfx = eth1_cidr.partition("/") if "/" in eth1_cidr else (eth1_cidr, "", "")
+    return {
+        "eth1_mac": eth1_mac,
+        "eth0_ip": e0_ip.strip(),
+        "eth0_pfx": e0_pfx.strip(),
+        "eth0_gw": _parse_mgmt_default_gateway_route_output("\n".join(eth0_route_lines), "eth0"),
+        "eth1_ip": e1_ip.strip(),
+        "eth1_pfx": e1_pfx.strip(),
+        "eth1_gw": _parse_mgmt_default_gateway_route_output("\n".join(eth1_route_lines), "eth1"),
+    }
 
 # ── 单台设备收集 ──────────────────────────────────────────────────────────────
 
@@ -3014,21 +3213,65 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         (hostname, "hostname"),
     ])
     expected_hostname = hostname.strip().split(".", 1)[0]
+    try:
+        ipaddress.ip_address(str(dev.get("eth0_ip") or "").strip())
+        has_valid_eth0_ip = True
+    except ValueError:
+        has_valid_eth0_ip = False
+    tried_ips: set[str] = set()
+    eth0_ip_failed = False
+
     for target, label in candidates:
         if not target:
             continue
+        if label == "hostname" and has_valid_eth0_ip and eth0_ip_failed:
+            if target in tried_ips:
+                log.append(f"Not able to use {target} ({label}): 地址已尝试且不可达，跳过")
+                continue
+            try:
+                addr_infos = socket.getaddrinfo(target, 22, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                log.append(
+                    f"Not able to use {target} ({label}): {_compact_error(str(exc)) or 'hostname 无法解析'}"
+                )
+                continue
+            resolved_ips = {
+                str(info[4][0]) for info in addr_infos
+                if len(info) >= 5 and info[4]
+            }
+            if not resolved_ips:
+                log.append(f"Not able to use {target} ({label}): hostname 未解析出可达地址")
+                continue
+            if resolved_ips <= tried_ips:
+                log.append(
+                    f"Not able to use {target} ({label}): 解析地址 {', '.join(sorted(resolved_ips))} 已尝试且不可达，跳过"
+                )
+                continue
+        try:
+            ipaddress.ip_address(target)
+            target_is_ip = True
+        except ValueError:
+            target_is_ip = False
         try:
             actual_hostname, actual_err, actual_rc = _ssh(
                 user, password, target, "hostname -s 2>/dev/null",
                 project_output=project_output, scope=_ENVIRONMENT,
             )
         except _FirstUseHostKeyUnavailable as exc:
+            if target_is_ip:
+                tried_ips.add(target)
+            if label == "eth0_ip":
+                eth0_ip_failed = True
             log.append(
                 f"Not able to use {target} ({label}): {_compact_error(str(exc))}"
             )
             continue
         actual_hostname = actual_hostname.strip().split(".", 1)[0]
         if actual_rc != 0:
+            if target_is_ip:
+                tried_ips.add(target)
+            if label == "eth0_ip":
+                eth0_ip_failed = True
             detail = _compact_error(actual_err) or f"exit={actual_rc}"
             if (actual_err or "").startswith("SSH host key changed for target="):
                 changed_lines = actual_err.splitlines()
@@ -3127,7 +3370,6 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         return val
 
     eth0_mac, eth0_mac_err, eth0_mac_rc = _read_checked("cat /sys/class/net/eth0/address 2>/dev/null")
-    eth1_mac = _read("cat /sys/class/net/eth1/address 2>/dev/null")
     sn, sn_err, sn_rc = _read_checked(SN_CMD)
 
     if not dev.get("dynamic_dhcp"):
@@ -3179,19 +3421,24 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                 log.append(f"######## End of info collection for {hostname}")
                 return log, result
 
-    # ── startup.yaml ─────────────────────────────────────────────────────────
+    # ── startup.yaml（始终优先尝试免密 sudo -n；仅在需要密码且提供密码时回退 sudo -S）──
     yaml_ok = False
     yaml_error = ""
-    if password:
-        yaml_cmd = f"sudo -S -p '' -- cat {shlex.quote(yaml_remote)}"
-        yaml_stdin = password + "\n"
-    else:
-        yaml_cmd = f"sudo -n cat {shlex.quote(yaml_remote)}"
-        yaml_stdin = None
+    yaml_cmd_nopass = f"sudo -n cat {shlex.quote(yaml_remote)}"
     yaml_out, yaml_err, yaml_rc = _ssh(
-        user, password, connect_target, yaml_cmd, stdin_text=yaml_stdin,
+        user, password, connect_target, yaml_cmd_nopass, stdin_text=None,
         project_output=project_output, scope=_ENVIRONMENT,
+        max_output_bytes=MAX_YAML_OUTPUT_BYTES,
     )
+    nopass_needs_pw = yaml_rc not in (0, 255) and _sudo_stderr_needs_password(yaml_err)
+    if nopass_needs_pw and password:
+        yaml_cmd_pass = f"sudo -S -p '' -- cat {shlex.quote(yaml_remote)}"
+        yaml_out, yaml_err, yaml_rc = _ssh(
+            user, password, connect_target, yaml_cmd_pass,
+            stdin_text=password + "\n",
+            project_output=project_output, scope=_ENVIRONMENT,
+            max_output_bytes=MAX_YAML_OUTPUT_BYTES,
+        )
     if yaml_rc != 0 or not yaml_out.strip():
         yaml_error = yaml_err or f"远端命令退出码 {yaml_rc}，且没有返回 YAML 内容"
         if not password and (
@@ -3208,27 +3455,45 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         log.append(f"Backup startup.yaml of {hostname}")
         yaml_ok = True
 
-    # eth0 IP / 前缀 / 网关：设备读取优先，回退到 CSV
-    dev_eth0_ip  = _read(
-        "ip -4 addr show eth0 2>/dev/null"
-        " | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'"
-    )
-    dev_eth0_pfx = _read(
-        "ip -4 addr show eth0 2>/dev/null"
-        " | awk '/inet / {split($2,a,\"/\"); print a[2]; exit}'"
-    )
-    dev_eth0_gw  = _read_mgmt_default_gateway(_read, "eth0")
-
-    # eth1 IP / 前缀 / 网关：设备读取优先，回退到 CSV
-    dev_eth1_ip  = _read(
-        "ip -4 addr show eth1 2>/dev/null"
-        " | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'"
-    )
-    dev_eth1_pfx = _read(
-        "ip -4 addr show eth1 2>/dev/null"
-        " | awk '/inet / {split($2,a,\"/\"); print a[2]; exit}'"
-    )
-    dev_eth1_gw  = _read_mgmt_default_gateway(_read, "eth1")
+    # 单次 SSH 批量读取 eth0/eth1 IP、前缀、网关与 eth1 MAC（兼容单测逐条命令桩回退）
+    batch_out, _batch_err, batch_rc = _read_checked(_BATCH_NET_META_CMD)
+    parsed_meta = _parse_batched_net_meta(batch_out) if batch_rc == 0 else None
+    if parsed_meta is not None:
+        eth1_mac = parsed_meta["eth1_mac"]
+        dev_eth0_ip = parsed_meta["eth0_ip"]
+        dev_eth0_pfx = parsed_meta["eth0_pfx"]
+        dev_eth0_gw = parsed_meta["eth0_gw"]
+        dev_eth1_ip = parsed_meta["eth1_ip"]
+        dev_eth1_pfx = parsed_meta["eth1_pfx"]
+        dev_eth1_gw = parsed_meta["eth1_gw"]
+    elif batch_rc == 0:
+        eth1_mac = _read("cat /sys/class/net/eth1/address 2>/dev/null")
+        dev_eth0_ip = _read(
+            "ip -4 addr show eth0 2>/dev/null"
+            " | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'"
+        )
+        dev_eth0_pfx = _read(
+            "ip -4 addr show eth0 2>/dev/null"
+            " | awk '/inet / {split($2,a,\"/\"); print a[2]; exit}'"
+        )
+        dev_eth0_gw = _read_mgmt_default_gateway(_read, "eth0")
+        dev_eth1_ip = _read(
+            "ip -4 addr show eth1 2>/dev/null"
+            " | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'"
+        )
+        dev_eth1_pfx = _read(
+            "ip -4 addr show eth1 2>/dev/null"
+            " | awk '/inet / {split($2,a,\"/\"); print a[2]; exit}'"
+        )
+        dev_eth1_gw = _read_mgmt_default_gateway(_read, "eth1")
+    else:
+        eth1_mac = ""
+        dev_eth0_ip = ""
+        dev_eth0_pfx = ""
+        dev_eth0_gw = ""
+        dev_eth1_ip = ""
+        dev_eth1_pfx = ""
+        dev_eth1_gw = ""
 
     eth0_ip  = dev_eth0_ip  or dev["eth0_ip"]
     eth0_pfx = dev_eth0_pfx or dev["eth0_pfx"]
@@ -3272,6 +3537,21 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 
 MAX_PASSWORD_BYTES = 1024
+MAX_PASSWORDS_JSON_BYTES = 8192
+DEFAULT_BACKUP_MAX_WORKERS = 64
+MIN_BACKUP_MAX_WORKERS = 1
+MAX_BACKUP_MAX_WORKERS = 128
+
+
+def _resolve_backup_max_workers():
+    raw = (os.environ.get("HTTP_BACKUP_MAX_WORKERS") or "").strip()
+    if not raw:
+        return DEFAULT_BACKUP_MAX_WORKERS
+    try:
+        parsed = int(raw, 10)
+    except ValueError:
+        return DEFAULT_BACKUP_MAX_WORKERS
+    return max(MIN_BACKUP_MAX_WORKERS, min(MAX_BACKUP_MAX_WORKERS, parsed))
 
 
 def _read_password_fd(descriptor):
@@ -3303,8 +3583,63 @@ def _read_password_fd(descriptor):
         raise ValueError("密码不是有效 UTF-8") from exc
 
 
-def _resolve_backup_passwords(eth_count, ib_count, nvl_count, shared_password):
+def _read_passwords_json_fd(descriptor):
+    """Read per-platform `{"eth": "...", "ib": "...", "nvl": "..."}` JSON from FD."""
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = os.read(descriptor, min(4096, MAX_PASSWORDS_JSON_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_PASSWORDS_JSON_BYTES:
+                raise ValueError("密码 JSON 超过 8192 bytes")
+    except OSError as exc:
+        raise ValueError(f"无法读取密码 JSON 描述符：{exc}") from exc
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+    payload = b"".join(chunks)
+    if b"\x00" in payload:
+        raise ValueError("密码 JSON 不能包含 NUL")
+    try:
+        doc = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("密码 JSON 格式无效") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("密码 JSON 必须是对象")
+    unknown = set(doc) - {"eth", "ib", "nvl"}
+    if unknown:
+        raise ValueError(f"密码 JSON 含不支持的平台键：{sorted(unknown)}")
+    normalized = {}
+    for key in ("eth", "ib", "nvl"):
+        raw_val = doc.get(key, "")
+        if raw_val is None:
+            raw_val = ""
+        if not isinstance(raw_val, str):
+            raise ValueError(f"密码 JSON 字段 {key} 必须是字符串")
+        if len(raw_val.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            raise ValueError(f"密码 JSON 字段 {key} 超过 1024 bytes")
+        if any(marker in raw_val for marker in ("\x00", "\r", "\n")):
+            raise ValueError(f"密码 JSON 字段 {key} 不能包含 NUL 或换行")
+        normalized[key] = raw_val
+    return normalized
+
+
+def _resolve_backup_passwords(
+    eth_count, ib_count, nvl_count, shared_password, platform_passwords=None,
+):
     """Resolve per-platform passwords without prompting in the Web worker path."""
+    if platform_passwords is not None:
+        return (
+            platform_passwords.get("eth", "") or "",
+            platform_passwords.get("ib", "") or "",
+            platform_passwords.get("nvl", "") or "",
+        )
     if shared_password is not None:
         return (shared_password,) * 3
     eth_password = (
@@ -3391,6 +3726,7 @@ def _parse_args(argv):
     environment = "auto"
     environment_option = ""
     password_fd = None
+    passwords_json_fd = None
 
     def select_environment(value, option):
         nonlocal environment, environment_option
@@ -3424,21 +3760,45 @@ def _parse_args(argv):
             if value not in {"auto", "prod", "air"}:
                 raise ValueError(f"{opt_label} 只支持 auto/prod/air")
             select_environment(value, f"{opt_label}={value}")
-        elif arg == "--password-fd":
-            index += 1
-            if index >= len(argv):
-                raise ValueError("--password-fd 需要文件描述符")
-            value = argv[index]
+        elif arg == "--password-fd" or arg.startswith("--password-fd="):
+            if arg == "--password-fd":
+                index += 1
+                if index >= len(argv):
+                    raise ValueError("--password-fd 需要文件描述符")
+                value = argv[index]
+            else:
+                value = arg.split("=", 1)[1]
             if not value.isascii() or not value.isdigit() or int(value) < 3:
                 raise ValueError("--password-fd 必须是大于等于 3 的十进制文件描述符")
             if password_fd is not None:
                 raise ValueError("--password-fd 只能指定一次")
+            if passwords_json_fd is not None:
+                raise ValueError("--password-fd 与 --passwords-json-fd 不能同时使用")
             password_fd = int(value)
+        elif arg == "--passwords-json-fd" or arg.startswith("--passwords-json-fd="):
+            if arg == "--passwords-json-fd":
+                index += 1
+                if index >= len(argv):
+                    raise ValueError("--passwords-json-fd 需要文件描述符")
+                value = argv[index]
+            else:
+                value = arg.split("=", 1)[1]
+            if not value.isascii() or not value.isdigit() or int(value) < 3:
+                raise ValueError("--passwords-json-fd 必须是大于等于 3 的十进制文件描述符")
+            if passwords_json_fd is not None:
+                raise ValueError("--passwords-json-fd 只能指定一次")
+            if password_fd is not None:
+                raise ValueError("--password-fd 与 --passwords-json-fd 不能同时使用")
+            passwords_json_fd = int(value)
         elif arg in ("-h", "--help"):
+            if passwords_json_fd is not None:
+                return auto_yes, environment, True, password_fd, passwords_json_fd
             return auto_yes, environment, True, password_fd
         else:
             raise ValueError(f"不支持的参数：{arg}")
         index += 1
+    if passwords_json_fd is not None:
+        return auto_yes, environment, False, password_fd, passwords_json_fd
     return auto_yes, environment, False, password_fd
 
 
@@ -3461,6 +3821,27 @@ def _activate_backup_exec_trace():
         )
     except Exception:
         pass
+
+
+def _emit_web_early_failure_marker(web_invocation: bool) -> None:
+    if not web_invocation:
+        return
+    print(
+        "[HTTP_ZTP_TASK_RESULT] "
+        + json.dumps(
+            {
+                "schema_version": 1,
+                "task": "yaml_backup",
+                "state": "failed",
+                "planned": 0,
+                "succeeded": 0,
+                "failed_count": 0,
+                "failed_devices": [],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
 
 
 def main():
@@ -3501,21 +3882,26 @@ def main():
         )
         return
     try:
-        _AUTO_YES, requested_environment, show_help, password_fd = _parse_args(
-            sys.argv[1:]
-        )
+        parsed_cli = _parse_args(sys.argv[1:])
+        if len(parsed_cli) == 4:
+            _AUTO_YES, requested_environment, show_help, password_fd = parsed_cli
+            passwords_json_fd = None
+        else:
+            _AUTO_YES, requested_environment, show_help, password_fd, passwords_json_fd = parsed_cli
     except ValueError as exc:
         print(f"[ERROR] {exc}")
         print("使用 --help 查看用法")
         sys.exit(2)
 
     if show_help:
-        if password_fd is not None:
-            try:
-                os.close(password_fd)
-            except OSError:
-                pass
+        for fd_to_close in (password_fd, passwords_json_fd):
+            if fd_to_close is not None:
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
         print("""usage: yaml-collect.py [-y | --yes] [--air | --prod | --scope auto|prod|air]
+                       [--password-fd FD | --passwords-json-fd FD]
        yaml-collect.py --prepare-retention-migration-inventory PATH \\
          --legacy-environment BATCH=prod|air [...]
        yaml-collect.py --approve-retention-migration-inventory PATH \\
@@ -3530,12 +3916,20 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
         return
 
     _activate_backup_exec_trace()
+    web_invocation = (password_fd is not None) or (passwords_json_fd is not None)
     shared_password = None
+    platform_passwords = None
     if password_fd is not None:
         try:
             shared_password = _read_password_fd(password_fd)
         except ValueError as exc:
             print(f"[ERROR] 无法读取 Web YAML Backup 密码：{exc}")
+            sys.exit(2)
+    elif passwords_json_fd is not None:
+        try:
+            platform_passwords = _read_passwords_json_fd(passwords_json_fd)
+        except ValueError as exc:
+            print(f"[ERROR] 无法读取 Web YAML Backup 平台密码：{exc}")
             sys.exit(2)
 
     prod_csv = os.path.join(SCRIPT_DIR, "02-devices_config.csv")
@@ -3545,6 +3939,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             print(f"[ERROR] 无法自动判断当前可达环境：{exc}")
             print("        请检查 SSH 公钥，或用 --scope prod / --scope air 明确指定")
+            _emit_web_early_failure_marker(web_invocation)
             sys.exit(1)
         print(f"[OK] 自动识别当前可达环境：{_ENVIRONMENT.upper()}")
         for item in probe_details:
@@ -3557,6 +3952,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
         csv_files = _inventory_paths(SCRIPT_DIR, _ENVIRONMENT)
     except FileNotFoundError as exc:
         print(f"[ERROR] 找不到 {_ENVIRONMENT.upper()} 设备清单：{exc}")
+        _emit_web_early_failure_marker(web_invocation)
         sys.exit(1)
 
     all_devices = []
@@ -3565,6 +3961,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
             devs = load_devices_csv(path)
         except (OSError, ValueError, csv.Error) as exc:
             print(f"[ERROR] 设备清单无法安全读取：{exc}")
+            _emit_web_early_failure_marker(web_invocation)
             sys.exit(1)
         if _ENVIRONMENT == "air":
             devs = [dev for dev in devs if dev["fmt"] == "air"]
@@ -3607,6 +4004,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
             f"[ERROR] {_ENVIRONMENT.upper()} 备份选中 0 台设备；"
             "未创建或发布空备份，请检查当前设备清单"
         )
+        _emit_web_early_failure_marker(web_invocation)
         raise SystemExit(1)
 
     eth_n = sum(1 for d in all_devices if d["fmt"] == "eth")
@@ -3618,11 +4016,17 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
     print(f"\n共 {len(all_devices)} 台设备（eth: {eth_n}，eth_spx: {eth_spx_n}，spx: {spx_n}，air: {air_n}，ib: {ib_n}，nvl: {nvl_n}）\n")
 
     # ── 提示输入密码 ──────────────────────────────────────────────────────────
+    password_kwargs = (
+        {"platform_passwords": platform_passwords}
+        if platform_passwords is not None
+        else {}
+    )
     eth_pass, ib_pass, nvl_pass = _resolve_backup_passwords(
         eth_n + eth_spx_n + spx_n + air_n,
         ib_n,
         nvl_n,
         shared_password,
+        **password_kwargs,
     )
 
     if not _confirm("\n[Y/n] 开始收集？"):
@@ -3632,9 +4036,14 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
     ts      = datetime.now().strftime("%Y%m%d_%H%M")
     suffix = f"-{_ENVIRONMENT}-backup"
     backup_root = os.path.join(SCRIPT_DIR, "yaml-backup")
-    out_dir, final_out_dir = _stage_private_backup_tree(
-        backup_root, f"{ts}{suffix}",
-    )
+    try:
+        out_dir, final_out_dir = _stage_private_backup_tree(
+            backup_root, f"{ts}{suffix}",
+        )
+    except (OSError, ValueError, BackupRetentionError) as exc:
+        print(f"[ERROR] 无法初始化私有备份目录：{exc}")
+        _emit_web_early_failure_marker(web_invocation)
+        sys.exit(1)
     with _private_output_text(out_dir, "collection.json") as handle:
         json.dump({
             "schema_version": 1,
@@ -3658,7 +4067,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
             all_log.extend(log)
         return dev, result, log
 
-    with ThreadPoolExecutor(max_workers=10) as executor:
+    with ThreadPoolExecutor(max_workers=_resolve_backup_max_workers()) as executor:
         futures = {executor.submit(worker, dev): dev for dev in all_devices}
         for future in as_completed(futures):
             dev, result, device_log = future.result()

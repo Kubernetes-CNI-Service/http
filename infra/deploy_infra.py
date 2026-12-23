@@ -462,15 +462,23 @@ def local_http_url(http_ip: str, *, port: int = 80) -> str:
     return service_url(endpoint, "/apps", channel="apt-repository")
 
 
+SUPPORTED_UBUNTU_RELEASES = {
+    "22.04": "jammy",
+    "24.04": "noble",
+    "26.04": "resolute",
+}
+SUPPORTED_APT_REPOSITORY_PATHS = (
+    "ubuntu-22.04/amd64", "ubuntu-22.04/arm64",
+    "ubuntu-24.04/amd64", "ubuntu-24.04/arm64",
+    "ubuntu-26.04/amd64", "ubuntu-26.04/arm64",
+)
+
+
 def http_service_works(
     http_ip: str, timeout: float = 3.0, *, port: int = 80,
 ) -> bool:
     base = local_http_url(http_ip, port=port)
-    repository_paths = (
-        "ubuntu-22.04/amd64", "ubuntu-22.04/arm64",
-        "ubuntu-24.04/amd64", "ubuntu-24.04/arm64",
-    )
-    for repository in repository_paths:
+    for repository in SUPPORTED_APT_REPOSITORY_PATHS:
         request = urllib.request.Request(
             f"{base}/{repository}/Packages.gz", method="HEAD"
         )

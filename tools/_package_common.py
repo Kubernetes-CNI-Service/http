@@ -34,8 +34,8 @@ import yaml
 
 from project_pointer import (
     P2PSelectionError, _p2p_regular_xlsx, assert_p2p_source_snapshot,
-    p2p_source_relative, p2p_source_snapshot, project_p2p_root_link,
-    project_p2p_user_link,
+    is_intra_rack_workbook_name, p2p_source_relative, p2p_source_snapshot,
+    project_p2p_root_link, project_p2p_user_link,
 )
 
 from project_contract import (
@@ -148,6 +148,7 @@ def project_p2p_candidates(project: Path) -> tuple[Path, ...]:
             if (
                 not path.name.startswith(("~$", "._"))
                 and "p2p" in path.name.casefold()
+                and not is_intra_rack_workbook_name(path)
                 and _p2p_regular_xlsx(path)
             ):
                 candidates.append(path)
@@ -230,6 +231,8 @@ def select_project_p2p_source(project: Path, explicit: str | None = None) -> Pat
             path = nested / parts[1]
         if path.suffix.casefold() != ".xlsx":
             raise P2PSelectionError("--p2p-file 必须是 .xlsx 文件")
+        if is_intra_rack_workbook_name(path):
+            raise P2PSelectionError(f"--p2p-file 不能指向 intra-rack 辅助工作簿：{explicit}")
         if not _p2p_regular_xlsx(path):
             raise P2PSelectionError(
                 f"--p2p-file 必须是项目根目录或 p2p/ 下的非空普通 XLSX：{explicit}"

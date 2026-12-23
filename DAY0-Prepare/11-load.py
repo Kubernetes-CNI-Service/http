@@ -36,6 +36,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import pwd
 import re
 import secrets
 import select
@@ -43,6 +44,7 @@ import selectors
 import signal
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -149,6 +151,7 @@ from _package_common import (
     p2p_source_snapshot,
     p2p_source_relative,
     project_p2p_candidates,
+    project_p2p_root_link,
     project_p2p_user_link,
     read_p2p_receipt,
     read_project_input_links,
@@ -190,6 +193,7 @@ INFRA_DIR = HTTP_ROOT / "infra"
 SETUP_SCRIPT = HERE / "01-a-setup.py"
 ZTP_MONITOR_SCRIPT = HERE / "12-ztp-monitor.py"
 ZTP_MONITOR_HTML_SCRIPT = HTTP_ROOT / "monitor/generate-monitor-html.py"
+_DEFAULT_ZTP_MONITOR_HTML_SCRIPT = ZTP_MONITOR_HTML_SCRIPT
 ZTP_MONITOR_CONTROL_SOURCE = HTTP_ROOT / "monitor/ztp-monitor-control.cgi"
 ZTP_MONITOR_CONTROL_DEST = Path("/usr/lib/cgi-bin/ztp-monitor-control")
 SWITCH_COLLECTION_WORKER = HTTP_ROOT / "monitor/switch-collection-worker.py"
@@ -208,7 +212,7 @@ CONTROL_AUTH_SOURCE_SHA256 = (
     "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
 )
 CONTROL_AUTH_CORE_SOURCE_SHA256 = (
-    "dc05a6cd6a09ae34e4de420d407cebfd78187d8efef68e67112df5067b7aa123"
+    "1500d5585642135bf56d1d5ed30eccf5061eda99eee12561dc0854b020b0e811"
 )
 CONTROL_AUTH_HELPER_MAX_BYTES = 256 * 1024
 CONTROL_AUTH_STATUS_MAX_BYTES = 4096
@@ -1936,6 +1940,172 @@ def repair_project_permissions(
     return applied
 
 
+def hand_operator_private_project_dirs(
+    project: Path,
+    identity: operator_identity.Resolution | None,
+    *,
+    include_backup: bool = True,
+    inventory_dirs: tuple[Path, ...] | None = None,
+) -> int:
+    """Hand operator-consumed private project dirs (99-output-backup, .load-inventory-*) to operator.
+
+    Only acts when root represents a non-root operator (identity.action == "represent").
+    Uses held O_NOFOLLOW descriptors throughout:
+    - ``99-output-backup``: directory 0700, child directories 0700, child regular files 0600.
+    - ``.load-inventory-*``: directory 0700, ``02-devices_config.csv`` 0600.
+    """
+    if (
+        identity is None
+        or identity.action != "represent"
+        or identity.operator is None
+        or not project.is_dir()
+    ):
+        return 0
+    operator = identity.operator
+    wanted_owner = (operator.uid, operator.gid)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    reg_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    gone = (errno.ENOENT, errno.ELOOP, errno.ENOTDIR)
+    changed_count = 0
+
+    def apply_fd(descriptor: int, target_mode: int) -> None:
+        nonlocal changed_count
+        meta = os.fstat(descriptor)
+        if meta.st_uid not in (0, operator.uid):
+            return
+        modified = False
+        if (meta.st_uid, meta.st_gid) != wanted_owner:
+            os.fchown(descriptor, wanted_owner[0], wanted_owner[1])
+            modified = True
+        if stat.S_IMODE(meta.st_mode) != target_mode:
+            os.fchmod(descriptor, target_mode)
+            modified = True
+        if modified:
+            changed_count += 1
+
+    def walk_private_dir(dir_descriptor: int) -> None:
+        for child_name in sorted(os.listdir(dir_descriptor)):
+            try:
+                child_meta = os.stat(child_name, dir_fd=dir_descriptor, follow_symlinks=False)
+                if stat.S_ISDIR(child_meta.st_mode):
+                    sub_fd = os.open(child_name, dir_flags, dir_fd=dir_descriptor)
+                    try:
+                        apply_fd(sub_fd, 0o700)
+                        walk_private_dir(sub_fd)
+                    finally:
+                        os.close(sub_fd)
+                elif stat.S_ISREG(child_meta.st_mode) and child_meta.st_nlink == 1:
+                    leaf_fd = os.open(child_name, reg_flags, dir_fd=dir_descriptor)
+                    try:
+                        apply_fd(leaf_fd, 0o600)
+                    finally:
+                        os.close(leaf_fd)
+            except OSError as exc:
+                if exc.errno not in gone:
+                    raise
+
+    project_fd = os.open(project, dir_flags)
+    try:
+        prefix = ".load-inventory-"
+        if inventory_dirs is not None:
+            inv_names = [
+                item.name for item in inventory_dirs
+                if item is not None and item.name.startswith(prefix) and len(item.name) > len(prefix)
+            ]
+        else:
+            inv_names = sorted(
+                entry for entry in os.listdir(project_fd)
+                if entry.startswith(prefix) and len(entry) > len(prefix)
+            )
+        for inv_name in inv_names:
+            try:
+                inv_fd = os.open(inv_name, dir_flags, dir_fd=project_fd)
+            except OSError as exc:
+                if exc.errno in gone:
+                    continue
+                raise
+            try:
+                apply_fd(inv_fd, 0o700)
+                try:
+                    csv_meta = os.stat("02-devices_config.csv", dir_fd=inv_fd, follow_symlinks=False)
+                    if stat.S_ISREG(csv_meta.st_mode) and csv_meta.st_nlink == 1:
+                        csv_fd = os.open("02-devices_config.csv", reg_flags, dir_fd=inv_fd)
+                        try:
+                            apply_fd(csv_fd, 0o600)
+                        finally:
+                            os.close(csv_fd)
+                except OSError as exc:
+                    if exc.errno not in gone:
+                        raise
+            finally:
+                os.close(inv_fd)
+
+        if include_backup:
+            try:
+                backup_fd = os.open("99-output-backup", dir_flags, dir_fd=project_fd)
+            except OSError as exc:
+                if exc.errno not in gone:
+                    raise
+                backup_fd = -1
+            if backup_fd >= 0:
+                try:
+                    apply_fd(backup_fd, 0o700)
+                    walk_private_dir(backup_fd)
+                finally:
+                    os.close(backup_fd)
+    finally:
+        os.close(project_fd)
+    return changed_count
+
+
+def write_active_scope_record(
+    project: Path,
+    deployment_scope: str,
+    *,
+    identity: operator_identity.Resolution | None = None,
+) -> Path:
+    """Atomically write 99-output-ztp/active-scope.json (0644) for downstream cron/workers."""
+    if deployment_scope not in {"all", "prod", "air"}:
+        raise LoadError(f"无法识别 deployment scope：{deployment_scope!r}")
+    output_dir = project / "99-output-ztp"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    destination = output_dir / "active-scope.json"
+    payload = (
+        json.dumps(
+            {"deployment_scope": deployment_scope, "schema_version": 1},
+            ensure_ascii=True,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=".active-scope.", suffix=".tmp", dir=output_dir,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            if (
+                identity is not None
+                and identity.action == "represent"
+                and identity.operator is not None
+            ):
+                held = os.fstat(stream.fileno())
+                wanted = (identity.operator.uid, identity.operator.gid)
+                if held.st_uid in (0, identity.operator.uid) and (held.st_uid, held.st_gid) != wanted:
+                    os.fchown(stream.fileno(), wanted[0], wanted[1])
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        _fsync_parent_directory(output_dir)
+    except BaseException:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+        raise
+    return destination
+
+
 def _nonempty_file(path: Path, label: str) -> None:
     if not path.is_file():
         raise LoadError(f"缺少 {label}：{path.name}")
@@ -2807,6 +2977,7 @@ def select_p2p(
 ) -> Path:
     project = project.resolve()
     canonical = project / "p2p.xlsx"
+    linked_existing: Path | None = None
     try:
         receipt = read_p2p_receipt(project) if management_server else None
         if receipt is not None:
@@ -2814,11 +2985,15 @@ def select_p2p(
             if explicit is not None and explicit not in allowed_explicit:
                 raise P2PSelectionError("--p2p-file 与本次传输的 P2P 收据选择不一致")
             explicit = receipt["basename"]
-        elif management_server and explicit is None and len(project_p2p_candidates(project)) > 1:
-            raise P2PSelectionError("管理服务器存在多个 P2P 候选且缺少本次传输收据；请明确 --p2p-file")
+        elif management_server and explicit is None:
+            linked_existing = project_p2p_user_link(project) or project_p2p_root_link(project)
+            if linked_existing is None and len(project_p2p_candidates(project)) > 1:
+                raise P2PSelectionError("管理服务器存在多个 P2P 候选且缺少本次传输收据；请明确 --p2p-file")
         # A pre-link real canonical workbook is the sole migration exception:
         # setup rescues it using an atomic no-replace move before reconciliation.
-        if (
+        if linked_existing is not None:
+            path = linked_existing
+        elif (
             migrate_legacy_canonical and explicit is None and os.path.lexists(canonical)
             and stat.S_ISREG(canonical.lstat().st_mode)
             and canonical.stat().st_size > 0
@@ -4210,6 +4385,7 @@ def _parse_shared_artifact_receipt(payload: bytes) -> dict[str, object]:
     apps_platforms = {
         "ubuntu-22.04/amd64", "ubuntu-22.04/arm64",
         "ubuntu-24.04/amd64", "ubuntu-24.04/arm64",
+        "ubuntu-26.04/amd64", "ubuntu-26.04/arm64",
     }
     for artifact in value["artifacts"]:
         if (
@@ -6201,9 +6377,24 @@ def stage_pinned_generation(
     output = project.resolve(strict=True) / "99-output-ztp"
     generations = output / "generations"
     generations.mkdir(mode=0o755, exist_ok=True)
-    if (not stat.S_ISDIR(generations.lstat().st_mode)
+    generations_stat = generations.lstat()
+    if (not stat.S_ISDIR(generations_stat.st_mode)
             or generations.resolve(strict=True) != generations):
         raise LoadError("pinned generations directory is not canonical")
+    if (
+        stat.S_IMODE(generations_stat.st_mode) & 0o055 != 0o055
+        and not (generations_stat.st_mode & 0o022)
+        and generations_stat.st_uid == os.geteuid()
+    ):
+        gen_root_fd = os.open(
+            generations,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            os.fchmod(gen_root_fd, 0o755)
+        finally:
+            os.close(gen_root_fd)
     destination = generations / release_id
     if destination.exists():
         if not stat.S_ISDIR(destination.lstat().st_mode):
@@ -6249,8 +6440,13 @@ def stage_pinned_generation(
         if (stage / "dhcp").exists():
             directories.insert(0, stage / "dhcp")
         for directory in directories:
-            descriptor = os.open(directory, os.O_RDONLY)
+            descriptor = os.open(
+                directory,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
             try:
+                os.fchmod(descriptor, 0o755)
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
@@ -12306,6 +12502,53 @@ def reset_completion_handoff_state(*, dry_run: bool = False) -> None:
     info("已清除 ZTP→Switch 交接签名：各类型达到 100% 时会重新采集、分析并刷新页面")
 
 
+def generate_initial_monitor_html(
+    *,
+    deployment_scope: str = "all",
+    dry_run: bool = False,
+    identity: operator_identity.Resolution | None = None,
+) -> bool:
+    """Render initial monitor/monitor.html on a committed HTTP load so /monitor/ never 403/404s."""
+    script = (
+        ZTP_MONITOR_HTML_SCRIPT
+        if ZTP_MONITOR_HTML_SCRIPT != _DEFAULT_ZTP_MONITOR_HTML_SCRIPT
+        else HTTP_ROOT / "monitor/generate-monitor-html.py"
+    )
+    if not script.is_file():
+        return False
+    command = [sys.executable, str(script)]
+    if deployment_scope in {"prod", "air"}:
+        command.extend(["--scope", deployment_scope])
+    command.append("--no-p2p-convert")
+    run(command, cwd=HTTP_ROOT, dry_run=dry_run)
+    if (
+        not dry_run
+        and identity is not None
+        and identity.action == "represent"
+        and identity.operator is not None
+    ):
+        wanted = (identity.operator.uid, identity.operator.gid)
+        reg_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        for artifact_name in (".generate-monitor-html.lock", "generate-monitor.log", "monitor.html"):
+            artifact_path = script.parent / artifact_name
+            try:
+                fd = os.open(artifact_path, reg_flags)
+            except OSError:
+                continue
+            try:
+                held = os.fstat(fd)
+                if (
+                    stat.S_ISREG(held.st_mode)
+                    and held.st_nlink == 1
+                    and held.st_uid == 0
+                    and (held.st_uid, held.st_gid) != wanted
+                ):
+                    os.fchown(fd, wanted[0], wanted[1])
+            finally:
+                os.close(fd)
+    return True
+
+
 def start_ztp_monitor(
     project: Path, *, interval: int = DEFAULT_ZTP_MONITOR_INTERVAL,
     scope: str = "all",
@@ -12879,20 +13122,76 @@ def verify_http_publication(inputs: ProjectInputs, images: dict[str, Path], dry_
         run(["curl", "-fsSI", "--max-time", "5", url], dry_run=dry_run)
 
 
+def _exterior_has_www_data_traverse_acl(raw_acl: bytes, www_uid: int) -> bool:
+    """Validate a Linux system.posix_acl_access payload for safe www-data traversal.
+
+    Requires POSIX_ACL_XATTR_VERSION == 2, owner execute, effective www-data execute
+    (``(user_perm & mask_perm) & 0x01 == 0x01``), and zero non-owner effective write
+    bits across named users, groups, and other.
+    """
+    if len(raw_acl) < 12 or len(raw_acl) > 4096 or (len(raw_acl) - 4) % 8 != 0:
+        return False
+    (version,) = struct.unpack_from("<I", raw_acl, 0)
+    if version != 2:
+        return False
+    acl_undefined_id = 0xFFFFFFFF
+    singletons: dict[int, int] = {}
+    user_perms: dict[int, int] = {}
+    group_perms: dict[int, int] = {}
+    for offset in range(4, len(raw_acl), 8):
+        tag, perm, entry_id = struct.unpack_from("<HHI", raw_acl, offset)
+        if perm & ~0o7:
+            return False
+        if tag in (0x01, 0x04, 0x10, 0x20):
+            if entry_id != acl_undefined_id or tag in singletons:
+                return False
+            singletons[tag] = perm
+        elif tag == 0x02:
+            if entry_id == acl_undefined_id or entry_id in user_perms:
+                return False
+            user_perms[entry_id] = perm
+        elif tag == 0x08:
+            if entry_id == acl_undefined_id or entry_id in group_perms:
+                return False
+            group_perms[entry_id] = perm
+        else:
+            return False
+    if 0x01 not in singletons or 0x04 not in singletons or 0x20 not in singletons:
+        return False
+    if 0x10 not in singletons:
+        return False
+    mask_perm = singletons[0x10]
+    if (singletons[0x01] & 0x01) != 0x01:
+        return False
+    if (singletons[0x20] & 0x02) != 0:
+        return False
+    if ((singletons[0x04] & mask_perm) & 0x02) != 0:
+        return False
+    for perm in (*user_perms.values(), *group_perms.values()):
+        if ((perm & mask_perm) & 0x02) != 0:
+            return False
+    www_perm = user_perms.get(www_uid)
+    if www_perm is None or ((www_perm & mask_perm) & 0x01) != 0x01:
+        return False
+    return True
+
+
 def require_http_project_source_access(
     project: Path, *, http_root: Path | None = None, ztp_dir: Path | None = None,
     identity: operator_identity.Resolution | None = None,
 ) -> None:
     """Read-only necessary POSIX access gate, never a chmod or HTTP success proof.
 
-    Require every user class to traverse public directories, and declare only
-    the two public-key leaves for early source admission. Native key parsing,
-    output/manifest gates and actual HTTP health remain separately mandatory.
-    Extended ACLs need an explicit separate access contract; do not guess.
+    Require every user class to traverse public directories (or an exterior
+    operator home directory qualified by an explicit ``u:www-data:x`` POSIX ACL),
+    and declare only the two public-key leaves for early source admission. Native
+    key parsing, output/manifest gates and actual HTTP health remain separately
+    mandatory.
 
     The project directory and its two key leaves belong to the load operator
-    (identity, I-006 WP-5: a root load acts for the project owner); every
-    code-tree object keeps the euid authority.  identity None: the euid.
+    (identity, I-006 WP-5: a root load acts for the project owner); interior
+    code-tree directories may belong to either the euid authority or the
+    represented operator when root acts for that operator.  identity None: euid.
     """
     root_name, project_name = Path(HTTP_ROOT if http_root is None else http_root), Path(project)
     ztp_name = Path(ZTP_DIR if ztp_dir is None else ztp_dir)
@@ -12908,52 +13207,75 @@ def require_http_project_source_access(
     directories = set()
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     authority = (os.geteuid(), os.getegid())
-    project_owner = authority if identity is None else (identity.operator.uid, identity.operator.gid)
+    representing_operator = (
+        identity is not None and identity.action == "represent" and identity.operator is not None
+    )
+    project_owner = (
+        authority
+        if (identity is None or identity.operator is None)
+        else (identity.operator.uid, identity.operator.gid)
+    )
+    code_tree_owners = (
+        (authority, project_owner)
+        if (representing_operator and project_owner != authority)
+        else (authority,)
+    )
+    trusted_ancestor_uids = {0, authority[0], project_owner[0]}
 
     def identity_of(metadata, fields):
         return tuple(getattr(metadata, field) for field in fields)
 
-    def open_object(path, *, directory, inside, owner=authority):
+    def open_object(path, *, directory, inside, allowed_owners=code_tree_owners):
         before = os.lstat(path)
         mode = stat.S_IMODE(before.st_mode)
+        primary_owner = allowed_owners[-1]
         if directory:
-            if not stat.S_ISDIR(before.st_mode) or mode & 0o111 != 0o111:
+            if not stat.S_ISDIR(before.st_mode):
                 raise LoadError(f"HTTP public directory is not traversable without permission repair: {path} mode={mode:04o}")
-            if before.st_uid not in (0, owner[0]):
-                raise LoadError(f"HTTP public ancestor has foreign owner: {path}"
-                                + (f"; {_owner_fix(path, before, owner)}" if inside else ""))
+            if inside and (mode & 0o111 != 0o111):
+                raise LoadError(f"HTTP public directory is not traversable without permission repair: {path} mode={mode:04o}")
+            if not inside and (mode & 0o100 != 0o100):
+                raise LoadError(f"HTTP public directory is not traversable without permission repair: {path} mode={mode:04o}")
+            if inside:
+                if before.st_uid not in {0, *(uid for uid, _gid in allowed_owners)}:
+                    raise LoadError(
+                        f"HTTP public ancestor has foreign owner: {path}; "
+                        + _owner_fix(path, before, primary_owner)
+                    )
+            elif before.st_uid not in trusted_ancestor_uids:
+                raise LoadError(f"HTTP public ancestor has foreign owner: {path}")
             if mode & 0o022 and not (mode & stat.S_ISVTX and before.st_uid == 0 and not inside):
                 raise LoadError(f"HTTP public directory has unqualified writable ancestor: {path}")
-            if inside and (before.st_uid, before.st_gid) != owner:
+            if inside and (before.st_uid, before.st_gid) not in allowed_owners:
                 raise LoadError(f"HTTP public directory owner uid/gid differs from current authority: {path}; "
-                                + _owner_fix(path, before, owner))
+                                + _owner_fix(path, before, primary_owner))
             selected = directory_fields if inside else exterior_directory_fields
         else:
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or mode != 0o644:
                 raise LoadError(f"HTTP public key must be owned single-link regular 0644; no implicit repair: {path}")
-            if (before.st_uid, before.st_gid) != owner:
+            if (before.st_uid, before.st_gid) not in allowed_owners:
                 raise LoadError(f"HTTP public key must be owned single-link regular 0644; no implicit repair: {path}; "
-                                + _owner_fix(path, before, owner))
+                                + _owner_fix(path, before, primary_owner))
             selected = leaf_fields
         descriptor = os.open(path, flags | (os.O_DIRECTORY if directory else 0))
         # Record ownership before fstat can fail; not-yet-qualified descriptors
         # remain ours to close, never an excuse to leak or retry a reused FD.
         descriptors.append(descriptor)
         opened = os.fstat(descriptor)
-        held.append((path, descriptor, selected, identity_of(opened, selected)))
+        held.append((path, descriptor, selected, identity_of(opened, selected), inside, mode))
         if identity_of(before, selected) != identity_of(opened, selected):
             raise LoadError(f"HTTP public object changed while opening: {path}")
 
     try:
         # Give a precise root/project/key reason before broader ancestor
         # admission. No file data, directory children or private key is read.
-        for path, owner in ((root, authority), (canonical, project_owner)):
-            open_object(path, directory=True, inside=True, owner=owner)
+        for path, owners in ((root, code_tree_owners), (canonical, (project_owner,))):
+            open_object(path, directory=True, inside=True, allowed_owners=owners)
             directories.add(path)
         for name in (LAPTOP_PUBKEY_NAME, MANAGEMENT_PUBKEY_NAME):
             path = canonical / name
             if os.path.lexists(path):
-                open_object(path, directory=False, inside=True, owner=project_owner)
+                open_object(path, directory=False, inside=True, allowed_owners=(project_owner,))
             # An absent initialization placeholder is not approved for HTTP;
             # Native prepare_pubkeys must later supply exact 0644 authority.
         if ztp_name.parent.resolve(strict=True) != root:
@@ -12965,28 +13287,69 @@ def require_http_project_source_access(
             if os.path.lexists(path):
                 if not path.is_relative_to(root):
                     raise LoadError(f"HTTP public parent escapes HTTP_ROOT: {path}")
-                open_object(path, directory=True, inside=True)
+                open_object(path, directory=True, inside=True, allowed_owners=code_tree_owners)
                 directories.add(path)
         for original in tuple(directories):
             for parent in original.parents:
                 if parent not in directories:
-                    open_object(parent, directory=True, inside=parent.is_relative_to(root))
+                    open_object(parent, directory=True, inside=parent.is_relative_to(root),
+                                allowed_owners=code_tree_owners)
                     directories.add(parent)
                 if len(directories) > 128:
                     raise LoadError("HTTP public directory access inventory exceeds bound")
         introspect_acl = getattr(os, "listxattr", None)
         if not callable(introspect_acl):
             raise LoadError("HTTP public ACL introspection is unavailable; HOLD")
-        def require_acl_absent(path):
+
+        def qualify_acl(path, *, inside: bool, mode: int) -> bytes:
             try:
                 attributes = introspect_acl(path, follow_symlinks=False)
             except (NotImplementedError, TypeError) as exc:
                 raise LoadError("HTTP public ACL introspection is unsupported; HOLD") from exc
-            if any(name in attributes for name in ("system.posix_acl_access", "system.posix_acl_default")):
+            if "system.posix_acl_default" in attributes:
                 raise LoadError(f"HTTP public ACL requires an explicit reader-access contract: {path}")
-        for path, _descriptor, _selected, _baseline in held:
-            require_acl_absent(path)
-        for path, descriptor, selected, baseline in held:
+            if inside:
+                if "system.posix_acl_access" in attributes:
+                    raise LoadError(f"HTTP public ACL requires an explicit reader-access contract: {path}")
+                return b""
+            if "system.posix_acl_access" not in attributes:
+                if mode & 0o111 != 0o111:
+                    raise LoadError(
+                        f"HTTP public directory is not traversable without permission repair: {path} mode={mode:04o}"
+                    )
+                return b""
+            get_acl = getattr(os, "getxattr", None)
+            if not callable(get_acl):
+                raise LoadError("HTTP public ACL introspection is unavailable; HOLD")
+            try:
+                raw_acl = get_acl(path, "system.posix_acl_access", follow_symlinks=False)
+            except (NotImplementedError, TypeError) as exc:
+                raise LoadError("HTTP public ACL introspection is unsupported; HOLD") from exc
+            except OSError as exc:
+                raise LoadError(f"HTTP public ACL requires an explicit reader-access contract: {path}") from exc
+            if not isinstance(raw_acl, (bytes, bytearray)):
+                raise LoadError(f"HTTP public ACL requires an explicit reader-access contract: {path}")
+            raw_bytes = bytes(raw_acl)
+            try:
+                www_uid = pwd.getpwnam("www-data").pw_uid
+            except KeyError as exc:
+                raise LoadError(
+                    f"HTTP public ACL requires www-data user for traversal qualification: {path}"
+                ) from exc
+            if not _exterior_has_www_data_traverse_acl(raw_bytes, www_uid):
+                if mode & 0o111 != 0o111:
+                    raise LoadError(
+                        f"HTTP public directory is not traversable without permission repair: {path} "
+                        f"mode={mode:04o} (ACL lacks safe u:www-data:x)"
+                    )
+                raise LoadError(f"HTTP public ACL requires an explicit reader-access contract: {path}")
+            return raw_bytes
+
+        acl_baselines = {
+            path: qualify_acl(path, inside=inside, mode=mode)
+            for path, _descriptor, _selected, _baseline, inside, mode in held
+        }
+        for path, descriptor, selected, baseline, _inside, _mode in held:
             if (identity_of(os.fstat(descriptor), selected) != baseline
                     or identity_of(os.lstat(path), selected) != baseline):
                 raise LoadError(f"HTTP public object rebound or permission changed before publication: {path}")
@@ -12994,11 +13357,12 @@ def require_http_project_source_access(
                 or project_name.resolve(strict=True) != canonical):
             raise LoadError("HTTP public root/project alias changed before publication")
         # Exterior directory ctime is volatile child bookkeeping, not release
-        # authority. Retain a second explicit ACL absence check instead of
+        # authority. Retain a second explicit ACL qualification check instead of
         # interpreting unrelated sibling mkdir as a permission change.
-        for path, _descriptor, _selected, _baseline in held:
-            require_acl_absent(path)
-        for path, descriptor, selected, baseline in held:
+        for path, _descriptor, _selected, _baseline, inside, mode in held:
+            if qualify_acl(path, inside=inside, mode=mode) != acl_baselines[path]:
+                raise LoadError(f"HTTP public object rebound or permission changed before publication: {path}")
+        for path, descriptor, selected, baseline, _inside, _mode in held:
             if (identity_of(os.fstat(descriptor), selected) != baseline
                     or identity_of(os.lstat(path), selected) != baseline):
                 raise LoadError(f"HTTP public object rebound or permission changed before publication: {path}")
@@ -15731,7 +16095,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     deployment = parser.add_mutually_exclusive_group()
     deployment.add_argument(
-        "--deployment-scope", choices=("all", "prod", "air"),
+        "--deployment-scope", "--scope", dest="deployment_scope",
+        choices=("all", "prod", "air"),
         help="端到端生成范围；默认 all 同时生成 Production 与 AIR",
     )
     deployment.add_argument(
@@ -16829,6 +17194,13 @@ def main(
                         encoding="utf-8",
                     )
             if isinstance(generated_inventory, DerivedInventory):
+                if load_identity is not None and load_identity.action == "represent":
+                    hand_operator_private_project_dirs(
+                        project,
+                        load_identity,
+                        include_backup=False,
+                        inventory_dirs=(inventory_directory,) if inventory_directory is not None else (),
+                    )
                 inputs = replace(inputs,
                     effective_devices_file=generated_inventory.path,
                     effective_devices_sha256=generated_inventory.sha256)
@@ -16953,6 +17325,11 @@ def main(
                 project, pinned_generation_candidate,
                 expected_current=previous_selector_target,
             )
+        if release_committed and not args.dry_run:
+            failure_phase = "写入当前部署范围标记 active-scope.json"
+            write_active_scope_record(
+                project, deployment_scope, identity=load_identity,
+            )
 
         if dhcp_candidate_dir is not None and release_committed and not args.dry_run:
             # Only after the commit: TEST's runtime rollback receipts bind the flat DHCP
@@ -17027,6 +17404,15 @@ def main(
                 backend=runtime_backend_instance, dry_run=False, receipt_bound=not release_committed,
             )
             failure_phase = phase
+        if (
+            release_committed
+            and not args.dry_run
+            and load_identity is not None
+            and load_identity.action == "represent"
+        ):
+            phase, failure_phase = failure_phase, "项目私有输出目录交给操作员"
+            hand_operator_private_project_dirs(project, load_identity)
+            failure_phase = phase
         if local_services_supported:
             section("ZTP 状态后台监控")
             reset_completion_handoff_state(dry_run=args.dry_run)
@@ -17063,6 +17449,18 @@ def main(
                 start_manual_ztp_worker(
                     monitor_scope, dry_run=args.dry_run,
                     runtime_backend=runtime_backend_instance,
+                )
+            if (
+                release_committed
+                and not args.dry_run
+                and not getattr(args, "validation_only", False)
+                and inputs.settings.http_enabled
+            ):
+                failure_phase = "生成初始监控页面 monitor.html"
+                generate_initial_monitor_html(
+                    deployment_scope=deployment_scope,
+                    dry_run=args.dry_run,
+                    identity=load_identity,
                 )
         elif args.start_ztp_monitor:
             warn(f"{host_os} 不运行 ZTP 后台监控，已忽略 --start-ztp-monitor")

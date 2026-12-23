@@ -1,6 +1,6 @@
-# HTTP-ZTP v3.1.23 全景系统架构与端到端数据/控制流规范
+# HTTP-ZTP v3.1.24 全景系统架构与端到端数据/控制流规范
 
-> 导航入口：[服务器总览与可视化架构页 (`index.html`)](index.html) · [离线完整版部署与运维手册 (`user-manual.html`)](user-manual.html) · [50 篇可执行功能脚本深度详解总索引 (`docs/scripts/README.md`)](docs/scripts/README.md)
+> 导航入口：[服务器总览与可视化架构页 (`index.html`)](index.html) · [离线完整版部署与运维手册 (`user-manual.html`)](user-manual.html) · [52 篇可执行功能脚本深度详解总索引 (`docs/scripts/README.md`)](docs/scripts/README.md)
 
 本文档以 **`DAY0-Prepare/11-load.py`（`load` 全链路总控编排与零断流发布中枢）** 为核心坐标，完整刻画仓库内全部 **50 个面向操作员的可执行脚本**、**静态模板与规则底座**、**`DAY0-Prepare/<project>/` 项目输入与共享介质**、**10 类 `99-output-*` 运行产物目录** 以及 **Day-0 / Day-1 / Day-2 全生命周期闭环** 的数据流与控制流边界。文档中出现的每一个可执行脚本均带有指向 `docs/scripts/` 下 6 章节深度规范文档的超链接，点击即可查阅其内部状态机、锁契约、CLI 参数与排障细节。
 
@@ -124,7 +124,7 @@ flowchart TB
 
 ```text
 ========================================================================================================================
-                        HTTP-ZTP v3.1.23 全景系统架构与数据/控制流图（以 DAY0-Prepare/11-load.py 为中枢）
+                        HTTP-ZTP v3.1.24 全景系统架构与数据/控制流图（以 DAY0-Prepare/11-load.py 为中枢）
 ========================================================================================================================
 
   ┌──────────────────────────────────────────────────────┐   ┌──────────────────────────────────────────────────────┐
@@ -399,9 +399,9 @@ flowchart TB
 ---
 
 <a id="all-50-scripts-matrix"></a>
-## 9. 全仓 50 个可执行功能脚本流水线归属速查总表
+## 9. 全仓 52 个可执行功能脚本流水线归属速查总表
 
-下表按端到端架构层次完整索引全部 **50 个面向操作员开放的受支持可执行脚本**（点击文档链接直达对应 6 章节深度规范）：
+下表按端到端架构层次完整索引全部 **52 个面向操作员开放的受支持可执行脚本**（点击文档链接直达对应 6 章节深度规范）：
 
 | 序号 | 所属架构层 | 脚本路径 | 入口形态 | 深度说明文档 | 在 `11-load.py` 全景流中的角色定位 |
 |---:|---|---|---|---|---|
@@ -424,6 +424,8 @@ flowchart TB
 | 17 | 上游准备 | `tools/os-image-download.py` | 独立脚本 | [`os-image-download.md`](docs/scripts/tools/os-image-download.md) | 在 `11-load.py` 前只读核查（`--check`）、导入（`--import`）或受控获取交换机 OS `.bin` 镜像。 |
 | 18 | 横切审计 | `tools/load-record.py` | 独立脚本 | [`load-record.md`](docs/scripts/tools/load-record.md) | 无锁只读查询最近一次 Native `11-load.py` 提交回执与活动项目匹配状态。 |
 | 19 | 横切审计 | `tools/generation_report.py` | 独立脚本 | [`generation_report.md`](docs/scripts/tools/generation_report.md) | 只读输出 `11-load.py` 当前发布代次对外注入的管理公钥指纹报告。 |
+| 19b | 资产回填 | `tools/helper-extract-snmac.py` | 独立脚本 | [`helper-extract-snmac.md`](docs/scripts/tools/helper-extract-snmac.md) | 从四网监控 `.info` 归档及备份 CSV 提取硬件 `sn`/`eth0_mac`/`eth1_mac` 并安全对账回填 `02-devices_config.csv`。 |
+| 19c | 横切辅助 | `tools/helper-nv-verify.py` | `helper-*` 辅助 | [`helper-nv-verify.md`](docs/scripts/tools/helper-nv-verify.md) | 现场交换机只读 NVUE 文本/`-o json` 双格式字段对账、并发耗时对比与 `--probe-batch` 探针。 |
 | 20 | 横切辅助 | `tools/helper-info-collect.py` | `helper-*` 辅助 | [`helper-info-collect.md`](docs/scripts/tools/helper-info-collect.md) | 人工按同目录 `.sh` 清单对交换机与服务器批量执行只读现场信息抓取。 |
 | 21 | 下游 ZTP | `ztp/manual-ztp.py` | 独立脚本 | [`manual-ztp.md`](docs/scripts/ztp/manual-ztp.md) | 先只读比对在线交换机 `nv config show` 差异，确认后受控触发手工 ZTP 或配置替换。 |
 | 22 | 下游 ZTP | `ztp/manual-reset.py` | 独立脚本 | [`manual-reset.md`](docs/scripts/ztp/manual-reset.md) | 按 Cumulus / NVOS 家族受控执行恢复出厂/ZTP 重置以重新进入自动开局。 |

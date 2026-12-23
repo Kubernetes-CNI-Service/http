@@ -14,7 +14,8 @@
     "eth_quiet_adjustment": "Owner-approved RV31-142 A.6 single-module scheduling adjustment after N full: move both ETH handoff tests from w0 into existing serial phase B. Prior dev_rederivation records the earlier 18 quiet modules; current policy has 19 whole quiet modules and the same 18 quiet cases. All other lane cuts, weights, slices, same-lane groups, deadlines and canonical methods are retained. No new minmax/reweight run or green full is claimed.",
     "v3111_wp0_rederivation": "WP-0 (3111-TEST-SLIM) formal sync #1: canonical discovery 378 modules / 8189 rows (sha256 7dd6ccb146245f2a8f085a6fde7e17930fc017e46063b3a830a3dcb386a0d9b3); retired 7 historical public capsules, 6 source-inverse modules, SEQ37 private doc skip, and 36 static classifier microtests -> test_quiesce_static_classifier; test_ufm_setup_upgrade kept whole in phase_a after sleep elimination; slices == {}, same_lane == [], runtime_skips == {}.",
     "v3116_wp6_rederivation": "WP-6 (3.1.6R2 close) formal sync #2: canonical discovery 399 modules / 8465 rows (sha256 d48a93ef7865b5396e2450236066e53cc39345b946925d1da6daa2934acb13c6); added 21 v3.1.16 lane modules across phase_a w0..w7; slices == {}, same_lane == [], runtime_skips == {}.",
-    "v3122_close_rederivation": "v3.1.22 Close (#28 WT-22-4B): removed 21 retired legacy Docker/upload-sync/finish-project test modules (20 from phase_a, 1 test_docker_management_ssh_key from phase_b wq), preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, and water-filled 18 new test_v3122_* modules across phase_a w0..w7 based on v3.1.21 measured lane wall-clock weights."
+    "v3122_close_rederivation": "v3.1.22 Close (#28 WT-22-4B): removed 21 retired legacy Docker/upload-sync/finish-project test modules (20 from phase_a, 1 test_docker_management_ssh_key from phase_b wq), preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, and water-filled 18 new test_v3122_* modules across phase_a w0..w7 based on v3.1.21 measured lane wall-clock weights.",
+    "v3124_close_rederivation": "v3.1.24 Close (t1039u + t1047u): preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, all 6 split-case parent modules, and frozen phase_b wq quiet list; rebalanced 17 phase_a modules from heavy lanes (w3=2743.9s, w2=2678.7s, w0=2586.3s, w7=2579.3s) and water-filled 9 new test_v3124_* modules (108.7s) across w0..w7 using v3.1.23 measured per-unit wall-clock weights so predicted w0..w7 lanes converge to 2455.0s..2456.1s (spread 1.15s)."
   },
   "lane_deadline_seconds": 9000,
   "phase_a": [
@@ -78,16 +79,12 @@
         "test_cases.test_dhcp_optional_contract",
         "test_cases.test_v3116_fb2_identity_cache_dup_hostname",
         "test_cases.test_v3116_mk1_identity",
-        "test_cases.test_v3116_realdata_hardening",
         "test_cases.test_ufm_setup_upgrade#5/7",
         "test_cases.test_ufm_partial_notice_workflow",
         "test_cases.test_v3121_mk_auth_atomic",
-        "test_cases.test_v3121_apache_alias_k4",
-        "test_cases.test_v3122_collector_cron",
-        "test_cases.test_v3122_nmx_setup",
         "test_cases.test_v3122_spx_dualhash",
-        "test_cases.test_v3123_ufm_obs_collector",
-        "test_cases.test_v3123_ufm_obs_unhealthy_port"
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3124_extract_snmac_and_backup"
       ]
     },
     {
@@ -152,7 +149,13 @@
         "test_cases.test_v3122_p2p_intra_rack",
         "test_cases.test_v3123_load_diff_drift",
         "test_cases.test_v3123_topology_refresh",
-        "test_cases.test_v3123_mk_exec_trace"
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_initial_setup_comma_interfaces_workflow",
+        "test_cases.test_v3116_wt1b_names_air",
+        "test_cases.test_v3116_wt3c2_post_collect_autoalias",
+        "test_cases.test_v3122_nmx_setup",
+        "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
+        "test_cases.test_v3124_load_home_acl_and_perms"
       ]
     },
     {
@@ -168,7 +171,6 @@
         "test_cases.test_ibsw_upgrade_unversioned_workflow",
         "test_cases.test_ibsw_workflow",
         "test_cases.test_import_from_download_target",
-        "test_cases.test_independent_ib_csv_workflow",
         "test_cases.test_infra_check_and_manual_reset",
         "test_cases.test_infra_component_contract",
         "test_cases.test_infra_component_entry_contract",
@@ -179,13 +181,9 @@
         "test_cases.test_infra_neutral_producer_workflow",
         "test_cases.test_infra_setup_py",
         "test_cases.test_infra_setup_py_workflow",
-        "test_cases.test_v3116_wt1b_names_air",
         "test_cases.test_v3116_wt1c_runtime_mac_bug08",
-        "test_cases.test_v3116_wt1d_httpctl",
         "test_cases.test_v3116_wt1e_parsers_probes_jie",
-        "test_cases.test_v3116_wt1f_init_mac",
         "test_cases.test_ufm_monitor_cron_workflow",
-        "test_cases.test_v3121_retention_168h",
         "test_cases.test_v3121_bringup_cli_workflow",
         "test_cases.test_v3122_mk_project_loader",
         "test_cases.test_v3123_fb13_lifecycle_load_unload"
@@ -198,12 +196,10 @@
         "test_cases.test_initial_setup_authorized_key_shell_workflow",
         "test_cases.test_initial_setup_base_and_subset",
         "test_cases.test_initial_setup_bringup_results",
-        "test_cases.test_initial_setup_bringup_results_workflow",
         "test_cases.test_initial_setup_cable_check",
         "test_cases.test_initial_setup_cache_admission_mode_auto_workflow",
         "test_cases.test_initial_setup_cache_admission_output",
         "test_cases.test_initial_setup_comma_interfaces",
-        "test_cases.test_initial_setup_comma_interfaces_workflow",
         "test_cases.test_initial_setup_config_mode",
         "test_cases.test_initial_setup_credentials_fd_workflow",
         "test_cases.test_initial_setup_direct_observers",
@@ -221,7 +217,6 @@
         "test_cases.test_initial_setup_inputs_and_routes",
         "test_cases.test_initial_setup_ipv4_readiness",
         "test_cases.test_initial_setup_jump_gate",
-        "test_cases.test_initial_setup_jump_unreachable_workflow",
         "test_cases.test_initial_setup_jump_vlan_login",
         "test_cases.test_initial_setup_key_receipt_consumer",
         "test_cases.test_initial_setup_key_receipt_workflow",
@@ -232,7 +227,6 @@
         "test_cases.test_initial_setup_managed_merge_contract",
         "test_cases.test_initial_setup_managed_neutral_source",
         "test_cases.test_initial_setup_management_network",
-        "test_cases.test_initial_setup_management_stage_roles",
         "test_cases.test_initial_setup_network_diagnostics",
         "test_cases.test_initial_setup_ntp_membership",
         "test_cases.test_initial_setup_nvos_argv",
@@ -247,7 +241,6 @@
         "test_cases.test_v3116_wt2b1_day0_pkg",
         "test_cases.test_ufm_setup_upgrade#0/7",
         "test_cases.test_v3121_mk_bringup_state",
-        "test_cases.test_v3121_monitor_tpl_extract",
         "test_cases.test_v3122_hotfix_doctor_download"
       ]
     },
@@ -301,7 +294,12 @@
         "test_cases.test_v3122_nvsw_bringup_relay",
         "test_cases.test_v3122_setup_validate",
         "test_cases.test_v3123_bringup_reentry_trace",
-        "test_cases.test_v3123_ztp_timeline_unassociated"
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3116_wt1f_init_mac",
+        "test_cases.test_v3121_apache_alias_k4",
+        "test_cases.test_v3121_monitor_tpl_extract",
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_ufm_obs_collector"
       ]
     },
     {
@@ -355,7 +353,11 @@
         "test_cases.test_v3122_monitor_5in1",
         "test_cases.test_v3122_cabletracker_p10",
         "test_cases.test_v3122_manual_slim",
-        "test_cases.test_v3123_owner_drift_closure"
+        "test_cases.test_v3123_owner_drift_closure",
+        "test_cases.test_initial_setup_jump_unreachable_workflow",
+        "test_cases.test_v3116_realdata_hardening",
+        "test_cases.test_v3124_infra_ubuntu2604_cgi",
+        "test_cases.test_v3124_parallel_worker_and_collector"
       ]
     },
     {
@@ -422,7 +424,15 @@
         "test_cases.test_v3123_fb11_hardening",
         "test_cases.test_v3123_real_project_load_fixes",
         "test_cases.test_v3123_real_project_monitor_scale_fixes",
-        "test_cases.test_v3123_real_project_bringup_ops_fixes"
+        "test_cases.test_v3123_real_project_bringup_ops_fixes",
+        "test_cases.test_independent_ib_csv_workflow",
+        "test_cases.test_initial_setup_bringup_results_workflow",
+        "test_cases.test_initial_setup_management_stage_roles",
+        "test_cases.test_v3116_wt1d_httpctl",
+        "test_cases.test_v3121_retention_168h",
+        "test_cases.test_v3122_collector_cron",
+        "test_cases.test_v3124_ib_scout_nicos_and_headers",
+        "test_cases.test_v3124_monitor_ui_and_switch_status"
       ]
     },
     {
@@ -454,13 +464,13 @@
         "test_cases.test_ztp_prefix_runtime_boundary",
         "test_cases.test_ztp_service_runtime",
         "test_cases.test_ztp_sort_restore_headers",
-        "test_cases.test_v3116_wt3c2_post_collect_autoalias",
         "test_cases.test_v3116_wt3d1_switch_status_history",
         "test_cases.test_v3116_wt3d2_monitor_html",
         "test_cases.test_monitor_legacy_tracker_retirement_workflow",
-        "test_cases.test_v3122_cli_unified",
         "test_cases.test_v3122_legacy_retire",
-        "test_cases.test_v3123_fb13_collector_identity_docker"
+        "test_cases.test_v3123_fb13_collector_identity_docker",
+        "test_cases.test_v3124_eth_bf3_strike_and_link_id",
+        "test_cases.test_v3124_mk24a_core"
       ]
     }
   ],

@@ -271,6 +271,25 @@ def _resolve_baseline_global_domains(
     project: Path,
     rel_doc: dict[str, object],
 ) -> dict[str, str] | None:
+    rel_id = rel_doc.get("release_id")
+    expected_global_sha = (
+        rel_doc.get("inputs", {}).get("global")
+        if isinstance(rel_doc.get("inputs"), dict)
+        else None
+    )
+    if isinstance(rel_id, str) and len(rel_id) == 20:
+        frozen_global = project / "99-output-ztp/generations" / rel_id / "inputs/global"
+        if frozen_global.is_file():
+            try:
+                raw_bytes = frozen_global.read_bytes()
+                if not expected_global_sha or hashlib.sha256(raw_bytes).hexdigest() == expected_global_sha:
+                    old_doc = project_contract.safe_load_global_yaml(
+                        raw_bytes.decode("utf-8-sig", errors="strict")
+                    )
+                    if isinstance(old_doc, dict):
+                        return project_contract.compute_global_yaml_domain_hashes(old_doc)
+            except Exception:
+                pass
     ztp_sha = rel_doc.get("ztp_delivery_sha256")
     indep_sha = rel_doc.get("independent_ops_sha256")
     if isinstance(ztp_sha, str) and ztp_sha and isinstance(indep_sha, str) and indep_sha:
@@ -287,17 +306,6 @@ def _resolve_baseline_global_domains(
                 "ztp_delivery_sha256": z_val,
                 "independent_ops_sha256": i_val,
             }
-    rel_id = rel_doc.get("release_id")
-    if isinstance(rel_id, str) and len(rel_id) == 20:
-        frozen_global = project / "99-output-ztp/generations" / rel_id / "inputs/global"
-        if frozen_global.is_file():
-            try:
-                old_doc = project_contract.safe_load_global_yaml(
-                    frozen_global.read_text(encoding="utf-8")
-                )
-                return project_contract.compute_global_yaml_domain_hashes(old_doc)
-            except Exception:
-                return None
     return None
 
 
@@ -345,6 +353,7 @@ def _inspect_load_drift(project: Path | None, *, http_root: Path | None = None) 
     if isinstance(p2p_src, dict) and isinstance(p2p_src.get("path"), str):
         source_map["p2p"] = p2p_src["path"]
 
+    _dhcp_disabled, ztp_disabled = _read_mgmt_feature_flags(project)
     drifted: list[str] = []
     independent_ops_only = False
     for key, expected_sha in inputs.items():
@@ -354,8 +363,14 @@ def _inspect_load_drift(project: Path | None, *, http_root: Path | None = None) 
         candidate = project / rel_name
         try:
             if not candidate.exists():
+                if key == "p2p" and ztp_disabled and (project / "p2p.xlsx").exists():
+                    independent_ops_only = True
+                    continue
                 drifted.append(key)
             elif _sha256_file_readonly(candidate.resolve()) != expected_sha:
+                if key == "p2p" and ztp_disabled:
+                    independent_ops_only = True
+                    continue
                 if key == "global":
                     base_dom = _resolve_baseline_global_domains(project, rel_doc)
                     if base_dom is not None:

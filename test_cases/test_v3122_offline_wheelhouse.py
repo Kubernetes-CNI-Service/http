@@ -7,7 +7,7 @@ Covers:
      for hashed venv targets (`venv-cabletracker`, `venv-ibsw-upgrade`) and `fabricstudio` (`passlib==1.7.4`).
    - Fail-closed missing-wheel & failed-pip handling (never falls back to PyPI; names `passlib==1.7.4` & table pins).
    - Invalid / nonexistent / file-as-directory wheelhouse path rejection (exit code 2, zero side effects).
-   - Workstation Python `3.9`–`3.13` compatibility matrix (`3.9`..`3.13` accepted, `3.8`/`3.14` rejected).
+   - Workstation Python `3.9`–`3.14` compatibility matrix (`3.9`..`3.14` accepted, `3.8`/`3.15` rejected).
    - `REQ23` CLI via `tools/cli_args.py`: `-p/--project` mutually exclusive with positional project,
      `allow_abbrev=False`, `-v/--verbose` rejected (exit 2), `--help` zero side effects.
 2. `tools/password-update.py` (`BUG-16` + `P1 SPX` + `REQ23` + `REQ19`):
@@ -409,7 +409,7 @@ class OfflineWheelhouseDepsTests(unittest.TestCase):
         ]
         _populate_wheelhouse(wh, fs_pins)
 
-        for minor in (9, 10, 11, 12, 13):
+        for minor in (9, 10, 11, 12, 13, 14):
             ver_str = f"3.{minor}"
             with self.subTest(supported=ver_str):
                 self.assertTrue(DEPS.is_supported_workstation_python(ver_str))
@@ -430,7 +430,7 @@ class OfflineWheelhouseDepsTests(unittest.TestCase):
                 )
                 self.assertEqual(0, res.returncode, res.stdout + res.stderr)
 
-        for unsupported_minor in (8, 14):
+        for unsupported_minor in (8, 15):
             ver_str = f"3.{unsupported_minor}"
             with self.subTest(unsupported=ver_str):
                 self.assertFalse(DEPS.is_supported_workstation_python(ver_str))
@@ -451,7 +451,7 @@ class OfflineWheelhouseDepsTests(unittest.TestCase):
                 )
                 self.assertEqual(2, res.returncode)
                 self.assertIn("3.9", res.stderr)
-                self.assertIn("3.13", res.stderr)
+                self.assertIn("3.14", res.stderr)
 
     def test_deps_req23_cli_project_mutex_no_verbose_no_abbrev_and_safe_help(self) -> None:
         empty_cwd = self.workdir / "empty-cwd"

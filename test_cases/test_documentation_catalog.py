@@ -487,7 +487,7 @@ class DocumentationCatalogTests(unittest.TestCase):
                     f"published document lacks a path rule: {relative}",
                 )
 
-        # v3.1.23 D-04 & D-06: ONLY AGENTS.md, architecture-flow.md, test_cases/*.md, and docs/scripts/**/*.md may exist as .md files
+        # v3.1.24: ONLY AGENTS.md, architecture-flow.md, runtime skeleton READMEs (apps/image/firmware), test_cases/*.md, and docs/scripts/**/*.md may exist as .md files
         all_md = sorted(
             p.relative_to(ROOT).as_posix()
             for p in ROOT.rglob("*.md")
@@ -495,17 +495,20 @@ class DocumentationCatalogTests(unittest.TestCase):
         )
         expected_governance_md = {
             "AGENTS.md",
+            "apps/README.md",
             "architecture-flow.md",
+            "firmware/README.md",
+            "image/README.md",
             "test_cases/CASE_TEMPLATE.md",
             "test_cases/CHANGE_AWARE_TESTING.md",
             "test_cases/README.md",
             "test_cases/REAL_ENVIRONMENT.md",
         }
         script_md = [p for p in all_md if p.startswith("docs/scripts/")]
-        self.assertEqual(51, len(script_md))
+        self.assertEqual(53, len(script_md))
         self.assertEqual(sorted([*expected_governance_md, *script_md]), all_md)
         self.assertFalse(os.path.lexists(ROOT / "examples"))
-        self.assertFalse(os.path.lexists(ROOT / "apps"))
+        self.assertTrue((ROOT / "apps/README.md").is_file())
         for md_rel in script_md:
             with self.subTest(script_md=md_rel):
                 self.assertTrue(

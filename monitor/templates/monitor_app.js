@@ -284,9 +284,19 @@ function tabFromLocation() {
 }
 
 let _initialPageHeadSig = null;
+let _lastAutoRefreshCheckedAt = '';
+let _lastAutoRefreshCheckFailed = false;
+function _formatRefreshClockTime(date = new Date()) {
+  const pad = value => String(value).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 async function _fetchPageHeadSig() {
   try {
-    const resp = await fetch(window.location.pathname, {method: 'HEAD', credentials: 'same-origin', cache: 'no-store'});
+    const search = window.location.search || '';
+    const sep = search ? '&' : '?';
+    const url = `${window.location.pathname}${search}${sep}_ts=${Date.now()}`;
+    const resp = await fetch(url, {method: 'HEAD', credentials: 'same-origin', cache: 'no-store'});
     if (!resp.ok) return null;
     const etag = resp.headers.get('etag') || '';
     const lm = resp.headers.get('last-modified') || '';
@@ -306,9 +316,19 @@ function reloadActiveTab() {
     + (tab === 'eth' ? switchHashSuffix() : tab === 'ztp' ? ztpHashSuffix() : '');
   if (window.location.hash !== target)
     window.history.replaceState(null, '', window.location.pathname + window.location.search + target);
-  if (!forceReload && _initialPageHeadSig) {
+  if (!forceReload) {
     _fetchPageHeadSig().then(curSig => {
-      if (curSig && curSig === _initialPageHeadSig) {
+      if (!curSig) {
+        _lastAutoRefreshCheckFailed = true;
+        scheduleAutoRefresh();
+        return;
+      }
+      if (!_initialPageHeadSig) {
+        _initialPageHeadSig = curSig;
+      }
+      if (curSig === _initialPageHeadSig) {
+        _lastAutoRefreshCheckFailed = false;
+        _lastAutoRefreshCheckedAt = _formatRefreshClockTime(new Date());
         if (tab === 'ztp') {
           refreshZtpMonitorControl();
           refreshManualZtpControl();
@@ -375,7 +395,10 @@ function updateRefreshCountdown() {
   if (!settings.enabled) { setRefreshStatus(tab, 'Off'); return; }
   if (!AUTO_REFRESH_TABS.has(tab)) return;
   const remaining = Math.max(0, Math.ceil((autoRefreshDeadline - Date.now()) / 1000));
-  setRefreshStatus(tab, `${remaining}s`);
+  const statusSuffix = _lastAutoRefreshCheckFailed
+    ? ' (Check failed)'
+    : (_lastAutoRefreshCheckedAt ? ` (Checked ${_lastAutoRefreshCheckedAt})` : '');
+  setRefreshStatus(tab, `${remaining}s${statusSuffix}`);
 }
 
 function scheduleAutoRefresh() {
@@ -547,6 +570,80 @@ async function requestSwitchCollection() {
   }
 }
 
+function compressHostnameRanges(rawNames) {
+  const names = Array.from(new Set(rawNames.map(n => String(n || '').trim()).filter(Boolean)));
+  if (names.length <= 1) return names;
+  const segsByName = new Map();
+  const valuesByKey = new Map();
+  const segKey = (name, start, end) =>
+    `${name.slice(0, start).toLowerCase()}|${end - start}|${name.slice(end).toLowerCase()}`;
+
+  names.forEach(name => {
+    const spans = [];
+    const re = /[0-9]+/g;
+    let m;
+    while ((m = re.exec(name)) !== null) {
+      const span = [m.index, m.index + m[0].length];
+      spans.push(span);
+      const k = segKey(name, span[0], span[1]);
+      if (!valuesByKey.has(k)) valuesByKey.set(k, new Set());
+      valuesByKey.get(k).add(m[0]);
+    }
+    segsByName.set(name, spans);
+  });
+
+  const entries = [];
+  const groups = new Map();
+  names.forEach(name => {
+    const varying = (segsByName.get(name) || []).filter(
+      ([s, e]) => (valuesByKey.get(segKey(name, s, e))?.size || 0) > 1
+    );
+    if (!varying.length) {
+      entries.push([name, name]);
+      return;
+    }
+    const [start, end] = varying[varying.length - 1];
+    const gk = segKey(name, start, end);
+    if (!groups.has(gk)) groups.set(gk, new Map());
+    const val = name.slice(start, end);
+    if (!groups.get(gk).has(val)) groups.get(gk).set(val, [name, start, end]);
+  });
+
+  groups.forEach(members => {
+    const order = Array.from(members.keys()).sort((a, b) => Number(a) - Number(b));
+    const runs = [[order[0]]];
+    for (let i = 1; i < order.length; i++) {
+      if (Number(order[i]) - Number(runs[runs.length - 1][runs[runs.length - 1].length - 1]) === 1) {
+        runs[runs.length - 1].push(order[i]);
+      } else {
+        runs.push([order[i]]);
+      }
+    }
+    runs.forEach(run => {
+      const [firstName, s, e] = members.get(run[0]);
+      const formatted = run.length === 1
+        ? firstName
+        : `${firstName.slice(0, s)}[${run[0]}-${run[run.length - 1]}]${firstName.slice(e)}`;
+      entries.push([firstName, formatted]);
+    });
+  });
+
+  entries.sort((a, b) => a[0].localeCompare(b[0], undefined, {numeric: true, sensitivity: 'base'}));
+  return entries.map(item => item[1]);
+}
+
+function failedDeviceFullDetail(payload) {
+  const failures = Array.isArray(payload?.failed_devices) ? payload.failed_devices : [];
+  const items = failures
+    .map(item => {
+      const hn = String(item?.hostname || '').trim();
+      const rsn = String(item?.reason || '').trim();
+      return hn ? (rsn ? `${hn} (${rsn})` : hn) : '';
+    })
+    .filter(Boolean);
+  return items.length ? `Failed devices (${items.length}): ${items.join(', ')}` : '';
+}
+
 function failedDeviceSummary(payload) {
   const failures = Array.isArray(payload?.failed_devices)
     ? payload.failed_devices : [];
@@ -554,7 +651,12 @@ function failedDeviceSummary(payload) {
     .filter(Boolean);
   const count = Number.isInteger(payload?.failed_count)
     ? payload.failed_count : names.length;
-  return `${count} failed${names.length ? `: ${names.join(', ')}` : ''}`;
+  if (!names.length) return `${count} failed`;
+  const compressed = compressHostnameRanges(names);
+  const maxInline = 4;
+  const shown = compressed.slice(0, maxInline);
+  const more = compressed.length - shown.length;
+  return `${count} failed: ${shown.join(', ')}${more > 0 ? ` (+${more} more)` : ''}`;
 }
 
 function renderSwitchCollectionControl(payload) {
@@ -565,6 +667,12 @@ function renderSwitchCollectionControl(payload) {
   switchCollectionState = alive ? (payload?.state || 'idle') : 'stopped';
   const remaining = Math.max(0, Number(payload?.remaining_seconds) || 0);
   switchCollectionCooling = remaining > 0;
+  const fullFailTip = failedDeviceFullDetail(payload);
+  if (fullFailTip && ['partial', 'failed'].includes(switchCollectionState)) {
+    label.title = fullFailTip;
+  } else {
+    label.removeAttribute('title');
+  }
   if (['queued', 'collecting'].includes(switchCollectionState)) {
     button.textContent = 'Collecting...';
     button.disabled = true;
@@ -631,6 +739,43 @@ async function pollSwitchCollection() {
   }
 }
 
+const YAML_BACKUP_PLATFORM_PW_SPECS = [
+  ['yaml-backup-pw-eth', 'eth_password'],
+  ['yaml-backup-pw-ib', 'ib_password'],
+  ['yaml-backup-pw-nvl', 'nvl_password'],
+];
+let _pendingYamlBackupPlatformPws = null;
+
+function resetYamlBackupPlatformInputs() {
+  YAML_BACKUP_PLATFORM_PW_SPECS.forEach(([id]) => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const adv = document.querySelector('#yaml-backup-dialog details.yaml-backup-adv');
+  if (adv) adv.removeAttribute('open');
+}
+
+function consumeYamlBackupPlatformInputs() {
+  const out = {};
+  YAML_BACKUP_PLATFORM_PW_SPECS.forEach(([id, key]) => {
+    const el = document.getElementById(id);
+    const val = el?.value || '';
+    if (el) el.value = '';
+    if (val) out[key] = val;
+  });
+  const adv = document.querySelector('#yaml-backup-dialog details.yaml-backup-adv');
+  if (adv) adv.removeAttribute('open');
+  return out;
+}
+
+function applyPlatformBackupParams(params, extraPws) {
+  if (!extraPws || typeof extraPws !== 'object') return;
+  YAML_BACKUP_PLATFORM_PW_SPECS.forEach(([, key]) => {
+    const val = String(extraPws[key] || '');
+    if (val) params.set(key, val);
+  });
+}
+
 function openYamlBackupDialog(mode = 'manual') {
   if (continuousBackupEnabled && mode === 'manual') return;
   yamlBackupDialogMode = mode;
@@ -639,6 +784,7 @@ function openYamlBackupDialog(mode = 'manual') {
   const title = document.getElementById('yaml-backup-dialog-title');
   if (!dialog || !input) return;
   input.value = '';
+  resetYamlBackupPlatformInputs();
   if (title) title.textContent = mode === 'continuous'
     ? 'Start Auto Backup' : 'Backup Config';
   dialog.showModal();
@@ -646,9 +792,11 @@ function openYamlBackupDialog(mode = 'manual') {
 }
 
 function closeYamlBackupDialog() {
+  _pendingYamlBackupPlatformPws = null;
   const dialog = document.getElementById('yaml-backup-dialog');
   const input = document.getElementById('yaml-backup-password');
   if (input) input.value = '';
+  resetYamlBackupPlatformInputs();
   if (dialog?.open) dialog.close();
 }
 
@@ -662,19 +810,29 @@ yamlBackupDialog?.addEventListener('cancel', clearYamlBackupPassword);
 yamlBackupDialog?.addEventListener('close', () => {
   if (!yamlBackupDialog.open) clearYamlBackupPassword();
 });
+document.getElementById('yaml-backup-dialog')?.addEventListener('cancel', () => {
+  _pendingYamlBackupPlatformPws = null;
+  resetYamlBackupPlatformInputs();
+});
+document.getElementById('yaml-backup-dialog')?.addEventListener('close', event => {
+  if (!event.currentTarget?.open) resetYamlBackupPlatformInputs();
+});
 
 async function submitYamlBackupDialog(event) {
   event.preventDefault();
   const input = document.getElementById('yaml-backup-password');
   const password = input?.value || '';
   if (input) input.value = '';
+  _pendingYamlBackupPlatformPws = consumeYamlBackupPlatformInputs();
   const dialog = document.getElementById('yaml-backup-dialog');
   if (dialog?.open) dialog.close();
   if (yamlBackupDialogMode === 'continuous') await requestContinuousBackupStart(password);
   else await requestYamlBackup(password);
 }
 
-async function requestYamlBackup(password) {
+async function requestYamlBackup(password, platformPws = null) {
+  const extraPws = platformPws || _pendingYamlBackupPlatformPws;
+  _pendingYamlBackupPlatformPws = null;
   const button = document.getElementById('yaml-backup-button');
   if (!button || continuousBackupEnabled || yamlBackupCooling
       || ['queued', 'collecting'].includes(yamlBackupState)) return;
@@ -683,6 +841,7 @@ async function requestYamlBackup(password) {
   try {
     const body = new URLSearchParams({action: 'yaml_backup'});
     body.set('password', password);
+    applyPlatformBackupParams(\u0062ody, extraPws);
     const response = await fetch(SWITCH_COLLECTION_URL, {
       credentials: 'same-origin',
       method: 'POST',
@@ -710,6 +869,12 @@ function renderYamlBackupControl(payload) {
   yamlBackupState = alive ? (payload?.state || 'idle') : 'stopped';
   const remaining = Math.max(0, Number(payload?.remaining_seconds) || 0);
   yamlBackupCooling = remaining > 0;
+  const fullFailTip = failedDeviceFullDetail(payload);
+  if (fullFailTip && ['partial', 'failed'].includes(yamlBackupState)) {
+    label.title = fullFailTip;
+  } else {
+    label.removeAttribute('title');
+  }
   if (['queued', 'collecting'].includes(yamlBackupState)) {
     button.textContent = 'Backing Up...';
     label.textContent = 'YAML: Collecting';
@@ -897,13 +1062,16 @@ async function requestContinuousCollectionStart() {
   }
 }
 
-async function requestContinuousBackupStart(password) {
+async function requestContinuousBackupStart(password, platformPws = null) {
+  const extraPws = platformPws || _pendingYamlBackupPlatformPws;
+  _pendingYamlBackupPlatformPws = null;
   const interval = continuousInterval('continuous-backup-interval');
   if (interval === null) return;
   const body = new URLSearchParams({
     action: 'continuous_backup_start', interval_minutes: String(interval),
   });
   body.set('password', password);
+  applyPlatformBackupParams(\u0062ody, extraPws);
   try {
     const response = await fetch(SWITCH_COLLECTION_URL, {
       credentials: 'same-origin',
@@ -2148,6 +2316,7 @@ function _syncNestedCatCollapsedVisibility() {
 function toggleCat(tr) {
   tr.classList.toggle('collapsed');
   _syncNestedCatCollapsedVisibility();
+  if (typeof syncGroupLeafCollapseButtons === 'function') syncGroupLeafCollapseButtons();
 }
 
 
@@ -2262,6 +2431,47 @@ function switchCatHasVisibleRow(cat) {
   return false;
 }
 
+function _groupVisibleLeafCats(groupId) {
+  if (!groupId) return [];
+  return Array.from(document.querySelectorAll('#lst-body tr.lst-cat')).filter(cat => {
+    if ((cat.dataset.group || '') !== groupId) return false;
+    if (cat.classList.contains('hidden') || cat.classList.contains('cat-hidden')) return false;
+    let sib = cat.nextElementSibling;
+    while (sib && (sib.classList.contains('lst-row') || sib.classList.contains('lst-role'))) {
+      if (sib.classList.contains('lst-row') && !sib.classList.contains('hidden')) return true;
+      sib = sib.nextElementSibling;
+    }
+    return false;
+  });
+}
+
+function syncGroupLeafCollapseButtons() {
+  document.querySelectorAll('button.sw-cat-collapse-btn').forEach(btn => {
+    const grp = btn.dataset.group || '';
+    const leafCats = _groupVisibleLeafCats(grp);
+    const allCollapsed = leafCats.length > 0 && leafCats.every(c => c.classList.contains('collapsed'));
+    btn.classList.toggle('collapsed-all', allCollapsed);
+    btn.setAttribute('aria-pressed', allCollapsed ? 'true' : 'false');
+    btn.textContent = allCollapsed ? 'Expand All' : 'Collapse All';
+  });
+}
+
+function toggleGroupLeafCategories(button) {
+  const grp = button?.dataset?.group || '';
+  const leafCats = _groupVisibleLeafCats(grp);
+  if (!leafCats.length) {
+    syncGroupLeafCollapseButtons();
+    return;
+  }
+  const shouldCollapse = !leafCats.every(c => c.classList.contains('collapsed'));
+  leafCats.forEach(cat => {
+    cat.classList.toggle('collapsed', shouldCollapse);
+    saveCollapseElement(cat);
+  });
+  _syncNestedCatCollapsedVisibility();
+  syncGroupLeafCollapseButtons();
+}
+
 function applySwitchFilters() {
   const q = switchState.q.trim().toLowerCase();
   const search = document.getElementById('eth-search');
@@ -2270,10 +2480,12 @@ function applySwitchFilters() {
   document.querySelectorAll('#lst-body tr.lst-row').forEach(row => {
     let visible = !q || (row.dataset.hn || '').includes(q);
     const group = row.dataset.group || '';
-    if (visible && group) {
-      visible = group === pieGroup
-        ? row.dataset.cat === pieCat && row.dataset.bucket === pieBucket
-        : switchRowMatchesButton(row, switchState.btn[group]);
+    if (visible) {
+      if (pieGroup) {
+        visible = group === pieGroup && row.dataset.cat === pieCat && row.dataset.bucket === pieBucket;
+      } else if (group) {
+        visible = switchRowMatchesButton(row, switchState.btn[group]);
+      }
     }
     row.classList.toggle('hidden', !visible);
   });
@@ -2283,7 +2495,7 @@ function applySwitchFilters() {
   });
   document.querySelectorAll('#lst-body tr.lst-sec').forEach(section => {
     const group = section.dataset.group || '';
-    const own = group && (pieGroup === group || switchState.btn[group]);
+    const own = group && (pieGroup ? pieGroup === group : Boolean(switchState.btn[group]));
     const hide = filtering && !own && !switchSectionHasVisibleRow(section, ['lst-sec', 'lst-env']);
     section.classList.toggle('hidden', hide);
     let sibling = section.nextElementSibling;
@@ -2292,6 +2504,12 @@ function applySwitchFilters() {
       sibling.classList.toggle('hidden', hide);
       sibling = sibling.nextElementSibling;
     }
+  });
+  document.querySelectorAll('#lst-body tr.lst-env').forEach(envRow => {
+    const envName = envRow.dataset.environment || '';
+    const hasVisible = switchSectionHasVisibleRow(envRow, ['lst-env'])
+      || Boolean(pieGroup && envName && pieGroup.startsWith(envName + '-'));
+    envRow.classList.toggle('hidden', filtering && !hasVisible);
   });
   document.querySelectorAll('button.grp-btn').forEach(button => {
     const group = button.dataset.group;
@@ -2316,14 +2534,65 @@ function applySwitchFilters() {
       tag.appendChild(chip);
     }
   }
+  syncGroupLeafCollapseButtons();
 }
 
 function selectPieSlice(element) {
   const figure = element.closest('figure.pie');
   if (!figure || !SWITCH_BUCKETS.includes(element.dataset.bucket)) return;
-  switchState.pie = [figure.dataset.group, figure.dataset.cat, element.dataset.bucket].join('|');
-  delete switchState.btn[figure.dataset.group];
+  const targetGroup = figure.dataset.group || '';
+  const targetCat = figure.dataset.cat || '';
+  const targetBucket = element.dataset.bucket || '';
+  switchState.pie = [targetGroup, targetCat, targetBucket].join('|');
+  delete switchState.btn[targetGroup];
   setView('list');
+
+  // Auto-expand collapsed ancestor env, section, and location/category rows for matched slice (#30)
+  document.querySelectorAll('#lst-body tr.lst-sec').forEach(sec => {
+    if ((sec.dataset.group || '') !== targetGroup) return;
+    let prev = sec.previousElementSibling;
+    while (prev && !prev.classList.contains('lst-env')) prev = prev.previousElementSibling;
+    if (prev && prev.classList.contains('collapsed')) {
+      prev.classList.remove('collapsed');
+      prev.setAttribute('aria-expanded', 'true');
+      let sib = prev.nextElementSibling;
+      while (sib && !sib.classList.contains('lst-env')) {
+        sib.classList.remove('lst-env-hidden');
+        sib = sib.nextElementSibling;
+      }
+      saveCollapseElement(prev);
+    }
+    if (sec.classList.contains('collapsed')) {
+      sec.classList.remove('collapsed');
+      sec.setAttribute('aria-expanded', 'true');
+      saveCollapseElement(sec);
+    }
+    let sib = sec.nextElementSibling;
+    while (sib && !sib.classList.contains('lst-sec') && !sib.classList.contains('lst-env')) {
+      sib.classList.remove('lst-switch-hidden', 'sec-hidden', 'lst-env-hidden');
+      sib = sib.nextElementSibling;
+    }
+  });
+
+  document.querySelectorAll('#lst-body tr.lst-cat').forEach(cat => {
+    if ((cat.dataset.group || '') !== targetGroup) return;
+    if (!cat.classList.contains('hidden') || cat.dataset.cat === targetCat) {
+      if (cat.classList.contains('collapsed')) {
+        cat.classList.remove('collapsed');
+        saveCollapseElement(cat);
+      }
+      cat.classList.remove('cat-hidden', 'sec-hidden', 'lst-switch-hidden', 'lst-env-hidden');
+    }
+  });
+  _syncNestedCatCollapsedVisibility();
+  document.querySelectorAll('#lst-body tr.lst-row').forEach(row => {
+    if ((row.dataset.group || '') === targetGroup && row.dataset.cat === targetCat && row.dataset.bucket === targetBucket) {
+      row.classList.remove('cat-hidden', 'sec-hidden', 'lst-switch-hidden', 'lst-env-hidden');
+    }
+  });
+  syncGroupLeafCollapseButtons();
+  const listView = document.getElementById('list-view');
+  if (listView) listView.scrollTop = 0;
 }
 
 function selectGroupButton(button) {
@@ -2918,8 +3187,44 @@ function makeCtx(pfx) {
   let badge = null;
   let activeProbs = new Set(allProbs);
   let showUnused = false;
+  let showGoodDevices = false;
   let showMode = 'problems';
   let scol = -1, sdir = 1;
+
+  function syncGoodDevicesButton(countOverride = null) {
+    const goodBtn = document.getElementById(`${pfx}-good-dev-btn`);
+    if (!goodBtn) return;
+    const cnt = typeof countOverride === 'number'
+      ? countOverride
+      : Number(goodBtn.dataset.goodCount || 0);
+    goodBtn.classList.toggle('showing', showGoodDevices);
+    goodBtn.setAttribute('aria-pressed', showGoodDevices ? 'true' : 'false');
+    goodBtn.textContent = `${showGoodDevices ? 'Hide Good' : 'Show Good'} (${cnt})`;
+  }
+
+  function _visibleExpandableGroups() {
+    const tbody = document.getElementById(pfx + '-tbody');
+    if (!tbody) return [];
+    const portRows = Array.from(tbody.querySelectorAll('tr:not(.grp):not(.link-env)'));
+    const devsWithVisPorts = new Set(
+      portRows
+        .filter(r => !r.classList?.contains('link-scope-warn') && !r.classList.contains('hidden'))
+        .map(r => r.dataset.dev || '')
+    );
+    return Array.from(tbody.querySelectorAll('tr.grp')).filter(
+      g => !g.classList.contains('hidden') && devsWithVisPorts.has(g.dataset.dev || '')
+    );
+  }
+
+  function syncCollapseDevicesButton() {
+    const btn = document.getElementById(`${pfx}-collapse-dev-btn`);
+    if (!btn) return;
+    const grps = _visibleExpandableGroups();
+    const allCollapsed = grps.length > 0 && grps.every(g => g.classList.contains('collapsed'));
+    btn.classList.toggle('collapsed-all', allCollapsed);
+    btn.setAttribute('aria-pressed', allCollapsed ? 'true' : 'false');
+    btn.textContent = allCollapsed ? 'Expand Devices' : 'Collapse Devices';
+  }
 
   function syncToolbarUi() {
     allProbs.forEach(probKey => {
@@ -2934,6 +3239,7 @@ function makeCtx(pfx) {
       unusedBtn.classList.toggle('active', showUnused);
       unusedBtn.setAttribute('aria-pressed', showUnused ? 'true' : 'false');
     }
+    syncGoodDevicesButton();
     const showSel = document.getElementById(pfx + '-show-sel');
     if (showSel) {
       if (activeProbs.size > 0 || (showUnused && showMode === 'problems')) showSel.value = 'problems';
@@ -2949,6 +3255,7 @@ function makeCtx(pfx) {
     sessionSet(sessionKey, JSON.stringify({
       probs: Array.from(activeProbs),
       showUnused,
+      showGoodDevices,
       showMode,
       badge,
     }));
@@ -2959,6 +3266,7 @@ function makeCtx(pfx) {
     if (!raw) {
       activeProbs = new Set(allProbs);
       showUnused = false;
+      showGoodDevices = false;
       showMode = 'problems';
       badge = null;
       syncToolbarUi();
@@ -2972,6 +3280,7 @@ function makeCtx(pfx) {
       const validProbs = parsed.probs.filter(k => allProbs.includes(k));
       activeProbs = new Set(validProbs);
       showUnused = Boolean(parsed.showUnused);
+      showGoodDevices = Boolean(parsed.showGoodDevices);
       showMode = activeProbs.size > 0
         ? 'problems'
         : (parsed.showMode === 'changes' ? 'changes' : (parsed.showMode === 'problems' && showUnused ? 'problems' : 'all'));
@@ -2979,6 +3288,7 @@ function makeCtx(pfx) {
     } catch (_error) {
       activeProbs = new Set(allProbs);
       showUnused = false;
+      showGoodDevices = false;
       showMode = 'problems';
       badge = null;
     }
@@ -3012,6 +3322,35 @@ function makeCtx(pfx) {
     saveSessionState();
     syncToolbarUi();
     applyFilters();
+  }
+
+  function toggleGoodDevices() {
+    showGoodDevices = !showGoodDevices;
+    saveSessionState();
+    syncToolbarUi();
+    applyFilters();
+  }
+
+  function toggleCollapseDevices() {
+    const tbody = document.getElementById(pfx + '-tbody');
+    if (!tbody) return;
+    const grps = _visibleExpandableGroups();
+    if (!grps.length) {
+      syncCollapseDevicesButton();
+      return;
+    }
+    const shouldCollapse = !grps.every(g => g.classList.contains('collapsed'));
+    const targetDevs = new Set(grps.map(g => g.dataset.dev || ''));
+    grps.forEach(g => {
+      g.classList.toggle('collapsed', shouldCollapse);
+      saveCollapseElement(g);
+    });
+    tbody.querySelectorAll('tr:not(.grp):not(.link-env)').forEach(r => {
+      if (targetDevs.has(r.dataset.dev || '')) {
+        r.classList.toggle('grp-hidden', shouldCollapse);
+      }
+    });
+    syncCollapseDevicesButton();
   }
 
   function onShowSelectChange(mode) {
@@ -3085,17 +3424,20 @@ function makeCtx(pfx) {
       }
     });
 
-    // B4 + R9: Green no-issue header ONLY when active problem filters are on AND device truly has 0 problem ports!
+    // B4 + R9 + #41: Healthy 0-problem device summary rows hidden by default unless showGoodDevices is toggled ON!
+    let goodDevCount = 0;
     tbody.querySelectorAll('tr.grp').forEach(g => {
       const dev = g.dataset.dev || '';
       const baseHits = devSearchBadgeHits[dev] || 0;
       const probHits = devMatchingPorts[dev] || 0;
       const actualProbs = devActualProbCount[dev] || 0;
       const noIssueBadge = g.querySelector('.grp-no-issue-badge');
+      const isGoodDev = baseHits > 0 && actualProbs === 0;
+      if (isGoodDev) goodDevCount += 1;
       if (probHits > 0) {
         g.classList.remove('hidden', 'grp-no-issue');
         noIssueBadge?.classList.add('hidden');
-      } else if (activeProbs.size > 0 && baseHits > 0 && actualProbs === 0) {
+      } else if (activeProbs.size > 0 && isGoodDev && showGoodDevices) {
         g.classList.remove('hidden');
         g.classList.add('grp-no-issue');
         noIssueBadge?.classList.remove('hidden');
@@ -3105,6 +3447,8 @@ function makeCtx(pfx) {
         noIssueBadge?.classList.add('hidden');
       }
     });
+    syncGoodDevicesButton(goodDevCount);
+    syncCollapseDevicesButton();
 
     tbody.querySelectorAll('tr.link-env').forEach(env => {
       const name = env.dataset.environment || '';
@@ -3242,12 +3586,14 @@ function makeCtx(pfx) {
         ).forEach(r => {
           r.classList.toggle('grp-hidden', col);
         });
+        syncCollapseDevicesButton();
       });
     });
   }
 
   return {
-    filterBadge, toggleProblem, toggleUnused, onShowSelectChange, applyFilters, srt: doSort,
+    filterBadge, toggleProblem, toggleUnused, toggleGoodDevices, toggleCollapseDevices,
+    syncCollapseDevicesButton, onShowSelectChange, applyFilters, srt: doSort,
     downloadCsv, initCollapse, restoreSort, restoreSessionState,
   };
 }
@@ -3362,6 +3708,11 @@ function ensurePanelReady(name) {
     const key = collapseStateKey(el);
     if (key && savedCollapse[key] && !isCollapseElementClosed(el)) el.click();
   });
+  if (name === 'eth') syncGroupLeafCollapseButtons();
+  if (name === 'spx' || name === 'ibl' || name === 'nvl') {
+    const ctx = name === 'spx' ? spx : (name === 'ibl' ? ibl : nvl);
+    ctx.syncCollapseDevicesButton();
+  }
 }
 
 let _collapseListenersBound = false;

@@ -213,6 +213,14 @@
       "note": "Ubuntu 24.04 native and the container",
       "status": "supported"
     },
+    "linux-cp314-aarch64": {
+      "note": "Ubuntu 26.04 (resolute) venvs: hashed cp314 lists come with phase 2 bundle",
+      "status": "planned"
+    },
+    "linux-cp314-x86_64": {
+      "note": "Ubuntu 26.04 (resolute) venvs: hashed cp314 lists come with phase 2 bundle",
+      "status": "planned"
+    },
     "macos-cp39-arm64": {
       "note": "local-test: CLT /usr/bin/python3 user site; venv-ibsw-upgrade: its macOS cp39 arm64 variant",
       "status": "supported"
@@ -889,7 +897,8 @@
       ],
       "python": [
         "3.10",
-        "3.12"
+        "3.12",
+        "3.14"
       ],
       "python_modules": {
         "jinja2": "python3-jinja2",

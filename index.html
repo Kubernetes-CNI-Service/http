@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Staging Server | HTTP-ZTP v3.1.23 Overview &amp; Architecture</title>
+<title>Staging Server | HTTP-ZTP v3.1.24 Overview &amp; Architecture</title>
 <style>
   :root {
     --bg: #f3f6fa;
@@ -196,7 +196,7 @@
   <header class="hero-header">
     <div class="hero-title-row">
       <h1>Staging HTTP/HTTPS Server</h1>
-      <span class="ver-pill">HTTP-ZTP v3.1.23</span>
+      <span class="ver-pill">HTTP-ZTP v3.1.24</span>
     </div>
     <p class="hero-sub">Open the live Network Monitor Dashboard, or browse the offline User Manual, 50 operator script references, and the end-to-end architecture centered on <code>DAY0-Prepare/11-load.py</code>:</p>
 
@@ -517,10 +517,10 @@
 
     <!-- ==================== Layer 4: Cross-Cutting Ops, Backup, Archive & Teardown ==================== -->
     <div class="lane-box ops-lane">
-      <h3 class="lane-title"><span class="badge badge-ops">Day-2 Ops &amp; Teardown</span>Cross-Cutting &amp; Lifecycle Plane - Execution Trace, Diagnostics, Backup &amp; Teardown (14 Scripts)</h3>
+      <h3 class="lane-title"><span class="badge badge-ops">Day-2 Ops &amp; Teardown</span>Cross-Cutting &amp; Lifecycle Plane - Execution Trace, Diagnostics, Backup &amp; Teardown (16 Scripts)</h3>
       <div class="lane-grid-3">
         <div class="sub-group">
-          <div class="sub-group-label"><span>Execution Blackbox Trace &amp; Read-Only Server Health Diagnostics (6)</span></div>
+          <div class="sub-group-label"><span>Execution Blackbox Trace &amp; Read-Only Server Health Diagnostics (8)</span></div>
           <div class="pill-row">
             <a class="pill pill-ops" href="docs/scripts/tools/exec_trace.md">tools/exec_trace.py</a>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-trace/</a>
@@ -528,6 +528,8 @@
             <a class="pill pill-ops" href="docs/scripts/tools/load-record.md">tools/load-record.py</a>
             <a class="pill pill-ops" href="docs/scripts/tools/generation_report.md">tools/generation_report.py</a>
             <a class="pill pill-ops" href="docs/scripts/tools/collect-ztp-diagnostics.md">tools/collect-ztp-diagnostics.py</a>
+            <a class="pill pill-ops" href="docs/scripts/tools/helper-extract-snmac.md">tools/helper-extract-snmac.py</a>
+            <a class="pill pill-ops" href="docs/scripts/tools/helper-nv-verify.md">tools/helper-nv-verify.py</a>
             <a class="pill pill-ops" href="docs/scripts/tools/helper-info-collect.md">tools/helper-info-collect.py</a>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-infra/</a>
           </div>

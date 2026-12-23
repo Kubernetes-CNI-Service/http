@@ -39,7 +39,17 @@ from project_contract import infra_log_pending_state_names, managed_infra_log_pr
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = SCRIPT_DIR / "collected"
-SUPPORTED_UBUNTU_VERSIONS = {"22.04", "24.04"}
+SUPPORTED_UBUNTU_RELEASES = {
+    "22.04": "jammy",
+    "24.04": "noble",
+    "26.04": "resolute",
+}
+SUPPORTED_UBUNTU_VERSIONS = {"22.04", "24.04", "26.04"}
+SUPPORTED_UBUNTU_CODENAMES = {
+    "jammy": "22.04",
+    "noble": "24.04",
+    "resolute": "26.04",
+}
 LOG_NAME = re.compile(r"(?:logs/)?infra-(?:setup|teardown)-\d{8}_\d{6}(?:-\d+)?\.log")
 SAFE_SERVER_LABEL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
@@ -261,6 +271,7 @@ printf 'repository.reachable=%s\n' "$reachable"
 . /etc/os-release
 printf 'system.os_id=%s\n' "${ID:-unknown}"
 printf 'system.os_version=%s\n' "${VERSION_ID:-unknown}"
+printf 'system.os_codename=%s\n' "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
 printf 'system.hostname=%s\n' "$(hostname -f 2>/dev/null || hostname)"
 for service in systemd-resolved systemd-timesyncd lldpd apache2 isc-dhcp-server; do
   if systemctl is-active --quiet "$service" 2>/dev/null; then value=active; else value=inactive; fi
@@ -327,13 +338,22 @@ def classify(values: dict[str, str]) -> tuple[str, list[str]]:
         severity = "WARN"
         issues.append(f"未知状态：{status}")
 
+    raw_version = values.get("system.os_version", "").strip()
+    raw_codename = values.get("system.os_codename", "").strip().lower()
+    effective_version = (
+        SUPPORTED_UBUNTU_CODENAMES[raw_codename]
+        if raw_version in {"", "unknown"} and raw_codename in SUPPORTED_UBUNTU_CODENAMES
+        else raw_version
+    )
+    expected_codename = SUPPORTED_UBUNTU_RELEASES.get(effective_version, "")
     if (
         values.get("system.os_id") != "ubuntu"
-        or values.get("system.os_version") not in SUPPORTED_UBUNTU_VERSIONS
+        or effective_version not in SUPPORTED_UBUNTU_VERSIONS
+        or (raw_codename and expected_codename and raw_codename != expected_codename)
     ):
         severity = "ERROR"
         issues.append(
-            f"系统不是受支持的 Ubuntu 22.04/24.04：{values.get('system.os_id', '?')} "
+            f"系统不是受支持的 Ubuntu 22.04/24.04/26.04：{values.get('system.os_id', '?')} "
             f"{values.get('system.os_version', '?')}"
         )
     if action == "setup" and values.get("run_info.status") not in {None, "completed"}:

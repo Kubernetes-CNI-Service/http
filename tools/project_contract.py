@@ -4724,18 +4724,21 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
                 cur_doc = safe_load_global_yaml(global_payload.decode("utf-8-sig", errors="strict"))
                 if isinstance(cur_doc, Mapping):
                     cur_dom = compute_global_yaml_domain_hashes(cur_doc)
-                    expected_ztp_dom = parent.get("ztp_delivery_sha256")
-                    if not expected_ztp_dom and isinstance(parent.get("global_domains"), dict):
-                        expected_ztp_dom = parent["global_domains"].get("ztp_delivery_sha256")
-                    if not expected_ztp_dom and "generation_fd" in locals():
+                    expected_ztp_dom = None
+                    if "generation_fd" in locals():
                         try:
                             inputs_fd = directory(generation_fd, "inputs", generation_path / "inputs", sealed=True)
                             frozen_global = leaf(inputs_fd, "global", generation_path / "inputs/global")
-                            old_doc = safe_load_global_yaml(frozen_global.decode("utf-8-sig", errors="strict"))
-                            if isinstance(old_doc, Mapping):
-                                expected_ztp_dom = compute_global_yaml_domain_hashes(old_doc)["ztp_delivery_sha256"]
+                            if hashlib.sha256(frozen_global).hexdigest() == parent["inputs"].get("global"):
+                                old_doc = safe_load_global_yaml(frozen_global.decode("utf-8-sig", errors="strict"))
+                                if isinstance(old_doc, Mapping):
+                                    expected_ztp_dom = compute_global_yaml_domain_hashes(old_doc)["ztp_delivery_sha256"]
                         except Exception:
                             expected_ztp_dom = None
+                    if not expected_ztp_dom:
+                        expected_ztp_dom = parent.get("ztp_delivery_sha256")
+                    if not expected_ztp_dom and isinstance(parent.get("global_domains"), dict):
+                        expected_ztp_dom = parent["global_domains"].get("ztp_delivery_sha256")
                     if (
                         isinstance(expected_ztp_dom, str)
                         and expected_ztp_dom

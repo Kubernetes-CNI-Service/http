@@ -1233,6 +1233,10 @@ class ImpactManifestTests(unittest.TestCase):
                 "ztp/tools/spx_config/web/xterm-LICENSE.txt",
                 "ztp/tools/spx_config/web/xterm.css",
                 "ztp/tools/spx_config/web/xterm.js",
+                "apps/README.md",
+                "firmware/README.md",
+                "image/README.md",
+                "DAY0-Prepare/template/intra-rack.xlsx",
             ],
             manifest["tracked_support"],
         )

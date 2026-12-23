@@ -104,6 +104,8 @@ REQUIRED_OPERATOR_CLIS = (
     "tools/os-image-download.py",
     "tools/load-record.py",
     "tools/generation_report.py",
+    "tools/helper-extract-snmac.py",
+    "tools/helper-nv-verify.py",
     "tools/helper-info-collect.py",
     "ztp/manual-ztp.py",
     "ztp/manual-reset.py",
@@ -234,7 +236,7 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
         self.assertIn("**/project-files", runtime_patterns)
 
     def test_all_active_operator_clis_and_real_cli_args_are_documented(self) -> None:
-        self.assertEqual(50, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(52, len(REQUIRED_OPERATOR_CLIS))
         self.assertEqual(set(REQUIRED_OPERATOR_CLIS), set(self.cards))
         self.assertIn('href="docs/scripts/README.md"', self.manual_text)
         for cli_path in REQUIRED_OPERATOR_CLIS:
@@ -270,6 +272,8 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
                 "--diff", "--expected-input-digest", "--refresh-topology", "--replace-device",
             ),
             "DAY0-Prepare/12-ztp-monitor.py": ("-p", "--project", "--scope", "--devices", "--connect-timeout", "--since-minutes"),
+            "tools/helper-extract-snmac.py": ("-p", "--project", "--csv", "--info", "--scope", "--check", "--overwrite-conflicts", "--json"),
+            "tools/helper-nv-verify.py": ("--csv", "--mode", "--cumulus", "--ib", "--nvlink", "--probe-batch", "--dry-run", "--replay"),
         }
         for rel, flags in expected_flags.items():
             params = card_params(rel)
@@ -297,7 +301,7 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
 
         plain = html.unescape(self.manual_text)
         required_v3123_topics = (
-            "v3.1.23",
+            "v3.1.24",
             "/home/<operator>/http",
             "host-tools/deploy.sh",
             "--require-manifest",
@@ -724,13 +728,13 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "docs/scripts/README.md",
             *(_script_to_doc_relpath(cli) for cli in REQUIRED_OPERATOR_CLIS),
         ])
-        self.assertEqual(51, len(expected_docs))
+        self.assertEqual(53, len(expected_docs))
         self.assertEqual(
             expected_docs,
             [p.relative_to(ROOT).as_posix() for p in md_files],
         )
 
-        # Verify repository-wide .md boundary (D-04 & D-06)
+        # Verify repository-wide .md boundary (D-04 & D-06 + v3.1.24 #1 runtime skeleton READMEs)
         all_repo_md = sorted(
             p.relative_to(ROOT).as_posix()
             for p in ROOT.rglob("*.md")
@@ -738,14 +742,17 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
         )
         expected_all_md = sorted([
             "AGENTS.md",
+            "apps/README.md",
             "architecture-flow.md",
+            "firmware/README.md",
+            "image/README.md",
             "test_cases/CASE_TEMPLATE.md",
             "test_cases/CHANGE_AWARE_TESTING.md",
             "test_cases/README.md",
             "test_cases/REAL_ENVIRONMENT.md",
             *expected_docs,
         ])
-        self.assertEqual(57, len(expected_all_md))
+        self.assertEqual(62, len(expected_all_md))
         self.assertEqual(expected_all_md, all_repo_md)
         self.assertFalse((ROOT / "examples").exists())
 

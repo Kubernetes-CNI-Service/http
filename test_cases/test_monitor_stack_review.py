@@ -7125,14 +7125,13 @@ class PublicationAndCollectorTests(unittest.TestCase):
             show_transceiver_temp=False,
         )
 
-        self.assertIn(
-            'class="sc" data-sort-kind="text" aria-sort="none" '
-            'onclick="srt(this,0)"',
+        self.assertRegex(
             thead,
+            r'class="sc\b[^"]*" data-sort-kind="text" aria-sort="none" onclick="srt\(this,0\)"',
         )
         self.assertIn(
             'data-sort-kind="status" aria-sort="none" '
-            'onclick="srt(this,1)"',
+            'onclick="srt(this,4)"',
             thead,
         )
         self.assertIn(
@@ -7177,7 +7176,7 @@ class PublicationAndCollectorTests(unittest.TestCase):
             ["Effective-Error"], show_transceiver_temp=False,
         )
         history_headers = re.findall(
-            r'<th[^>]*class="diff-(?:th|sub)"[^>]*>', history_thead,
+            r'<th[^>]*class="diff-(?:th|sub)\b[^"]*"[^>]*>', history_thead,
         )
         self.assertEqual(2, len(history_headers))
         for history_header in history_headers:

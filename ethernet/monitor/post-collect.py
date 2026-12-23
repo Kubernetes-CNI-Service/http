@@ -2124,16 +2124,103 @@ def _publish_eth_point_b(
     return latest_b
 
 
-def _discover_issue_tracker_engine_python() -> str:
-    """FB8-N9: discover Native issue-tracker venv Python -> container venv -> current interpreter."""
+def _discover_issue_tracker_engine_python(project: Optional[Path] = None) -> str:
+    """FB8-N9 + t1029u: discover Native/container venv -> safe operator `~/.venvs/http/cabletracker/bin/python` -> sys.executable."""
     for candidate in (
         "/var/lib/http-ztp/venvs/issue-tracker/bin/python3",
         "/var/lib/http-ztp/venvs/issue-tracker/bin/python",
         "/opt/http-ztp/venv/bin/python3",
         "/opt/http-ztp/venv/bin/python",
     ):
-        if Path(candidate).is_file():
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
+
+    eff_project: Optional[Path] = None
+    if project is None:
+        activate_link = HTTP_ROOT / "DAY0-Prepare/activate-project"
+        if os.path.islink(activate_link):
+            try:
+                raw_target = os.readlink(activate_link)
+                if raw_target and "/" not in raw_target and "\\" not in raw_target and raw_target not in {".", "..", "template"}:
+                    day0_root = (HTTP_ROOT / "DAY0-Prepare").resolve(strict=True)
+                    cand_proj = day0_root / raw_target
+                    if not os.path.islink(cand_proj) and cand_proj.is_dir():
+                        eff_project = cand_proj
+            except OSError:
+                eff_project = None
+    else:
+        try:
+            cand_proj = Path(project)
+            if cand_proj.is_symlink():
+                cand_proj = cand_proj.resolve(strict=True)
+            if cand_proj.is_dir():
+                eff_project = cand_proj
+        except OSError:
+            eff_project = None
+
+    project_owner_uid: Optional[int] = None
+    project_owner_home = ""
+    if eff_project is not None:
+        try:
+            project_owner_uid = os.lstat(eff_project).st_uid
+        except OSError:
+            project_owner_uid = None
+        if project_owner_uid is not None:
+            try:
+                import pwd
+                project_owner_home = pwd.getpwuid(project_owner_uid).pw_dir
+            except (ImportError, KeyError, OSError):
+                project_owner_home = ""
+
+    candidate_homes: list[str] = []
+    for raw_home in (
+        os.environ.get("HOME"),
+        os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME"),
+        project_owner_home,
+    ):
+        cleaned = (raw_home or "").strip()
+        if cleaned and cleaned not in candidate_homes:
+            candidate_homes.append(cleaned)
+
+    allowed_uids = {os.geteuid(), 0}
+    if project_owner_uid is not None:
+        allowed_uids.add(project_owner_uid)
+
+    for home in candidate_homes:
+        for py_name in ("python", "python3"):
+            venv_py = Path(home) / ".venvs/http/cabletracker/bin" / py_name
+            if not os.path.lexists(venv_py):
+                continue
+            try:
+                if os.lstat(venv_py).st_uid not in allowed_uids:
+                    continue
+                resolved = Path(os.path.realpath(venv_py))
+            except OSError:
+                continue
+            check_paths = (
+                Path(home) / ".venvs",
+                Path(home) / ".venvs/http",
+                Path(home) / ".venvs/http/cabletracker",
+                Path(home) / ".venvs/http/cabletracker/bin",
+                resolved.parent if str(resolved) else Path(""),
+                resolved,
+            )
+            valid = True
+            for vp in check_paths:
+                if not str(vp) or os.path.islink(vp) or not os.path.exists(vp):
+                    valid = False
+                    break
+                try:
+                    st = os.lstat(vp)
+                except OSError:
+                    valid = False
+                    break
+                if st.st_uid not in allowed_uids or (st.st_mode & 0o022) != 0:
+                    valid = False
+                    break
+            if valid and os.access(resolved, os.X_OK):
+                return str(venv_py)
+
     return sys.executable
 
 
@@ -2151,7 +2238,7 @@ def _maybe_trigger_eth_issue_tracker_sync(project: Optional[Path]) -> None:
         or not ISSUE_TRACKER_SYNC.is_file()
     ):
         return
-    engine_py = _discover_issue_tracker_engine_python()
+    engine_py = _discover_issue_tracker_engine_python(project)
     t0 = time.monotonic()
     log(f"[ISSUE-TRACKER-SYNC] starting issue-tracker-sync (--only eth, engine_python={engine_py})")
     try:
@@ -2189,6 +2276,53 @@ def _maybe_trigger_eth_issue_tracker_sync(project: Optional[Path]) -> None:
         )
     except OSError as exc:
         log(f"[ISSUE-TRACKER-SYNC] WARN: issue-tracker-sync failed to launch: {exc}")
+
+
+def _maybe_sync_bcm_host_interfaces(project: Optional[Path]) -> None:
+    """Auto-sync `04-host-interfaces.csv` from BCM when `common.mgmt.bcm` is enabled (`#27`)."""
+    if project is None or os.environ.get("HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY") == "1":
+        return
+    global_yaml = project / "01-global.yaml"
+    bcm_sync_script = HTTP_ROOT / "tools/bcm-device-sync.py"
+    if not global_yaml.is_file() or not bcm_sync_script.is_file():
+        return
+    try:
+        from tools.project_contract import normalize_bcm_policy, safe_load_global_yaml
+        with global_yaml.open(encoding="utf-8") as stream:
+            doc = safe_load_global_yaml(stream)
+        policy = normalize_bcm_policy(doc)
+    except Exception as exc:
+        log(f"[BCM-SYNC] WARN: unable to parse BCM policy in {global_yaml.name}: {exc}")
+        return
+    if policy.get("status") != "enabled" or not policy.get("endpoint"):
+        return
+    cmd = [sys.executable, "-B", str(bcm_sync_script), "--project-dir", str(project)]
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=str(HTTP_ROOT),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        log(f"[BCM-SYNC] WARN: bcm-device-sync.py timed out after {exc.timeout}s")
+        return
+    except OSError as exc:
+        log(f"[BCM-SYNC] WARN: bcm-device-sync.py failed to launch: {exc}")
+        return
+    if completed.returncode != 0:
+        detail = "; ".join(
+            ln.strip()
+            for ln in (completed.stderr or completed.stdout or "").splitlines()
+            if ln.strip()
+        )[-300:]
+        log(
+            f"[BCM-SYNC] WARN: bcm-device-sync.py exited with rc={completed.returncode}"
+            + (f" ({detail})" if detail else "")
+        )
 
 
 def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
@@ -2296,6 +2430,23 @@ def _execute_eth_round(
                 log(f"ERROR: {exc}")
                 return 2
         else:
+            if (
+                project is not None
+                and not no_p2p_convert
+                and os.environ.get("HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY") != "1"
+            ):
+                try:
+                    from tools.topology_refresh import ensure_project_p2p_converted
+                    ensure_project_p2p_converted(
+                        project,
+                        output_dir,
+                        http_root=HTTP_ROOT,
+                        network="eth",
+                        environment=environment,
+                        log_fn=log,
+                    )
+                except Exception as exc:
+                    log(f"[P2P-HOT] WARN: {exc}")
             try:
                 expected_dot = select_expected_dot(output_dir, environment)
             except ValueError as exc:
@@ -2317,6 +2468,7 @@ def _execute_eth_round(
         aliases_info: dict = {"path": None, "sha256": "", "all_verified": True}
         aliases_file = (project / "04-device-aliases.csv") if project is not None else None
         if project is not None:
+            is_partial_or_subset = bool(plan_meta.get("partial") or plan_meta.get("subset"))
             if (
                 worker_context_fd is None
                 and qualified_archive
@@ -2331,7 +2483,7 @@ def _execute_eth_round(
                         p2p_path=project / "p2p.xlsx",
                         dot_path=expected_dot,
                         devices_csv_path=project / "02-devices_config.csv",
-                        is_partial=bool(plan_meta.get("partial") or plan_meta.get("subset")),
+                        is_partial=is_partial_or_subset,
                     )
                     snap = ext_res.snapshot
                     aliases_info = {
@@ -2339,10 +2491,18 @@ def _execute_eth_round(
                         "sha256": snap.sha256 or "",
                         "all_verified": ext_res.all_verified,
                     }
+                    diag_items = [str(d) for d in (*snap.diagnostics, *ext_res.diagnostics)[:20]]
+                    if not ext_res.all_verified or diag_items:
+                        aliases_info["diagnostics"] = diag_items
+                        log(
+                            f"[AUTOALIAS] WARN: {'; '.join(diag_items) if diag_items else 'all_verified=False'}"
+                        )
                 except ImportError:
                     pass
                 except Exception as exc:
                     log(f"[AUTOALIAS] WARN: {exc}")
+                if not is_partial_or_subset:
+                    _maybe_sync_bcm_host_interfaces(project)
             elif aliases_file is not None and aliases_file.is_file():
                 try:
                     from tools.device_identity import read_device_aliases
@@ -2352,6 +2512,10 @@ def _execute_eth_round(
                         "sha256": snap.sha256 or "",
                         "all_verified": len(snap.diagnostics) == 0,
                     }
+                    if snap.diagnostics:
+                        diag_items = [str(d) for d in snap.diagnostics[:20]]
+                        aliases_info["diagnostics"] = diag_items
+                        log(f"[AUTOALIAS] WARN: {'; '.join(diag_items)}")
                 except Exception:
                     pass
 

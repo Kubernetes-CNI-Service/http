@@ -223,7 +223,7 @@ def render_apache_public_boundary(
         r"config/nvos/latest_yaml/[A-Za-z0-9._-]+\.(?:yaml|mode|spx|id)|"
         r"image/(?:cumulus|nvos)/[A-Za-z0-9._+-]+\.(?:bin|img)"
         r")$|"
-        r"/apps/ubuntu-(?:22\.04|24\.04)/(?:amd64|arm64)/(?:Packages(?:\.gz)?|Release|InRelease|[A-Za-z0-9._+~:-]+\.deb)$|"
+        r"/apps/ubuntu-(?:22\.04|24\.04|26\.04)/(?:amd64|arm64)/(?:Packages(?:\.gz)?|Release|InRelease|[A-Za-z0-9._+~:-]+\.deb)$|"
         r"/monitor(?:/|/monitor\.html|/99-output-p2p/[A-Za-z0-9][A-Za-z0-9._-]*(?:-(?:lldpq|air)\.html|-topology-validation\.xlsx))?$|"
         r"/(?:monitor/control/(?:ztp-monitor|switch-collection|manual-ztp)|cgi-bin/(?:ztp-monitor-control|switch-collection-control|manual-ztp-control))(?:/.*)?$"
         r"))"
@@ -322,7 +322,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     </FilesMatch>
 </Directory>
 
-# Local management APT repository for Ubuntu 22.04/24.04 client hosts.
+# Local management APT repository for Ubuntu 22.04/24.04/26.04 client hosts.
 <Directory "{root}/apps">
     Options -Indexes
     AllowOverride None
@@ -330,7 +330,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     Require all denied
 </Directory>
 
-<DirectoryMatch "^{escaped_root}/apps/ubuntu-(?:22\\.04|24\\.04)/(?:amd64|arm64)$">
+<DirectoryMatch "^{escaped_root}/apps/ubuntu-(?:22\\.04|24\\.04|26\\.04)/(?:amd64|arm64)$">
     Options -Indexes
     AllowOverride None
     AcceptPathInfo Off
@@ -391,7 +391,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
 
 # Controlled Monitor CGI endpoints: nvis read-write, admin strictly GET/HEAD read-only.
 <Directory "/usr/lib/cgi-bin">
-    Options -Indexes
+    Options -Indexes +ExecCGI
     AllowOverride None
     Require all denied
     <FilesMatch "^(?:ztp-monitor-control|switch-collection-control|manual-ztp-control)$">

@@ -12,8 +12,16 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
+_INTRA_RACK_STEM_RE = re.compile(r"intra[-_ ]?rack", re.IGNORECASE)
+
+
 class P2PSelectionError(ValueError):
     """The project has no safe, unambiguous P2P selection."""
+
+
+def is_intra_rack_workbook_name(path_or_name: Path | str) -> bool:
+    """Return True when filename stem designates an auxiliary `*intra-rack*.xlsx` workbook."""
+    return bool(_INTRA_RACK_STEM_RE.search(Path(path_or_name).stem))
 
 
 def _p2p_regular_xlsx(path: Path) -> bool:
@@ -45,6 +53,8 @@ def project_p2p_user_link(project: Path) -> Path | None:
     if len(parts) != 2 or parts[0] != "p2p" or parts[1] in {".", ".."}:
         raise P2PSelectionError(f"p2p.xlsx 用户链接只能指向 p2p/<工作簿>.xlsx：{target}")
     source = project / "p2p" / parts[1]
+    if is_intra_rack_workbook_name(source):
+        raise P2PSelectionError(f"p2p.xlsx 用户链接不能指向 intra-rack 工作簿：{target}")
     if not _p2p_regular_xlsx(source):
         raise P2PSelectionError(f"p2p.xlsx 用户链接的目标不存在或不是非空普通 XLSX：{target}")
     return source
@@ -59,6 +69,8 @@ def project_p2p_root_link(project: Path) -> Path | None:
     if PurePosixPath(target).name != target or target in {".", ".."} or target.casefold() == "p2p.xlsx":
         return None
     source = project / target
+    if is_intra_rack_workbook_name(source):
+        return None
     return source if _p2p_regular_xlsx(source) else None
 
 
@@ -71,6 +83,8 @@ def p2p_source_relative(project: Path, source: Path) -> str:
         raise P2PSelectionError(f"P2P 来源不在项目候选位置：{source}") from exc
     if relative != source.name and relative != f"p2p/{source.name}":
         raise P2PSelectionError(f"P2P 来源不在项目候选位置：{source}")
+    if is_intra_rack_workbook_name(source):
+        raise P2PSelectionError(f"intra-rack 工作簿不能作为主 P2P 来源：{source.name}")
     if not _p2p_regular_xlsx(source):
         raise P2PSelectionError(f"P2P 来源不是非空普通 XLSX：{source}")
     return relative

@@ -60,7 +60,7 @@ TARGET_KINDS = frozenset({"container-venv", "apt", "venv", "user-site", "ci"})
 FILE_FORMATS = frozenset({"hashed", "pins", "lower-bounds"})
 COPY_KINDS = frozenset({"pins", "import-map", "names", "requirement-path", "apt",
                         "dockerfile-apt", "venv-path"})
-WORKSTATION_PYTHON_VERSIONS = ("3.9", "3.10", "3.11", "3.12", "3.13")
+WORKSTATION_PYTHON_VERSIONS = ("3.9", "3.10", "3.11", "3.12", "3.13", "3.14")
 OFFLINE_DEFAULT_SETS = ("toplevel-5", "fabricstudio", "ibsw-upgrade", "issue-tracker-engine")
 INSTALL_TARGET_CHOICES = ("venv-ibsw-upgrade", "venv-cabletracker", "venv-fabricstudio", "fabricstudio")
 IDENTITY_PROBE = (
@@ -645,13 +645,18 @@ def _check_python(table: dict, target_name: str, target: dict, report: Report) -
 
 
 def is_supported_workstation_python(version: object = None) -> bool:
-    """Return True when `version` is within supported workstation CPython 3.9..3.13."""
+    """Return True when `version` is within supported workstation CPython 3.9..3.14."""
     if version is None:
         ver_str = "%d.%d" % sys.version_info[:2]
     elif isinstance(version, tuple):
         ver_str = "%d.%d" % (int(version[0]), int(version[1]))
     else:
-        ver_str = ".".join(str(version).strip().split(".")[:2])
+        raw = str(version).strip()
+        cp_match = re.fullmatch(r"cp(\d)(\d+)t?", raw)
+        if cp_match:
+            ver_str = f"{cp_match.group(1)}.{cp_match.group(2)}"
+        else:
+            ver_str = ".".join(raw.split(".")[:2])
     return ver_str in WORKSTATION_PYTHON_VERSIONS
 
 
@@ -867,7 +872,7 @@ def check_set_venv(
     *,
     import_probe: bool = True,
 ) -> None:
-    """Verify an offline venv built from one or more `python_sets` across Python 3.9..3.13."""
+    """Verify an offline venv built from one or more `python_sets` across Python 3.9..3.14."""
     fix = f"python3 infra/deps.py install --set {' --set '.join(set_names)} --wheelhouse <dir>"
     if not (venv / "pyvenv.cfg").is_file():
         report.add(label, "missing", f"venv {venv}", "not created", fix)
@@ -1407,8 +1412,8 @@ def parser() -> argparse.ArgumentParser:
         default=sys.executable,
         type=cli_args._non_empty_expr("--python"),
         help=(
-            "指定创建虚拟环境的基础 CPython 解释器路径。取值格式：可执行解释器路径（工作站离线模式支持 Python 3.9–3.13）。"
-            "默认值：当前运行解释器。约束：须与目标平台或 Python 3.9–3.13 兼容范围一致。"
+            "指定创建虚拟环境的基础 CPython 解释器路径。取值格式：可执行解释器路径（工作站离线模式支持 Python 3.9–3.14）。"
+            "默认值：当前运行解释器。约束：须与目标平台或 Python 3.9–3.14 兼容范围一致。"
         ),
     )
     _add_wheelhouse_arg(install_parser)

@@ -332,6 +332,7 @@ core.*
 !/DAY0-Prepare/template/.management-pubkeys
 !/DAY0-Prepare/template/laptop.pub
 !/DAY0-Prepare/template/mgmt-server.pub
+!/DAY0-Prepare/template/intra-rack.xlsx
 
 # Git cannot retain empty directories.  Only these zero-content sentinels are
 # public; files later written into the output trees still match **/99-output*.

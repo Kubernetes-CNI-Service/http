@@ -2842,18 +2842,27 @@ def _resolve_published_dhcp_status_and_validate_global(
                 "检测到 01-global.yaml 中 ztp.status 存在未发布的禁用变更；请先执行完整 DAY0-Prepare/11-load.py"
             )
         old_ztp_dom = str(parent_doc.get("ztp_delivery_sha256") or "").strip()
-        if old_ztp_dom:
-            try:
-                pc = importlib.import_module("tools.project_contract")
+        try:
+            pc = importlib.import_module("tools.project_contract")
+            rel_id = parent_doc.get("release_id")
+            if isinstance(rel_id, str) and len(rel_id) == 20:
+                frozen_global = project_dir / "99-output-ztp/generations" / rel_id / "inputs/global"
+                if frozen_global.is_file():
+                    raw_frozen = frozen_global.read_bytes()
+                    if not old_global_sha or hashlib.sha256(raw_frozen).hexdigest() == old_global_sha:
+                        old_doc = pc.safe_load_global_yaml(raw_frozen.decode("utf-8-sig", errors="strict"))
+                        if isinstance(old_doc, Mapping):
+                            old_ztp_dom = pc.compute_global_yaml_domain_hashes(old_doc)["ztp_delivery_sha256"]
+            if old_ztp_dom:
                 cur_dom = pc.compute_global_yaml_domain_hashes(global_doc)
                 if cur_dom.get("ztp_delivery_sha256") != old_ztp_dom:
                     raise DeviceLifecycleError(
                         "检测到 01-global.yaml 的 ZTP/DHCP 交付策略存在未发布变更；请先执行完整 DAY0-Prepare/11-load.py"
                     )
-            except DeviceLifecycleError:
-                raise
-            except Exception:
-                pass
+        except DeviceLifecycleError:
+            raise
+        except Exception:
+            pass
 
     return pub_raw == "enabled"
 

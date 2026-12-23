@@ -156,12 +156,53 @@ def _normalize_ufm_ha_text(raw: object) -> str:
     return txt.replace(" · ", " | ").replace("—", "-")
 
 
+def is_sn2201_m_model(sw: object) -> bool:
+    """Return True when switch model/system_type matches DC-busbar `SN2201_M` (`#10`)."""
+    if isinstance(sw, dict):
+        raw = str(sw.get("model") or sw.get("system_type") or "")
+    else:
+        raw = str(sw or "")
+    return "SN2201_M" in raw.strip().upper()
+
+
+def _is_psu_only_health_reason(sw: dict) -> bool:
+    reason = str(sw.get("system_health_reason") or "").strip()
+    if not reason or reason.casefold() == "no data":
+        return False
+    parts = [p.strip() for p in reason.split(";") if p.strip()]
+    return bool(parts) and all(re.match(r"^psu\d*(?:[-_/:\s]|$)", p, re.IGNORECASE) for p in parts)
+
+
+def _resolve_nvl_ha_text(sw: dict) -> str:
+    """Resolve NVLink `HA` text (`nmx-c/nmx-t`, `nmx-c`, `nmx-t`, or `-`) (`#20`)."""
+    c_flag, t_flag = sw.get("nmx_c"), sw.get("nmx_t")
+    if isinstance(c_flag, bool) or isinstance(t_flag, bool):
+        c_on, t_on = bool(c_flag), bool(t_flag)
+        return "nmx-c/nmx-t" if (c_on and t_on) else ("nmx-c" if c_on else ("nmx-t" if t_on else "-"))
+    nmx_ha = str(sw.get("nmx_ha") or "").strip()
+    if nmx_ha in {"nmx-c/nmx-t", "nmx-c", "nmx-t", "-"}:
+        return nmx_ha
+    raw_st = str(sw.get("nmx_status") or "-").replace("—", "-").strip()
+    if raw_st in {"nmx-c/nmx-t", "nmx-c", "nmx-t"}:
+        return raw_st
+    if raw_st == "No":
+        return "-"
+    detail = str(sw.get("nmx_detail") or "")
+    c_on = bool(
+        re.search(r"\bnmx[-_](?:controller|c)=(?:ok|running|active)\b", detail, re.IGNORECASE)
+        and "control_plane_state_unconfigured" not in detail.casefold()
+    )
+    t_on = bool(re.search(r"\bnmx[-_](?:telemetry|t)=(?:ok|running|active)\b", detail, re.IGNORECASE))
+    if c_on or t_on:
+        return "nmx-c/nmx-t" if (c_on and t_on) else ("nmx-c" if c_on else "nmx-t")
+    return "nmx-c/nmx-t" if raw_st == "Yes" else "-"
+
+
 def _plain_bond_text(sw: dict) -> str:
     if sw.get("device_kind") == "ufm":
         return _normalize_ufm_ha_text(sw.get("ha_summary"))
     if sw.get("sw_type") == "NVL":
-        val = str(sw.get("nmx_status") or "-").replace("—", "-").strip() or "-"
-        return f"NMX: {val}" if val in {"Yes", "No"} else "-"
+        return _resolve_nvl_ha_text(sw)
     if sw.get("sw_type") != "ETH":
         return "N/A"
     parts = [
@@ -206,6 +247,12 @@ def format_switch_xlsx_row(
     uptime = str(sw.get("uptime") or "-").replace("—", "-")
     c_time = str(sw.get("collect_time") or sw.get("collection_attempt_time") or "-").replace("—", "-")
 
+    sn2201_m = sw.get("sw_type") != "UFM" and is_sn2201_m_model(sw)
+    eff_h = (
+        "ok"
+        if (sn2201_m and h == "not ok" and int(sw.get("fan_fail") or 0) == 0 and _is_psu_only_health_reason(sw))
+        else h
+    )
     if avail == "Offline":
         health_text = "Offline"
         last_disp = str(sw.get("last_success_display") or sw.get("collect_time") or "-").replace("—", "-")
@@ -220,8 +267,8 @@ def format_switch_xlsx_row(
         collect_text = f"{'Failed' if attempted else 'Not Started'} | {c_time} (MISSING: {reason_disp})"
     else:
         health_text = (
-            (h.upper() if h else "N/A") if sw.get("sw_type") == "UFM"
-            else ("OK" if h == "ok" else "NOT OK")
+            (eff_h.upper() if eff_h else "N/A") if sw.get("sw_type") == "UFM"
+            else ("OK" if eff_h == "ok" else "NOT OK")
         )
         collect_text = f"OK | {c_time}"
 
@@ -270,8 +317,8 @@ def format_switch_xlsx_row(
         str(sw.get("ssd_version") or "-").replace("—", "-").replace("×", "x"),
         str(sw.get("asic_version") or "-").replace("—", "-").replace("×", "x"),
         _plain_temperature_text(sw.get("asic_temperature_details", []), sw.get("asic_temperatures", [])),
-        _plain_temperature_text(sw.get("psu_temperature_details", []), sw.get("psu_temperatures", [])),
-        _plain_component_summary(sw, "psu"),
+        "-" if sn2201_m else _plain_temperature_text(sw.get("psu_temperature_details", []), sw.get("psu_temperatures", [])),
+        "-" if sn2201_m else _plain_component_summary(sw, "psu"),
         _plain_component_summary(sw, "fan"),
         f"{float(cpu_val):.0f}%" if cpu_val is not None else "-",
         _plain_disk_text(sw.get("disk_use", {})),

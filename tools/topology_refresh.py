@@ -349,8 +349,11 @@ def _inspect_workbook_sheet_kinds(workbook_path: Path) -> tuple[bool, bool, list
         raise TopologyRefreshError(f"无法读取 P2P 工作簿 {workbook_path}: {exc}") from exc
 
     metadata_names = {
-        "basicdata", "intra-rack", "dc floor layout", "nodes",
-        "server profile", "summary", "readme", "cover",
+        "basicdata", "intra-rack", "wildcard_rack_template",
+        "wildcard_rack_instances", "oem_rules", "rack_templates",
+        "rack_instances", "summary_and_anomalies",
+        "dc floor layout", "nodes", "server profile",
+        "summary", "readme", "cover",
     }
     has_ib = any(
         CL_CS_SHEET_RE.search(n) and n.strip().casefold() not in metadata_names
@@ -631,6 +634,333 @@ def _refresh_project_topology_artifacts(
         raise TopologyRefreshError(f"BasicData 位置 JSON 生成失败：{exc}") from exc
 
     return result
+
+
+_HOT_P2P_VER_RE = re.compile(
+    r"(?<![A-Za-z0-9])v(\d+(?:\.\d+)*)|(?<![A-Za-z0-9.])(\d+(?:\.\d+)+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_hot_p2p_version(stem: str) -> tuple[int, ...]:
+    matches = list(_HOT_P2P_VER_RE.finditer(stem))
+    if not matches:
+        return ()
+    v_exp = [m.group(1) for m in matches if m.group(1)]
+    raw_v = v_exp[-1] if v_exp else (matches[-1].group(2) or "")
+    return tuple(int(p) for p in raw_v.split(".")) if raw_v else ()
+
+
+def ensure_project_p2p_converted(
+    project_dir: Path,
+    output_dir: Path,
+    *,
+    http_root: Path | None = None,
+    network: str = "all",
+    environment: str = "prod",
+    log_fn=None,
+) -> bool:
+    """Load-free automatic hot P2P conversion for ETH & IB `post-collect.py` (`#54` `t1072u`).
+
+    - Checks `<project>/` and `<project>/p2p/` for main P2P candidates (excluding `*intra-rack*.xlsx`)
+      and advances `<project>/p2p.xlsx` symlink when a higher-version workbook is present.
+    - Checks whether `99-output-p2p/<stem>-lldpq.dot` (for ETH) or `<stem>-cvt.xlsx` + `<stem>-location.json`
+      (for IB/ETH) is missing or has stale `p2p_sha256` provenance, and regenerates in place under
+      `.topology-refresh.lock` without touching `.report-writer.lock` or `current-release.json`.
+    """
+    eff_root = Path(http_root).resolve() if http_root is not None else HTTP_ROOT.resolve()
+    proj = Path(project_dir).resolve()
+    out_p2p = Path(output_dir).resolve()
+    if (
+        not proj.is_dir()
+        or not out_p2p.is_dir()
+        or out_p2p != (proj / "99-output-p2p").resolve()
+        or not (proj / "p2p-rules/01-inventory.log").is_file()
+    ):
+        return False
+
+    net_cf = str(network or "all").strip().casefold()
+    want_eth = net_cf in {"eth", "ethernet", "all"}
+    want_ib = net_cf in {"ib", "infiniband", "all"}
+    eth_conv_path = eff_root / "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"
+    ib_conv_path = eff_root / "ztp/config/nvos/template/P2P/p2p-to-validation.py"
+    if want_eth and not want_ib and not eth_conv_path.is_file():
+        return False
+    if want_ib and not want_eth and not ib_conv_path.is_file():
+        return False
+    if not eth_conv_path.is_file() and not ib_conv_path.is_file():
+        return False
+
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    topo_lock = out_p2p / ".topology-refresh.lock"
+    topo_fd = os.open(topo_lock, open_flags, 0o600)
+    try:
+        fcntl.flock(topo_fd, fcntl.LOCK_EX)
+
+        # 1) Check main P2P candidates and advance `<project>/p2p.xlsx` symlink if newer version exists
+        p2p_entry = proj / "p2p.xlsx"
+        try:
+            import _package_common as pkg_common
+            candidates = pkg_common.project_p2p_candidates(proj)
+        except Exception:
+            candidates = ()
+
+        if candidates:
+            try:
+                latest_cand = pkg_common.newest_project_p2p(proj)  # type: ignore[possibly-unbound]
+            except Exception:
+                latest_cand = sorted(
+                    candidates,
+                    key=lambda c: (_extract_hot_p2p_version(c.stem), c.stat().st_mtime_ns, c.name.casefold()),
+                )[-1]
+            latest_rel = latest_cand.relative_to(proj).as_posix()
+            should_relink = False
+            if not os.path.lexists(p2p_entry):
+                should_relink = True
+            elif p2p_entry.is_symlink():
+                if not p2p_entry.is_file():
+                    should_relink = True
+                else:
+                    cur_real = p2p_entry.resolve()
+                    if cur_real != latest_cand.resolve() and (
+                        _extract_hot_p2p_version(latest_cand.stem) > _extract_hot_p2p_version(cur_real.stem)
+                    ):
+                        should_relink = True
+            if should_relink:
+                tmp_link = proj / f".p2p.xlsx.{secrets.token_hex(6)}.tmp"
+                os.symlink(latest_rel, tmp_link)
+                os.replace(tmp_link, p2p_entry)
+                if callable(log_fn):
+                    log_fn(f"[P2P-HOT] Updated p2p.xlsx -> {latest_rel}")
+
+        if not p2p_entry.is_file():
+            return False
+        selected_p2p = p2p_entry.resolve(strict=True)
+        try:
+            with selected_p2p.open("rb") as fh:
+                if fh.read(4) != b"PK\x03\x04":
+                    return False
+        except OSError:
+            return False
+
+        p2p_sha = _sha256_file(selected_p2p)
+        stem = selected_p2p.stem
+        try:
+            has_eth_sheets, has_ib_sheets, _ = _inspect_workbook_sheet_kinds(selected_p2p)
+        except Exception:
+            return False
+
+        loc_target = out_p2p / f"{stem}-location.json"
+        loc_sha_matches = False
+        if loc_target.is_file() and not loc_target.is_symlink():
+            try:
+                loc_doc = json.loads(loc_target.read_text(encoding="utf-8"))
+                loc_sha_matches = (
+                    isinstance(loc_doc, dict)
+                    and isinstance(loc_doc.get("source_p2p"), dict)
+                    and loc_doc["source_p2p"].get("sha256") == p2p_sha
+                )
+            except Exception:
+                loc_sha_matches = False
+
+        eth_needs_convert = False
+        if want_eth and has_eth_sheets and eth_conv_path.is_file() and p2p_entry.is_symlink():
+            dot_target = out_p2p / f"{stem}-lldpq.dot"
+            split_target = out_p2p / f"{stem}-splitter-profiles.json"
+            if not dot_target.is_file():
+                eth_needs_convert = True
+            elif environment == "air" and (proj / "p2p-rules/air-template-no-oob.json").is_file() and not (out_p2p / f"{stem}-air.dot").is_file():
+                eth_needs_convert = True
+            elif split_target.is_file():
+                try:
+                    sdoc = json.loads(split_target.read_text(encoding="utf-8"))
+                    if sdoc.get("workbook_sha256") != p2p_sha or sdoc.get("lldpq_sha256") != _sha256_file(dot_target):
+                        eth_needs_convert = True
+                except Exception:
+                    eth_needs_convert = True
+            elif loc_target.is_file() and not loc_sha_matches:
+                eth_needs_convert = True
+
+        ib_needs_convert = False
+        if want_ib and has_ib_sheets and ib_conv_path.is_file():
+            cvt_target = out_p2p / f"{stem}-cvt.xlsx"
+            cvt_sidecar = Path(f"{cvt_target}.provenance.json")
+            if not cvt_target.is_file() or not cvt_sidecar.is_file():
+                ib_needs_convert = True
+            else:
+                try:
+                    pdoc = json.loads(cvt_sidecar.read_text(encoding="utf-8"))
+                    src_p2p = (pdoc.get("sources") or {}).get("p2p") or {}
+                    if pdoc.get("cvt_sha256") != _sha256_file(cvt_target) or src_p2p.get("sha256") != p2p_sha:
+                        ib_needs_convert = True
+                except Exception:
+                    ib_needs_convert = True
+
+        loc_needs_write = (
+            (eth_needs_convert or ib_needs_convert)
+            or (loc_target.is_file() and not loc_sha_matches)
+            or (not loc_target.is_file() and (eth_needs_convert or ib_needs_convert or (out_p2p / f"{stem}-splitter-profiles.json").is_file() or (out_p2p / f"{stem}-cvt.xlsx").is_file()))
+        )
+        if not (eth_needs_convert or ib_needs_convert or loc_needs_write):
+            return False
+
+        sink = io.StringIO()
+        aliases_snap = device_identity.read_device_aliases(
+            proj / device_identity.DEVICE_ALIASES_FILENAME, allow_missing=True
+        )
+        workbook_binding = project_pointer.bound_project_workbook(proj) if p2p_entry.is_symlink() else None
+
+        if ib_needs_convert:
+            ib_mod = _load_script_module("_http_dyn1_ib_converter", ib_conv_path)
+            cvt_target = out_p2p / f"{stem}-cvt.xlsx"
+            in_repo_day0 = proj.parent == (eff_root / "DAY0-Prepare").resolve()
+            use_ib_proj = workbook_binding is not None and in_repo_day0
+            tpl_cand = proj / "p2p-rules/cvt-template.xlsx"
+            if not tpl_cand.is_file():
+                tpl_cand = eff_root / "DAY0-Prepare/template/p2p-rules/cvt-template.xlsx"
+            ns = argparse.Namespace(
+                project=str(proj) if use_ib_proj else None,
+                output=None if use_ib_proj else str(cvt_target),
+                fabric_id="",
+                expect_p2p_sha256=p2p_sha,
+                report_only_inventory_hints=True,
+                devices_file=None if use_ib_proj else str(proj / "02-devices_config.csv"),
+                devices=None,
+                inventory_rules=None if use_ib_proj else str(proj / "p2p-rules/01-inventory.log"),
+                inventory=None,
+                port_map=None if use_ib_proj else str(proj / "p2p-rules/02-port-mapping.log"),
+                splitter=None if use_ib_proj else str(proj / "p2p-rules/03-splitter.log"),
+                cvt_template=None if use_ib_proj else str(tpl_cand),
+                expect_inventory_sha256=None,
+            )
+            prev_base_env = os.environ.get("XLSX_TO_CSV_BASE_DIR")
+            os.environ["XLSX_TO_CSV_BASE_DIR"] = str(proj)
+            try:
+                with redirect_stdout(sink), redirect_stderr(sink):
+                    build = ib_mod.build_cvt(ns)
+                    ib_mod.publish_cvt_build(build, publication_owner=_operator_safe_publication_owner)
+                if callable(log_fn):
+                    log_fn(f"[P2P-HOT] Regenerated IB CVT: {cvt_target.name}")
+            finally:
+                if prev_base_env is None:
+                    os.environ.pop("XLSX_TO_CSV_BASE_DIR", None)
+                else:
+                    os.environ["XLSX_TO_CSV_BASE_DIR"] = prev_base_env
+
+        if eth_needs_convert and workbook_binding is not None:
+            eth_mod = _load_script_module("_http_dyn1_eth_converter", eth_conv_path)
+            pm_root = proj.parent.parent.resolve() if proj.parent.name == "DAY0-Prepare" else eff_root
+            port_map = p2p_project_rules.read_project_port_map(pm_root, project=proj)
+            air_policy = eth_mod.project_air_topology_policy(proj)
+            rules_dir = proj / "p2p-rules"
+            air_tpl_override = None
+            if not (rules_dir / "air-template-no-oob.json").is_file():
+                seed_air = eff_root / "DAY0-Prepare/template/p2p-rules/air-template-no-oob.json"
+                if seed_air.is_file():
+                    air_tpl_override = str(seed_air)
+            paths = eth_mod.required_input_paths(
+                project_map=port_map,
+                air_template=air_tpl_override,
+                air_link_policy=air_policy,
+            )
+            if not Path(paths[4]).is_file():
+                seed_dot = eff_root / "DAY0-Prepare/template/p2p-rules/lldpq-template.dot"
+                if seed_dot.is_file():
+                    paths[4] = str(seed_dot)
+            dot_target = out_p2p / f"{stem}-lldpq.dot"
+            with redirect_stdout(sink), redirect_stderr(sink):
+                parsed_policy = (
+                    eth_mod.load_air_topology_policy(
+                        air_policy, project_root=proj, require_mini_sampling=False
+                    )
+                    if air_policy
+                    else None
+                )
+                analysis = eth_mod.analyze_p2p_workbook(
+                    paths, port_map, workbook_binding, update_hints=False
+                )
+                xlsx_p, inv_p, map_p, air_tpl_p, dot_tpl_p, dev_csv_p = paths[:6]
+                dot_bytes, desc_intent, ztp_bmc_eps, _edge_cnt = eth_mod.render_lldpq_products(
+                    analysis,
+                    air_topology_policy=parsed_policy,
+                    stem=stem,
+                    dot_template=dot_tpl_p,
+                    xlsx_path=xlsx_p,
+                )
+                intent_bytes = eth_mod._write_description_intent(dot_target, desc_intent, bytes_only=True)
+                split_bytes = eth_mod._write_splitter_profiles(
+                    dot_target,
+                    analysis[4],
+                    xlsx_p,
+                    inv_p,
+                    map_p,
+                    expected_hashes=analysis[-1],
+                    dot_bytes=dot_bytes,
+                )
+
+                def _guard() -> None:
+                    project_pointer.assert_project_workbook_bound(proj, workbook_binding)
+                    if eth_mod._splitter_source_hashes(xlsx_p, inv_p, map_p) != analysis[-1]:
+                        raise ValueError("P2P splitter inputs changed during hot conversion")
+
+                eth_mod.publish_lldpq_products(dot_target, (dot_bytes, intent_bytes, split_bytes), _guard)
+                if environment == "air" and Path(air_tpl_p).is_file():
+                    air_dot_target = out_p2p / f"{stem}-air.dot"
+                    air_json_target = out_p2p / "p2p-air.json"
+                    (_srows, recs, inv_pats, t_order, sp_profs, p_dir, p_sw, _shashes) = analysis
+                    inf_inv = eth_mod._complete_splitter_interface_inventory(
+                        recs, sp_profs, inv_pats, t_order, p_dir, p_sw
+                    )
+                    cfg_inv = eth_mod._configured_bond_member_inventory(dev_csv_p)
+                    req_unconn = eth_mod._merge_port_inventories(inf_inv, cfg_inv)
+                    eth_mod.generate_air_dot(
+                        str(dot_target),
+                        str(air_dot_target),
+                        inv_pats,
+                        t_order,
+                        os_version=getattr(eth_mod, "_AIR_DEFAULT_OS_VERSION", "5.18.0"),
+                        template_file=air_tpl_p,
+                        ztp_bmc_endpoints=ztp_bmc_eps,
+                        required_unconnected_ports=req_unconn,
+                        air_topology_policy=parsed_policy,
+                    )
+                    if air_dot_target.is_file() and eth_mod._AIR_NODE_RE.search(
+                        air_dot_target.read_text(encoding="utf-8")
+                    ) is not None:
+                        eth_mod.generate_air_json(
+                            str(air_dot_target),
+                            str(air_json_target),
+                            air_tpl_p,
+                            lldpq_file=str(dot_target),
+                            air_topology_policy=parsed_policy,
+                            document_name=f"{stem}-air",
+                        )
+            if callable(log_fn):
+                log_fn(f"[P2P-HOT] Regenerated ETH DOT: {dot_target.name}")
+
+        if loc_needs_write:
+            from ztp.tools import p2p_standardize
+            loc_payload = p2p_standardize.extract_basicdata_locations(
+                selected_p2p,
+                expected_sha256=p2p_sha,
+                devices_csv_path=proj / "02-devices_config.csv",
+                aliases=aliases_snap,
+            )
+            p2p_standardize.write_location_json(loc_target, loc_payload)
+            if callable(log_fn):
+                log_fn(f"[P2P-HOT] Regenerated Location JSON: {loc_target.name}")
+        return True
+    finally:
+        try:
+            fcntl.flock(topo_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(topo_fd)
 
 
 def _evaluate_config_drift(
@@ -1045,12 +1375,60 @@ def _refresh_local_validation_reports(
     return reports
 
 
+def _emit_progress(as_json: bool, step: int, total: int, message: str) -> None:
+    if not as_json:
+        sys.stdout.write(f"[{step}/{total}] {message}\n")
+        sys.stdout.flush()
+
+
+def _is_stat_writable_by_nonroot(st: os.stat_result, euid: int, groups: set[int]) -> bool:
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == euid:
+        return bool(mode & stat.S_IWUSR)
+    if st.st_gid in groups:
+        return bool(mode & stat.S_IWGRP)
+    return bool(mode & stat.S_IWOTH)
+
+
+def _monitor_dir_requires_sudo(mon_dir: Path) -> bool:
+    euid = os.geteuid()
+    if euid == 0 or not mon_dir.is_dir():
+        return False
+    try:
+        mon_st = mon_dir.stat()
+    except OSError:
+        return False
+    try:
+        groups = {os.getegid(), *os.getgroups()}
+    except OSError:
+        groups = {os.getegid()}
+
+    if mon_st.st_uid == 0 and not _is_stat_writable_by_nonroot(mon_st, euid, groups):
+        return True
+    if not os.access(mon_dir, os.W_OK | os.X_OK):
+        return True
+
+    for child_name in (".generate-monitor-html.lock", "monitor.html"):
+        child = mon_dir / child_name
+        if os.path.lexists(child):
+            try:
+                cst = child.stat()
+                if cst.st_uid == 0 and not _is_stat_writable_by_nonroot(cst, euid, groups):
+                    return True
+                if not os.access(child, os.W_OK):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
 def _refresh_monitor_html(
     *,
     ctx: project_loader.ProjectContext,
     http_root: Path,
     effective_scope: str,
     log_sink: io.StringIO,
+    warnings_out: list[str] | None = None,
 ) -> Path | None:
     html_script = http_root / "monitor/generate-monitor-html.py"
     if not html_script.is_file():
@@ -1070,6 +1448,7 @@ def _refresh_monitor_html(
         and mon_p2p_link.resolve() == (project_dir / "99-output-p2p").resolve()
     )
 
+    fallback_warn: str | None = None
     if is_active_bound:
         cmd = [
             sys.executable,
@@ -1079,12 +1458,55 @@ def _refresh_monitor_html(
             effective_scope,
             "--no-p2p-convert",
         ]
-        _run_local_post_collect(cmd, cwd=http_root, label="generate-monitor-html")
-        out_html = http_root / "monitor/monitor.html"
-        return out_html if out_html.is_file() else None
+        mon_dir = http_root / "monitor"
+        if not _monitor_dir_requires_sudo(mon_dir):
+            _run_local_post_collect(cmd, cwd=http_root, label="generate-monitor-html")
+            out_html = mon_dir / "monitor.html"
+            return out_html if out_html.is_file() else None
 
-    # Standalone / non-active project `-p <proj>`: render into `<project>/99-output-monitor/monitor.html`
-    # so the active project's `<http_root>/monitor/monitor.html` is never overwritten!
+        is_tty = bool(sys.stdin is not None and sys.stdin.isatty())
+        sudo_cmd = ["sudo", *cmd] if is_tty else ["sudo", "-n", *cmd]
+        child_env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HTTP_ZTP_ETH_HANDOFF": "foreground",
+            "HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY": "1",
+            "HTTP_TOPOLOGY_REFRESH_DEFER_HTML": "1",
+        }
+        t0 = time.monotonic()
+        sudo_ok = False
+        try:
+            completed = subprocess.run(
+                sudo_cmd,
+                cwd=str(http_root),
+                env=child_env,
+                stdin=None if is_tty else subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            _record_trace_subprocess(sudo_cmd, returncode=completed.returncode, elapsed_ms=elapsed_ms, name="sudo-generate-monitor-html")
+            sudo_ok = completed.returncode == 0
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            _record_trace_subprocess(sudo_cmd, returncode=1, elapsed_ms=elapsed_ms, error=exc, name="sudo-generate-monitor-html")
+            sudo_ok = False
+
+        if sudo_ok:
+            out_html = mon_dir / "monitor.html"
+            return out_html if out_html.is_file() else None
+
+        fallback_warn = (
+            f"[WARN] {mon_dir} 归属 root 且当前会话无法执行 sudo -n，"
+            f"已回退输出至项目目录 {project_dir / '99-output-monitor/monitor.html'}"
+        )
+        if warnings_out is not None:
+            warnings_out.append(fallback_warn)
+
+    # Standalone / non-active project `-p <proj>` (or root `monitor/` sudo fallback):
+    # render into `<project>/99-output-monitor/monitor.html` so `<http_root>/monitor` requires zero write access!
     mon_out_root = project_dir / "99-output-monitor"
     mon_out_root.mkdir(parents=True, exist_ok=True)
     target_html = mon_out_root / "monitor.html"
@@ -1174,6 +1596,7 @@ def run_topology_refresh(
         _install_entrypoint_trace(eff_argv, project_dir=resolved_proj, http_root=root)
 
         with _trace_stage("load_and_validate_inputs", project=resolved_proj.name):
+            _emit_progress(as_json, 1, 4, f"加载并校验项目输入 (project={resolved_proj.name})...")
             ctx = project_loader.load_project_context(
                 cli_project=resolved_proj,
                 http_root=root,
@@ -1191,6 +1614,7 @@ def run_topology_refresh(
             pre_eth_artifacts = _snapshot_eth_config_artifacts(out_p2p)
 
             with _trace_stage("convert_p2p_and_provenance", scope=effective_scope):
+                _emit_progress(as_json, 2, 4, f"重新转换 P2P 拓扑与签名快照 (scope={effective_scope})...")
                 topo_artifacts = _refresh_project_topology_artifacts(
                     ctx=ctx,
                     http_root=root,
@@ -1219,6 +1643,7 @@ def run_topology_refresh(
             downgrade_report_lock()
 
             with _trace_stage("recompute_validation_reports", scope=effective_scope):
+                _emit_progress(as_json, 3, 4, "重算最新采集归档验证报告...")
                 validation_reports = _refresh_local_validation_reports(
                     ctx=ctx,
                     http_root=root,
@@ -1226,12 +1651,19 @@ def run_topology_refresh(
                 )
 
             with _trace_stage("refresh_monitor_html", scope=effective_scope):
+                _emit_progress(as_json, 4, 4, "刷新监控面板 monitor.html...")
+                html_warns: list[str] = []
                 html_path = _refresh_monitor_html(
                     ctx=ctx,
                     http_root=root,
                     effective_scope=effective_scope,
                     log_sink=log_sink,
+                    warnings_out=html_warns,
                 )
+                for html_warn in html_warns:
+                    if not as_json:
+                        sys.stdout.write(f"{html_warn}\n")
+                        sys.stdout.flush()
 
         elapsed_ms = max(0, int((time.monotonic() - started_mono) * 1000))
         payload = {

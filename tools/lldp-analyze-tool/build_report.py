@@ -10,8 +10,13 @@ from pathlib import Path
 import secrets
 import stat
 import sys
+from typing import Mapping, Sequence
 
 import xlsxwriter
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 COLORS = {
@@ -23,20 +28,26 @@ COLORS = {
     "warn": "#FFF2CC",
     "error": "#F4CCCC",
     "orange": "#FCE5CD",
+    "header_g1": "#1E3A5F",
+    "header_g2": "#2B547E",
+    "header_g3": "#2E6B3E",
+    "header_g4": "#7A4B1E",
+    "header_g5": "#4A3B6B",
 }
 
 RESULT_HEADERS = [
+    "ID",
     "SU/POD",
     "Link Type",
     "Status",
     "Device A",
     "Interface A",
     "A Oper",
-    "A Remote Host",
-    "A Remote Port",
     "Expected Device B",
     "Expected_DstDevice_Alias",
     "Expected Interface B",
+    "A Remote Host",
+    "A Remote Port",
     "B Oper",
     "B Remote Host",
     "B Remote Port",
@@ -45,12 +56,29 @@ RESULT_HEADERS = [
 ]
 
 ANOMALY_RESULT_HEADERS = [
-    *RESULT_HEADERS,
+    "ID",
+    "SU/POD",
+    "Link Type",
+    "Status",
+    "Device A",
+    "Interface A",
+    "A Oper",
+    "Expected Device B",
+    "Expected_DstDevice_Alias",
+    "Expected Interface B",
+    "A Remote Host",
+    "A Remote Port",
+    "B Oper",
+    "B Remote Host",
+    "B Remote Port",
+    "Detail",
     "Fix_Group",
     "Suggested_Action",
+    "Source Ref",
 ]
 
 UNDEFINED_HEADERS = [
+    "ID",
     "SU/POD",
     "Device",
     "Interface",
@@ -59,6 +87,19 @@ UNDEFINED_HEADERS = [
     "LLDP Remote Port",
     "Detail",
 ]
+
+_GROUP1_HEADERS = frozenset({"ID", "SU/POD"})
+_GROUP2_HEADERS = frozenset({
+    "Link Type",
+    "Status",
+    "Device A",
+    "Interface A",
+    "A Oper",
+    "Device",
+    "Interface",
+    "Oper Status",
+})
+_GROUP5_HEADERS = frozenset({"Detail", "Fix_Group", "Suggested_Action", "Source Ref"})
 
 
 def value(item):
@@ -69,18 +110,47 @@ def value(item):
     return item
 
 
+def header_group_format_key(header: str) -> str:
+    if header in _GROUP1_HEADERS:
+        return "header_g1"
+    if header in _GROUP2_HEADERS:
+        return "header_g2"
+    if header.startswith("Expected"):
+        return "header_g3"
+    if (
+        header.startswith("A Remote")
+        or header == "B Oper"
+        or header.startswith("B Remote")
+        or header.startswith("LLDP Remote")
+    ):
+        return "header_g4"
+    if header in _GROUP5_HEADERS:
+        return "header_g5"
+    return "header"
+
+
 def make_formats(workbook):
     border = {"border": 1, "border_color": COLORS["grid"], "valign": "vcenter"}
+    header_base = {
+        **border,
+        "bold": True,
+        "font_color": COLORS["white"],
+    }
     return {
         "cell": workbook.add_format(border),
         "wrap": workbook.add_format({**border, "text_wrap": True}),
         "header": workbook.add_format({
-            **border,
-            "bold": True,
-            "font_color": COLORS["white"],
+            **header_base,
             "bg_color": COLORS["green"],
             "border_color": COLORS["dark"],
         }),
+        **{
+            key: workbook.add_format({
+                **header_base,
+                "bg_color": COLORS[key],
+            })
+            for key in ("header_g1", "header_g2", "header_g3", "header_g4", "header_g5")
+        },
         **{
             name: workbook.add_format({"bg_color": color})
             for name, color in COLORS.items()
@@ -101,12 +171,14 @@ def write_sheet(
     widths=None,
     wrap_columns=(),
     status_column=None,
+    group_headers=False,
 ):
     sheet = workbook.add_worksheet(name)
     sheet.freeze_panes(1, 0)
     sheet.set_row(0, 20)
     for column, header in enumerate(headers):
-        sheet.write(0, column, header, fmts["header"])
+        h_fmt = fmts[header_group_format_key(header)] if group_headers else fmts["header"]
+        sheet.write(0, column, header, h_fmt)
     for row_index, row in enumerate(rows, start=1):
         for column, item in enumerate(row):
             sheet.write(
@@ -145,39 +217,199 @@ def write_sheet(
             })
 
 
-def _base_result_row(item):
+def _load_project_alias_map(monitor_dir: Path | None) -> dict[str, str]:
+    if monitor_dir is None:
+        return {}
+    project_dir = monitor_dir.parent
+    aliases_csv = project_dir / "04-device-aliases.csv"
+    if not aliases_csv.is_file():
+        return {}
+    try:
+        from tools.device_identity import read_device_aliases
+        snap = read_device_aliases(aliases_csv, allow_missing=True)
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    short_candidates: dict[str, set[str]] = {}
+    canon_shorts: set[str] = set()
+    for canon in snap.canonical_to_aliases:
+        c_norm = canon.strip().rstrip(".").casefold()
+        if c_norm:
+            canon_shorts.add(c_norm.split(".", 1)[0])
+    for alias_tok, canon_tok in snap.alias_to_canonical.items():
+        a_norm = alias_tok.strip().rstrip(".").casefold()
+        c_norm = canon_tok.strip().rstrip(".").casefold()
+        if a_norm and c_norm:
+            out[a_norm] = c_norm
+            a_short = a_norm.split(".", 1)[0]
+            if a_short and a_short != a_norm:
+                short_candidates.setdefault(a_short, set()).add(c_norm)
+    for s_key, owners in short_candidates.items():
+        if len(owners) == 1 and s_key not in out and s_key not in canon_shorts:
+            out[s_key] = next(iter(owners))
+    return out
+
+
+def _allocate_display_ids(
+    payload: Mapping[str, object],
+    output_path: Path,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    matching_items: Sequence[Mapping[str, object]] = payload.get("matching_links", ())  # type: ignore[assignment]
+    miswired_items: Sequence[Mapping[str, object]] = payload.get("miswired_links", ())  # type: ignore[assignment]
+    missing_items: Sequence[Mapping[str, object]] = payload.get("missing_links", ())  # type: ignore[assignment]
+    undefined_items: Sequence[Mapping[str, object]] = payload.get("undefined_links", ())  # type: ignore[assignment]
+
+    try:
+        from monitor.tools import link_id_ledger as ledger
+    except ImportError:
+        ledger = None  # type: ignore[assignment]
+
+    if ledger is None:
+        # Minimal in-memory fallback when run inside partial hermetic copies lacking monitor/tools/link_id_ledger.py
+        def _fb_ep(n: object, p: object) -> tuple[str, str]:
+            return str(n or "").strip().rstrip(".").casefold(), str(p or "").strip().casefold()
+
+        def _fb_key(a_n: object, a_p: object, z_n: object, z_p: object, kind: str) -> str:
+            lo, hi = sorted((_fb_ep(a_n, a_p), _fb_ep(z_n, z_p)))
+            kt = "undef" if kind.startswith("undef") else "plan"
+            return f"eth|{kt}|{lo[0]}:{lo[1]}<->{hi[0]}:{hi[1]}"
+
+        m_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in matching_items]
+        w_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in miswired_items]
+        s_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in missing_items]
+        u_keys = [
+            _fb_key(
+                i["device_a"],
+                i["interface_a"],
+                i.get("planned_device_b") or i.get("device_b", ""),
+                i.get("planned_interface_b") or i.get("interface_b", ""),
+                "planned" if i.get("planned_device_b") else "undefined",
+            )
+            for i in undefined_items
+        ]
+        seq = 100001
+        id_map: dict[str, str] = {}
+        for k in sorted(set(m_keys + w_keys + s_keys + u_keys)):
+            id_map[k] = str(seq)
+            seq += 1
+        return (
+            [id_map[k] for k in m_keys],
+            [id_map[k] for k in w_keys],
+            [id_map[k] for k in s_keys],
+            [id_map[k] for k in u_keys],
+        )
+
+    monitor_dir = ledger.resolve_project_monitor_dir(output_path)
+    alias_map = _load_project_alias_map(monitor_dir)
+
+    m_specs = [
+        (
+            ledger.canonical_link_key(
+                "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+                kind="planned", alias_map=alias_map,
+            ),
+            i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+        )
+        for i in matching_items
+    ]
+    w_specs = [
+        (
+            ledger.canonical_link_key(
+                "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+                kind="planned", alias_map=alias_map,
+            ),
+            i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+        )
+        for i in miswired_items
+    ]
+    s_specs = [
+        (
+            ledger.canonical_link_key(
+                "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+                kind="planned", alias_map=alias_map,
+            ),
+            i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+        )
+        for i in missing_items
+    ]
+    u_specs = [
+        (
+            ledger.canonical_link_key(
+                "eth",
+                i["device_a"],
+                i["interface_a"],
+                i.get("planned_device_b") or i.get("device_b", ""),
+                i.get("planned_interface_b") or i.get("interface_b", ""),
+                kind="planned" if i.get("planned_device_b") else "undefined",
+                alias_map=alias_map,
+            ),
+            i["device_a"],
+            i["interface_a"],
+            i.get("planned_device_b") or i.get("device_b", ""),
+            i.get("planned_interface_b") or i.get("interface_b", ""),
+        )
+        for i in undefined_items
+    ]
+
+    all_keys = [spec[0] for spec in (*m_specs, *w_specs, *s_specs, *u_specs)]
+    link_ids = ledger.assign_link_ids("eth", all_keys, monitor_dir=monitor_dir)
+    fault_map = ledger.load_fault_id_map(monitor_dir, "eth")
+
+    def _fmt_specs(specs):
+        out: list[str] = []
+        for key, a_n, a_p, z_n, z_p in specs:
+            fid = ledger.lookup_fault_id(fault_map, a_n, a_p, z_n, z_p, alias_map=alias_map)
+            out.append(ledger.format_display_id(link_ids.get(key, ""), fid))
+        return out
+
+    return _fmt_specs(m_specs), _fmt_specs(w_specs), _fmt_specs(s_specs), _fmt_specs(u_specs)
+
+
+def _base_prefix_row(item, display_id: str = ""):
+    eff_id = display_id or str(item.get("_display_id") or "")
     return [
+        eff_id,
         item.get("su_pod") or "Core",
         item["link_type"],
         item["status"],
         item["device_a"],
         item["interface_a"],
         item["observation_a"]["oper"],
-        item["observation_a"]["remote_host"],
-        item["observation_a"]["remote_port"],
         item["device_b"],
         item.get("expected_dst_device_alias", "") or "",
         item["interface_b"],
+        item["observation_a"]["remote_host"],
+        item["observation_a"]["remote_port"],
         item["observation_b"]["oper"],
         item["observation_b"]["remote_host"],
         item["observation_b"]["remote_port"],
         item["detail"],
+    ]
+
+
+def _base_result_row(item, display_id: str = ""):
+    return [
+        *_base_prefix_row(item, display_id),
         f'DOT:{item["dot_line"]}',
     ]
 
 
-def result_rows(items):
-    return [_base_result_row(item) for item in items]
+def result_rows(items, display_ids: Sequence[str] | None = None):
+    return [
+        _base_result_row(item, display_ids[idx] if display_ids and idx < len(display_ids) else "")
+        for idx, item in enumerate(items)
+    ]
 
 
-def anomaly_result_rows(items):
+def anomaly_result_rows(items, display_ids: Sequence[str] | None = None):
     return [
         [
-            *_base_result_row(item),
+            *_base_prefix_row(item, display_ids[idx] if display_ids and idx < len(display_ids) else ""),
             item.get("fix_group", "") or "",
             item.get("suggested_action", "") or "",
+            f'DOT:{item["dot_line"]}',
         ]
-        for item in items
+        for idx, item in enumerate(items)
     ]
 
 
@@ -191,6 +423,20 @@ def build(payload, output_path):
             target_mode = stat.S_IMODE(existing_stat.st_mode)
     except FileNotFoundError:
         pass
+
+    m_ids, w_ids, s_ids, u_ids = _allocate_display_ids(payload, output_path)
+    matching_src = [
+        {**item, "_display_id": m_ids[idx]} if idx < len(m_ids) else dict(item)
+        for idx, item in enumerate(payload["matching_links"])
+    ]
+    miswired_src = [
+        {**item, "_display_id": w_ids[idx]} if idx < len(w_ids) else dict(item)
+        for idx, item in enumerate(payload["miswired_links"])
+    ]
+    missing_src = [
+        {**item, "_display_id": s_ids[idx]} if idx < len(s_ids) else dict(item)
+        for idx, item in enumerate(payload["missing_links"])
+    ]
 
     temporary = output_path.with_name(f".{output_path.name}.{secrets.token_hex(8)}.tmp")
     published = False
@@ -229,11 +475,12 @@ def build(payload, output_path):
                 ]
                 for item in payload["interface_status"]
             ]
-            matching = result_rows(payload["matching_links"])
-            miswired = anomaly_result_rows(payload["miswired_links"])
-            missing = anomaly_result_rows(payload["missing_links"])
+            matching = result_rows(matching_src)
+            miswired = anomaly_result_rows(miswired_src)
+            missing = anomaly_result_rows(missing_src)
             undefined = [
                 [
+                    u_ids[idx] if idx < len(u_ids) else "",
                     item.get("su_pod") or "Core",
                     item["device_a"],
                     item["interface_a"],
@@ -242,7 +489,7 @@ def build(payload, output_path):
                     item["interface_b"],
                     item["detail"],
                 ]
-                for item in payload["undefined_links"]
+                for idx, item in enumerate(payload["undefined_links"])
             ]
             pending_host_count = int(payload.get("pending_host_links_count") or 0)
             attr_meta = payload.get("miswire_attribution") or {}
@@ -250,7 +497,8 @@ def build(payload, output_path):
             fix_group_count = int((attr_counts or {}).get("groups") or 0)
 
             meta = payload["metadata"]
-            counts = lambda rows, status: sum(len(row) > 2 and row[2] == status for row in rows)
+            status_idx = RESULT_HEADERS.index("Status")
+            counts = lambda rows, status: sum(len(row) > status_idx and row[status_idx] == status for row in rows)
             summary_rows = [
                 ["Metric", "Value", "Notes"],
                 ["Generated Local", meta["generated_local"].replace("T", " "), "generator local timezone"],
@@ -317,27 +565,33 @@ def build(payload, output_path):
                 widths={0: (18, 44), 2: (18, 44)},
             )
             matching_opts = {
-                "status_column": 2,
-                "wrap_columns": (14,),
+                "status_column": 3,
+                "wrap_columns": (15,),
+                "group_headers": True,
                 "widths": {
-                    0: (10, 20),
-                    2: (24, 32),
-                    3: (20, 44),
-                    8: (22, 46),
-                    9: (22, 48),
-                    14: (24, 80),
+                    0: (12, 24),
+                    1: (10, 20),
+                    3: (24, 32),
+                    4: (20, 44),
+                    7: (22, 46),
+                    8: (22, 48),
+                    10: (20, 46),
+                    15: (24, 80),
                 },
             }
             anomaly_opts = {
-                "status_column": 2,
-                "wrap_columns": (14, 17),
+                "status_column": 3,
+                "wrap_columns": (15, 17),
+                "group_headers": True,
                 "widths": {
-                    0: (10, 20),
-                    2: (24, 32),
-                    3: (20, 44),
-                    8: (22, 46),
-                    9: (22, 48),
-                    14: (24, 80),
+                    0: (12, 24),
+                    1: (10, 20),
+                    3: (24, 32),
+                    4: (20, 44),
+                    7: (22, 46),
+                    8: (22, 48),
+                    10: (20, 46),
+                    15: (24, 80),
                     16: (12, 18),
                     17: (28, 92),
                 },
@@ -351,8 +605,9 @@ def build(payload, output_path):
                 "Undefined_Links",
                 UNDEFINED_HEADERS,
                 undefined,
-                wrap_columns=(6,),
-                widths={0: (10, 20), 1: (20, 44), 4: (18, 44), 6: (24, 76)},
+                wrap_columns=(7,),
+                group_headers=True,
+                widths={0: (12, 24), 1: (10, 20), 2: (20, 44), 5: (18, 44), 7: (24, 76)},
             )
         finally:
             workbook.close()

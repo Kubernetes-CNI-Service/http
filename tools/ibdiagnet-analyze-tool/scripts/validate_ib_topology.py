@@ -40,7 +40,7 @@ from ib_topology_provenance import (  # noqa: E402
     write_report_provenance,
 )
 
-from lib.excel import write_dataframe  # noqa: E402
+from lib.excel import _col_width, write_dataframe  # noqa: E402
 from lib.reporting import (  # noqa: E402
     count_line,
     decorate_comparison_sheet,
@@ -57,6 +57,7 @@ from lib.topology import (  # noqa: E402
     build_actual_links_from_iblinkinfo,
     build_cvt_payload_from_ibdiagnet,
     build_cvt_payload_from_iblinkinfo,
+    clean_text,
     compare_links,
     device_key,
     enrich_cvt_circuits_with_attribution,
@@ -64,6 +65,14 @@ from lib.topology import (  # noqa: E402
     is_switch_type,
     parse_plan,
     port_key,
+)
+from monitor.tools.link_id_ledger import (  # noqa: E402
+    assign_link_ids,
+    canonical_link_key,
+    format_display_id,
+    load_fault_id_map,
+    lookup_fault_id,
+    resolve_project_monitor_dir,
 )
 
 
@@ -166,9 +175,77 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _strip_internal(df: pd.DataFrame) -> pd.DataFrame:
-    return df.drop(
-        columns=["_dst_is_sw", "SrcType", "DstType"], errors="ignore"
-    )
+    drop_cols = [
+        col for col in df.columns
+        if str(col).startswith("_") or col in {"SrcType", "DstType"}
+    ]
+    return df.drop(columns=drop_cols, errors="ignore")
+
+
+_COMPARISON_GROUP_COLORS: dict[int, str] = {
+    1: "#1E3A5F",
+    2: "#2B547E",
+    3: "#2E6B3E",
+    4: "#7A4B1E",
+    5: "#4A3B6B",
+}
+_GROUP5_HEADER_COLS: frozenset[str] = frozenset({
+    "Reason",
+    "Status",
+    "Fix_Group",
+    "Suggested_Action",
+    "Source-Ref",
+})
+
+
+def _comparison_header_bg_color(sheet_name: str, col_name: str) -> str:
+    if col_name in {"ID", "SU/POD"}:
+        return _COMPARISON_GROUP_COLORS[1]
+    if col_name.startswith("Src"):
+        return _COMPARISON_GROUP_COLORS[2]
+    if col_name.startswith("Expected") or (
+        sheet_name == "Matching_Links" and col_name.startswith("Dst")
+    ):
+        return _COMPARISON_GROUP_COLORS[3]
+    if col_name.startswith("Actual") or (
+        sheet_name == "Undefined_Links" and col_name.startswith("Dst")
+    ):
+        return _COMPARISON_GROUP_COLORS[4]
+    if col_name in _GROUP5_HEADER_COLS:
+        return _COMPARISON_GROUP_COLORS[5]
+    return _COMPARISON_GROUP_COLORS[5]
+
+
+def _write_comparison_sheet(
+    workbook: xlsxwriter.Workbook,
+    sheet_name: str,
+    df: pd.DataFrame,
+) -> None:
+    ws = workbook.add_worksheet(sheet_name[:31])
+    fmt_cache: dict[str, object] = {}
+    cell_format = workbook.add_format({"border": 1})
+
+    for col_idx, col_name in enumerate(df.columns):
+        col_str = str(col_name)
+        bg = _comparison_header_bg_color(sheet_name, col_str)
+        hdr_fmt = fmt_cache.get(bg)
+        if hdr_fmt is None:
+            hdr_fmt = workbook.add_format({
+                "bold": True,
+                "bg_color": bg,
+                "font_color": "#FFFFFF",
+                "border": 1,
+            })
+            fmt_cache[bg] = hdr_fmt
+        ws.write(0, col_idx, col_name, hdr_fmt)
+        max_w = 80 if col_str in {"Suggested_Action", "Reason"} else 50
+        ws.set_column(col_idx, col_idx, _col_width(df[col_name], col_str, max_width=max_w))
+
+    for row_idx, row in enumerate(df.itertuples(index=False), start=1):
+        for col_idx, val in enumerate(row):
+            ws.write(row_idx, col_idx, val if pd.notna(val) else "", cell_format)
+
+    ws.freeze_panes(1, 0)
 
 
 def _logical_actual_counts(actual: ActualResult) -> tuple[int, int, int]:
@@ -278,7 +355,16 @@ def write_report(
         default_columns=["SrcDevice", "SrcPort_Alias", "SrcPort", "DstDevice", "DstPort_Alias", "DstPort", "Source-Ref"],
         location_payload=location_payload,
         aliases=aliases,
-    )
+    ).rename(columns={"Expected_DstDevice_Alias": "DstDevice_Alias"}).copy()
+    matching_order = [
+        "SU/POD", "SrcDevice", "SrcPort_Alias", "SrcPort",
+        "DstDevice", "DstDevice_Alias", "DstPort_Alias", "DstPort", "Source-Ref",
+    ]
+    matching_df = matching_df[
+        [c for c in matching_order if c in matching_df.columns]
+        + [c for c in matching_df.columns if c not in matching_order]
+    ].copy()
+
     missing_df = decorate_comparison_sheet(
         _strip_internal(compared.missing),
         peer_col="Expected_DstDevice",
@@ -288,50 +374,174 @@ def write_report(
     ).copy()
     missing_df["Fix_Group"] = miss_fg if len(missing_df) == len(miss_fg) else pd.Series(dtype="object")
     missing_df["Suggested_Action"] = miss_sa if len(missing_df) == len(miss_sa) else pd.Series(dtype="object")
+    missing_order = [
+        "SU/POD", "SrcDevice", "SrcPort_Alias", "SrcPort",
+        "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort_Alias", "Expected_DstPort",
+        "Fix_Group", "Suggested_Action", "Source-Ref",
+    ]
+    missing_df = missing_df[
+        [c for c in missing_order if c in missing_df.columns]
+        + [c for c in missing_df.columns if c not in missing_order]
+    ].copy()
 
+    raw_undef = compared.undefined if compared.undefined is not None else pd.DataFrame()
     undefined_df = decorate_comparison_sheet(
-        compared.undefined,
+        _strip_internal(raw_undef),
         peer_col=None,
         default_columns=["SrcDevice", "SrcPort", "DstDevice", "DstPort"],
         location_payload=location_payload,
         aliases=aliases,
-    )
+    ).copy()
+    undef_order = ["SU/POD", "SrcDevice", "SrcPort", "DstDevice", "DstPort"]
+    for opt_col in ("Status", "Reason"):
+        if opt_col in undefined_df.columns:
+            undef_order.append(opt_col)
+    for extra_col in undefined_df.columns:
+        if extra_col not in undef_order and extra_col != "Source-Ref":
+            undef_order.append(extra_col)
+    if "Source-Ref" in undefined_df.columns:
+        undef_order.append("Source-Ref")
+    undefined_df = undefined_df[[c for c in undef_order if c in undefined_df.columns]].copy()
+
+    miswired_clean = _strip_internal(compared.miswired).drop(columns=["Operator action"], errors="ignore")
     miswired_df = decorate_comparison_sheet(
-        _strip_internal(compared.miswired),
+        miswired_clean,
         peer_col="Expected_DstDevice",
         default_columns=[
             "SrcDevice", "SrcPort_Alias", "SrcPort",
             "Expected_DstDevice", "Expected_DstPort_Alias", "Expected_DstPort",
-            "Source-Ref", "Actual_DstDevice", "Actual_DstPort",
+            "Actual_DstDevice", "Actual_DstPort", "Source-Ref",
         ],
         location_payload=location_payload,
         aliases=aliases,
     ).copy()
     miswired_df["Fix_Group"] = mis_fg if len(miswired_df) == len(mis_fg) else pd.Series(dtype="object")
     miswired_df["Suggested_Action"] = mis_sa if len(miswired_df) == len(mis_sa) else pd.Series(dtype="object")
+    miswired_order = [
+        "SU/POD", "SrcDevice", "SrcPort_Alias", "SrcPort",
+        "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort_Alias", "Expected_DstPort",
+        "Actual_DstDevice", "Actual_DstPort",
+    ]
+    if "Reason" in miswired_df.columns:
+        miswired_order.append("Reason")
+    for extra_col in miswired_df.columns:
+        if extra_col not in miswired_order and extra_col not in {"Fix_Group", "Suggested_Action", "Source-Ref"}:
+            miswired_order.append(extra_col)
+    miswired_order.extend(["Fix_Group", "Suggested_Action", "Source-Ref"])
+    miswired_df = miswired_df[[c for c in miswired_order if c in miswired_df.columns]].copy()
 
-    sheets = [
+    # Prepend persistent numeric `ID` (`200001+` or `NV30xxx (200001)`) at col 0 across all comparison sheets
+    monitor_dir = resolve_project_monitor_dir(display_output or output)
+    ledger_aliases = getattr(aliases, "alias_to_canonical", None) if aliases is not None else None
+    fault_map = load_fault_id_map(monitor_dir, "ib")
+
+    def _sheet_row_specs(
+        frame: pd.DataFrame,
+        *,
+        z_dev_col: str,
+        z_port_col: str,
+        src_alias_col: str = "",
+        z_alias_col: str = "",
+        default_kind: str = "planned",
+        orig_undef: pd.DataFrame | None = None,
+    ) -> list[tuple[str, str, str, str, str, str, str]]:
+        specs: list[tuple[str, str, str, str, str, str, str]] = []
+        if frame.empty:
+            return specs
+        orig_records = orig_undef.to_dict("records") if orig_undef is not None and not orig_undef.empty else None
+        for r_i, f_row in enumerate(frame.to_dict("records")):
+            a_n = clean_text(f_row.get("SrcDevice"))
+            a_p = clean_text(f_row.get("SrcPort"))
+            z_n = clean_text(f_row.get(z_dev_col))
+            z_p = clean_text(f_row.get(z_port_col))
+            a_pa = clean_text(f_row.get(src_alias_col)) if src_alias_col else ""
+            z_pa = clean_text(f_row.get(z_alias_col)) if z_alias_col else ""
+            kind_val = default_kind
+            if orig_records is not None and r_i < len(orig_records):
+                u_row = orig_records[r_i]
+                plan_zn = clean_text(u_row.get("_planned_dst_device"))
+                plan_zp = clean_text(u_row.get("_planned_dst_port"))
+                if plan_zn and plan_zp:
+                    z_n = plan_zn
+                    z_p = plan_zp
+                    a_pa = clean_text(u_row.get("_planned_src_port_alias"))
+                    z_pa = clean_text(u_row.get("_planned_dst_port_alias"))
+                    kind_val = "planned"
+            lkey = canonical_link_key(
+                "ib", a_n, a_p, z_n, z_p, kind=kind_val, alias_map=ledger_aliases
+            )
+            specs.append((lkey, a_n, a_p, z_n, z_p, a_pa, z_pa))
+        return specs
+
+    match_specs = _sheet_row_specs(
+        matching_df, z_dev_col="DstDevice", z_port_col="DstPort",
+        src_alias_col="SrcPort_Alias", z_alias_col="DstPort_Alias",
+    )
+    miss_specs = _sheet_row_specs(
+        missing_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
+        src_alias_col="SrcPort_Alias", z_alias_col="Expected_DstPort_Alias",
+    )
+    undef_specs = _sheet_row_specs(
+        undefined_df, z_dev_col="DstDevice", z_port_col="DstPort",
+        default_kind="undefined", orig_undef=raw_undef,
+    )
+    misw_specs = _sheet_row_specs(
+        miswired_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
+        src_alias_col="SrcPort_Alias", z_alias_col="Expected_DstPort_Alias",
+    )
+
+    all_link_keys = [
+        spec[0]
+        for group_specs in (match_specs, miss_specs, undef_specs, misw_specs)
+        for spec in group_specs
+        if spec[0]
+    ]
+    id_map = assign_link_ids(
+        "ib", all_link_keys, monitor_dir=monitor_dir, persist=(monitor_dir is not None)
+    )
+
+    for target_df, target_specs in (
+        (matching_df, match_specs),
+        (missing_df, miss_specs),
+        (undefined_df, undef_specs),
+        (miswired_df, misw_specs),
+    ):
+        id_col_vals: list[str] = []
+        for lkey, a_n, a_p, z_n, z_p, a_pa, z_pa in target_specs:
+            lid = id_map.get(lkey, "")
+            fid = lookup_fault_id(fault_map, a_n, a_p, z_n, z_p, alias_map=ledger_aliases)
+            if not fid and (a_pa or z_pa):
+                fid = lookup_fault_id(
+                    fault_map, a_n, a_pa or a_p, z_n, z_pa or z_p, alias_map=ledger_aliases
+                )
+            id_col_vals.append(format_display_id(lid, fid))
+        target_df.insert(0, "ID", pd.Series(id_col_vals, dtype="object"))
+
+    pre_sheets = [
         ("IBDGNT_Link_Table", _strip_internal(actual.links), True),
         ("IBDGNT_Unresolved", _strip_internal(actual.unresolved), True),
         ("Plane_Faulty_Links", _strip_internal(actual.plane_faulty), True),
     ]
     if actual_details is not None:
-        sheets.append(("IBLinkInfo_Ports", actual_details, True))
-    sheets.extend([
+        pre_sheets.append(("IBLinkInfo_Ports", actual_details, True))
+    pre_sheets.extend([
         ("P2P_Link_Table", _strip_internal(plan.links), True),
         ("P2P_Incomplete", _strip_internal(plan.incomplete), True),
         ("P2P_Duplicates", _strip_internal(plan.duplicates), True),
         ("P2P_Mapping_Failed", _strip_internal(plan.mapping_failed), True),
         ("P2P_Endpoint_Conflicts", _strip_internal(plan.endpoint_conflicts), True),
         ("Actual_Endpoint_Conflicts", _strip_internal(compared.actual_conflicts), True),
-        ("Matching_Links", matching_df, True),
-        ("Missing_Links", missing_df, True),
-        ("Undefined_Links", undefined_df, True),
-        ("Miswired_Links", miswired_df, True),
     ])
+    write_sheets(workbook, pre_sheets)
+    for cmp_name, cmp_df in (
+        ("Matching_Links", matching_df),
+        ("Missing_Links", missing_df),
+        ("Undefined_Links", undefined_df),
+        ("Miswired_Links", miswired_df),
+    ):
+        _write_comparison_sheet(workbook, cmp_name, cmp_df)
     if plan.format_name == "cvt":
-        sheets.append(("Unchecked_Links", _strip_internal(plan.unchecked_links()), True))
-    write_sheets(workbook, sheets)
+        write_sheets(workbook, [("Unchecked_Links", _strip_internal(plan.unchecked_links()), True)])
     workbook.close()
 
 
@@ -452,6 +662,7 @@ def main(argv: list[str] | None = None) -> None:
             plan.links,
             mapping_failed=plan.mapping_failed if plan.format_name == "cvt" else None,
             aliases=aliases,
+            cvt_data=plan.cvt_data,
         )
         if payload_records is not None:
             enrich_cvt_circuits_with_attribution(payload_records, plan, compared, aliases=aliases)

@@ -424,7 +424,7 @@ class MonitorC4ParserContracts(unittest.TestCase):
                     list(NVL_HEADERS), latest, now, [1], self.page.NVL_WATCH_FIELDS,
                     show_transceiver_temp=False)
                 self.assertEqual((1, 0), (stats["changed"], stats["same"]))
-                self.assertEqual(3, head.count('class="diff-sub"'))
+                self.assertEqual(3, len(re.findall(r'class="diff-sub\b', head)))
                 self.assertIn("Signal", head)
                 self.assertIn("Link-Dn", head)
                 self.assertIn("QP1", head)

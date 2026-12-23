@@ -73,16 +73,16 @@ BASELINE_DOT_AIR = (
 )
 BASELINE_MONITOR_HTML = {
     "all": (
-        345362,
-        "75b3c646815fec1da4c916bf513551e9c80d04525b532ca02c8e82df4006cf8c",
+        366791,
+        "6aaf1f92022430e9ae5c4a7c34e7731e5e43db7657ea9fe38c97542f41d187e1",
     ),
     "prod": (
-        330779,
-        "48240c44d229ae540bda0f8d233d3b5a2779fee5bd9d54502a7992755bf80ee3",
+        351661,
+        "37e04cb5182f45afc198a17c9352c86648d7f6fb90d982e4e7d45d479bd03b00",
     ),
     "air": (
-        270934,
-        "daa1afc93fbe6aa75b3b9afc35240e01b2b81bd8188d8f12f4055e50ace5d83c",
+        289215,
+        "547e986b3e5ac328afecb86d98f64547e3829674819c24accf0821623c7138ce",
     ),
 }
 

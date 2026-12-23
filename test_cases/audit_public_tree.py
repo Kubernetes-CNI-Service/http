@@ -97,6 +97,7 @@ P2P_LOG_NAMES = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")
 P2P_TEXT_NAMES = P2P_LOG_NAMES + ("air-template-no-oob.json", "air-template.json", "lldpq-template.dot")
 P2P_SEED_ROOT = "DAY0-Prepare/template/p2p-rules/"
 P2P_WORKBOOK = P2P_SEED_ROOT + "cvt-template.xlsx"
+INTRA_RACK_TEMPLATE_WORKBOOK = "DAY0-Prepare/template/intra-rack.xlsx"
 P2P_SEEDS = frozenset(P2P_SEED_ROOT + name for name in P2P_TEXT_NAMES) | {P2P_WORKBOOK}
 P2P_BRIDGES = {
     f"ztp/config/{platform}/template/P2P/{name}": f"../../../../../DAY0-Prepare/activate-project/p2p-rules/{name}"
@@ -114,6 +115,7 @@ PUBLIC_DAY0_TEMPLATE_FILES = frozenset(
         # R-016 §10.2 (decision E, owner 2026-11-04; v3.1.1 WP-12): the default ib.csv -> 02-devices_config.csv.
         "DAY0-Prepare/template/ib.csv",
         "DAY0-Prepare/template/README.txt",
+        INTRA_RACK_TEMPLATE_WORKBOOK,
         *ZERO_BYTE_PLACEHOLDERS,
         *EMPTY_DIRECTORY_SENTINELS,
     }
@@ -977,6 +979,12 @@ def inspect_regular_data(relative: str, data: bytes) -> list[Finding]:
         ):
             return findings
         return [Finding("binary-artifact", relative, "synthetic P2P workbook changed")]
+    if relative == INTRA_RACK_TEMPLATE_WORKBOOK:
+        if len(data) == 13951 and hashlib.sha256(data).hexdigest() == (
+            "60945a41459e5c17dc9b91a9c10ad6f8315a8fc7df3f8282ac91d7af50610b73"
+        ):
+            return findings
+        return [Finding("binary-artifact", relative, "synthetic intra-rack template workbook changed")]
     if suffix in FORBIDDEN_ARTIFACT_SUFFIXES:
         if relative not in ZERO_BYTE_PLACEHOLDERS or data:
             findings.append(Finding("binary-artifact", relative, "binary/package artifact is not public"))

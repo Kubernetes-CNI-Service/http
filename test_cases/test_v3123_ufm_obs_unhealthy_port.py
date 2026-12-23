@@ -1072,7 +1072,8 @@ console.log(JSON.stringify({{
             cond_idx = hdr.index("UFM_Condition")
             self.assertEqual(7, len(all_csv_rows))   # 1 header + 6 ports
             self.assertEqual(5, len(prob_csv_rows))  # 1 header + 4 problem ports (3 unhealthy + 1 down)
-            by_dev_port = {(r[0], r[3]): r for r in all_csv_rows[1:]}
+            if_idx = hdr.index("Interface")
+            by_dev_port = {(r[0], r[if_idx]): r for r in all_csv_rows[1:]}
             self.assertEqual("1", by_dev_port[("ib-leaf02", "sw5p1")][unh_idx])
             self.assertIn("EXCESSIVE_ERRORS", by_dev_port[("ib-leaf02", "sw5p1")][cond_idx])
             self.assertEqual("1", by_dev_port[("ib-leaf01", "sw12p1")][unh_idx])

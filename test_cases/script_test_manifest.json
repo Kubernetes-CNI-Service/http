@@ -55,7 +55,8 @@
         "test_cases.test_v3116_wt2b2_load_sync_air",
         "test_cases.test_v3122_offline_wheelhouse",
         "test_cases.test_v3122_hotfix_doctor_download",
-        "test_cases.test_v3122_legacy_retire"
+        "test_cases.test_v3122_legacy_retire",
+        "test_cases.test_v3124_extract_snmac_and_backup"
       ]
     },
     {
@@ -229,7 +230,10 @@
         "test_cases.test_v3123_load_diff_drift",
         "test_cases.test_v3123_device_replace_rma",
         "test_cases.test_v3123_fb11_hardening",
-        "test_cases.test_v3123_fb13_lifecycle_load_unload"
+        "test_cases.test_v3123_fb13_lifecycle_load_unload",
+        "test_cases.test_v3124_mk24a_core",
+        "test_cases.test_v3124_infra_ubuntu2604_cgi",
+        "test_cases.test_v3124_load_home_acl_and_perms"
       ]
     },
     {
@@ -388,7 +392,10 @@
         "test_cases.test_v3123_ufm_obs_collector",
         "test_cases.test_v3123_ufm_obs_unhealthy_port",
         "test_cases.test_v3123_consistency_and_id_guard",
-        "test_cases.test_v3123_fb13_collector_identity_docker"
+        "test_cases.test_v3123_fb13_collector_identity_docker",
+        "test_cases.test_v3124_parallel_worker_and_collector",
+        "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
+        "test_cases.test_v3124_monitor_ui_and_switch_status"
       ]
     },
     {
@@ -509,7 +516,9 @@
         "test_cases.test_wp7_three_profile_engine_workflow",
         "test_cases.test_v3116_wt3b_ib_sync",
         "test_cases.test_v3116_wt3d1_switch_status_history",
-        "test_cases.test_v3122_cabletracker_p10"
+        "test_cases.test_v3122_cabletracker_p10",
+        "test_cases.test_v3124_eth_bf3_strike_and_link_id",
+        "test_cases.test_v3124_ib_scout_nicos_and_headers"
       ]
     }
   ],
@@ -750,7 +759,11 @@
     "ztp/tools/spx_config/web/translations.json",
     "ztp/tools/spx_config/web/xterm-LICENSE.txt",
     "ztp/tools/spx_config/web/xterm.css",
-    "ztp/tools/spx_config/web/xterm.js"
+    "ztp/tools/spx_config/web/xterm.js",
+    "apps/README.md",
+    "firmware/README.md",
+    "image/README.md",
+    "DAY0-Prepare/template/intra-rack.xlsx"
   ],
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": "DAY0-Prepare/01-a-setup.py",
@@ -814,6 +827,7 @@
     "monitor/tools/dot_to_html.py": "monitor/tools/dot_to_html.py",
     "monitor/tools/issue_tracker_activity_source.py": "monitor/tools/issue_tracker_activity_source.py",
     "monitor/tools/issue_tracker_cycle_source.py": "monitor/tools/issue_tracker_cycle_source.py",
+    "monitor/tools/link_id_ledger.py": "monitor/tools/link_id_ledger.py",
     "monitor/tools/switch_collection_gate.py": "monitor/tools/switch_collection_gate.py",
     "monitor/tools/switch_status_xlsx.py": "monitor/tools/switch_status_xlsx.py",
     "monitor/ztp-monitor-control.cgi": "monitor/ztp-monitor-control.cgi",
@@ -853,8 +867,10 @@
     "tools/fs_atomic.py": "tools/fs_atomic.py",
     "tools/generation_report.py": "tools/generation_report.py",
     "tools/h4_host_role.py": "tools/h4_host_role.py",
+    "tools/helper-extract-snmac.py": "tools/helper-extract-snmac.py",
     "tools/helper-info-collect.py": "tools/helper-info-collect.py",
     "tools/helper-info-collect.sh": "tools/helper-info-collect.sh",
+    "tools/helper-nv-verify.py": "tools/helper-nv-verify.py",
     "tools/hostname_ranges.py": "tools/hostname_ranges.py",
     "tools/hotfix.py": "tools/hotfix.py",
     "tools/http-doctor.py": "tools/http-doctor.py",
@@ -3704,6 +3720,165 @@
       "tests": [
         "test_cases.test_v3123_ztp_timeline_unassociated",
         "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "v3124_mk24a_core_direct",
+      "paths": [
+        "tools/project_contract.py",
+        "tools/_package_common.py",
+        "tools/control_auth.py",
+        "tools/control-auth.py",
+        "tools/exec_trace.py",
+        "tools/http-doctor.py",
+        "tools/device_lifecycle.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/ztp-monitor-control.cgi",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "DAY0-Prepare/11-load.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_mk24a_core"
+      ]
+    },
+    {
+      "id": "v3124_infra_ubuntu2604_cgi_direct",
+      "paths": [
+        "infra/apache/boundary.py",
+        "infra/infra-setup.py",
+        "infra/deploy_infra.py",
+        "infra/check_infra.py",
+        "infra/deps.py",
+        "infra/ubuntu24_host.py",
+        "infra/infra-teardown.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3124_infra_ubuntu2604_cgi"
+      ]
+    },
+    {
+      "id": "v3124_load_home_acl_and_perms_direct",
+      "paths": [
+        "DAY0-Prepare/11-load.py",
+        "tools/project_contract.py",
+        "tools/project_pointer.py",
+        "tools/operator_identity.py",
+        "monitor/generate-monitor-html.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_load_home_acl_and_perms"
+      ]
+    },
+    {
+      "id": "v3124_parallel_worker_and_collector_direct",
+      "paths": [
+        "monitor/switch-collection-worker.py",
+        "monitor/switch-collection-control.cgi",
+        "monitor/collector-cron.py",
+        "tools/ufm_rest_snapshot.py",
+        "ztp/tools/environment_probe.py",
+        "ethernet/monitor/sw-info.sh",
+        "infiniband/monitor/sw-info.sh",
+        "nvlink/monitor/sw-info.sh",
+        "ethernet/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_parallel_worker_and_collector"
+      ]
+    },
+    {
+      "id": "v3124_helper_extract_snmac_direct",
+      "paths": [
+        "tools/helper-extract-snmac.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_extract_snmac_and_backup",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "v3124_backup_and_download_direct",
+      "paths": [
+        "ztp/backup/yaml-collect.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_extract_snmac_and_backup"
+      ]
+    },
+    {
+      "id": "v3124_link_id_ledger_direct",
+      "paths": [
+        "monitor/tools/link_id_ledger.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_eth_bf3_strike_and_link_id",
+        "test_cases.test_v3124_ib_scout_nicos_and_headers",
+        "test_cases.test_v3124_monitor_ui_and_switch_status"
+      ]
+    },
+    {
+      "id": "v3124_lldp_bf3_asu_and_refresh_direct",
+      "paths": [
+        "monitor/tools/alias_extractor.py",
+        "ethernet/monitor/post-collect.py",
+        "tools/bcm-device-sync.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py",
+        "tools/topology_refresh.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_lldp_bf3_asu_and_refresh"
+      ]
+    },
+    {
+      "id": "v3124_monitor_ui_and_switch_status_direct",
+      "paths": [
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/tools/switch_status_xlsx.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/link_id_ledger.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_monitor_ui_and_switch_status"
+      ]
+    },
+    {
+      "id": "v3124_eth_bf3_strike_and_link_id_direct",
+      "paths": [
+        "monitor/tools/link_id_ledger.py",
+        "ztp/tools/p2p_standardize.py",
+        "ethernet/monitor/analyze-tool",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "ethernet/monitor/post-collect.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_eth_bf3_strike_and_link_id"
+      ]
+    },
+    {
+      "id": "v3124_ib_scout_nicos_and_headers_direct",
+      "paths": [
+        "monitor/tools/link_id_ledger.py",
+        "infiniband/monitor/analyze-tool",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/lib/excel.py",
+        "tools/ibdiagnet-analyze-tool/lib/reporting.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/cabletracker/cabletracker_runner.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_ib_scout_nicos_and_headers"
       ]
     }
   ],
@@ -6955,6 +7130,154 @@
         "test_cases.test_v3123_real_project_monitor_scale_fixes",
         "test_cases.test_v3123_real_project_bringup_ops_fixes"
       ]
+    },
+    {
+      "id": "v3124_mk24a_core_workflow",
+      "members": [
+        "tools/project_contract.py",
+        "tools/_package_common.py",
+        "tools/control_auth.py",
+        "tools/control-auth.py",
+        "tools/exec_trace.py",
+        "tools/http-doctor.py",
+        "tools/device_lifecycle.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/ztp-monitor-control.cgi",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "DAY0-Prepare/11-load.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_mk24a_core"
+      ]
+    },
+    {
+      "id": "v3124_infra_ubuntu2604_cgi_workflow",
+      "members": [
+        "infra/deploy_infra.py",
+        "infra/infra-setup.py",
+        "infra/apache/boundary.py",
+        "infra/check_infra.py",
+        "infra/deps.py",
+        "infra/ubuntu24_host.py",
+        "infra/infra-teardown.sh",
+        "tools/control-auth.py",
+        "tools/control_auth.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_infra_ubuntu2604_cgi"
+      ]
+    },
+    {
+      "id": "v3124_load_home_acl_and_perms_workflow",
+      "members": [
+        "DAY0-Prepare/11-load.py",
+        "tools/project_contract.py",
+        "tools/project_pointer.py",
+        "tools/_package_common.py",
+        "tools/operator_identity.py",
+        "monitor/generate-monitor-html.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_load_home_acl_and_perms"
+      ]
+    },
+    {
+      "id": "v3124_parallel_worker_and_collector_workflow",
+      "members": [
+        "monitor/switch-collection-worker.py",
+        "monitor/switch-collection-control.cgi",
+        "monitor/collector-cron.py",
+        "tools/ufm_rest_snapshot.py",
+        "ztp/tools/environment_probe.py",
+        "ethernet/monitor/sw-info.sh",
+        "ethernet/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py",
+        "monitor/generate-monitor-html.py",
+        "ztp/backup/yaml-collect.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_parallel_worker_and_collector"
+      ]
+    },
+    {
+      "id": "v3124_extract_snmac_backup_and_download_workflow",
+      "members": [
+        "tools/helper-extract-snmac.py",
+        "tools/cli_args.py",
+        "tools/device_identity.py",
+        "tools/fs_atomic.py",
+        "ztp/backup/yaml-collect.py",
+        "tools/tar-for-download.py",
+        "tools/_package_common.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_extract_snmac_and_backup"
+      ]
+    },
+    {
+      "id": "v3124_lldp_bf3_asu_and_refresh_workflow",
+      "members": [
+        "monitor/tools/alias_extractor.py",
+        "ethernet/monitor/post-collect.py",
+        "tools/bcm-device-sync.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py",
+        "tools/topology_refresh.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_lldp_bf3_asu_and_refresh"
+      ]
+    },
+    {
+      "id": "v3124_monitor_ui_and_switch_status_workflow",
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/tools/switch_status_xlsx.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/link_id_ledger.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_monitor_ui_and_switch_status"
+      ]
+    },
+    {
+      "id": "v3124_eth_bf3_strike_and_link_id_workflow",
+      "members": [
+        "monitor/tools/link_id_ledger.py",
+        "ztp/tools/p2p_standardize.py",
+        "ethernet/monitor/analyze-tool",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "ethernet/monitor/post-collect.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py",
+        "monitor/generate-monitor-html.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_eth_bf3_strike_and_link_id"
+      ]
+    },
+    {
+      "id": "v3124_ib_scout_nicos_and_headers_workflow",
+      "members": [
+        "monitor/tools/link_id_ledger.py",
+        "infiniband/monitor/analyze-tool",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/lib/excel.py",
+        "tools/ibdiagnet-analyze-tool/lib/reporting.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
+        "monitor/generate-monitor-html.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_ib_scout_nicos_and_headers"
+      ]
     }
   ],
   "path_rules": [
@@ -7133,13 +7456,17 @@
         "docs/scripts/*.md",
         "test_cases/README.md",
         "test_cases/CHANGE_AWARE_TESTING.md",
-        "test_cases/CASE_TEMPLATE.md"
+        "test_cases/CASE_TEMPLATE.md",
+        "apps/README.md",
+        "firmware/README.md",
+        "image/README.md"
       ],
       "tests": [
         "test_cases.test_documentation_catalog",
         "test_cases.test_project_contracts",
         "test_cases.test_deployment_writer_lock",
-        "test_cases.test_v3122_manual_slim"
+        "test_cases.test_v3122_manual_slim",
+        "test_cases.test_v3124_mk24a_core"
       ]
     },
     {
@@ -7231,7 +7558,8 @@
         "test_cases.test_project_contracts",
         "test_cases.test_service_endpoint_convergence",
         "test_cases.test_v2_project_schema",
-        "test_cases.test_v2_generation_flow"
+        "test_cases.test_v2_generation_flow",
+        "test_cases.test_v3124_mk24a_core"
       ]
     },
     {
@@ -7610,7 +7938,9 @@
       ],
       "tests": [
         "test_cases.test_collection_cycle_worker_contract",
-        "test_cases.test_collection_cycle_handoff_workflow"
+        "test_cases.test_collection_cycle_handoff_workflow",
+        "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
+        "test_cases.test_v3124_eth_bf3_strike_and_link_id"
       ]
     },
     {
@@ -7761,7 +8091,8 @@
       "paths": [
         "DAY0-Prepare/template/01-global.yaml",
         "DAY0-Prepare/template/README.txt",
-        ".gitignore"
+        ".gitignore",
+        "DAY0-Prepare/template/intra-rack.xlsx"
       ],
       "tests": [
         "test_cases.test_v3116_wt2b1_day0_pkg"
@@ -7772,7 +8103,8 @@
         "infra/dependencies.json"
       ],
       "tests": [
-        "test_cases.test_v3116_wt2b2_load_sync_air"
+        "test_cases.test_v3116_wt2b2_load_sync_air",
+        "test_cases.test_v3124_infra_ubuntu2604_cgi"
       ]
     },
     {
@@ -7789,7 +8121,8 @@
         "test_cases.test_monitor_stack_review",
         "test_cases.test_project_contracts",
         "test_cases.test_ib_post_collect",
-        "test_cases.test_continuous_interval_handoff_workflow"
+        "test_cases.test_continuous_interval_handoff_workflow",
+        "test_cases.test_v3124_monitor_ui_and_switch_status"
       ]
     },
     {

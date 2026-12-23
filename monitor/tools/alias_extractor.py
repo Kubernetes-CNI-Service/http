@@ -751,7 +751,7 @@ def collect_planned_devices(
     csv_items = _planned_devices_from_csv(Path(devices_csv_path)) if devices_csv_path is not None else []
     allowed_csv_nets = (
         {"ib", "server"} if net == "ib"
-        else {"eth", "server"} if net == "eth"
+        else {"eth", "ib", "nvl", "server"} if net == "eth"
         else {"nvl", "server"} if net == "nvl"
         else {net, "server"}
     )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare an Ubuntu 22.04/24.04 infra host: management server (--mgmt) or deployed client.
+"""Prepare an Ubuntu 22.04/24.04/26.04 infra host: management server (--mgmt) or deployed client.
 
 The sole host setup entry (.18 K4 retired infra-setup.sh).  The command line supports check/apply
 shared with ufm-setup-upgrade and
@@ -103,7 +103,7 @@ FLAG_NAMES = {
 }
 
 CONTROL_AUTH_SOURCE_SHA256 = "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
-CONTROL_AUTH_CORE_SOURCE_SHA256 = "dc05a6cd6a09ae34e4de420d407cebfd78187d8efef68e67112df5067b7aa123"
+CONTROL_AUTH_CORE_SOURCE_SHA256 = "1500d5585642135bf56d1d5ed30eccf5061eda99eee12561dc0854b020b0e811"
 CONTROL_AUTH_HELPER = "/usr/local/lib/http-ztp/control-auth.py"
 CONTROL_AUTH_CORE_HELPER = "/usr/local/lib/http-ztp/control_auth.py"
 DEPENDENCIES_JSON_NAME = "dependencies.json"
@@ -149,6 +149,17 @@ PROMPT_TIMEOUT = 15
 DOCA_PROMPT_TIMEOUT = 10
 
 DOCA_RELEASE = "3.3.0-088000-26.01"
+SUPPORTED_UBUNTU_RELEASES = {
+    "22.04": "jammy",
+    "24.04": "noble",
+    "26.04": "resolute",
+}
+SUPPORTED_UBUNTU_VERSIONS = ("22.04", "24.04", "26.04")
+SUPPORTED_UBUNTU_CODENAMES = {
+    "jammy": "22.04",
+    "noble": "24.04",
+    "resolute": "26.04",
+}
 BASE_PACKAGES = ("wget", "lldpd", "tzdata")
 COMMON_PACKAGES = ("ipmitool", "sshpass", "docker.io", "unzip", "nfs-common", "arping", "jq")
 ZTP_DEPENDENCY_PACKAGES = ("python3", "python3-yaml", "python3-jinja2", "python3-openpyxl",
@@ -1890,13 +1901,26 @@ class InfraSetup:
             self.to_log("ERROR: Cannot determine OS. Aborting.")
             raise SetupExit(1)
         fields = parse_os_release(os_release.read_text(encoding="utf-8", errors="replace"))
-        self.version_id = fields.get("VERSION_ID", "")
+        raw_version_id = fields.get("VERSION_ID", "").strip()
+        raw_codename = (fields.get("VERSION_CODENAME") or fields.get("UBUNTU_CODENAME") or "").strip().lower()
         self.pretty_name = fields.get("PRETTY_NAME", "")
-        if fields.get("ID") != "ubuntu" or self.version_id not in ("22.04", "24.04"):
-            print(f"ERROR: This script requires Ubuntu 22.04 or 24.04. Detected: {self.pretty_name or 'unknown'}",
-                  file=sys.stderr)
+        if not raw_version_id and raw_codename in SUPPORTED_UBUNTU_CODENAMES:
+            self.version_id = SUPPORTED_UBUNTU_CODENAMES[raw_codename]
+        else:
+            self.version_id = raw_version_id
+        expected_codename = SUPPORTED_UBUNTU_RELEASES.get(self.version_id, "")
+        if (
+            fields.get("ID") != "ubuntu"
+            or not expected_codename
+            or (raw_codename and raw_codename != expected_codename)
+        ):
+            print(
+                f"ERROR: This script requires Ubuntu 22.04, 24.04 or 26.04. Detected: {self.pretty_name or 'unknown'}",
+                file=sys.stderr,
+            )
             self.to_log(f"ERROR: Unsupported OS: {self.pretty_name or 'unknown'}")
             raise SetupExit(1)
+        self.version_codename = raw_codename or expected_codename
         machine = self.output_of(["uname", "-m"])
         self.arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, "")
         if not self.arch:
@@ -1949,7 +1973,17 @@ class InfraSetup:
         result = self.run(["getfacl", "-ce", str(directory)], check=False, capture=True, quiet=True)
         if result.returncode != 0:
             return False
-        return any(line.strip() == "user:www-data:--x" for line in result.stdout.splitlines())
+        for raw_line in result.stdout.splitlines():
+            parts = raw_line.split("#", 1)
+            entry = parts[0].strip()
+            if entry not in {"user:www-data:--x", "user:www-data:r-x"}:
+                continue
+            if len(parts) > 1 and "effective:" in parts[1]:
+                eff = parts[1].split("effective:", 1)[1].strip()
+                if eff not in {"--x", "r-x"}:
+                    continue
+            return True
+        return False
 
     def ensure_operator_home_traversal(self, *, require_acl: bool = False) -> None:
         home_dir, acl_targets = self.operator_home_traversal_targets()
@@ -1958,12 +1992,17 @@ class InfraSetup:
                 home_mode = stat.S_IMODE(os.stat(home_dir).st_mode)
             except OSError:
                 home_mode = -1
-            if home_mode != 0o750:
-                shown = format(home_mode, "o") if home_mode >= 0 else "unknown"
-                self.warn(f"Operator home {canonical(home_dir)} has mode {shown}; setting 0750 for privacy.")
-                if self.change(f"chmod 0750 {canonical(home_dir)} (operator home privacy)"):
-                    os.chmod(home_dir, 0o750)
-                    self.success(f"Operator home {canonical(home_dir)} mode set to 0750.")
+            if home_mode >= 0 and (home_mode & 0o027):
+                target_mode = home_mode & 0o750
+                shown = format(home_mode, "o")
+                target_shown = format(target_mode, "04o")
+                self.warn(
+                    f"Operator home {canonical(home_dir)} has mode {shown}; "
+                    f"tightening to {target_shown} for privacy."
+                )
+                if self.change(f"chmod {target_shown} {canonical(home_dir)} (operator home privacy)"):
+                    os.chmod(home_dir, target_mode)
+                    self.success(f"Operator home {canonical(home_dir)} mode set to {target_shown}.")
         if not acl_targets or (not require_acl and not user_exists("www-data")):
             return
         for target_dir in acl_targets:

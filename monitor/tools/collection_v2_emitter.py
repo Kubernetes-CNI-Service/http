@@ -291,8 +291,17 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
     if ufm_binding is not None:
         envelope_body["ufm_run_binding"] = ufm_binding
     envelope = canonical(envelope_body)
+    failed_devices_v2 = [
+        {
+            "hostname": item["hostname"],
+            "operations": item["operation"].split(","),
+            "reason": item["reason"],
+        }
+        for item in legacy["failed_devices"]
+    ]
     child = {
         **legacy, **identity, "schema_version": 2, "source_slot": slot,
+        "failed_devices": failed_devices_v2,
         "evidence": digest(evidence), "envelope": digest(envelope),
         "input_inventory_sha256": hashlib.sha256(frozen).hexdigest(),
     }
@@ -332,7 +341,10 @@ def _publication_parent(
             except FileNotFoundError:
                 if not create_missing:
                     raise
-                os.mkdir(part, mode=0o700, dir_fd=parent_fd)
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
                 child_fd = os.open(part, flags, dir_fd=parent_fd)
             os.close(parent_fd)
             parent_fd = child_fd
@@ -428,10 +440,19 @@ def publish(sidecar_dir: Path, evidence: bytes, envelope: bytes) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
         os.fsync(stage_fd)
-        lock_fd = os.open(
-            ".publish.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-            0o600, dir_fd=parent_fd,
-        )
+        lock_fd: int | None = None
+        for _lock_attempt in range(8):
+            try:
+                lock_fd = os.open(
+                    ".publish.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                    0o600, dir_fd=parent_fd,
+                )
+                break
+            except FileNotFoundError:
+                _assert_publication_parent_bound(sidecar_dir, parent_fd)
+                if _lock_attempt == 7:
+                    raise
+        assert lock_fd is not None
         try:
             lock_stat = os.fstat(lock_fd)
             if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1:

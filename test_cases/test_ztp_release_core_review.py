@@ -1141,6 +1141,8 @@ class DhcpAndInventoryBoundaryTests(unittest.TestCase):
                 return "leaf01\n", "", 0
             if "eth0/address" in command:
                 return "02:00:00:00:00:01\n", "", 0
+            if command.startswith("sudo -n "):
+                return "", "sudo: a password is required\n", 1
             if command.startswith("sudo "):
                 return "set:\n  system:\n    hostname: leaf01\n", "", 0
             return "", "", 0
@@ -1158,9 +1160,15 @@ class DhcpAndInventoryBoundaryTests(unittest.TestCase):
             with mock.patch.object(self.backup, "_ssh", side_effect=fake_ssh):
                 self.backup.collect_device(device, directory, sentinel, "", "")
 
+        sudo_n_calls = [
+            item for item in calls
+            if "sudo -n" in item[0] and " cat " in item[0]
+        ]
+        self.assertEqual(1, len(sudo_n_calls))
+        self.assertIsNone(sudo_n_calls[0][1].get("stdin_text"))
         sudo_calls = [
             item for item in calls
-            if "sudo" in item[0] and " cat " in item[0]
+            if "sudo -S" in item[0] and " cat " in item[0]
         ]
         self.assertEqual(1, len(sudo_calls))
         command, kwargs = sudo_calls[0]
@@ -1950,7 +1958,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             self.assertEqual(sentinel, outside.read_bytes())
 
             output.unlink()
-            oversized = "x" * (self.backup.MAX_SSH_OUTPUT_BYTES + 1)
+            oversized = "x" * (self.backup.MAX_YAML_OUTPUT_BYTES + 1)
             with mock.patch.object(
                 self.backup, "_ssh", side_effect=self._ssh_with_yaml(oversized),
             ), self.assertRaises(ValueError):
@@ -3607,6 +3615,10 @@ class BackupAuthenticationContractTests(unittest.TestCase):
                 )
                 self.assertEqual(0, asked.returncode, asked.stderr)
                 self.assertEqual(self.SECRET + "\n", asked.stdout)
+                if command.startswith("sudo -n "):
+                    return subprocess.CompletedProcess(
+                        [], 1, "", "sudo: a password is required\n",
+                    )
                 return subprocess.CompletedProcess(
                     [], 0, self._remote_result(command), "",
                 )
@@ -3634,7 +3646,10 @@ class BackupAuthenticationContractTests(unittest.TestCase):
             self.assertGreater(len(password_calls), 1)
             self.assertEqual(len(seen_fifos), len(set(seen_fifos)))
             self.assertTrue(all(not path.exists() for path in seen_fifos))
-            sudo = [item for item in password_calls if item[0].startswith("sudo ")]
+            sudo_n = [item for item in password_calls if item[0].startswith("sudo -n ")]
+            self.assertEqual(1, len(sudo_n))
+            self.assertIsNone(sudo_n[0][2])
+            sudo = [item for item in password_calls if item[0].startswith("sudo -S ")]
             self.assertEqual(1, len(sudo))
             self.assertEqual(self.SECRET + "\n", sudo[0][2])
             self.assertTrue(all(

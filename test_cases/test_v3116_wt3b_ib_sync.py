@@ -525,30 +525,34 @@ class Bug02AndColumnsTests(unittest.TestCase):
                 missing_rows = list(wb["Missing_Links"].values)
                 undef_rows = list(wb["Undefined_Links"].values)
 
-                # Matching_Links: SU/POD first, Expected_DstDevice_Alias right after DstDevice
-                self.assertEqual("SU/POD", match_rows[0][0])
+                # Matching_Links: ID at col 0, SU/POD at col 1, DstDevice_Alias right after DstDevice
+                self.assertEqual("ID", match_rows[0][0])
+                self.assertEqual("SU/POD", match_rows[0][1])
                 dst_idx = match_rows[0].index("DstDevice")
-                self.assertEqual("Expected_DstDevice_Alias", match_rows[0][dst_idx + 1])
+                self.assertEqual("DstDevice_Alias", match_rows[0][dst_idx + 1])
                 by_port = {r[match_rows[0].index("SrcPort")]: r for r in match_rows[1:]}
-                self.assertEqual("SU2", by_port["sw1p1"][0])
+                self.assertEqual("SU2", by_port["sw1p1"][1])
                 self.assertEqual("GPU01-BMC-ALIAS, GPU01-OS-ALIAS", by_port["sw1p1"][dst_idx + 1])
                 self.assertEqual("", by_port["sw2p1"][dst_idx + 1] or "")
 
-                # Miswired_Links: SU/POD first, Expected_DstDevice_Alias right after Expected_DstDevice
-                self.assertEqual("SU/POD", miswire_rows[0][0])
+                # Miswired_Links: ID at col 0, SU/POD at col 1, Expected_DstDevice_Alias right after Expected_DstDevice
+                self.assertEqual("ID", miswire_rows[0][0])
+                self.assertEqual("SU/POD", miswire_rows[0][1])
                 exp_idx = miswire_rows[0].index("Expected_DstDevice")
                 self.assertEqual("Expected_DstDevice_Alias", miswire_rows[0][exp_idx + 1])
-                self.assertEqual("SU2", miswire_rows[1][0])
+                self.assertEqual("SU2", miswire_rows[1][1])
                 self.assertEqual("SPINE01-ALIAS", miswire_rows[1][exp_idx + 1])
 
-                # Missing_Links: SU/POD first, Expected_DstDevice_Alias right after Expected_DstDevice
-                self.assertEqual("SU/POD", missing_rows[0][0])
+                # Missing_Links: ID at col 0, SU/POD at col 1, Expected_DstDevice_Alias right after Expected_DstDevice
+                self.assertEqual("ID", missing_rows[0][0])
+                self.assertEqual("SU/POD", missing_rows[0][1])
                 miss_exp_idx = missing_rows[0].index("Expected_DstDevice")
                 self.assertEqual("Expected_DstDevice_Alias", missing_rows[0][miss_exp_idx + 1])
-                self.assertEqual("SU2", missing_rows[1][0])
+                self.assertEqual("SU2", missing_rows[1][1])
 
-                # Undefined_Links: SU/POD first, NO Expected_DstDevice_Alias
-                self.assertEqual("SU/POD", undef_rows[0][0])
+                # Undefined_Links: ID at col 0, SU/POD at col 1, NO Expected_DstDevice_Alias
+                self.assertEqual("ID", undef_rows[0][0])
+                self.assertEqual("SU/POD", undef_rows[0][1])
                 self.assertNotIn("Expected_DstDevice_Alias", undef_rows[0])
             finally:
                 wb.close()
@@ -722,7 +726,8 @@ class Bug02AndColumnsTests(unittest.TestCase):
             wb = openpyxl.load_workbook(expected_report, read_only=True, data_only=True)
             try:
                 m_rows = list(wb["Matching_Links"].values)
-                self.assertEqual("SU9", m_rows[1][0])
+                self.assertEqual("ID", m_rows[0][0])
+                self.assertEqual("SU9", m_rows[1][1])
                 self.assertEqual("GPU01-MANAGED-ALIAS", m_rows[1][m_rows[0].index("DstDevice") + 1])
             finally:
                 wb.close()

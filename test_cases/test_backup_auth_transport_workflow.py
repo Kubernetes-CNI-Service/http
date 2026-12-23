@@ -286,6 +286,9 @@ if options.get("batchmode") == ["yes"]:
     raise SystemExit(255)
 if command.startswith("hostname"):
     print("leaf01")
+elif command.startswith("sudo -n "):
+    print("sudo: a password is required", file=sys.stderr)
+    raise SystemExit(1)
 elif command.startswith("sudo "):
     print("set:")
     print("  system:")
@@ -741,9 +744,18 @@ print(TARGET + " ssh-ed25519 " + blob)
             self.assertEqual(len(fifo_paths), len(set(fifo_paths)))
             self.assertTrue(all(not path.exists() for path in fifo_paths))
             self.assertEqual([], list(askpass_root.iterdir()))
+            sudo_n_events = [
+                event for event in password_events
+                if event["command"].startswith("sudo -n ")
+            ]
+            self.assertEqual(1, len(sudo_n_events))
+            self.assertEqual(
+                hashlib.sha256(b"").hexdigest(),
+                sudo_n_events[0]["stdin_sha256"],
+            )
             sudo_events = [
                 event for event in password_events
-                if event["command"].startswith("sudo ")
+                if event["command"].startswith("sudo -S ")
             ]
             self.assertEqual(1, len(sudo_events))
             self.assertEqual(sudo_hash, sudo_events[0]["stdin_sha256"])

@@ -677,7 +677,7 @@ def _validate_obs_json_bounds(value: object, *, depth: int = 0, check_envelope_k
             _validate_obs_json_bounds(item, depth=depth + 1, check_envelope_keys=check_envelope_keys)
 
 
-def _strict_parse_obs_bytes(raw: bytes, *, max_bytes: int = 16 * 1024 * 1024) -> object:
+def _strict_parse_obs_bytes(raw: bytes, *, max_bytes: int = 256 * 1024 * 1024) -> object:
     if not raw or len(raw) > max_bytes:
         raise ValueError("empty_or_oversized_body")
     return json.loads(
@@ -692,7 +692,7 @@ def _extract_ufm_obs_from_tar(archive: Path) -> tuple[bytes | None, bytes | None
     unhealthy_bytes: bytes | None = None
     manifest_bytes: bytes | None = None
     has_ufm_obs = False
-    max_member_bytes = 16 * 1024 * 1024
+    max_member_bytes = 256 * 1024 * 1024
     with tarfile.open(archive, "r:gz") as bundle:
         for member in bundle.getmembers():
             norm_name = member.name.lstrip("./")
@@ -1340,21 +1340,45 @@ def _archive_subset_planned(archive: Path | None) -> set[str] | None:
     return names or None
 
 
+def is_sn2201_m_model(info: object) -> bool:
+    """Return True when switch model/system_type matches DC-busbar `SN2201_M` (`#10`)."""
+    if isinstance(info, dict):
+        raw = str(info.get("model") or info.get("system_type") or "")
+    else:
+        raw = str(info or "")
+    return "SN2201_M" in raw.strip().upper()
+
+
+def _is_psu_only_health_reason(info: dict) -> bool:
+    """Return True when `system_health_reason` is non-empty and every reported item is a PSU entry."""
+    reason = str(info.get("system_health_reason") or "").strip()
+    if not reason or reason.casefold() == "no data":
+        return False
+    parts = [p.strip() for p in reason.split(";") if p.strip()]
+    return bool(parts) and all(re.match(r"^psu\d*(?:[-_/:\s]|$)", p, re.IGNORECASE) for p in parts)
+
+
 def device_issues(info: dict, *, ufm: bool) -> list[dict]:
     issues = []
     hardware = False
     is_nvl = str(info.get("sw_type") or "").upper() in {"NVL", "NVLINK"}
+    is_sn2201_m = (not ufm) and is_sn2201_m_model(info)
     absent_states = {"n/a", "na", "absent", "not present", "not-present", "none", "-", "removed"}
     for component in info.get("inventory_components") or []:
         kind = component.get("type")
         state = str(component.get("state") or "")
         if kind in ("psu", "fan") and state != "ok":
+            if is_sn2201_m and kind == "psu":
+                continue
             if is_nvl and state.strip().casefold() in absent_states and int(info.get(f"{kind}_ok") or 0) == 0:
                 continue
             hardware = True
             issues.append(dict(kind=kind, component=component.get("name", ""), state=state, priority="High",
                                text=f'{component.get("name", kind.upper())}: state={state}'))
-    for sensor in list(info.get("asic_temperature_details") or []) + list(info.get("psu_temperature_details") or []):
+    temp_sensors = list(info.get("asic_temperature_details") or []) + (
+        [] if is_sn2201_m else list(info.get("psu_temperature_details") or [])
+    )
+    for sensor in temp_sensors:
         issue = temperature_issue(sensor)
         if issue is not None:
             issues.append(issue)
@@ -1379,7 +1403,7 @@ def device_issues(info: dict, *, ufm: bool) -> list[dict]:
         issue = ufm_health_issue(info, hardware=hardware)
         if issue is not None:
             issues.append(issue)
-    elif health == "not ok":
+    elif health == "not ok" and not (is_sn2201_m and not hardware and not issues and _is_psu_only_health_reason(info)):
         issues.append(dict(kind="health", component="system", state=health, priority="High",
                            text="System health: not ok"))
     return issues

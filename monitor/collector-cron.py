@@ -99,8 +99,23 @@ UFM_IBDIAG_RETRY_EVERY = 6
 RETAIN_DAYS = 8
 CRON_LOG_MAX_BYTES = 10 * 1024 * 1024
 CRON_LOG_KEEP = 7
-MAX_PARALLEL = 8
+DEFAULT_MAX_PARALLEL = 64
 REPORT_LOCK_WAIT = 600
+UFM_OBS_MAX_EXTRACT_BYTES = 1024 * 1024 * 1024
+UFM_OBS_MAX_MEMBER_BYTES = 256 * 1024 * 1024
+
+
+def _resolve_max_parallel(default: int = DEFAULT_MAX_PARALLEL) -> int:
+    raw = os.environ.get("HTTP_COLLECTOR_MAX_PARALLEL")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(1, min(128, int(str(raw).strip(), 10)))
+        except ValueError:
+            pass
+    return max(1, min(128, int(default)))
+
+
+MAX_PARALLEL = _resolve_max_parallel()
 
 ETH_SSH_USER = "cumulus"
 ETH_REMOTE_DIR = "/home/cumulus/monitor"
@@ -1155,7 +1170,7 @@ class CollectorRun:
         )
 
         self.cred_fd_reply: Optional[str] = None
-        self.cron_euid: int = 0
+        self.cron_euid: int = -1
         self.cron_collect_only: bool = False
         self.cron_operator_key: str = ""
 
@@ -1203,6 +1218,7 @@ class CollectorRun:
         self.nv_info_archive: str = ""
         self.link_archive: str = ""
         self.link_csv: str = ""
+        self.nvl_link_csv: str = ""
         self.eth_plan_record_file: str = ""
         self.eth_durable_planned_file: str = ""
         self.eth_archive_full_complete: bool = False
@@ -1514,8 +1530,30 @@ class CollectorRun:
             raise SystemExit(1)
         self.ssh_key = ssh_key
         self.ssh_opts = list(BASE_SSH_OPTS)
+        added_keys: set[str] = set()
         if self.cron_operator_key:
             self.ssh_opts.extend(["-i", self.cron_operator_key])
+            added_keys.add(self.cron_operator_key)
+        eff_euid = self.cron_euid if self.cron_euid >= 0 else _query_euid()
+        op_ssh_home = os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME", "").strip()
+        if eff_euid == 0 and op_ssh_home:
+            try:
+                ssh_dir = Path(op_ssh_home) / ".ssh"
+                if os.path.lexists(ssh_dir) and not ssh_dir.is_symlink() and ssh_dir.is_dir():
+                    for key_name in ("id_ed25519", "id_rsa"):
+                        cand_key = ssh_dir / key_name
+                        if (
+                            os.path.lexists(cand_key)
+                            and not cand_key.is_symlink()
+                            and cand_key.is_file()
+                            and os.access(cand_key, os.R_OK)
+                        ):
+                            key_str = str(cand_key)
+                            if key_str not in added_keys:
+                                self.ssh_opts.extend(["-i", key_str])
+                                added_keys.add(key_str)
+            except OSError:
+                pass
         self._init_log_path()
 
     def _init_log_path(self) -> None:
@@ -1600,6 +1638,45 @@ class CollectorRun:
         self.static_inventory_binding = binding
         return bool(mode and binding)
 
+    def _read_active_release_deployment_scope(self) -> Optional[str]:
+        pointer = self.http_root / "DAY0-Prepare/activate-project"
+        if not os.path.lexists(pointer):
+            return None
+        try:
+            proj: Optional[Path] = None
+            try:
+                from project_contract import active_project_dir
+
+                proj = active_project_dir(self.http_root)
+            except ImportError:
+                resolved = pointer.resolve(strict=True)
+                if resolved.is_dir():
+                    proj = resolved
+            if proj is None:
+                return None
+            rel_path = proj / "99-output-ztp/current-release.json"
+            if not os.path.lexists(rel_path):
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(rel_path, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 16 * 1024 * 1024:
+                    return None
+                with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                    fd = -1
+                    doc = json.load(stream)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if isinstance(doc, dict):
+                dep = str(doc.get("deployment_scope") or "").strip().lower()
+                if dep in {"prod", "air"}:
+                    return dep
+        except Exception:
+            return None
+        return None
+
     def detect_eth_environment(self) -> bool:
         prod_csv = self.base / "eth.csv"
         if self.area != "ethernet" or not prod_csv.is_file():
@@ -1622,6 +1699,19 @@ class CollectorRun:
             return True
         if self.type_filter == "auto":
             self.type_filter = ""
+
+        if self.args.scope_explicit in (None, "auto"):
+            inherited_scope = self._read_active_release_deployment_scope()
+            if inherited_scope == "air":
+                self.type_filter = "air"
+                self.collection_env = "air"
+                self.log("[ENV] inherited deployment_scope=air from current-release.json")
+                return True
+            if inherited_scope == "prod":
+                self.type_filter = self.args.device_type_explicit or "ethernet"
+                self.collection_env = "prod"
+                self.log("[ENV] inherited deployment_scope=prod from current-release.json")
+                return True
 
         probe_script = self.http_root / "ztp/tools/environment_probe.py"
         res = _run_cmd(
@@ -2576,7 +2666,8 @@ class CollectorRun:
         if not clean_entries:
             return ready, auth_failed, unavailable
 
-        with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(clean_entries))) as pool:
+        eff_parallel = _resolve_max_parallel(MAX_PARALLEL)
+        with ThreadPoolExecutor(max_workers=min(eff_parallel, len(clean_entries))) as pool:
             futs = [
                 (
                     entry,
@@ -2852,7 +2943,8 @@ class CollectorRun:
 
         successful_set: set[str] = set()
         if valid_entries:
-            with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(valid_entries))) as pool:
+            eff_parallel = _resolve_max_parallel(MAX_PARALLEL)
+            with ThreadPoolExecutor(max_workers=min(eff_parallel, len(valid_entries))) as pool:
                 futs = [(entry, name, host, pool.submit(action_fn, name, host)) for entry, name, host in valid_entries]
                 for entry, name, host, fut in futs:
                     res = fut.result()
@@ -2930,7 +3022,8 @@ class CollectorRun:
 
             round_ready: set[str] = set()
             if valid_round:
-                with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(valid_round))) as pool:
+                eff_parallel = _resolve_max_parallel(MAX_PARALLEL)
+                with ThreadPoolExecutor(max_workers=min(eff_parallel, len(valid_round))) as pool:
                     futs = [(entry, pool.submit(_fetch_one, name, host)) for entry, name, host in valid_round]
                     for entry, fut in futs:
                         if fut.result():
@@ -3433,6 +3526,7 @@ class CollectorRun:
             return False
         self.link_archive = f"{directory}.tar.gz"
         self.link_csv = str(csv_path)
+        self.nvl_link_csv = str(csv_path)
         self.log(f"[NVL] done → {self.link_archive}  |  CSV → {self.link_csv}")
         return True
 
@@ -3851,7 +3945,8 @@ class CollectorRun:
             self.log(f"[UFM] WARN: {name} ({host}): 取回 ufm-obs 原始包失败，跳过 OBS-1 附加快照")
             return
         stage_dir = (self.ufm_info_dir / ".ufm-obs-raw" / name).resolve()
-        max_extract_bytes = 128 * 1024 * 1024
+        max_extract_bytes = UFM_OBS_MAX_EXTRACT_BYTES
+        max_member_bytes = UFM_OBS_MAX_MEMBER_BYTES
         extracted_bytes = 0
         try:
             stage_dir.mkdir(parents=True, exist_ok=True)
@@ -3862,9 +3957,11 @@ class CollectorRun:
                     rel_parts = [p for p in Path(member.name).parts if p not in ("", ".")]
                     if not rel_parts or any(p == ".." for p in rel_parts):
                         raise ValueError(f"unsafe tar member path: {member.name!r}")
-                    extracted_bytes += max(0, int(member.size))
-                    if extracted_bytes > max_extract_bytes:
-                        raise ValueError("ufm-obs raw bundle exceeds 128 MiB limit")
+                    declared_size = max(0, int(member.size))
+                    if declared_size > max_member_bytes:
+                        raise ValueError(f"ufm-obs member exceeds 256 MiB limit: {member.name!r}")
+                    if extracted_bytes + declared_size > max_extract_bytes:
+                        raise ValueError("ufm-obs raw bundle exceeds 1 GiB limit")
                     src_fh = tf.extractfile(member)
                     if src_fh is None:
                         continue
@@ -3872,7 +3969,19 @@ class CollectorRun:
                     if stage_dir not in dst_path.parents:
                         raise ValueError(f"tar member escapes staging dir: {member.name!r}")
                     dst_path.parent.mkdir(parents=True, exist_ok=True)
-                    dst_path.write_bytes(src_fh.read(max_extract_bytes + 1))
+                    member_written = 0
+                    with dst_path.open("wb") as out_fh:
+                        while True:
+                            chunk = src_fh.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            member_written += len(chunk)
+                            if member_written > max_member_bytes:
+                                raise ValueError(f"ufm-obs member exceeds 256 MiB limit: {member.name!r}")
+                            if extracted_bytes + member_written > max_extract_bytes:
+                                raise ValueError("ufm-obs raw bundle exceeds 1 GiB limit")
+                            out_fh.write(chunk)
+                    extracted_bytes += max(declared_size, member_written)
         except Exception as exc:
             shutil.rmtree(stage_dir, ignore_errors=True)
             self.log(f"[UFM] WARN: {name} ({host}): 解包 ufm-obs 失败 ({exc})")
@@ -4637,14 +4746,154 @@ class CollectorRun:
         if res.returncode != 0:
             self.log(f"[SWITCH-STATUS] WARNING: {kind} exited {res.returncode}")
 
+    def _reclaim_status_dirs_to_project_owner(self) -> None:
+        """Hand root-created status files back to the non-root project owner under Native systemd."""
+        if (
+            os.environ.get("HTTP_ZTP_ASKPASS_TMPDIR")
+            or os.environ.get("HTTP_ZTP_RUNTIME_BACKEND", "systemd") != "systemd"
+        ):
+            return
+        eff_euid = self.cron_euid if self.cron_euid >= 0 else _query_euid()
+        if eff_euid != 0:
+            return
+        pointer = self.http_root / "DAY0-Prepare/activate-project"
+        if not os.path.lexists(pointer):
+            return
+        try:
+            import operator_identity
+
+            project = operator_identity.active_project(str(self.http_root))
+            if project is None:
+                return
+            resolution = operator_identity.resolve_operator(project, euid=0)
+            op = resolution.operator
+            if op is None or op.uid == 0:
+                return
+        except Exception:
+            return
+
+        proj_path = Path(project)
+        try:
+            pst = proj_path.lstat()
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                return
+        except OSError:
+            return
+
+        use_dir_fd_chown = (
+            os.chown in getattr(os, "supports_dir_fd", set())
+            and os.chown in getattr(os, "supports_follow_symlinks", set())
+        )
+
+        def _chown_tree(target: Path) -> None:
+            try:
+                if not os.path.lexists(target):
+                    return
+                tst = target.lstat()
+                if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode):
+                    return
+            except OSError:
+                return
+            top_fd = -1
+            try:
+                top_fd = os.open(target, _DIR_FLAGS)
+
+                def _walk(cur_p: Path, dfd: int) -> None:
+                    try:
+                        if os.fstat(dfd).st_uid == 0:
+                            try:
+                                os.fchown(dfd, op.uid, op.gid)
+                            except OSError:
+                                pass
+                        entries = list(os.scandir(dfd))
+                    except OSError:
+                        return
+                    for entry in entries:
+                        cp = cur_p / entry.name
+                        try:
+                            est = cp.lstat()
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(est.st_mode):
+                            continue
+                        if stat.S_ISDIR(est.st_mode):
+                            cfd = -1
+                            try:
+                                cfd = os.open(entry.name, _DIR_FLAGS, dir_fd=dfd)
+                                _walk(cp, cfd)
+                            except OSError:
+                                pass
+                            finally:
+                                if cfd >= 0:
+                                    os.close(cfd)
+                        elif stat.S_ISREG(est.st_mode) and est.st_uid == 0:
+                            try:
+                                if use_dir_fd_chown:
+                                    os.chown(entry.name, op.uid, op.gid, dir_fd=dfd, follow_symlinks=False)
+                                else:
+                                    os.chown(cp, op.uid, op.gid, follow_symlinks=False)
+                            except OSError:
+                                pass
+
+                _walk(target, top_fd)
+            except OSError:
+                pass
+            finally:
+                if top_fd >= 0:
+                    os.close(top_fd)
+
+        mon_out = proj_path / "99-output-monitor"
+        candidates: list[Path] = []
+        if os.path.lexists(mon_out):
+            for rel in (
+                "ethernet/eth-status",
+                "ethernet/issue-tracker",
+                "infiniband/ib-status",
+                "infiniband/ufm-status",
+                "infiniband/issue-tracker",
+                "nvlink/nvsw-status",
+                "nvlink/nvl-status",
+                "nvlink/issue-tracker",
+            ):
+                candidates.append(mon_out / rel)
+        for status_name in ("eth-status", "ib-status", "ufm-status", "nvsw-status", "nvl-status"):
+            link_cand = self.base / status_name
+            if os.path.lexists(link_cand):
+                try:
+                    resolved = link_cand.resolve(strict=True)
+                    if os.path.commonpath([str(resolved), str(proj_path.resolve())]) == str(proj_path.resolve()):
+                        candidates.append(resolved)
+                except (OSError, ValueError):
+                    pass
+        seen_dirs: set[str] = set()
+        for cand in candidates:
+            key = str(cand)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                _chown_tree(cand)
+
     def select_engine_python(self, container_python: str = CONTAINER_ENGINE_PYTHON) -> str:
         if container_python and os.path.isfile(container_python) and os.access(container_python, os.X_OK):
             return container_python
-        home = os.environ.get("HOME") or ""
-        if home:
+        uid = os.geteuid()
+        trusted_uids: set[int] = {uid, 0}
+        cand_homes: list[str] = []
+        for raw_h in (os.environ.get("HOME"), os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME")):
+            if raw_h and raw_h not in cand_homes:
+                cand_homes.append(raw_h)
+        try:
+            proj_dir = (self.http_root / "DAY0-Prepare/activate-project").resolve(strict=True)
+            proj_uid = proj_dir.lstat().st_uid
+            trusted_uids.add(proj_uid)
+            import pwd as _pwd
+            op_home = _pwd.getpwuid(proj_uid).pw_dir
+            if op_home and op_home not in cand_homes:
+                cand_homes.append(op_home)
+        except Exception:
+            pass
+        for home in cand_homes:
             venv_py = Path(home) / ".venvs/http/cabletracker/bin/python"
             if os.path.lexists(venv_py):
-                uid = os.geteuid()
                 venv_reason = ""
                 try:
                     resolved = Path(os.path.realpath(venv_py))
@@ -4661,14 +4910,14 @@ class CollectorRun:
                 for vp in check_paths:
                     if not str(vp) or os.path.islink(vp) or not os.path.exists(vp):
                         venv_reason = (
-                            f"{vp or 'the interpreter'} is a symlink, not owned by uid {uid} or root, "
+                            f"{vp or 'the interpreter'} is a symlink, not owned by trusted uid {sorted(trusted_uids)}, "
                             "or group/other writable"
                         )
                         break
                     st = os.lstat(vp)
-                    if st.st_uid not in {uid, 0} or (st.st_mode & 0o022) != 0:
+                    if st.st_uid not in trusted_uids or (st.st_mode & 0o022) != 0:
                         venv_reason = (
-                            f"{vp} is a symlink, not owned by uid {uid} or root, or group/other writable"
+                            f"{vp} is a symlink, not owned by trusted uid {sorted(trusted_uids)}, or group/other writable"
                         )
                         break
                 if not venv_reason and not os.access(resolved, os.X_OK):
@@ -4882,41 +5131,30 @@ class CollectorRun:
                 if (_script_mentions(post_collect, '"--scope"') and not _script_mentions(post_collect, '"--environment"'))
                 else "--environment"
             )
-            if self.cron_collect_only:
-                post_rc = self.with_report_writer(
-                    eth_reports,
-                    lambda: self.run_root_step(
-                        "ETH-CLOSED-LOOP",
-                        post_collect,
-                        "--archive",
-                        self.eth_archive,
-                        post_env_flag,
-                        env_scope,
-                        "--no-p2p-convert",
-                    ),
-                )
-                if post_rc == 1:
-                    self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
-                    collection_failed = True
-            elif not post_collect.is_file():
+            if not post_collect.is_file():
                 self.log(f"[ETH-CLOSED-LOOP] ERROR: missing post-collection script: {post_collect}")
                 collection_failed = True
             else:
-                if env_scope == "prod" and self.eth_archive_full_complete:
+                if env_scope == "prod" and self.eth_archive_full_complete and not self.cron_collect_only:
                     eth_publish_allowed = self._check_publish_every_cycles("eth", self.eth_archive)
                 post_args = [_python_bin(), str(post_collect), "--archive", self.eth_archive, post_env_flag, env_scope]
+                if self.cron_collect_only:
+                    post_args.append("--no-p2p-convert")
                 activity_context = bool(self.context_data is not None and "activity" in self.context_data)
                 if activity_context:
                     post_args.extend(["--worker-context-fd", "0"])
+                eth_post_env = dict(os.environ)
+                eth_post_env["HTTP_TOPOLOGY_REFRESH_DEFER_HTML"] = "1"
 
                 if (
                     self.area == "ethernet"
                     and not activity_context
+                    and not self.cron_collect_only
                     and (self.base / "eth-status").is_dir()
                     and eth_publish_allowed
                 ):
                     self.eth_post_dispatched_async = True
-                    bg_env = dict(os.environ)
+                    bg_env = dict(eth_post_env)
                     bg_env["HTTP_ZTP_ETH_HANDOFF"] = "background"
                     bg_env["HTTP_ZTP_ETH_PLAN_RECORD"] = self.eth_plan_record_file
                     res = _run_cmd(post_args, env=bg_env, stdin=subprocess.DEVNULL)
@@ -4931,7 +5169,7 @@ class CollectorRun:
                             os.lseek(self.args.worker_context_fd, 0, os.SEEK_SET)  # type: ignore[arg-type]
                         except OSError:
                             pass
-                        r = _run_cmd(post_args, stdin=self.args.worker_context_fd)
+                        r = _run_cmd(post_args, env=eth_post_env, stdin=self.args.worker_context_fd)
                         if r.stdout:
                             sys.stdout.write(r.stdout)
                         if r.stderr:
@@ -4941,7 +5179,7 @@ class CollectorRun:
                     post_rc = self.with_report_writer(eth_reports, _run_act)
                 else:
                     def _run_sync_eth() -> int:
-                        r = _run_cmd(post_args, stdin=subprocess.DEVNULL)
+                        r = _run_cmd(post_args, env=eth_post_env, stdin=subprocess.DEVNULL)
                         if r.stdout:
                             sys.stdout.write(r.stdout)
                         if r.stderr:
@@ -4984,6 +5222,9 @@ class CollectorRun:
                     self.nv_info_archive,
                     "--no-p2p-convert",
                 ]
+                eff_nvl_link_csv = self.nvl_link_csv or self.link_csv
+                if eff_nvl_link_csv:
+                    nvl_post_args.extend(["--link-csv", str(eff_nvl_link_csv)])
                 if self.planned_devices:
                     nvl_plan_file = self._mktemp_file("planned-nvl-post-")
                     nvl_plan_file.write_text(
@@ -4991,41 +5232,55 @@ class CollectorRun:
                         encoding="utf-8",
                     )
                     nvl_post_args.extend(["--planned", str(nvl_plan_file)])
-                r_nvl = _run_cmd(nvl_post_args, stdin=subprocess.DEVNULL)
+                nvl_post_env = dict(os.environ)
+                nvl_post_env["HTTP_TOPOLOGY_REFRESH_DEFER_HTML"] = "1"
+                r_nvl = _run_cmd(nvl_post_args, env=nvl_post_env, stdin=subprocess.DEVNULL)
+                for line in (r_nvl.stdout or "").splitlines():
+                    if line:
+                        self.log(line)
+                for line in (r_nvl.stderr or "").splitlines():
+                    if line:
+                        self.log(f"[NVL-CLOSED-LOOP][stderr] {line}")
                 if r_nvl.returncode != 0:
                     self.log("[NVL-CLOSED-LOOP] WARN: NVLink post-collection handoff failed")
 
-            html_flag = "--scope" if _script_mentions(html_generator, '"--scope"') else "--type"
-            if self.cron_collect_only:
-                page_rc = self.run_root_step("MONITOR-HTML", html_generator, html_flag, env_scope, "--no-p2p-convert")
-                if page_rc == 1:
-                    self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
-                    collection_failed = True
-                elif page_rc == 0:
-                    self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
-            elif not html_generator.is_file():
-                self.log(f"[MONITOR-HTML] ERROR: missing generator: {html_generator}")
-                collection_failed = True
-            else:
-                r_html = _run_cmd([_python_bin(), str(html_generator), html_flag, env_scope], stdin=subprocess.DEVNULL)
-                if r_html.stdout:
-                    sys.stdout.write(r_html.stdout)
-                if r_html.stderr:
-                    sys.stderr.write(r_html.stderr)
-                if r_html.returncode != 0:
-                    self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
-                    collection_failed = True
-                else:
-                    self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
-
-        # Domain 10: Switch status
+        # Domain 10: Switch status (runs BEFORE MONITOR-HTML so fresh statuses appear on first pass)
         if env_scope == "prod":
-            if not self.eth_archive:
+            if not self.eth_archive or self.eth_post_dispatched_async or self.cron_collect_only:
                 self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
             self.switch_status("ib", self.ib_info_archive, self.planned_devices)
             self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
             if self.ufm_candidates:
                 self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
+
+        self._reclaim_status_dirs_to_project_owner()
+
+        if self.eth_archive or self.info_archive or self.link_archive or self.ufm_collected:
+            if os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
+                self.log(f"[MONITOR-HTML] deferred scope={env_scope} (HTTP_TOPOLOGY_REFRESH_DEFER_HTML=1)")
+            else:
+                html_flag = "--scope" if _script_mentions(html_generator, '"--scope"') else "--type"
+                if self.cron_collect_only:
+                    page_rc = self.run_root_step("MONITOR-HTML", html_generator, html_flag, env_scope, "--no-p2p-convert")
+                    if page_rc == 1:
+                        self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
+                        collection_failed = True
+                    elif page_rc == 0:
+                        self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
+                elif not html_generator.is_file():
+                    self.log(f"[MONITOR-HTML] ERROR: missing generator: {html_generator}")
+                    collection_failed = True
+                else:
+                    r_html = _run_cmd([_python_bin(), str(html_generator), html_flag, env_scope], stdin=subprocess.DEVNULL)
+                    if r_html.stdout:
+                        sys.stdout.write(r_html.stdout)
+                    if r_html.stderr:
+                        sys.stderr.write(r_html.stderr)
+                    if r_html.returncode != 0:
+                        self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
+                        collection_failed = True
+                    else:
+                        self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
 
         # Domain 11: Issue Tracker sync (NEVER on --devices subset, partial, or deferred cycle!)
         is_subset_run = bool(

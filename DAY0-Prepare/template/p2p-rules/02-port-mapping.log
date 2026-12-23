@@ -50,12 +50,16 @@ mgmt,eth0
 [GB300-GPU]
 BF-P1,enP22s22f0np0
 BF-P2,enP22s22f1np1
+P1,enP22s22f0np0
+P2,enP22s22f1np1
 
 [SMC-B300]
 
 [Gigabyte]
 BF-P1,enP22s22f0np0
 BF-P2,enP22s22f1np1
+P1,enP22s22f0np0
+P2,enP22s22f1np1
 
 
 [weka]

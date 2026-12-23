@@ -65,6 +65,10 @@ ARCHIVE_MINUTE_PREFIX_RE = re.compile(r"^(\d{8})[-_](\d{4})")
 _SU_POD_SORT_RE = re.compile(r"^(su|pod)([0-9]+)$", re.IGNORECASE)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAC_TOKEN_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
+_BF_FIRMWARE_NODE_RE = re.compile(
+    r"^node-([0-9a-f]{2}(?:-[0-9a-f]{2}){5})-device-([0-9a-f]{2}(?:-[0-9a-f]{2}){5})$",
+    re.IGNORECASE,
+)
 
 LLDPQ_WIRE_STATUS = {
     "CONFIRMED_BOTH_SIDE": ("SUCCESS", ""),
@@ -77,9 +81,10 @@ LLDPQ_WIRE_STATUS = {
     "MISSING_DEVICE": ("NO INFO", "Switch not collected"),
 }
 WRONG_PEER_SEGMENT_RE = re.compile(
-    r"(?P<local>\S+) sees (?P<host>[^:\s]*):(?P<port>\S*), expected (?P<device>[^:\s]+):(?P<interface>\S+)"
+    r"(?P<local>\S+) sees (?P<host>[^:\s]*):(?P<port>\S*)(?:\s+\([^)]*\))?, expected (?P<device>[^:\s]+):(?P<interface>\S+)"
 )
 FORBIDDEN_WIRE_KEYS = frozenset({
+    "ID",
     "SU/POD",
     "su_pod",
     "Expected_DstDevice_Alias",
@@ -224,6 +229,7 @@ class HostInterfaceEntry:
 class HostInterfacesIndex:
     entries: list[HostInterfaceEntry] = field(default_factory=list)
     by_host: dict[str, list[HostInterfaceEntry]] = field(default_factory=dict)
+    by_short_host: dict[str, list[HostInterfaceEntry]] = field(default_factory=dict)
     by_mac: dict[str, list[HostInterfaceEntry]] = field(default_factory=dict)
     by_ip: dict[str, list[HostInterfaceEntry]] = field(default_factory=dict)
     present: bool = False
@@ -267,11 +273,17 @@ class _AliasLookupIndex:
         owner_by_name: dict[str, str] = {}
         short_owner_by_name: dict[str, str] = {}
         if aliases:
+            canon_short_owners: dict[str, set[str]] = {}
+            alt_short_owners: dict[str, set[str]] = {}
+            dotted_alt_shorts: set[str] = set()
             for canonical, alternate_names in aliases.items():
                 owner_by_name.setdefault(canonical, canonical)
                 norm_canon = normalize_lldp_identity(canonical)
                 if norm_canon:
                     owner_by_name.setdefault(norm_canon, canonical)
+                    c_short = norm_canon.split(".", 1)[0]
+                    if c_short:
+                        canon_short_owners.setdefault(c_short, set()).add(canonical)
                 if "." not in canonical:
                     short_owner_by_name.setdefault(canonical, canonical)
                     if norm_canon and "." not in norm_canon:
@@ -281,17 +293,31 @@ class _AliasLookupIndex:
                     norm_alt = normalize_lldp_identity(alt)
                     if norm_alt:
                         owner_by_name.setdefault(norm_alt, canonical)
+                        alt_short = norm_alt.split(".", 1)[0]
+                        if alt_short:
+                            alt_short_owners.setdefault(alt_short, set()).add(canonical)
+                            if "." in norm_alt:
+                                dotted_alt_shorts.add(alt_short)
                     if "." not in alt:
                         short_owner_by_name.setdefault(alt, canonical)
                         if norm_alt and "." not in norm_alt:
                             short_owner_by_name.setdefault(norm_alt, canonical)
+            for alt_short in dotted_alt_shorts:
+                owners = alt_short_owners.get(alt_short, set())
+                if len(owners) == 1:
+                    only_canon = next(iter(owners))
+                    if not (canon_short_owners.get(alt_short, set()) - {only_canon}):
+                        short_owner_by_name.setdefault(alt_short, only_canon)
         self.owner_by_name = owner_by_name
         self.short_owner_by_name = short_owner_by_name
 
     def actual_owner(self, norm_actual: str) -> str | None:
         owner = self.owner_by_name.get(norm_actual)
-        if owner is None and "." in norm_actual:
-            owner = self.short_owner_by_name.get(norm_actual.split(".", 1)[0])
+        if owner is None:
+            if "." in norm_actual:
+                owner = self.short_owner_by_name.get(norm_actual.split(".", 1)[0])
+            else:
+                owner = self.short_owner_by_name.get(norm_actual)
         return owner
 
 
@@ -544,7 +570,7 @@ def natural_key(value: str) -> tuple[tuple[int, object], ...]:
 
 
 def _natural_location_sort_key(location: str, *, is_air: bool = False) -> tuple[int, int, int, str]:
-    """Sort order: AIR partition -> SU numeric (SU2 < SU10) -> POD numeric (POD1 < POD10) -> Core -> lexical."""
+    """Sort order: AIR partition -> SU numeric -> POD numeric -> Compound/Phase -> Core -> lexical."""
     air_rank = 0 if is_air else 1
     cleaned = str(location or "").strip()
     match = _SU_POD_SORT_RE.fullmatch(cleaned)
@@ -555,8 +581,11 @@ def _natural_location_sort_key(location: str, *, is_air: bool = False) -> tuple[
             return (air_rank, 0, num, f"su{num}")
         return (air_rank, 1, num, f"pod{num}")
     if not cleaned or cleaned.casefold() == "core":
-        return (air_rank, 2, 0, "core")
-    return (air_rank, 3, 0, cleaned.casefold())
+        return (air_rank, 3, 0, "core")
+    if re.fullmatch(r"(?:[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-)?(?:su|pod|phase)[0-9]+", cleaned, re.IGNORECASE):
+        padded = re.sub(r"\d+", lambda m: f"{int(m.group(0)):010d}", cleaned.casefold())
+        return (air_rank, 2, 0, padded)
+    return (air_rank, 4, 0, cleaned.casefold())
 
 
 def endpoint_key(endpoint: Endpoint) -> tuple[str, str]:
@@ -971,6 +1000,10 @@ def _valid_unicast_mac(raw: object) -> str:
     if first_octet & 1:
         return ""
     return norm
+
+
+def _mac_to_int(mac: str) -> int:
+    return int(mac.replace(":", ""), 16)
 
 
 def _is_ignored_fdb_ifname(ifname: str) -> bool:
@@ -1754,6 +1787,7 @@ def load_host_interfaces_index(
     inventory_patterns: Mapping[str, list[str]] | None = None,
     inventory_order: Sequence[str] | None = None,
     port_mapping_rules: Mapping[str, Mapping[str, str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[HostInterfacesIndex, list[str]]:
     """Read optional `04-host-interfaces.csv` tolerating omitted trailing commas and missing file."""
     idx = HostInterfacesIndex()
@@ -1831,6 +1865,10 @@ def load_host_interfaces_index(
             continue
 
         role = resolve_inventory_device_type(host, pats, ord_list) if ord_list else ""
+        if ord_list and role in {"", "unknown"} and aliases:
+            canon_owner = _get_alias_index(aliases).actual_owner(normalize_lldp_identity(host))
+            if canon_owner:
+                role = resolve_inventory_device_type(canon_owner, pats, ord_list)
         norm_iface = normalize_interface(
             normalize_host_port(iface, role=role, port_mapping_rules=port_mapping_rules)
         )
@@ -1846,7 +1884,9 @@ def load_host_interfaces_index(
             timestamp=ts,
         )
         idx.entries.append(entry)
-        idx.by_host.setdefault(normalize_lldp_identity(host), []).append(entry)
+        norm_h = normalize_lldp_identity(host)
+        idx.by_host.setdefault(norm_h, []).append(entry)
+        idx.by_short_host.setdefault(norm_h.split(".", 1)[0], []).append(entry)
         if mac:
             idx.by_mac.setdefault(mac, []).append(entry)
         if ip_norm:
@@ -1979,6 +2019,7 @@ def _entries_match_expected_host_port(
 
     # Host matches! Check if interface or bond group matches expected_norm_port.
     host_entries = host_index.by_host.get(normalize_lldp_identity(sample.hostname), [])
+    allow_bdf = _host_has_at_most_two_non_bmc_nics(sample.hostname, host_index, aliases)
     expected_bonds: set[str] = set()
     if expected_norm_port.startswith("bond"):
         expected_bonds.add(expected_norm_port)
@@ -1988,6 +2029,8 @@ def _entries_match_expected_host_port(
 
     for e in entries:
         if e.norm_interface == expected_norm_port:
+            return (True, False, e)
+        if _single_dpu_pcie_ports_match(e.norm_interface, expected_norm_port, allow_bdf=allow_bdf):
             return (True, False, e)
         if expected_bonds and (
             e.norm_interface in expected_bonds
@@ -2003,6 +2046,330 @@ def _entries_match_expected_host_port(
     return (False, True, sample)
 
 
+_BF3_P1_EQUIV = frozenset({"p1", "bf-p1", "enp22s22f0np0"})
+_BF3_P2_EQUIV = frozenset({"p2", "bf-p2", "enp22s22f1np1"})
+_BF3_OOB_EQUIV = frozenset({"bf3-bmc", "bf3-oob", "oob_net0", "bmc-bf3"})
+_OOB_HOST_IFACES = frozenset({
+    "bmc", "rf0", "bf3-bmc", "bf3-oob", "oob_net0", "bmc-bf3", "lom",
+})
+_PCIE_F0_RE = re.compile(r"en[a-z0-9]*f0(?:np0)?", re.IGNORECASE)
+_PCIE_F1_RE = re.compile(r"en[a-z0-9]*f1(?:np1)?", re.IGNORECASE)
+_HIGH_SPEED_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([gmk])\s*(?:bps)?\s*$", re.IGNORECASE)
+
+
+def _is_high_speed_switch_port(sw_name: str, state: InterfaceState) -> bool:
+    spd = (state.speed or "").strip()
+    if spd:
+        m = _HIGH_SPEED_RE.match(spd)
+        if m:
+            val = float(m.group(1))
+            unit = m.group(2).casefold()
+            if unit == "g":
+                return val >= 10.0
+            return False
+    return not normalize_device(sw_name).startswith("oob")
+
+
+def _single_dpu_pcie_ports_match(left_norm: str, right_norm: str, *, allow_bdf: bool) -> bool:
+    if not left_norm or not right_norm:
+        return False
+    if left_norm in _BF3_OOB_EQUIV and right_norm in _BF3_OOB_EQUIV:
+        return True
+    if left_norm in _BF3_P1_EQUIV and right_norm in _BF3_P1_EQUIV:
+        return True
+    if left_norm in _BF3_P2_EQUIV and right_norm in _BF3_P2_EQUIV:
+        return True
+    if allow_bdf:
+        l_p1 = left_norm in _BF3_P1_EQUIV or bool(_PCIE_F0_RE.fullmatch(left_norm))
+        r_p1 = right_norm in _BF3_P1_EQUIV or bool(_PCIE_F0_RE.fullmatch(right_norm))
+        if l_p1 and r_p1:
+            return True
+        l_p2 = left_norm in _BF3_P2_EQUIV or bool(_PCIE_F1_RE.fullmatch(left_norm))
+        r_p2 = right_norm in _BF3_P2_EQUIV or bool(_PCIE_F1_RE.fullmatch(right_norm))
+        if l_p2 and r_p2:
+            return True
+    return False
+
+
+def _host_has_at_most_two_non_bmc_nics(
+    host_name: str,
+    host_index: HostInterfacesIndex | None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
+    if host_index is None or not host_index.present:
+        return True
+    entries = _host_entries_for_device(host_name, host_index, aliases)
+    non_bmc_nics = {
+        e.norm_interface
+        for e in entries
+        if e.norm_interface
+        and not _is_bmc_entry(e)
+        and e.norm_interface not in _OOB_HOST_IFACES
+        and not e.norm_interface.startswith("bond")
+    }
+    return len(non_bmc_nics) <= 2
+
+
+def _is_bmc_entry(entry: HostInterfaceEntry) -> bool:
+    return entry.interface.strip().casefold() == "rf0" or entry.norm_interface == "rf0"
+
+
+def _host_entries_for_device(
+    device_name: str,
+    host_index: HostInterfacesIndex,
+    aliases: Mapping[str, frozenset[str]] | None = None,
+    *,
+    extra_name: str = "",
+) -> list[HostInterfaceEntry]:
+    cand_norms: set[str] = set()
+    for raw_name in (device_name, extra_name):
+        norm = normalize_lldp_identity(raw_name)
+        if norm:
+            cand_norms.add(norm)
+    if aliases and cand_norms:
+        alias_idx = _get_alias_index(aliases)
+        owners: set[str] = set()
+        for nm in list(cand_norms):
+            own = alias_idx.owner_by_name.get(nm) or alias_idx.actual_owner(nm)
+            if own:
+                owners.add(own)
+        for own in owners:
+            cand_norms.add(own)
+            cand_norms.update(aliases.get(own, ()))
+
+    short_norms = {nm.split(".", 1)[0] for nm in cand_norms if nm}
+    found: list[HostInterfaceEntry] = []
+    seen_ids: set[int] = set()
+
+    def _collect(seq: Sequence[HostInterfaceEntry]) -> None:
+        for item in seq:
+            ident = id(item)
+            if ident not in seen_ids:
+                seen_ids.add(ident)
+                found.append(item)
+
+    for nm in cand_norms | short_norms:
+        _collect(host_index.by_host.get(nm, ()))
+    if host_index.by_short_host:
+        for sn in short_norms:
+            _collect(host_index.by_short_host.get(sn, ()))
+    else:
+        for hk, seq in host_index.by_host.items():
+            if hk.split(".", 1)[0] in short_norms:
+                _collect(seq)
+    return found
+
+
+def _peer_has_non_bmc_mac_entries(
+    peer_device: str,
+    host_index: HostInterfacesIndex,
+    aliases: Mapping[str, frozenset[str]] | None = None,
+    *,
+    extra_name: str = "",
+    exp_target_port: str = "",
+) -> bool:
+    entries = _host_entries_for_device(peer_device, host_index, aliases, extra_name=extra_name)
+    if any(bool(e.mac) and not _is_bmc_entry(e) for e in entries):
+        return True
+    if exp_target_port == "rf0" and any(bool(e.mac) and _is_bmc_entry(e) for e in entries):
+        return True
+    return False
+
+
+def _bf3_ports_match(
+    resolved_iface: str,
+    exp_target_port: str,
+    peer_role: str = "",
+    port_mapping_rules: Mapping[str, Mapping[str, str]] | None = None,
+    *,
+    allow_bdf: bool = True,
+) -> bool:
+    raw_norm = normalize_interface(resolved_iface)
+    if raw_norm and raw_norm == exp_target_port:
+        return True
+    mapped_norm = normalize_interface(
+        normalize_host_port(resolved_iface, role=peer_role, port_mapping_rules=port_mapping_rules)
+    )
+    if mapped_norm and mapped_norm == exp_target_port:
+        return True
+    if _single_dpu_pcie_ports_match(raw_norm, exp_target_port, allow_bdf=allow_bdf):
+        return True
+    if mapped_norm and _single_dpu_pcie_ports_match(mapped_norm, exp_target_port, allow_bdf=allow_bdf):
+        return True
+    return False
+
+
+def _lookup_host_planned_data_port_count(
+    host_name: str,
+    peer_name: str,
+    planned_data_ports_by_host: Mapping[str, set[str]] | None,
+    aliases: Mapping[str, frozenset[str]] | None,
+) -> int:
+    if not planned_data_ports_by_host:
+        return 0
+    cand_keys: set[str] = set()
+    for nm in (host_name, peer_name):
+        norm = normalize_lldp_identity(nm)
+        if norm:
+            cand_keys.add(norm)
+            cand_keys.add(norm.split(".", 1)[0])
+    if aliases and cand_keys:
+        alias_idx = _get_alias_index(aliases)
+        for nm in list(cand_keys):
+            own = alias_idx.owner_by_name.get(nm) or alias_idx.actual_owner(nm)
+            if own:
+                cand_keys.add(own)
+                cand_keys.add(own.split(".", 1)[0])
+                for alt in aliases.get(own, ()):
+                    cand_keys.add(alt)
+                    cand_keys.add(alt.split(".", 1)[0])
+    ports: set[str] = set()
+    for k in cand_keys:
+        if k in planned_data_ports_by_host:
+            ports.update(planned_data_ports_by_host[k])
+    return len(ports)
+
+
+def _evaluate_bf3_firmware_lldp(
+    local_label: str,
+    state: InterfaceState,
+    peer: Endpoint,
+    *,
+    bf_match: re.Match[str],
+    mac_port: str,
+    exp_target_port: str,
+    peer_role: str,
+    port_mapping_rules: Mapping[str, Mapping[str, str]] | None,
+    aliases: Mapping[str, frozenset[str]] | None,
+    host_index: HostInterfacesIndex,
+    owners: Sequence[HostInterfaceEntry],
+    planned_data_ports_by_host: Mapping[str, set[str]] | None = None,
+    bmc_hs_dev_macs: Mapping[str, set[str]] | None = None,
+) -> tuple[str, str, str, str]:
+    """Evaluate `node-<bmc_mac>-device-<dev_mac>` firmware LLDP against `04-host-interfaces.csv`."""
+    bmc_mac = _valid_unicast_mac(bf_match.group(1).replace("-", ":"))
+    dev_mac = _valid_unicast_mac(bf_match.group(2).replace("-", ":"))
+    bmc_entries = host_index.by_mac.get(bmc_mac, []) if bmc_mac else []
+    bmc_hosts = {normalize_lldp_identity(e.hostname) for e in bmc_entries}
+
+    if len(bmc_hosts) > 1:
+        return (
+            "SW_LLDP_PRESENT",
+            f"{local_label} is up and reports firmware LLDP "
+            f"{state.remote_host}:{state.remote_port} "
+            f"(ambiguous BMC MAC across multiple hosts: {', '.join(sorted(bmc_hosts))})",
+            "",
+            "",
+        )
+
+    if owners:
+        owner_hosts = {normalize_lldp_identity(e.hostname) for e in owners}
+        if not bmc_hosts or (bmc_hosts & owner_hosts):
+            ok, wrong, rep = _entries_match_expected_host_port(
+                owners, peer, exp_target_port, aliases, host_index,
+            )
+            if ok:
+                chosen = rep or owners[0]
+                return (
+                    "CONFIRMED_HOST_MAC",
+                    f"{local_label} is up and reports firmware LLDP "
+                    f"{state.remote_host}:{state.remote_port} "
+                    f"(verified BCM MAC -> {chosen.hostname}:{chosen.interface})",
+                    chosen.hostname,
+                    chosen.interface,
+                )
+            if wrong and rep is not None:
+                return (
+                    "WRONG_HOST_MAC",
+                    f"{local_label} sees "
+                    f"{state.remote_host}:{state.remote_port} "
+                    f"(BCM MAC -> {rep.hostname}:{rep.interface}), "
+                    f"expected {peer.device}:{peer.interface}",
+                    rep.hostname,
+                    rep.interface,
+                )
+        return ("", "", "", "")
+
+    if len(bmc_hosts) == 1:
+        resolved_host = bmc_entries[0].hostname
+        host_entries = _host_entries_for_device(resolved_host, host_index, aliases)
+        non_bmc_mac_entries = [e for e in host_entries if e.mac and not _is_bmc_entry(e)]
+        allow_bdf = _host_has_at_most_two_non_bmc_nics(resolved_host, host_index, aliases)
+        resolved_iface = ""
+        port_mac_int = _mac_to_int(mac_port)
+
+        for entry in non_bmc_mac_entries:
+            if port_mac_int - _mac_to_int(entry.mac) == 16:
+                resolved_iface = entry.interface
+                break
+
+        if (
+            not resolved_iface
+            and dev_mac
+            and (_mac_to_int(dev_mac) - port_mac_int == 1)
+            and exp_target_port in _BF3_OOB_EQUIV
+        ):
+            resolved_iface = "BF3-BMC"
+
+        if not resolved_iface and not non_bmc_mac_entries and dev_mac:
+            planned_cnt = _lookup_host_planned_data_port_count(
+                resolved_host,
+                peer.device if device_names_match(resolved_host, peer.device, aliases) else "",
+                planned_data_ports_by_host,
+                aliases,
+            )
+            hs_devs = (bmc_hs_dev_macs or {}).get(bmc_mac, set())
+            if planned_cnt <= 2 and len(hs_devs) <= 1:
+                delta = _mac_to_int(dev_mac) - port_mac_int
+                if delta == 21:
+                    resolved_iface = "P1"
+                elif delta == 20:
+                    resolved_iface = "P2"
+
+        if not device_names_match(resolved_host, peer.device, aliases):
+            act_port = resolved_iface or mac_port
+            return (
+                "WRONG_HOST_MAC",
+                f"{local_label} sees {resolved_host}:{act_port} "
+                f"(BCM MAC -> {resolved_host}:{act_port} via {state.remote_host}:{state.remote_port}), "
+                f"expected {peer.device}:{peer.interface}",
+                resolved_host,
+                act_port,
+            )
+
+        if resolved_iface:
+            if _bf3_ports_match(
+                resolved_iface, exp_target_port, peer_role, port_mapping_rules, allow_bdf=allow_bdf
+            ):
+                return (
+                    "CONFIRMED_HOST_MAC",
+                    f"{local_label} is up and reports firmware LLDP "
+                    f"{state.remote_host}:{state.remote_port} "
+                    f"(verified BCM MAC -> {resolved_host}:{resolved_iface})",
+                    resolved_host,
+                    resolved_iface,
+                )
+            return (
+                "WRONG_HOST_MAC",
+                f"{local_label} sees {resolved_host}:{resolved_iface} "
+                f"(BCM MAC -> {resolved_host}:{resolved_iface} via {state.remote_host}:{state.remote_port}), "
+                f"expected {peer.device}:{peer.interface}",
+                resolved_host,
+                resolved_iface,
+            )
+
+        return (
+            "SW_LLDP_PRESENT",
+            f"{local_label} is up and reports firmware LLDP "
+            f"{state.remote_host}:{state.remote_port} "
+            f"(host confirmed via BMC MAC, port unverified; host={resolved_host})",
+            resolved_host,
+            "",
+        )
+
+    return ("", "", "", "")
+
+
 def expected_peer_matches(
     state: InterfaceState,
     peer: Endpoint,
@@ -2011,31 +2378,68 @@ def expected_peer_matches(
     peer_role: str = "",
     port_mapping_rules: Mapping[str, Mapping[str, str]] | None = None,
     host_index: HostInterfacesIndex | None = None,
+    allow_mac_port_without_bcm: bool = False,
+    planned_data_ports_by_host: Mapping[str, set[str]] | None = None,
+    bmc_hs_dev_macs: Mapping[str, set[str]] | None = None,
 ) -> bool:
     if not state.remote_host:
         return False
-    if not device_names_match(state.remote_host, peer.device, aliases):
-        return False
     obs_p = normalize_interface(state.remote_port)
     exp_p = normalize_interface(peer.interface)
-    if obs_p == exp_p:
-        return True
     obs_mapped = normalize_interface(
         normalize_host_port(state.remote_port, role=peer_role, port_mapping_rules=port_mapping_rules)
     )
     exp_mapped = normalize_interface(
         normalize_host_port(peer.interface, role=peer_role, port_mapping_rules=port_mapping_rules)
     )
+    exp_target_port = exp_mapped or exp_p
+    mac_port = _valid_unicast_mac(state.remote_port)
+    if mac_port and host_index is not None and host_index.present:
+        bf_match = _BF_FIRMWARE_NODE_RE.fullmatch(state.remote_host.strip())
+        if bf_match is not None:
+            bf_status, _, _, _ = _evaluate_bf3_firmware_lldp(
+                state.name,
+                state,
+                peer,
+                bf_match=bf_match,
+                mac_port=mac_port,
+                exp_target_port=exp_target_port,
+                peer_role=peer_role,
+                port_mapping_rules=port_mapping_rules,
+                aliases=aliases,
+                host_index=host_index,
+                owners=host_index.by_mac.get(mac_port, []),
+                planned_data_ports_by_host=planned_data_ports_by_host,
+                bmc_hs_dev_macs=bmc_hs_dev_macs,
+            )
+            return bf_status == "CONFIRMED_HOST_MAC"
+    if not device_names_match(state.remote_host, peer.device, aliases):
+        return False
+    if obs_p == exp_p:
+        return True
     if obs_mapped and obs_mapped == exp_mapped:
         return True
+    allow_bdf = _host_has_at_most_two_non_bmc_nics(peer.device, host_index, aliases)
+    if _single_dpu_pcie_ports_match(obs_mapped or obs_p, exp_target_port, allow_bdf=allow_bdf):
+        return True
     # LLDP PortID Subtype 3 (MAC address) on host NICs
-    mac_port = _valid_unicast_mac(state.remote_port)
-    if mac_port and host_index is not None:
-        owners = host_index.by_mac.get(mac_port, [])
-        ok, _wrong, _rep = _entries_match_expected_host_port(
-            owners, peer, exp_mapped or exp_p, aliases, host_index,
-        )
-        if ok:
+    if mac_port:
+        if host_index is not None and host_index.present:
+            owners = host_index.by_mac.get(mac_port, [])
+            ok, _wrong, _rep = _entries_match_expected_host_port(
+                owners, peer, exp_target_port, aliases, host_index,
+            )
+            if ok:
+                return True
+            if not owners and not _peer_has_non_bmc_mac_entries(
+                peer.device,
+                host_index,
+                aliases,
+                extra_name=state.remote_host,
+                exp_target_port=exp_target_port,
+            ):
+                return True
+        elif allow_mac_port_without_bcm:
             return True
     return False
 
@@ -2308,6 +2712,8 @@ def analyze_link(
     switch_l2_states: Mapping[str, SwitchL2State] | None = None,
     arp_mac_map: Mapping[str, list[HostInterfaceEntry]] | None = None,
     bond_expected_peers: Mapping[tuple[str, str], list[Endpoint]] | None = None,
+    planned_data_ports_by_host: Mapping[str, set[str]] | None = None,
+    bmc_hs_dev_macs: Mapping[str, set[str]] | None = None,
 ) -> LinkResult | None:
     sw_idx = _get_switch_set_index(eth_names, aliases)
 
@@ -2421,23 +2827,78 @@ def analyze_link(
             if inventory_order
             else ""
         )
-        status = (
-            "CONFIRMED_SW_SIDE"
-            if expected_peer_matches(
-                state,
-                peer,
-                aliases,
-                peer_role=peer_role,
-                port_mapping_rules=port_mapping_rules,
-                host_index=host_index,
+        exp_p = normalize_interface(peer.interface)
+        exp_mapped = normalize_interface(
+            normalize_host_port(peer.interface, role=peer_role, port_mapping_rules=port_mapping_rules)
+        )
+        exp_target_port = exp_mapped or exp_p
+        mac_port = _valid_unicast_mac(state.remote_port)
+        bf_match = _BF_FIRMWARE_NODE_RE.fullmatch(state.remote_host.strip())
+        status = ""
+        detail = ""
+
+        if mac_port and host_index is not None and host_index.present:
+            owners = _resolve_mac_owners(mac_port, host_index, arp_mac_map or {})
+            if bf_match is not None:
+                bf_status, bf_detail, bf_host, bf_port = _evaluate_bf3_firmware_lldp(
+                    f"{local.device}:{local.interface}",
+                    state,
+                    peer,
+                    bf_match=bf_match,
+                    mac_port=mac_port,
+                    exp_target_port=exp_target_port,
+                    peer_role=peer_role,
+                    port_mapping_rules=port_mapping_rules,
+                    aliases=aliases,
+                    host_index=host_index,
+                    owners=owners,
+                    planned_data_ports_by_host=planned_data_ports_by_host,
+                    bmc_hs_dev_macs=bmc_hs_dev_macs,
+                )
+                if bf_status:
+                    status = bf_status
+                    detail = bf_detail
+                    actual_peer_host = bf_host
+                    actual_peer_port = bf_port
+            elif device_names_match(state.remote_host, peer.device, aliases) and (
+                mac_port in host_index.by_mac or owners
+            ):
+                ok, wrong, rep = _entries_match_expected_host_port(
+                    owners, peer, exp_target_port, aliases, host_index,
+                )
+                if wrong and rep is not None:
+                    status = "WRONG_HOST_MAC"
+                    actual_peer_host = rep.hostname
+                    actual_peer_port = rep.interface
+                    detail = (
+                        f"{local.device}:{local.interface} sees "
+                        f"{state.remote_host}:{state.remote_port} "
+                        f"(BCM MAC -> {rep.hostname}:{rep.interface}), "
+                        f"expected {peer.device}:{peer.interface}"
+                    )
+
+        if not status:
+            no_bcm = host_index is None or not host_index.present
+            status = (
+                "CONFIRMED_SW_SIDE"
+                if expected_peer_matches(
+                    state,
+                    peer,
+                    aliases,
+                    peer_role=peer_role,
+                    port_mapping_rules=port_mapping_rules,
+                    host_index=host_index,
+                    allow_mac_port_without_bcm=no_bcm,
+                    planned_data_ports_by_host=planned_data_ports_by_host,
+                    bmc_hs_dev_macs=bmc_hs_dev_macs,
+                )
+                else "SW_LLDP_PRESENT"
             )
-            else "SW_LLDP_PRESENT"
-        )
-        detail = "; ".join(
-            f"{local.device}:{local.interface} is up and reports "
-            f"{state.remote_host}:{state.remote_port}"
-            for local, _peer, state, _sk2 in checks
-        )
+            detail = "; ".join(
+                f"{local.device}:{local.interface} is up and reports "
+                f"{state.remote_host}:{state.remote_port}"
+                for local, _peer, state, _sk2 in checks
+            )
     return LinkResult(
         link_type, status, link.left.device, link.left.interface,
         link.right.device, link.right.interface, detail, link.line,
@@ -2606,6 +3067,12 @@ EXPECTED_PROVENANCE_KEYS = frozenset({
 })
 
 
+OPTIONAL_XLSX_PROVENANCE_KEYS = frozenset({
+    "lldp_prov_fault_map_sha256",
+    "lldp_prov_intra_rack_sha256",
+})
+
+
 def _compute_eth_provenance_bundle(
     *,
     archive: Path | None = None,
@@ -2731,7 +3198,11 @@ def read_eth_report_provenance(report_path: Path) -> dict[str, str] | None:
         return None
     if props["lldp_prov_schema"] != REPORT_PROVENANCE_SCHEMA:
         return None
-    return {k: props[k] for k in EXPECTED_PROVENANCE_KEYS}
+    out = {k: props[k] for k in EXPECTED_PROVENANCE_KEYS}
+    for opt_k in OPTIONAL_XLSX_PROVENANCE_KEYS:
+        if opt_k in props:
+            out[opt_k] = props[opt_k]
+    return out
 
 
 def _assert_no_display_columns_in_wire(obj: object) -> None:
@@ -2887,7 +3358,13 @@ def _apply_eth_miswire_attribution(
     def norm_port_for(dev_name: str, port_name: str, is_sw: bool) -> str:
         if is_sw or not inventory_order:
             return normalize_interface(port_name)
-        role = resolve_inventory_device_type(dev_name, dict(inventory_patterns or {}), list(inventory_order))
+        pats = dict(inventory_patterns or {})
+        ord_list = list(inventory_order)
+        role = resolve_inventory_device_type(dev_name, pats, ord_list)
+        if role == "unknown":
+            canon = _canonical_dev_key(dev_name, known_devices, aliases)
+            if canon:
+                role = resolve_inventory_device_type(canon, pats, ord_list)
         return normalize_interface(normalize_host_port(port_name, role=role, port_mapping_rules=port_mapping_rules))
 
     mis_inputs = []
@@ -2899,8 +3376,12 @@ def _apply_eth_miswire_attribution(
         if_b = str(item.get("interface_b") or "")
         obs_a = item.get("observation_a") if isinstance(item.get("observation_a"), Mapping) else {}
         obs_b = item.get("observation_b") if isinstance(item.get("observation_b"), Mapping) else {}
-        act_d = str(obs_a.get("remote_host") or item.get("actual_peer_host") or "")
-        act_p = str(obs_a.get("remote_port") or item.get("actual_peer_port") or "")
+        if str(item.get("status") or "") == "WRONG_HOST_MAC" and item.get("actual_peer_host") and item.get("actual_peer_port"):
+            act_d = str(item.get("actual_peer_host") or "")
+            act_p = str(item.get("actual_peer_port") or "")
+        else:
+            act_d = str(obs_a.get("remote_host") or item.get("actual_peer_host") or "")
+            act_p = str(obs_a.get("remote_port") or item.get("actual_peer_port") or "")
         act_b_d = str(obs_b.get("remote_host") or "")
         act_b_p = str(obs_b.get("remote_port") or "")
         b_collected = True
@@ -3034,6 +3515,7 @@ def write_report(
     activity_source_sha256: dict[str, str] | None = None,
     activity_cycle_binding: dict | None = None,
     payload_output: Path | None = None,
+    intra_rack_sha256: str | None = None,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_base = re.sub(r"\.tar\.gz$|\.tgz$", "", archive.name, flags=re.I)
@@ -3156,6 +3638,8 @@ def write_report(
                 "oper_status": obs_a.get("oper") or "up",
                 "device_b": obs_a.get("remote_host") or "",
                 "interface_b": obs_a.get("remote_port") or "",
+                "planned_device_b": item["device_b"],
+                "planned_interface_b": item["interface_b"],
                 "detail": item["detail"],
                 "is_pending_p2p_host": True,
             })
@@ -3227,10 +3711,30 @@ def write_report(
         "collected_ethernet_switches": len(snapshots),
     }
 
+    xlsx_report_provenance = report_provenance
+    if xlsx_report_provenance is not None:
+        if intra_rack_sha256:
+            xlsx_report_provenance = {
+                **xlsx_report_provenance,
+                "lldp_prov_intra_rack_sha256": intra_rack_sha256,
+            }
+        try:
+            from monitor.tools import link_id_ledger
+            mon_dir = link_id_ledger.resolve_project_monitor_dir(output_path)
+            if mon_dir is not None:
+                fmap_file = link_id_ledger.fault_map_path(mon_dir, "eth")
+                if fmap_file.is_file() and not fmap_file.is_symlink():
+                    xlsx_report_provenance = {
+                        **xlsx_report_provenance,
+                        "lldp_prov_fault_map_sha256": _file_sha256(fmap_file),
+                    }
+        except ImportError:
+            pass
+
     reuse_existing_report = (
-        report_provenance is not None
+        xlsx_report_provenance is not None
         and output_path.is_file()
-        and read_eth_report_provenance(output_path) == report_provenance
+        and read_eth_report_provenance(output_path) == xlsx_report_provenance
     )
 
     if reuse_existing_report:
@@ -3251,8 +3755,8 @@ def write_report(
             "miswire_attribution": attribution_meta,
             "warnings": warnings,
         }
-        if report_provenance is not None:
-            xlsx_payload["provenance"] = report_provenance
+        if xlsx_report_provenance is not None:
+            xlsx_payload["provenance"] = xlsx_report_provenance
 
         builder = TOOL_DIR / "build_report.py"
         if not builder.is_file():
@@ -3732,6 +4236,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         if not inventory.is_file():
             raise ValueError(f"inventory file not found: {inventory}")
 
+        if effective_project_dir is None:
+            if inventory.parent.name == "p2p-rules" and inventory.parent.parent.is_dir():
+                effective_project_dir = inventory.parent.parent.resolve()
+            elif alias_authority is not None and alias_authority.name == "04-device-aliases.csv":
+                alias_parent = alias_authority.resolve(strict=False).parent
+                if alias_parent.is_dir() and any(
+                    (alias_parent / m).exists() for m in ("p2p-rules", "01-global.yaml", "02-devices_config.csv", "99-output-p2p")
+                ):
+                    effective_project_dir = alias_parent
+
         if "port_mapping_rules" in explicit and args.port_mapping_rules is not None:
             port_map_path: Path | None = args.port_mapping_rules.expanduser().resolve()
             if not port_map_path.is_file():
@@ -3859,6 +4373,55 @@ def main(argv: Iterable[str] | None = None) -> int:
             )
 
             links = parse_dot(consumed_dot)
+            intra_rack_sha256: str | None = None
+            if effective_project_dir is not None and target_env != "air":
+                try:
+                    from ztp.tools import p2p_standardize as _p2p_std
+                except ImportError:
+                    _p2p_std = None  # type: ignore[assignment]
+                if _p2p_std is not None:
+                    raw_ir_links: list[tuple[str, str, str, str]] = []
+                    ir_wb = _p2p_std.discover_latest_intra_rack_workbook(effective_project_dir)
+                    if ir_wb is not None:
+                        intra_rack_sha256 = _file_sha256(ir_wb)
+                        raw_ir_links = _p2p_std.load_intra_rack_links(
+                            ir_wb,
+                            project_dir=effective_project_dir,
+                            allow_plain_link_sheets=True,
+                        )
+                    elif (effective_project_dir / "p2p.xlsx").is_file():
+                        try:
+                            main_p2p = (effective_project_dir / "p2p.xlsx").resolve(strict=True)
+                            raw_ir_links = _p2p_std.load_intra_rack_links(
+                                main_p2p,
+                                project_dir=effective_project_dir,
+                                allow_plain_link_sheets=False,
+                            )
+                            if raw_ir_links:
+                                intra_rack_sha256 = _file_sha256(main_p2p)
+                        except Exception:
+                            raw_ir_links = []
+                    if raw_ir_links:
+                        seen_exact_eps = {
+                            endpoint_key(ep) for lk in links for ep in (lk.left, lk.right)
+                        }
+                        seen_short_eps = {
+                            (normalize_device(ep.device).split(".", 1)[0], normalize_interface(ep.interface))
+                            for lk in links for ep in (lk.left, lk.right)
+                        }
+                        next_line = max((lk.line for lk in links), default=0) + 1
+                        for tor_sw, sw_port, peer_dev, peer_port in raw_ir_links:
+                            left_ep = Endpoint(tor_sw, sw_port)
+                            right_ep = Endpoint(peer_dev, peer_port)
+                            lk_exact = endpoint_key(left_ep)
+                            lk_short = (normalize_device(tor_sw).split(".", 1)[0], normalize_interface(sw_port))
+                            if lk_exact in seen_exact_eps or lk_short in seen_short_eps:
+                                continue
+                            seen_exact_eps.add(lk_exact)
+                            seen_short_eps.add(lk_short)
+                            links.append(ExpectedLink(left_ep, right_ep, next_line))
+                            next_line += 1
+
             dot_canonicals = {
                 ep.device for link in links for ep in (link.left, link.right)
             }
@@ -3889,6 +4452,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 inventory_patterns=patterns,
                 inventory_order=order,
                 port_mapping_rules=port_map_rules,
+                aliases=base_aliases,
             )
             warnings.extend(hi_warnings)
             arp_mac_map = _build_fabric_arp_mac_to_entries(host_index, switch_l2_states)
@@ -3913,11 +4477,20 @@ def main(argv: Iterable[str] | None = None) -> int:
                 port_map_rules,
             )
 
-            # Group planned peers per `(switch_snapshot_key, bond_norm)` for multi-member static bond checks.
+            # Group planned peers per `(switch_snapshot_key, bond_norm)` for multi-member static bond checks,
+            # and precompute per-host planned data ports + high-speed `<dev_mac>` counts (`P0-2`).
             sw_idx = _get_switch_set_index(eth_names, aliases)
             bond_expected_peers: dict[tuple[str, str], list[Endpoint]] = {}
+            planned_data_ports_by_host: dict[str, set[str]] = {}
             for lk in links:
                 for loc_ep, pr_ep in ((lk.left, lk.right), (lk.right, lk.left)):
+                    if not sw_idx.contains(pr_ep.device):
+                        p_if = normalize_interface(pr_ep.interface)
+                        if p_if and p_if not in _OOB_HOST_IFACES:
+                            h_norm = normalize_lldp_identity(pr_ep.device)
+                            if h_norm:
+                                planned_data_ports_by_host.setdefault(h_norm, set()).add(p_if)
+                                planned_data_ports_by_host.setdefault(h_norm.split(".", 1)[0], set()).add(p_if)
                     sk = matching_snapshot_key(snapshots, loc_ep.device, aliases)
                     if sk is None or sw_idx.contains(pr_ep.device):
                         continue
@@ -3927,6 +4500,19 @@ def main(argv: Iterable[str] | None = None) -> int:
                     b_norm = l2_sw.port_to_bond.get(normalize_interface(loc_ep.interface))
                     if b_norm:
                         bond_expected_peers.setdefault((sk, b_norm), []).append(pr_ep)
+
+            bmc_hs_dev_macs: dict[str, set[str]] = {}
+            for sw_name, sw_ifaces in snapshots.items():
+                for if_st in sw_ifaces.values():
+                    if if_st.oper.casefold() != "up" or not if_st.remote_host or not _is_high_speed_switch_port(sw_name, if_st):
+                        continue
+                    bf_m = _BF_FIRMWARE_NODE_RE.fullmatch(if_st.remote_host.strip())
+                    if bf_m is None:
+                        continue
+                    b_mac = _valid_unicast_mac(bf_m.group(1).replace("-", ":"))
+                    d_mac = _valid_unicast_mac(bf_m.group(2).replace("-", ":"))
+                    if b_mac and d_mac:
+                        bmc_hs_dev_macs.setdefault(b_mac, set()).add(d_mac)
 
             results = [
                 result for link in links
@@ -3943,6 +4529,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                         switch_l2_states=switch_l2_states,
                         arp_mac_map=arp_mac_map,
                         bond_expected_peers=bond_expected_peers,
+                        planned_data_ports_by_host=planned_data_ports_by_host,
+                        bmc_hs_dev_macs=bmc_hs_dev_macs,
                     )
                 ) is not None
             ]
@@ -4018,6 +4606,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 activity_source_sha256=source_sha256,
                 activity_cycle_binding=cycle_binding,
                 payload_output=args.payload_json,
+                intra_rack_sha256=intra_rack_sha256,
             )
     except (OSError, ValueError, tarfile.TarError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -4026,11 +4615,64 @@ def main(argv: Iterable[str] | None = None) -> int:
     counts: dict[str, int] = {}
     for result in results:
         counts[result.status] = counts.get(result.status, 0) + 1
+    sw_other_count = sum(1 for r in results if r.link_type == "SW-OTHER")
+    sw_sw_count = sum(1 for r in results if r.link_type == "SW-SW")
+    matching_count = sum(1 for r in results if r.status in SUCCESS_STATUSES)
+    pending_host_count = sum(
+        1 for r in results if r.status == "NO_LLDP" and r.link_type == "SW-OTHER"
+    )
+    missing_count = sum(
+        1 for r in results if r.status in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}
+    )
+    miswired_count = sum(
+        1
+        for r in results
+        if r.status in {"WRONG_PEER", "SW_LLDP_PRESENT", "WRONG_HOST_MAC"}
+        or (r.status == "NO_LLDP" and r.link_type != "SW-OTHER")
+    )
+    undefined_count = len(unexpected) + pending_host_count
+
+    line_w = 60
+    sep = "─" * line_w
+    cnt_w = 7
+
+    def _section(title: str) -> None:
+        print(f"\n{sep}")
+        print(f"  {title}")
+        print(sep)
+
+    def _count_line(label: str, count: int, *, indent: int = 4) -> None:
+        right = f": {count:>{cnt_w}}"
+        left = f"{' ' * indent}{label}"
+        pad = " " * max(1, line_w - len(left) - len(right))
+        print(f"{left}{pad}{right}")
+
     print(f"Expected DOT: {dot}")
     print(f"Latest archive: {archive}")
     print(f"Collected switches: {len(snapshots)}; analyzed links: {len(results)}")
     print("Status: " + "  ".join(f"{key}={counts[key]}" for key in sorted(counts)))
     print(f"Unexpected LLDP links: {len(unexpected)}; collection warnings: {len(warnings)}")
+
+    _section("Actual Links (lldp)")
+    _count_line("Collected switches", len(snapshots))
+    _count_line("Total analyzed", len(results))
+    _count_line("SW-Host (SW-OTHER)", sw_other_count)
+    _count_line("SW-SW", sw_sw_count)
+    _count_line("Collection warnings", len(warnings))
+
+    _section("P2P Defined Links (dot)")
+    _count_line("Valid", len(links))
+    _count_line("SW-Host (SW-OTHER)", sw_other_count)
+    _count_line("SW-SW", sw_sw_count)
+
+    _section("Validation Results")
+    _count_line("Matching", matching_count)
+    _count_line("Missing", missing_count)
+    _count_line("Undefined", undefined_count)
+    _count_line("Miswired", miswired_count)
+    for key in sorted(counts):
+        _count_line(key, counts[key], indent=8)
+
     print(f"Generated: {report_path}")
     failed = any(result.status not in SUCCESS_STATUSES for result in results) or bool(unexpected)
     return 1 if failed else 0

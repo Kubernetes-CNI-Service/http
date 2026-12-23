@@ -6,8 +6,8 @@ Capabilities:
    - `normalize-dir --input-dir <raw_obs_dir> --output-dir <norm_obs_dir> [--json]`
    - `summarize --file <unhealthy_ports.json> [--json]`
 2. Strict HTTP & JSON integrity gates:
-   - Rejects duplicate JSON keys, `NaN`/`Infinity`, oversize payloads (`>16 MiB` JSON,
-     `>32 MiB` Telemetry CSV, `>256 KiB` per log tail), truncated `Content-Length`,
+   - Rejects duplicate JSON keys, `NaN`/`Infinity`, oversize payloads (`>256 MiB` JSON,
+     `>256 MiB` Telemetry CSV, `>256 KiB` per log tail), truncated `Content-Length`,
      HTML login/error pages, HTTP status != 200, and undeclared pagination/truncation
      keys (`next_page`, `truncated`, `has_more`).
    - Separates valid empty `[]` (`status="complete"`, `green_zero_eligible=True`) from
@@ -38,8 +38,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_args  # noqa: E402
 
-MAX_REST_JSON_BYTES = 16 * 1024 * 1024
-MAX_TELEMETRY_CSV_BYTES = 32 * 1024 * 1024
+MAX_REST_JSON_BYTES = 256 * 1024 * 1024
+MAX_TELEMETRY_CSV_BYTES = 256 * 1024 * 1024
 MAX_LOG_TAIL_BYTES = 256 * 1024
 
 REST_ENDPOINTS: Mapping[str, str] = {

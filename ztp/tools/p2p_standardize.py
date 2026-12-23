@@ -130,6 +130,12 @@ EXCEL_ERROR_TOKENS: frozenset[str] = frozenset({
 METADATA_SHEET_NAMES: frozenset[str] = frozenset({
     "basicdata",
     "intra-rack",
+    "wildcard_rack_template",
+    "wildcard_rack_instances",
+    "oem_rules",
+    "rack_templates",
+    "rack_instances",
+    "summary_and_anomalies",
     "dc floor layout",
     "nodes",
     "server profile",
@@ -187,6 +193,11 @@ _SUBROW_END_DEVICE_RE = re.compile(
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SU_POD_EXPLICIT_RE = re.compile(r"^(su|pod)[\s_-]*([0-9]+)$", re.IGNORECASE)
+_PHASE_EXPLICIT_RE = re.compile(r"^phase[\s_-]*([0-9]+)$", re.IGNORECASE)
+_COMPOUND_SU_POD_RE = re.compile(
+    r"^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)[\s_-]+(su|pod|phase)[\s_-]*([0-9]+)$",
+    re.IGNORECASE,
+)
 _DIGITS_ONLY_RE = re.compile(r"^[0-9]+$")
 _PCI_ADDR_RE = re.compile(r"^(?:[0-9a-fA-F]{4,8}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
 _PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -526,6 +537,157 @@ def _read_verified_xlsx_bytes(
     return path, raw_bytes, digest
 
 
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _col_ref_to_0based(cell_ref: str) -> Optional[int]:
+    letters: list[str] = []
+    for ch in cell_ref:
+        if "A" <= ch <= "Z" or "a" <= ch <= "z":
+            letters.append(ch.upper())
+        else:
+            break
+    if not letters:
+        return None
+    col_1based = 0
+    for ch in letters:
+        col_1based = col_1based * 26 + (ord(ch) - ord("A") + 1)
+    return col_1based - 1
+
+
+def _extract_strikethrough_cells(raw_bytes: bytes) -> dict[str, frozenset[tuple[int, int]]]:
+    """Identify `(row_1based, col_0based)` cells carrying OOXML `<strike/>` font styles per sheet."""
+    result: dict[str, frozenset[tuple[int, int]]] = {}
+    with zipfile.ZipFile(BytesIO(raw_bytes), "r") as zf:
+        name_set = set(zf.namelist())
+        if "xl/styles.xml" not in name_set or "xl/workbook.xml" not in name_set:
+            return result
+        try:
+            styles_root = ET.fromstring(zf.read("xl/styles.xml"))
+        except ET.ParseError:
+            return result
+
+        strike_font_ids: set[int] = set()
+        for child in styles_root:
+            if _xml_local_name(child.tag) == "fonts":
+                font_idx = 0
+                for font_el in child:
+                    if _xml_local_name(font_el.tag) != "font":
+                        continue
+                    is_strike = False
+                    for sub in font_el:
+                        if _xml_local_name(sub.tag) == "strike":
+                            raw_val = sub.attrib.get("val")
+                            is_strike = raw_val is None or raw_val.strip().casefold() not in {
+                                "0", "false", "off",
+                            }
+                    if is_strike:
+                        strike_font_ids.add(font_idx)
+                    font_idx += 1
+                break
+
+        if not strike_font_ids:
+            return result
+
+        strike_style_ids: set[int] = set()
+        for child in styles_root:
+            if _xml_local_name(child.tag) == "cellXfs":
+                style_idx = 0
+                for xf_el in child:
+                    if _xml_local_name(xf_el.tag) != "xf":
+                        continue
+                    apply_font = xf_el.attrib.get("applyFont")
+                    if apply_font is not None and apply_font.strip().casefold() in {"0", "false", "off"}:
+                        style_idx += 1
+                        continue
+                    fid_raw = xf_el.attrib.get("fontId", "")
+                    if fid_raw.isdigit() and int(fid_raw) in strike_font_ids:
+                        strike_style_ids.add(style_idx)
+                    style_idx += 1
+                break
+
+        if not strike_style_ids:
+            return result
+
+        rid_to_part: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in name_set:
+            try:
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for rel_el in rels_root:
+                    if _xml_local_name(rel_el.tag) != "Relationship":
+                        continue
+                    rid = rel_el.attrib.get("Id", "")
+                    target = rel_el.attrib.get("Target", "")
+                    if not rid or not target:
+                        continue
+                    clean_target = target.lstrip("/")
+                    part = clean_target if clean_target in name_set else str(PurePosixPath("xl") / PurePosixPath(clean_target))
+                    rid_to_part[rid] = part
+            except ET.ParseError:
+                return result
+
+        try:
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        except ET.ParseError:
+            return result
+
+        sheet_parts: list[tuple[str, str]] = []
+        for child in wb_root:
+            if _xml_local_name(child.tag) == "sheets":
+                for sh_el in child:
+                    if _xml_local_name(sh_el.tag) != "sheet":
+                        continue
+                    sh_name = sh_el.attrib.get("name", "")
+                    rid = ""
+                    for attr_k, attr_v in sh_el.attrib.items():
+                        if attr_k.endswith("}id") or attr_k == "r:id":
+                            rid = attr_v
+                            break
+                    part = rid_to_part.get(rid, "")
+                    if sh_name and part in name_set:
+                        sheet_parts.append((sh_name, part))
+                break
+
+        for sh_name, part in sheet_parts:
+            try:
+                sh_root = ET.fromstring(zf.read(part))
+            except ET.ParseError:
+                continue
+            hits: set[tuple[int, int]] = set()
+            for child in sh_root:
+                if _xml_local_name(child.tag) != "sheetData":
+                    continue
+                row_cursor = 0
+                for row_el in child:
+                    if _xml_local_name(row_el.tag) != "row":
+                        continue
+                    r_attr = row_el.attrib.get("r", "")
+                    row_num = int(r_attr) if r_attr.isdigit() else (row_cursor + 1)
+                    row_cursor = row_num
+                    row_s = row_el.attrib.get("s")
+                    row_custom_fmt = row_el.attrib.get("customFormat", "0").strip().casefold() not in {
+                        "0", "false", "",
+                    }
+                    col_cursor = -1
+                    for c_el in row_el:
+                        if _xml_local_name(c_el.tag) != "c":
+                            continue
+                        c_ref = c_el.attrib.get("r", "")
+                        parsed_col = _col_ref_to_0based(c_ref) if c_ref else None
+                        col_idx = parsed_col if parsed_col is not None else (col_cursor + 1)
+                        col_cursor = col_idx
+                        cell_s = c_el.attrib.get("s")
+                        if cell_s is None and row_custom_fmt:
+                            cell_s = row_s
+                        if cell_s is not None and cell_s.isdigit() and int(cell_s) in strike_style_ids:
+                            hits.add((row_num, col_idx))
+                break
+            if hits:
+                result[sh_name] = frozenset(hits)
+    return result
+
+
 # ── Cell & text helpers ──────────────────────────────────────────────────────
 
 
@@ -679,6 +841,18 @@ def normalize_su_pod(raw_value: object, header_label: str) -> tuple[str, Optiona
         number = int(explicit.group(2))
         return (f"{kind}{number}", None)
 
+    phase_m = _PHASE_EXPLICIT_RE.fullmatch(text)
+    if phase_m:
+        return (f"Phase{int(phase_m.group(1))}", None)
+
+    compound_m = _COMPOUND_SU_POD_RE.fullmatch(text)
+    if compound_m:
+        prefix = re.sub(r"[\s_]+", "-", compound_m.group(1).strip("-_ ")).upper()
+        raw_kind = compound_m.group(2)
+        kind = "Phase" if raw_kind.casefold() == "phase" else raw_kind.upper()
+        number = int(compound_m.group(3))
+        return (f"{prefix}-{kind}{number}", None)
+
     if _DIGITS_ONLY_RE.fullmatch(text):
         number = int(text)
         return (f"{prefix_default}{number}", None)
@@ -687,7 +861,7 @@ def normalize_su_pod(raw_value: object, header_label: str) -> tuple[str, Optiona
 
 
 def natural_location_sort_key(location: str, *, is_air: bool = False) -> tuple[int, int, int, str]:
-    """Sort order: AIR partition -> SU numeric (SU2 < SU10) -> POD numeric (POD1 < POD10) -> Core -> lexical tie."""
+    """Sort order: AIR partition -> SU numeric -> POD numeric -> Compound/Phase -> Core -> lexical tie."""
     air_rank = 0 if is_air else 1
     cleaned = str(location or "").strip()
     match = _SU_POD_EXPLICIT_RE.fullmatch(cleaned)
@@ -698,8 +872,11 @@ def natural_location_sort_key(location: str, *, is_air: bool = False) -> tuple[i
             return (air_rank, 0, num, f"su{num}")
         return (air_rank, 1, num, f"pod{num}")
     if not cleaned or cleaned.casefold() == "core":
-        return (air_rank, 2, 0, "core")
-    return (air_rank, 3, 0, cleaned.casefold())
+        return (air_rank, 3, 0, "core")
+    if _PHASE_EXPLICIT_RE.fullmatch(cleaned) or _COMPOUND_SU_POD_RE.fullmatch(cleaned):
+        padded = re.sub(r"\d+", lambda m: f"{int(m.group(0)):010d}", cleaned.casefold())
+        return (air_rank, 2, 0, padded)
+    return (air_rank, 4, 0, cleaned.casefold())
 
 
 def _is_basicdata_location_header(raw_cell: object) -> Optional[str]:
@@ -865,6 +1042,7 @@ def _extract_basicdata_from_bytes(
 
         sheet_name = matched_sheets[0]
         ws = wb[sheet_name]
+        bd_strike_cells = _extract_strikethrough_cells(raw_bytes).get(sheet_name, frozenset())
 
         active_loc_col: Optional[int] = None
         active_loc_header: str = ""
@@ -903,9 +1081,17 @@ def _extract_basicdata_from_bytes(
 
             raw_loc_val = row_vals[active_loc_col] if active_loc_col < len(row_vals) else None
             raw_loc_repr = "" if raw_loc_val is None else str(raw_loc_val).strip()
+            loc_cell_struck = (
+                bool(bd_strike_cells)
+                and active_loc_col is not None
+                and (row_number, active_loc_col) in bd_strike_cells
+                and bool(raw_loc_repr)
+            )
 
             for name_col in active_name_cols:
                 if name_col >= len(row_vals):
+                    continue
+                if loc_cell_struck or (bd_strike_cells and (row_number, name_col) in bd_strike_cells):
                     continue
                 raw_dev_cell = row_vals[name_col]
                 if raw_dev_cell is None:
@@ -1121,7 +1307,7 @@ def _is_valid_normalized_location(value: object) -> bool:
         return False
     if value == "Core":
         return True
-    m = re.fullmatch(r"(SU|POD)([0-9]+)", value)
+    m = re.fullmatch(r"(?:[A-Z0-9]+(?:-[A-Z0-9]+)*-)?(SU|POD|Phase)([0-9]+)", value)
     if not m:
         return False
     digits = m.group(2)
@@ -1726,6 +1912,7 @@ def _choose_multi_name_label(
     parsed_sheets: Sequence[tuple[str, Sequence[tuple[int, Mapping[int, str]]], _DetectedSheetLayout]],
     known_short_keys: set[str],
     primary_short_keys: Optional[set[str]] = None,
+    strike_cells_by_sheet: Optional[Mapping[str, frozenset[tuple[int, int]]]] = None,
 ) -> dict[str, str]:
     """Select the device-name column key for sheets with multiple candidate name columns per side.
 
@@ -1756,6 +1943,7 @@ def _choose_multi_name_label(
     for sheet_name, rows, layout in multi_sheets:
         s_prim: Counter[str] = Counter()
         s_all: Counter[str] = Counter()
+        sh_strikes = (strike_cells_by_sheet or {}).get(sheet_name, frozenset())
         for side in (layout.src_side, layout.dst_side):
             if len(side.names) <= 1:
                 continue
@@ -1767,11 +1955,15 @@ def _choose_multi_name_label(
                     device_identity.short_key(vals.get(col, "")) in prim_keys
                     for rno, vals in rows
                     if rno > layout.header_row_1based
+                    and (rno, col) not in sh_strikes
+                    and (rno, side.port) not in sh_strikes
                 )
                 a_matches = sum(
                     device_identity.short_key(vals.get(col, "")) in known_short_keys
                     for rno, vals in rows
                     if rno > layout.header_row_1based
+                    and (rno, col) not in sh_strikes
+                    and (rno, side.port) not in sh_strikes
                 )
                 s_prim[key] += p_matches
                 s_all[key] += a_matches
@@ -2393,10 +2585,12 @@ def standardize_p2p_workbook(
     if scope == "ib" and not parsed_sheet_entries:
         raise ConversionError("no CL/CS sheet with two name/port header pairs was found")
 
+    strike_cells_by_sheet = _extract_strikethrough_cells(raw_bytes)
     chosen_labels = _choose_multi_name_label(
         [(s_name, s_rows, s_layout) for _i, s_name, s_rows, s_layout in parsed_sheet_entries],
         known_short_keys,
         primary_short_keys={device_identity.short_key(h) for _n, h in csv_candidates},
+        strike_cells_by_sheet=strike_cells_by_sheet,
     )
 
     # First pass over extracted rows: classify raw endpoints & match devices
@@ -2423,24 +2617,22 @@ def standardize_p2p_workbook(
         src_port_col = layout.src_side.port
         dst_port_col = layout.dst_side.port
         net_hint = _sheet_network_hint(sheet_name)
+        sheet_strike_cells = strike_cells_by_sheet.get(sheet_name, frozenset())
 
         sheet_row_count = 0
+        skipped_strike_rows = 0
         sheet_conf_accum: list[float] = []
 
         for row_number, vals in sheet_rows:
             if row_number <= layout.header_row_1based:
                 continue
 
+            eff_src_name_col = src_name_col
+            eff_dst_name_col = dst_name_col
             raw_s_dev = vals.get(src_name_col, "")
             raw_s_port = vals.get(src_port_col, "")
             raw_d_dev = vals.get(dst_name_col, "")
             raw_d_port = vals.get(dst_port_col, "")
-
-            if not layout.detected_columns and not all((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
-                continue
-
-            if not any((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
-                continue
 
             if layout.detected_columns:
                 if classify_cell_token(raw_s_dev) != "real" and len(layout.src_side.names) > 1:
@@ -2448,13 +2640,28 @@ def standardize_p2p_workbook(
                         alt_val = vals.get(alt_col, "")
                         if classify_cell_token(alt_val) == "real":
                             raw_s_dev = alt_val
+                            eff_src_name_col = alt_col
                             break
                 if classify_cell_token(raw_d_dev) != "real" and len(layout.dst_side.names) > 1:
                     for alt_col in layout.dst_side.names:
                         alt_val = vals.get(alt_col, "")
                         if classify_cell_token(alt_val) == "real":
                             raw_d_dev = alt_val
+                            eff_dst_name_col = alt_col
                             break
+
+            if not any((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
+                continue
+
+            if sheet_strike_cells and any(
+                (row_number, col_i) in sheet_strike_cells and bool(vals.get(col_i, ""))
+                for col_i in (eff_src_name_col, src_port_col, eff_dst_name_col, dst_port_col)
+            ):
+                skipped_strike_rows += 1
+                continue
+
+            if not layout.detected_columns and not all((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
+                continue
 
             if vals.get(1, "").casefold() == "#n/a" and not any(
                 classify_cell_token(x) == "real" for x in (raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)
@@ -2623,6 +2830,14 @@ def standardize_p2p_workbook(
                 row_diags,
             ))
             sheet_row_count += 1
+
+        if skipped_strike_rows > 0:
+            strike_msg = (
+                f"[P2P-STRIKE] Skipped {skipped_strike_rows} strikethrough decommissioned row(s) "
+                f"in '{sheet_name}'"
+            )
+            diagnostics.append(strike_msg)
+            print(strike_msg, file=sys.stderr)
 
         if not layout.detected_columns:
             sheet_conf = 0.5
@@ -4308,6 +4523,564 @@ def resolve_device_oob_binding(
     )[device_name]
 
 
+# ── Load-free `*intra-rack*.xlsx` latest-version auto-discovery & wildcard expansion ─
+
+_INTRA_RACK_WB_STEM_RE = re.compile(r"intra[-_ ]?rack", re.IGNORECASE)
+_INTRA_RACK_VER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])v(\d+(?:\.\d+)*)|(?<![A-Za-z0-9.])(\d+(?:\.\d+)+)",
+    re.IGNORECASE,
+)
+_BRACKET_RANGE_RE = re.compile(r"\[(\d+)\s*-\s*(\d+)\]")
+_TEMPLATE_VAR_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+def _extract_intra_rack_version_tuple(stem: str) -> tuple[int, ...]:
+    matches = list(_INTRA_RACK_VER_TOKEN_RE.finditer(stem))
+    if not matches:
+        return ()
+    v_explicit = [m.group(1) for m in matches if m.group(1)]
+    raw_ver = v_explicit[-1] if v_explicit else (matches[-1].group(2) or "")
+    if not raw_ver:
+        return ()
+    return tuple(int(part) for part in raw_ver.split("."))
+
+
+def discover_latest_intra_rack_workbook(project_dir: Path) -> Optional[Path]:
+    """Scan `<project>/` and `<project>/p2p/` for `*intra-rack*.xlsx` and return the highest version.
+
+    - Excludes temporary files (`~$*`, `._*`) and empty/non-regular files.
+    - Follows a valid in-project `<project>/intra-rack.xlsx` symlink when no higher-version sibling exists;
+      prefers any higher-version `*intra-rack*.xlsx` (`v1.2 > v1.1 > v1.0 > unversioned`).
+    """
+    proj = Path(project_dir).resolve()
+    if not proj.is_dir():
+        return None
+
+    scan_dirs: list[Path] = [proj]
+    nested_p2p = proj / "p2p"
+    if nested_p2p.is_dir():
+        scan_dirs.append(nested_p2p)
+
+    candidates: list[tuple[tuple[int, ...], list[tuple[int, object]], int, Path]] = []
+    seen_real: set[Path] = set()
+
+    for directory in scan_dirs:
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(("~$", "._")) or entry.suffix.casefold() != ".xlsx":
+                continue
+            if not _INTRA_RACK_WB_STEM_RE.search(entry.stem):
+                continue
+            try:
+                lst = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(lst.st_mode) and lst.st_size > 0:
+                real_p = entry.resolve()
+                seen_real.add(real_p)
+                ver = _extract_intra_rack_version_tuple(entry.stem)
+                candidates.append((
+                    ver,
+                    _natural_sort_parts(entry.name),
+                    1 if directory == proj else 0,
+                    real_p,
+                ))
+            elif directory == proj and stat.S_ISLNK(lst.st_mode):
+                try:
+                    resolved = entry.resolve(strict=True)
+                    rst = resolved.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(rst.st_mode) or rst.st_size <= 0 or resolved.suffix.casefold() != ".xlsx":
+                    continue
+                if not (resolved.is_relative_to(proj) or (nested_p2p.is_dir() and resolved.parent == nested_p2p.resolve())):
+                    continue
+                ver = max(
+                    _extract_intra_rack_version_tuple(entry.stem),
+                    _extract_intra_rack_version_tuple(resolved.stem),
+                )
+                candidates.append((
+                    ver,
+                    _natural_sort_parts(resolved.name),
+                    2,
+                    resolved,
+                ))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[-1][3]
+
+
+def _expand_bracket_or_csv_pattern(raw_text: str) -> list[str]:
+    text = _clean_cell(raw_text)
+    if not text or classify_cell_token(text) != "real":
+        return []
+    expanded: list[str] = []
+    for chunk in text.split(","):
+        part = chunk.strip()
+        if not part or classify_cell_token(part) != "real":
+            continue
+        m = _BRACKET_RANGE_RE.search(part)
+        if m is None:
+            expanded.append(part)
+            continue
+        start_s, end_s = m.group(1), m.group(2)
+        start_i, end_i = int(start_s), int(end_s)
+        width = len(start_s) if (len(start_s) > 1 and (start_s.startswith("0") or len(start_s) == len(end_s))) else 0
+        prefix_lit = part[: m.start()]
+        suffix_lit = part[m.end() :]
+        step = 1 if start_i <= end_i else -1
+        for num in range(start_i, end_i + step, step):
+            num_str = f"{num:0{width}d}" if width > 0 else str(num)
+            expanded.append(f"{prefix_lit}{num_str}{suffix_lit}")
+    return expanded
+
+
+def _substitute_rack_vars(template_str: str, vars_cf: Mapping[str, str]) -> Optional[str]:
+    cleaned = _clean_cell(template_str)
+    if not cleaned or classify_cell_token(cleaned) != "real":
+        return None
+    if "{" not in cleaned:
+        direct = vars_cf.get(cleaned.casefold())
+        return direct if direct is not None else cleaned
+    missing = False
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal missing
+        val = vars_cf.get(match.group(1).casefold(), "")
+        if not val or classify_cell_token(val) != "real":
+            missing = True
+            return ""
+        return val
+
+    rendered = _TEMPLATE_VAR_RE.sub(_repl, cleaned)
+    if missing or "{" in rendered or "}" in rendered or not rendered:
+        return None
+    return rendered
+
+
+def _auto_bind_intra_rack_from_project(
+    project_dir: Optional[Path],
+    oem_rules: list[dict[str, str]],
+    templates_by_name: dict[str, list[tuple[str, str, str, str]]],
+) -> list[tuple[str, str, str, str]]:
+    """Tier 2 (BasicData) & Tier 3 (Hostname rack-token) auto-binding when `Rack_Instances` has no active rows."""
+    if project_dir is None or not project_dir.is_dir() or not oem_rules:
+        return []
+    active_rules = [
+        r for r in oem_rules
+        if str(r.get("default_active", "yes")).strip().casefold() in {"yes", "true", "1", ""}
+    ]
+    if not active_rules:
+        return []
+
+    oob_canon_by_sk: dict[str, str] = {}
+    nvl_by_rack: dict[str, list[tuple[int, str]]] = {}
+    seen_nvl: set[str] = set()
+    all_csv_hosts: list[tuple[str, str]] = []
+    dev_csv = project_dir / "02-devices_config.csv"
+    if dev_csv.is_file():
+        try:
+            with dev_csv.open(encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(line for line in handle if line.strip() and not line.lstrip().startswith("#")):
+                    hn = str(row.get("hostname") or "").strip()
+                    tp = str(row.get("type") or "").strip().casefold()
+                    if not hn or hn.startswith("#"):
+                        continue
+                    sk = hn.split(".")[0].casefold()
+                    all_csv_hosts.append((hn, tp))
+                    if tp in {"eth", "eth_spx", "spx"}:
+                        oob_canon_by_sk[sk] = hn
+                    elif tp == "nvl" and sk not in seen_nvl:
+                        m_nv = re.match(r"^nvlsw-(.+)-sw0*(\d+)$", sk)
+                        if m_nv:
+                            seen_nvl.add(sk)
+                            nvl_by_rack.setdefault(m_nv.group(1).casefold(), []).append((int(m_nv.group(2)), hn))
+        except OSError:
+            pass
+
+    psu_by_rack: dict[str, list[str]] = {}
+    host_csv = project_dir / "04-host-interfaces.csv"
+    if host_csv.is_file():
+        try:
+            seen_psu: set[str] = set()
+            with host_csv.open(encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(line for line in handle if line.strip() and not line.lstrip().startswith("#")):
+                    hn = str(row.get("hostname") or "").strip()
+                    if not hn:
+                        continue
+                    sk = hn.split(".")[0].casefold()
+                    m_nv = re.match(r"^nvlsw-(.+)-sw0*(\d+)$", sk)
+                    if m_nv and sk not in seen_nvl:
+                        seen_nvl.add(sk)
+                        nvl_by_rack.setdefault(m_nv.group(1).casefold(), []).append((int(m_nv.group(2)), hn))
+                        continue
+                    m_psu = re.match(r"^psu-(.+)-(psu[0-9a-z]+)$", hn, re.I)
+                    if m_psu and hn.casefold() not in seen_psu:
+                        seen_psu.add(hn.casefold())
+                        psu_by_rack.setdefault(m_psu.group(1).casefold(), []).append(hn)
+        except OSError:
+            pass
+
+    def _norm_rack_tag(hall: str, row_s: str, rack_s: str) -> str:
+        r_num = re.sub(r"\D+", "", rack_s)
+        w_num = re.sub(r"\D+", "", row_s)
+        h_clean = hall.strip().casefold()
+        if h_clean and w_num and r_num:
+            return f"{h_clean}-r{int(w_num):02d}rack{int(r_num):02d}"
+        if w_num and r_num:
+            return f"r{int(w_num):02d}rack{int(r_num):02d}"
+        return (rack_s or "").strip().casefold()
+
+    main_p2p: Optional[Path] = None
+    p_link = project_dir / "p2p.xlsx"
+    if p_link.is_file() and not re.search(r"intra[-_ ]?rack", p_link.resolve().stem, re.I):
+        main_p2p = p_link.resolve()
+    else:
+        for cand_dir in (project_dir, project_dir / "p2p"):
+            if cand_dir.is_dir():
+                cands = [
+                    p for p in sorted(cand_dir.glob("*.xlsx"))
+                    if p.is_file() and not p.name.startswith("~$")
+                    and "cvt-template" not in p.name.casefold()
+                    and not re.search(r"intra[-_ ]?rack", p.stem, re.I)
+                ]
+                if cands:
+                    main_p2p = cands[-1]
+                    break
+
+    rack_groups: dict[str, dict[str, list[tuple[int, str]]]] = {}
+    found_basicdata = False
+    external_psu_names: set[str] = set()
+    if main_p2p is not None and main_p2p.is_file():
+        try:
+            _p, p2p_raw_bytes, _sha = _read_verified_xlsx_bytes(main_p2p)
+            p2p_strike_map = _extract_strikethrough_cells(p2p_raw_bytes)
+            wb_p2p = openpyxl.load_workbook(BytesIO(p2p_raw_bytes), read_only=True, data_only=True)
+            try:
+                for sh_n in wb_p2p.sheetnames:
+                    if sh_n.strip().upper().startswith("OOB") and sh_n.strip().casefold() not in AUXILIARY_SHEET_NAMES:
+                        for r_vals in wb_p2p[sh_n].iter_rows(values_only=True):
+                            for cv in r_vals:
+                                ct = _clean_cell(cv)
+                                if ct and ("psu" in ct.casefold() or "powershelf" in ct.casefold()):
+                                    external_psu_names.add(ct.casefold())
+
+                bd_sheet = next((s for s in wb_p2p.sheetnames if s.strip().casefold() == "basicdata"), None)
+                if bd_sheet is not None:
+                    found_basicdata = True
+                    bd_strike = p2p_strike_map.get(bd_sheet, frozenset())
+                    ws_bd = wb_p2p[bd_sheet]
+                    bd_hdr: dict[str, int] = {}
+                    for r_no, r_vals in enumerate(ws_bd.iter_rows(values_only=True), start=1):
+                        if not r_vals or all(_clean_cell(v) == "" for v in r_vals):
+                            continue
+                        low_cells = [re.sub(r"\s+", " ", _clean_cell(v)).strip().casefold() for v in r_vals]
+                        if ("rack" in low_cells or "rack name" in low_cells) and (
+                            "hostname" in low_cells or "name" in low_cells or "device" in low_cells
+                        ):
+                            bd_hdr = {k: ci for ci, k in enumerate(low_cells) if k}
+                            continue
+                        if not bd_hdr:
+                            continue
+                        hn_col = bd_hdr.get("hostname", bd_hdr.get("device", bd_hdr.get("name", 0)))
+                        nm_col = bd_hdr.get("name", hn_col)
+                        if bd_strike and ((r_no, hn_col) in bd_strike or (r_no, nm_col) in bd_strike):
+                            continue
+                        name_v = _clean_cell(r_vals[nm_col]) if nm_col < len(r_vals) else ""
+                        hn_v = _clean_cell(r_vals[hn_col]) if hn_col < len(r_vals) else ""
+                        fp_col = bd_hdr.get("fixed parameters", bd_hdr.get("fabric", -1))
+                        fp_v = _clean_cell(r_vals[fp_col]).casefold() if 0 <= fp_col < len(r_vals) else ""
+                        rl_col = bd_hdr.get("role", -1)
+                        rl_v = _clean_cell(r_vals[rl_col]).casefold() if 0 <= rl_col < len(r_vals) else ""
+                        hall_col = bd_hdr.get("data hall", bd_hdr.get("datahall", bd_hdr.get("floor", -1)))
+                        hall_v = _clean_cell(r_vals[hall_col]) if 0 <= hall_col < len(r_vals) else ""
+                        row_v = _clean_cell(r_vals[bd_hdr["row"]]) if "row" in bd_hdr and bd_hdr["row"] < len(r_vals) else ""
+                        rk_col = bd_hdr.get("rack", bd_hdr.get("rack name", -1))
+                        rack_v = _clean_cell(r_vals[rk_col]) if 0 <= rk_col < len(r_vals) else ""
+                        u_col = bd_hdr.get("u", bd_hdr.get("ru", bd_hdr.get("unit", -1)))
+                        u_raw = _clean_cell(r_vals[u_col]) if 0 <= u_col < len(r_vals) else "0"
+                        seq_raw = _clean_cell(r_vals[bd_hdr["seq"]]) if "seq" in bd_hdr and bd_hdr["seq"] < len(r_vals) else "0"
+                        m_u = re.search(r"\d+", u_raw)
+                        m_sq = re.search(r"\d+", seq_raw)
+                        u_num = int(m_u.group(0)) if m_u else 0
+                        seq_num = int(m_sq.group(0)) if m_sq else u_num
+                        dev_name = hn_v or name_v
+                        if not dev_name or not rack_v:
+                            continue
+                        rtag = _norm_rack_tag(hall_v, row_v, rack_v)
+                        grp = rack_groups.setdefault(rtag, {"tors": [], "trays": [], "nvl": [], "tags": []})
+                        if fp_v:
+                            grp["tags"].append((0, fp_v))
+                        low_combo = f"{name_v} {hn_v} {fp_v}".casefold()
+                        if rl_v == "oob" or "oob" in f"{name_v} {hn_v}".casefold() or hn_v.split(".")[0].casefold() in oob_canon_by_sk and "oob" in hn_v.casefold():
+                            canon_sw = oob_canon_by_sk.get(hn_v.split(".")[0].casefold(), dev_name)
+                            grp["tors"].append((seq_num or u_num, canon_sw))
+                        elif "nvlsw" in low_combo or "-nvl-" in low_combo or rl_v == "nvl":
+                            grp["nvl"].append((seq_num or u_num, dev_name))
+                        elif rl_v not in {"lf", "sp", "leaf", "spine"} and not dev_name.casefold().startswith(("ew-", "ns-", "ibsw-", "eth-", "psu-")) and (
+                            "-ct-" in low_combo or "gb300" in low_combo or "gb200" in low_combo or "-ctr-" in low_combo
+                        ):
+                            grp["trays"].append((u_num * 100 + seq_num, dev_name))
+            finally:
+                wb_p2p.close()
+        except Exception:
+            pass
+
+    if not found_basicdata and not rack_groups:
+        rack_tok_re = re.compile(r"((?:\d+[-_])?r\d+rack\d+|\b\d+r\d+\b)", re.I)
+        for hn, tp in all_csv_hosts:
+            m_rt = rack_tok_re.search(hn)
+            if not m_rt:
+                continue
+            rtag = m_rt.group(1).casefold()
+            grp = rack_groups.setdefault(rtag, {"tors": [], "trays": [], "nvl": [], "tags": [(0, "gb300")]})
+            m_tail = re.search(r"(\d+)(?:\D*)$", hn.split(".")[0])
+            idx_n = int(m_tail.group(1)) if m_tail else 0
+            if tp in {"eth", "eth_spx", "spx"} and ("oob" in hn.casefold() or "tor" in hn.casefold()):
+                grp["tors"].append((idx_n, hn))
+            elif tp == "nvl":
+                grp["nvl"].append((idx_n, hn))
+
+    out_links: list[tuple[str, str, str, str]] = []
+    for rtag in sorted(rack_groups, key=_natural_sort_parts):
+        grp = rack_groups[rtag]
+        tors = [h for _, h in sorted(grp["tors"])]
+        trays = [h for _, h in sorted(grp["trays"])]
+        nvls = [h for _, h in sorted(nvl_by_rack.get(rtag, grp["nvl"]))]
+        psus = sorted(psu_by_rack.get(rtag, []), key=_natural_sort_parts)
+        tag_text = " ".join(t for _, t in grp["tags"]) + " " + " ".join(trays[:1] + nvls[:1])
+        for rule in active_rules:
+            tpl_name = rule["template_name"]
+            kw = rule.get("keyword", "").casefold()
+            n_trays = int(rule.get("trays", "18") or "18")
+            n_tors = int(rule.get("tors", "2") or "2")
+            psu_mode = rule.get("psu_mode", "auto").casefold()
+            if kw and kw not in tag_text.casefold():
+                continue
+            if len(tors) != n_tors or len(trays) != n_trays:
+                continue
+            tpl_rows = templates_by_name.get(tpl_name.casefold(), [])
+            if not tpl_rows:
+                continue
+            vars_cf: dict[str, str] = {"tor_a": tors[0]}
+            if len(tors) >= 2:
+                vars_cf["tor_b"] = tors[1]
+            for i_t, t_hn in enumerate(trays, start=1):
+                vars_cf[f"tray_{i_t:02d}"] = t_hn
+                vars_cf[f"tray_{i_t}"] = t_hn
+            for i_n, n_hn in enumerate(nvls, start=1):
+                vars_cf[f"nvsw_{i_n:02d}"] = n_hn
+                vars_cf[f"nvsw_{i_n}"] = n_hn
+            if psu_mode not in {"none", "no"}:
+                eff_psus = [p for p in psus if p.casefold() not in external_psu_names] if psu_mode == "auto" else psus
+                for i_p, p_hn in enumerate(eff_psus, start=1):
+                    vars_cf[f"psu_{i_p:02d}"] = p_hn
+                    vars_cf[f"psu_{i_p}"] = p_hn
+            for raw_sw, raw_sp, raw_pd, raw_pp in tpl_rows:
+                sw = _substitute_rack_vars(raw_sw, vars_cf)
+                sp = _substitute_rack_vars(raw_sp, vars_cf)
+                pd_dev = _substitute_rack_vars(raw_pd, vars_cf)
+                pp = _substitute_rack_vars(raw_pp, vars_cf)
+                if sw and sp and pd_dev and pp:
+                    out_links.append((sw, sp, pd_dev, pp))
+            break
+    return out_links
+
+
+def load_intra_rack_links(
+    workbook_path: Path,
+    *,
+    project_dir: Optional[Path] = None,
+    allow_plain_link_sheets: bool = True,
+) -> list[tuple[str, str, str, str]]:
+    """Expand multi-OEM `Rack_Templates` + `Rack_Instances` / `OEM_Rules` (or legacy/plain sheets) into `(sw, sw_port, peer, peer_port)`."""
+    path, raw_bytes, _digest = _read_verified_xlsx_bytes(workbook_path)
+    eff_proj = project_dir
+    if eff_proj is None:
+        if (path.parent / "02-devices_config.csv").is_file():
+            eff_proj = path.parent
+        elif path.parent.name.casefold() == "p2p" and (path.parent.parent / "02-devices_config.csv").is_file():
+            eff_proj = path.parent.parent
+    strike_by_sheet = _extract_strikethrough_cells(raw_bytes)
+    wb = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        norm_sheet_map = {
+            re.sub(r"[\s-]+", "_", name.strip()).casefold(): name
+            for name in wb.sheetnames
+        }
+        tpl_sheet_key = next((k for k in ("rack_templates", "wildcard_rack_template") if k in norm_sheet_map), None)
+        inst_sheet_key = next((k for k in ("rack_instances", "wildcard_rack_instances") if k in norm_sheet_map), None)
+        if tpl_sheet_key is not None:
+            templates_by_name: dict[str, list[tuple[str, str, str, str]]] = {}
+            default_tpl_key = ""
+
+            def _parse_tpl_ws(ws_obj, s_name: str, forced_tpl_name: str = "") -> None:
+                nonlocal default_tpl_key
+                t_strike = strike_by_sheet.get(s_name, frozenset())
+                t_hdr: dict[str, int] = {}
+                for r_no, r_vals in enumerate(ws_obj.iter_rows(values_only=True), start=1):
+                    if not r_vals or all(_clean_cell(v) == "" for v in r_vals):
+                        continue
+                    first_tok = _clean_cell(r_vals[0])
+                    if first_tok.startswith("#"):
+                        continue
+                    if not t_hdr:
+                        for c_i, v in enumerate(r_vals):
+                            hk = re.sub(r"[\s-]+", "_", _clean_cell(v)).casefold()
+                            if hk:
+                                t_hdr[hk] = c_i
+                        continue
+                    tn_col = t_hdr.get("template_name")
+                    tname = forced_tpl_name or (_clean_cell(r_vals[tn_col]) if tn_col is not None and tn_col < len(r_vals) else "default")
+                    if not tname:
+                        tname = "default"
+                    sw_col = t_hdr.get("switch_role", t_hdr.get("switch", 1 if tn_col is not None else 0))
+                    sp_col = t_hdr.get("switch_port", 2 if tn_col is not None else 1)
+                    ps_col = t_hdr.get("peer_slot", t_hdr.get("peer_device", t_hdr.get("peer", 4 if tn_col is not None else 3)))
+                    pp_col = t_hdr.get("peer_port", 5 if tn_col is not None else 4)
+                    key_cols = (sw_col, sp_col, ps_col, pp_col)
+                    if t_strike and any((r_no, ci) in t_strike and ci < len(r_vals) and _clean_cell(r_vals[ci]) for ci in key_cols):
+                        continue
+                    vals_4 = tuple(_clean_cell(r_vals[ci]) if ci < len(r_vals) else "" for ci in key_cols)
+                    if all(classify_cell_token(x) == "real" for x in vals_4):
+                        tk = tname.casefold()
+                        if not default_tpl_key:
+                            default_tpl_key = tk
+                        templates_by_name.setdefault(tk, []).append(vals_4)  # type: ignore[arg-type]
+
+            _parse_tpl_ws(wb[norm_sheet_map[tpl_sheet_key]], norm_sheet_map[tpl_sheet_key])
+            for raw_sn in wb.sheetnames:
+                if raw_sn.strip().casefold().startswith("template_"):
+                    _parse_tpl_ws(wb[raw_sn], raw_sn, forced_tpl_name=raw_sn.strip()[9:])
+
+            oem_rules: list[dict[str, str]] = []
+            if "oem_rules" in norm_sheet_map:
+                ws_r = wb[norm_sheet_map["oem_rules"]]
+                r_hdr: dict[str, int] = {}
+                for r_vals in ws_r.iter_rows(values_only=True):
+                    if not r_vals or all(_clean_cell(v) == "" for v in r_vals):
+                        continue
+                    if _clean_cell(r_vals[0]).startswith("#"):
+                        continue
+                    if not r_hdr:
+                        for c_i, v in enumerate(r_vals):
+                            hk = re.sub(r"[\s-]+", "_", _clean_cell(v)).casefold()
+                            if hk:
+                                r_hdr[hk] = c_i
+                        continue
+                    tn = _clean_cell(r_vals[r_hdr["template_name"]]) if "template_name" in r_hdr and r_hdr["template_name"] < len(r_vals) else ""
+                    if tn:
+                        oem_rules.append({
+                            "template_name": tn,
+                            "keyword": _clean_cell(r_vals[r_hdr["device_type_keyword"]]) if "device_type_keyword" in r_hdr and r_hdr["device_type_keyword"] < len(r_vals) else "",
+                            "trays": _clean_cell(r_vals[r_hdr["trays_per_rack"]]) if "trays_per_rack" in r_hdr and r_hdr["trays_per_rack"] < len(r_vals) else "18",
+                            "tors": _clean_cell(r_vals[r_hdr["tors_per_rack"]]) if "tors_per_rack" in r_hdr and r_hdr["tors_per_rack"] < len(r_vals) else "2",
+                            "psu_mode": _clean_cell(r_vals[r_hdr["powershelves_mode"]]) if "powershelves_mode" in r_hdr and r_hdr["powershelves_mode"] < len(r_vals) else "auto",
+                            "default_active": _clean_cell(r_vals[r_hdr["default_active"]]) if "default_active" in r_hdr and r_hdr["default_active"] < len(r_vals) else "yes",
+                        })
+
+            out_links: list[tuple[str, str, str, str]] = []
+            active_instance_count = 0
+            if inst_sheet_key is not None:
+                inst_name = norm_sheet_map[inst_sheet_key]
+                inst_strike = strike_by_sheet.get(inst_name, frozenset())
+                ws_inst = wb[inst_name]
+                inst_hdr: list[tuple[int, str]] = []
+                for r_no, r_vals in enumerate(ws_inst.iter_rows(values_only=True), start=1):
+                    if not r_vals or all(_clean_cell(v) == "" for v in r_vals):
+                        continue
+                    first_cell = _clean_cell(r_vals[0])
+                    if first_cell.startswith("#"):
+                        continue
+                    if not inst_hdr:
+                        for c_i, v in enumerate(r_vals):
+                            hk = re.sub(r"[\s-]+", "_", _clean_cell(v)).strip("_")
+                            if hk:
+                                inst_hdr.append((c_i, hk))
+                        continue
+                    if inst_strike and any(
+                        (r_no, c_i) in inst_strike and c_i < len(r_vals) and _clean_cell(r_vals[c_i])
+                        for c_i, _ in inst_hdr
+                    ):
+                        continue
+                    vars_cf: dict[str, str] = {}
+                    chosen_tpl = default_tpl_key
+                    for c_i, col_name in inst_hdr:
+                        cell_txt = _clean_cell(r_vals[c_i]) if c_i < len(r_vals) else ""
+                        if not cell_txt or classify_cell_token(cell_txt) != "real":
+                            continue
+                        col_cf = col_name.casefold()
+                        if col_cf == "template_name":
+                            chosen_tpl = cell_txt.casefold()
+                        elif col_cf.endswith("_pattern") or col_cf.endswith("_list"):
+                            prefix = col_cf.rsplit("_", 1)[0]
+                            items = _expand_bracket_or_csv_pattern(cell_txt)
+                            for idx_1, item_val in enumerate(items, start=1):
+                                vars_cf[f"{prefix}_{idx_1:02d}"] = item_val
+                                vars_cf[f"{prefix}_{idx_1}"] = item_val
+                                if len(items) >= 100:
+                                    vars_cf[f"{prefix}_{idx_1:03d}"] = item_val
+                        else:
+                            vars_cf[col_cf] = cell_txt
+                    if not vars_cf:
+                        continue
+                    active_instance_count += 1
+                    for raw_sw, raw_sp, raw_pd, raw_pp in templates_by_name.get(chosen_tpl, ()):
+                        sw = _substitute_rack_vars(raw_sw, vars_cf)
+                        sp = _substitute_rack_vars(raw_sp, vars_cf)
+                        pd_dev = _substitute_rack_vars(raw_pd, vars_cf)
+                        pp = _substitute_rack_vars(raw_pp, vars_cf)
+                        if sw and sp and pd_dev and pp:
+                            out_links.append((sw, sp, pd_dev, pp))
+
+            if active_instance_count == 0 and oem_rules:
+                return _auto_bind_intra_rack_from_project(eff_proj, oem_rules, templates_by_name)
+            return out_links
+
+        if not allow_plain_link_sheets:
+            return []
+
+        plain_links: list[tuple[str, str, str, str]] = []
+        skip_exact = {"basicdata", "dc floor layout", "nodes", "server profile", "readme", "cover", "oem_rules"}
+        for sheet_name in wb.sheetnames:
+            scf = sheet_name.strip().casefold()
+            if scf in skip_exact or scf.startswith("summary"):
+                continue
+            ws = wb[sheet_name]
+            sheet_rows: list[tuple[int, dict[int, str]]] = []
+            for row_number, raw_row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if not raw_row:
+                    continue
+                vals = {ci: _clean_cell(cv) for ci, cv in enumerate(raw_row) if _clean_cell(cv)}
+                if vals:
+                    sheet_rows.append((row_number, vals))
+            layout = _detect_sheet_layout(sheet_rows)
+            if layout is None:
+                continue
+            src_name_col = layout.src_side.names[-1]
+            dst_name_col = layout.dst_side.names[-1]
+            src_port_col = layout.src_side.port
+            dst_port_col = layout.dst_side.port
+            sh_strike = strike_by_sheet.get(sheet_name, frozenset())
+            for row_number, vals in sheet_rows:
+                if row_number <= layout.header_row_1based:
+                    continue
+                cols_4 = (src_name_col, src_port_col, dst_name_col, dst_port_col)
+                if sh_strike and any((row_number, ci) in sh_strike and bool(vals.get(ci, "")) for ci in cols_4):
+                    continue
+                s_dev, s_port, d_dev, d_port = (vals.get(ci, "") for ci in cols_4)
+                if all(classify_cell_token(x) == "real" for x in (s_dev, s_port, d_dev, d_port)):
+                    plain_links.append((s_dev, s_port, d_dev, d_port))
+        return plain_links
+    finally:
+        wb.close()
+
+
 __all__ = [
     "ALL_LINKS_CSV_HEADERS",
     "AUXILIARY_SHEET_NAMES",
@@ -4341,9 +5114,11 @@ __all__ = [
     "StandardizedWorkbook",
     "classify_cell_token",
     "classify_raw_endpoint",
+    "discover_latest_intra_rack_workbook",
     "extract_basicdata_locations",
     "extract_intra_rack_sheet",
     "is_intra_rack_sheet_name",
+    "load_intra_rack_links",
     "lookup_device_location",
     "match_endpoint_device",
     "natural_location_sort_key",

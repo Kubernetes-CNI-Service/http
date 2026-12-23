@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Package 3-layer management-server project backup, service snapshot & archive (`v3.1.22` REQ22-B / REQ27).
 
-Produces a self-contained `0600` `<project>-<YYYYMMDD-HHMMSS>-download.tar.gz` containing:
+Produces a self-contained `0600` `<project>-download-<YYYYMMDD>.tar.gz` containing:
   1. `DAY0-Prepare/<project>/`: complete project inputs, outputs (`99-output-*`), credentials
      (`cre.json`, `bcm-*.pem/key`), and materialized external input symlinks (`symlink-manifest.json`).
   2. `runtime-tree/`: active project's published DHCP/Cumulus/NVOS/ZTP/monitor/infra runtime files.
@@ -78,7 +78,7 @@ HELP_EPILOG = """
   sudo python3 tools/tar-for-download.py --all-day0
 
 从本地下载：
-  scp -P 21018 ubuntu@ztp-admin.example:/tmp/*-download.tar.gz .
+  scp -P 21018 ubuntu@ztp-admin.example:/tmp/*-download-*.tar.gz .
 """
 
 
@@ -162,9 +162,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def default_output(label: str) -> Path:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d")
     safe = "".join(char if char.isalnum() or char in "._-" else "_" for char in label)
-    return Path("/tmp") / f"{safe}-{stamp}-download.tar.gz"
+    return Path("/tmp") / f"{safe}-download-{stamp}.tar.gz"
 
 
 def validate_scope_options(args: argparse.Namespace) -> None:
@@ -185,6 +185,11 @@ def resolve_output(
     raw_output = (Path(value) if value is not None else default_output(label)).expanduser()
     if not raw_output.is_absolute():
         raw_output = Path.cwd() / raw_output
+    if value is not None:
+        if sys.platform == "darwin" and raw_output == Path("/tmp") and raw_output.is_dir():
+            raw_output = raw_output.resolve()
+        if not raw_output.is_symlink() and raw_output.is_dir():
+            raw_output = raw_output / default_output(label).name
     parent_resolved = raw_output.parent.resolve(strict=False)
     output = parent_resolved / raw_output.name
     try:
@@ -943,7 +948,7 @@ def create_day0_archive(
                     "projects": [item.name for item in sources],
                     "all_day0": all_day0,
                     "git_head": git_head,
-                    "revision": "v3.1.22",
+                    "revision": "v3.1.24",
                     "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "services_stopped_before_archive": bool(services_stopped),
                     "files": [manifest_files[k] for k in sorted(manifest_files)],

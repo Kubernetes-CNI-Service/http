@@ -90,10 +90,25 @@
   <dialog id="yaml-backup-dialog" class="yaml-backup-dialog">
     <form onsubmit="submitYamlBackupDialog(event)">
       <strong id="yaml-backup-dialog-title">Backup Config</strong>
-      <label>Shared Switch Password
-        <input id="yaml-backup-password" type="password" autocomplete="current-password" maxlength="1024">
-      </label>
-      <small>Submitted via this HTTP session; kept only in root worker memory during auto-backup and passed to short-lived SSH helpers. Leave blank to use SSH key / passwordless sudo only.</small>
+      <small>Click <strong>Start</strong> directly to run passwordless SSH-key / <code>sudo -n</code> backup, or expand optional per-platform passwords below if needed.</small>
+      <details class="yaml-backup-adv">
+        <summary>Optional Per-Platform Passwords (ETH / IB / NVL)</summary>
+        <div class="yaml-backup-adv-grid">
+          <label>ETH Password (<code>cumulus</code>)
+            <input id="yaml-backup-pw-eth" type="password" autocomplete="off" maxlength="1024" placeholder="Optional ETH cumulus password">
+          </label>
+          <label>IB Password (<code>admin</code>)
+            <input id="yaml-backup-pw-ib" type="password" autocomplete="off" maxlength="1024" placeholder="Optional IB admin password">
+          </label>
+          <label>NVL Password (<code>admin</code>)
+            <input id="yaml-backup-pw-nvl" type="password" autocomplete="off" maxlength="1024" placeholder="Optional NVL admin password">
+          </label>
+          <label>Shared Switch Password (Fallback)
+            <input id="yaml-backup-password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Optional shared fallback password">
+          </label>
+        </div>
+      </details>
+      <small>Submitted via this HTTP session; kept only in root worker memory during backup and passed to short-lived SSH helpers.</small>
       <menu>
         <button type="button" onclick="closeYamlBackupDialog()">Cancel</button>
         <button type="submit">Start</button>
@@ -126,7 +141,7 @@
   <div id="spx-topbar" class="link-topbar">
     <span class="link-meta">
       Latest Snapshot: <strong>{{SPX_TS_STR}}</strong>
-      &nbsp;|&nbsp; {{SPX_SNAP_COUNT}} snapshots (last 3d)
+      &nbsp;|&nbsp; {{SPX_SNAP_COUNT}} snapshots (last 7d)
     </span>
     <span class="bdg bdg-chg" onclick="spx.filterBadge('chg')">{{SPX_STATS_CHANGED}} Changed</span>
     <span class="bdg bdg-new" onclick="spx.filterBadge('new')">{{SPX_STATS_NEW}} New</span>
@@ -165,7 +180,7 @@
   <div id="ibl-topbar" class="link-topbar">
     <span class="link-meta">
       Latest Snapshot: <strong>{{IBL_TS_STR}}</strong>
-      &nbsp;|&nbsp; {{IBL_SNAP_COUNT}} snapshots (last 3d)
+      &nbsp;|&nbsp; {{IBL_SNAP_COUNT}} snapshots (last 7d)
     </span>
     <span class="bdg bdg-chg" onclick="ibl.filterBadge('chg')">{{IBL_STATS_CHANGED}} Changed</span>
     <span class="bdg bdg-new" onclick="ibl.filterBadge('new')">{{IBL_STATS_NEW}} New</span>
@@ -204,7 +219,7 @@
   <div id="nvl-topbar" class="link-topbar">
     <span class="link-meta">
       Latest Snapshot: <strong>{{NVL_TS_STR}}</strong>
-      &nbsp;|&nbsp; {{NVL_SNAP_COUNT}} snapshots (last 3d)
+      &nbsp;|&nbsp; {{NVL_SNAP_COUNT}} snapshots (last 7d)
     </span>
     <span class="bdg bdg-chg" onclick="nvl.filterBadge('chg')">{{NVL_STATS_CHANGED}} Changed</span>
     <span class="bdg bdg-new" onclick="nvl.filterBadge('new')">{{NVL_STATS_NEW}} New</span>

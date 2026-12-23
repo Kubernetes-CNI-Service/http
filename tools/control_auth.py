@@ -760,19 +760,38 @@ def status_auth_file(
 _LEGACY_CUMULUS_FACTORY_LINE_SHA256 = (
     "503d66d2392e60e24306ed201cf57f9ce8117a0dbcdd05a361de712002199ee6"
 )
+_LEGACY_V3123_NVIS_LINE_SHA256 = (
+    "31f7d8b4af798dd3c140b3731afa402736f9c6901b8e16bd4c973b59681c397b"
+)
+_LEGACY_V3123_ADMIN_LINE_SHA256 = (
+    "74a285e0b54ce55dc508d2133c2c18276b6932db6abe22161d0ae4912d7be2aa"
+)
 
 
 def _active_factory_users(
     records: Mapping[str, str], factory_map: Mapping[str, str]
 ) -> list[str]:
     active: list[str] = []
-    if hmac.compare_digest(records["nvis"], factory_map["nvis"]):
+    nvis_verifier = records["nvis"]
+    nvis_line = f"nvis:{nvis_verifier}\n".encode("ascii")
+    if hmac.compare_digest(nvis_verifier, factory_map["nvis"]) or hmac.compare_digest(
+        hashlib.sha256(nvis_line).hexdigest(),
+        _LEGACY_V3123_NVIS_LINE_SHA256,
+    ):
         active.append("nvis")
     admin_verifier = records["admin"]
     legacy_line = f'    b"cumulus:{admin_verifier}\\n"\n'.encode("ascii")
-    if hmac.compare_digest(admin_verifier, factory_map["admin"]) or hmac.compare_digest(
-        hashlib.sha256(legacy_line).hexdigest(),
-        _LEGACY_CUMULUS_FACTORY_LINE_SHA256,
+    admin_line = f"admin:{admin_verifier}\n".encode("ascii")
+    if (
+        hmac.compare_digest(admin_verifier, factory_map["admin"])
+        or hmac.compare_digest(
+            hashlib.sha256(legacy_line).hexdigest(),
+            _LEGACY_CUMULUS_FACTORY_LINE_SHA256,
+        )
+        or hmac.compare_digest(
+            hashlib.sha256(admin_line).hexdigest(),
+            _LEGACY_V3123_ADMIN_LINE_SHA256,
+        )
     ):
         active.append("admin")
     return active

@@ -967,8 +967,8 @@ class Req17OpticalSignalAndReq18TopologyTests(unittest.TestCase):
                 (eth_html, "FIX-02", "Move fiber from leaf01:swp99 back to leaf01:swp4"),
                 (ib_html, "FIX-03", "do NOT unplug switch cage; swap server breakout fibers only"),
             ):
-                self.assertIn("<th>Fix_Group</th>", chunk)
-                self.assertIn("<th>Suggested_Action</th>", chunk)
+                self.assertRegex(chunk, r"<th[^>]*>Fix_Group</th>")
+                self.assertRegex(chunk, r"<th[^>]*>Suggested_Action</th>")
                 self.assertIn("topo-fix-group", chunk)
                 self.assertIn("topo-suggested-action", chunk)
                 self.assertIn(expected_fg, chunk)

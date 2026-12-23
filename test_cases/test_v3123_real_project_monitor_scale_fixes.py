@@ -1452,7 +1452,7 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
         from datetime import datetime, timedelta, timezone
         now_ts = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc)
         hdrs = ["Hostname", "Interface", "Effective-BER", "Effective-Error", "Carrier-Down-Count", "QP1-Drops-Receive", "QP1-Drops-Transmit", "State"]
-        snap_now = {("leaf.site-b", "sw1p2"): ["leaf.site-b", "sw1p2", "1E-12", "5", "12", "0", "0", "down"]}
+        snap_now = {("leaf.site-b", "sw1p2"): ["leaf.site-b", "sw1p2", "2E-12", "5", "12", "0", "0", "down"]}
         meta_n5: dict[str, object] = {}
         self.page.build_link_content(
             [(now_ts, Path("20261206-0800.csv"), snap_now)], hdrs, snap_now, now_ts,

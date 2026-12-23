@@ -299,6 +299,15 @@ class Policy:
                 )
             return "data"
 
+        if first_row is not None and last_row is not None and last_row < first_row:
+            raise FormatChange(f"inverted row range on {title!r} ({text})")
+        if first_col is not None and last_col is not None and last_col < first_col:
+            raise FormatChange(f"inverted column range on {title!r} ({text})")
+
+        if folded in {"eth cabling", "ib cabling"}:
+            if first_row is not None and first_row > header:
+                return "data"
+
         if first_row is not None and first_row > header:
             return "data"
 

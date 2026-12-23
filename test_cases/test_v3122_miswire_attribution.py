@@ -639,7 +639,8 @@ class HostLinkValidationTests(unittest.TestCase):
         undefined2 = _read_xlsx_sheet(report, "Undefined_Links")
         self.assertEqual(3, len(matching2))
         self.assertEqual(1, len(undefined2))
-        self.assertEqual("CONFIRMED_HOST_MAC", matching2[1][2])
+        self.assertEqual("ID", matching2[0][0])
+        self.assertEqual("CONFIRMED_HOST_MAC", matching2[1][matching2[0].index("Status")])
         doc2 = json.loads(payload2.read_text(encoding="utf-8"))
         self.assertNotEqual(prov1, doc2["provenance"]["provenance_sha256"])
         self.assertEqual("present", doc2["provenance"]["inputs"]["host_interfaces"]["state"])
@@ -791,20 +792,26 @@ class HostLinkValidationTests(unittest.TestCase):
         miswired = _read_xlsx_sheet(report, "Miswired_Links")
         undefined = _read_xlsx_sheet(report, "Undefined_Links")
 
-        match_ports = {r[4]: r for r in matching[1:]}
-        mis_ports = {r[4]: r for r in miswired[1:]}
-        undef_ports = {r[2]: r for r in undefined[1:]}
+        match_if_idx = matching[0].index("Interface A")
+        mis_if_idx = miswired[0].index("Interface A")
+        mis_st_idx = miswired[0].index("Status")
+        undef_if_idx = undefined[0].index("Interface")
+        undef_det_idx = undefined[0].index("Detail")
+
+        match_ports = {r[match_if_idx]: r for r in matching[1:]}
+        mis_ports = {r[mis_if_idx]: r for r in miswired[1:]}
+        undef_ports = {r[undef_if_idx]: r for r in undefined[1:]}
 
         # swp1 (LACP MLAG + ARP bond0), swp3 (LACP localbond good slave), swp5 (single-member static bond) -> Matching!
         self.assertEqual({"swp1", "swp3", "swp5"}, set(match_ports))
         # swp4 (LACP localbond split-bond rogue partner gpu-99) -> Miswired!
         self.assertEqual({"swp4"}, set(mis_ports))
-        self.assertEqual("WRONG_HOST_MAC", mis_ports["swp4"][2])
+        self.assertEqual("WRONG_HOST_MAC", mis_ports["swp4"][mis_st_idx])
         # swp2 (unaggregated MLAG extern_learn) + swp6/swp7 (multi-member static bond20 group-only) -> Undefined!
         self.assertEqual({"swp2", "swp6", "swp7"}, set(undef_ports))
         for p_static in ("swp6", "swp7"):
-            self.assertIn("Static bond bond20 learned target host MAC", undef_ports[p_static][6])
-            self.assertIn("lacks per-port LLDP/LACP evidence", undef_ports[p_static][6])
+            self.assertIn("Static bond bond20 learned target host MAC", undef_ports[p_static][undef_det_idx])
+            self.assertIn("lacks per-port LLDP/LACP evidence", undef_ports[p_static][undef_det_idx])
 
 
 class MiswireAttributionWorkflowTests(unittest.TestCase):
@@ -868,38 +875,47 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
         miswired = _read_xlsx_sheet(report, "Miswired_Links")
         missing = _read_xlsx_sheet(report, "Missing_Links")
 
-        # Matching_Links stays 16 cols; Miswired_Links & Missing_Links append Fix_Group, Suggested_Action!
-        self.assertEqual(16, len(matching[0]))
-        self.assertEqual(["Fix_Group", "Suggested_Action"], miswired[0][-2:])
-        self.assertEqual(["Fix_Group", "Suggested_Action"], missing[0][-2:])
+        # Matching_Links has ID at col 0 & Source Ref at -1 (17 cols); Miswired & Missing end with Fix_Group, Suggested_Action, Source Ref!
+        self.assertEqual(17, len(matching[0]))
+        self.assertEqual("ID", matching[0][0])
+        self.assertEqual("Source Ref", matching[0][-1])
+        self.assertEqual(["Fix_Group", "Suggested_Action", "Source Ref"], miswired[0][-3:])
+        self.assertEqual(["Fix_Group", "Suggested_Action", "Source Ref"], missing[0][-3:])
 
-        mis_by_port = {r[4]: r for r in miswired[1:]}
-        miss_by_port = {r[4]: r for r in missing[1:]}
+        mis_if_idx = miswired[0].index("Interface A")
+        mis_fg_idx = miswired[0].index("Fix_Group")
+        mis_sa_idx = miswired[0].index("Suggested_Action")
+        miss_if_idx = missing[0].index("Interface A")
+        miss_fg_idx = missing[0].index("Fix_Group")
+        miss_sa_idx = missing[0].index("Suggested_Action")
+
+        mis_by_port = {r[mis_if_idx]: r for r in miswired[1:]}
+        miss_by_port = {r[miss_if_idx]: r for r in missing[1:]}
 
         # Swap on swp1 & swp2 shares non-empty FIX-XX
-        self.assertTrue(mis_by_port["swp1"][-2].startswith("FIX-"))
-        self.assertEqual(mis_by_port["swp1"][-2], mis_by_port["swp2"][-2])
-        self.assertIn("Swap", mis_by_port["swp1"][-1])
-        self.assertIn("swp1", mis_by_port["swp1"][-1])
-        self.assertIn("swp2", mis_by_port["swp1"][-1])
+        self.assertTrue(mis_by_port["swp1"][mis_fg_idx].startswith("FIX-"))
+        self.assertEqual(mis_by_port["swp1"][mis_fg_idx], mis_by_port["swp2"][mis_fg_idx])
+        self.assertIn("Swap", mis_by_port["swp1"][mis_sa_idx])
+        self.assertIn("swp1", mis_by_port["swp1"][mis_sa_idx])
+        self.assertIn("swp2", mis_by_port["swp1"][mis_sa_idx])
 
         # Splitter-Flip on swp10s0 & swp10s1 shares non-empty FIX-XX and warns not to unplug switch cage
-        self.assertTrue(mis_by_port["swp10s0"][-2].startswith("FIX-"))
-        self.assertEqual(mis_by_port["swp10s0"][-2], mis_by_port["swp10s1"][-2])
-        self.assertNotEqual(mis_by_port["swp1"][-2], mis_by_port["swp10s0"][-2])
-        self.assertIn("Splitter-Flip", mis_by_port["swp10s0"][-1])
-        self.assertIn("do NOT unplug", mis_by_port["swp10s0"][-1])
+        self.assertTrue(mis_by_port["swp10s0"][mis_fg_idx].startswith("FIX-"))
+        self.assertEqual(mis_by_port["swp10s0"][mis_fg_idx], mis_by_port["swp10s1"][mis_fg_idx])
+        self.assertNotEqual(mis_by_port["swp1"][mis_fg_idx], mis_by_port["swp10s0"][mis_fg_idx])
+        self.assertIn("Splitter-Flip", mis_by_port["swp10s0"][mis_sa_idx])
+        self.assertIn("do NOT unplug", mis_by_port["swp10s0"][mis_sa_idx])
 
         # Spare-Shift on Missing swp20 points to spare port swp99!
-        self.assertTrue(miss_by_port["swp20"][-2].startswith("FIX-"))
-        self.assertIn("Spare-Shift", miss_by_port["swp20"][-1])
-        self.assertIn("swp99", miss_by_port["swp20"][-1])
-        self.assertIn("swp20", miss_by_port["swp20"][-1])
+        self.assertTrue(miss_by_port["swp20"][miss_fg_idx].startswith("FIX-"))
+        self.assertIn("Spare-Shift", miss_by_port["swp20"][miss_sa_idx])
+        self.assertIn("swp99", miss_by_port["swp20"][miss_sa_idx])
+        self.assertIn("swp20", miss_by_port["swp20"][miss_sa_idx])
 
         # Partial one-sided candidate on swp30 MUST NOT get definitive FIX-XX swap order!
-        self.assertEqual("", mis_by_port["swp30"][-2])
-        self.assertIn("[Verify On-Site]", mis_by_port["swp30"][-1])
-        self.assertNotIn("restores both links", mis_by_port["swp30"][-1])
+        self.assertEqual("", mis_by_port["swp30"][mis_fg_idx])
+        self.assertIn("[Verify On-Site]", mis_by_port["swp30"][mis_sa_idx])
+        self.assertNotIn("restores both links", mis_by_port["swp30"][mis_sa_idx])
 
         # Wire JSON preserves lldp_results schema and carries miswire_attribution metadata
         wire = json.loads(payload_json.read_text(encoding="utf-8"))
@@ -964,29 +980,33 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
         miswired = _read_xlsx_sheet(out_xlsx, "Miswired_Links")
         missing = _read_xlsx_sheet(out_xlsx, "Missing_Links")
-        self.assertEqual(["Fix_Group", "Suggested_Action"], miswired[0][-2:])
-        self.assertEqual(["Fix_Group", "Suggested_Action"], missing[0][-2:])
+        self.assertEqual(["Fix_Group", "Suggested_Action", "Source-Ref"], miswired[0][-3:])
+        self.assertEqual(["Fix_Group", "Suggested_Action", "Source-Ref"], missing[0][-3:])
 
         sp_idx = miswired[0].index("SrcPort")
+        mis_fg_idx = miswired[0].index("Fix_Group")
+        mis_sa_idx = miswired[0].index("Suggested_Action")
         mis_by_port = {r[sp_idx]: r for r in miswired[1:]}
         miss_sp_idx = missing[0].index("SrcPort")
+        miss_fg_idx = missing[0].index("Fix_Group")
+        miss_sa_idx = missing[0].index("Suggested_Action")
         miss_by_port = {r[miss_sp_idx]: r for r in missing[1:]}
 
         # Swap on sw1p1 & sw2p1
-        self.assertTrue(mis_by_port["sw1p1"][-2].startswith("FIX-"))
-        self.assertEqual(mis_by_port["sw1p1"][-2], mis_by_port["sw2p1"][-2])
-        self.assertIn("Swap", mis_by_port["sw1p1"][-1])
+        self.assertTrue(mis_by_port["sw1p1"][mis_fg_idx].startswith("FIX-"))
+        self.assertEqual(mis_by_port["sw1p1"][mis_fg_idx], mis_by_port["sw2p1"][mis_fg_idx])
+        self.assertIn("Swap", mis_by_port["sw1p1"][mis_sa_idx])
 
         # Splitter-Flip on sw5p1 & sw5p2
-        self.assertTrue(mis_by_port["sw5p1"][-2].startswith("FIX-"))
-        self.assertEqual(mis_by_port["sw5p1"][-2], mis_by_port["sw5p2"][-2])
-        self.assertIn("Splitter-Flip", mis_by_port["sw5p1"][-1])
-        self.assertIn("do NOT unplug", mis_by_port["sw5p1"][-1])
+        self.assertTrue(mis_by_port["sw5p1"][mis_fg_idx].startswith("FIX-"))
+        self.assertEqual(mis_by_port["sw5p1"][mis_fg_idx], mis_by_port["sw5p2"][mis_fg_idx])
+        self.assertIn("Splitter-Flip", mis_by_port["sw5p1"][mis_sa_idx])
+        self.assertIn("do NOT unplug", mis_by_port["sw5p1"][mis_sa_idx])
 
         # Spare-Shift on sw8p1 -> spare sw9p1
-        self.assertTrue(miss_by_port["sw8p1"][-2].startswith("FIX-"))
-        self.assertIn("Spare-Shift", miss_by_port["sw8p1"][-1])
-        self.assertIn("sw9p1", miss_by_port["sw8p1"][-1])
+        self.assertTrue(miss_by_port["sw8p1"][miss_fg_idx].startswith("FIX-"))
+        self.assertIn("Spare-Shift", miss_by_port["sw8p1"][miss_sa_idx])
+        self.assertIn("sw9p1", miss_by_port["sw8p1"][miss_sa_idx])
 
         circuits = json.loads(out_json.read_text(encoding="utf-8"))
         by_port = {c["a_endpoint"]["port"]: c for c in circuits}

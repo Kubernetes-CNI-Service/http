@@ -58,6 +58,8 @@ _DEFAULT_CONTINUOUS_STATUS_FILE = CONTINUOUS_STATUS_FILE
 _DEFAULT_CONTINUOUS_BACKUP_STATUS_FILE = CONTINUOUS_BACKUP_STATUS_FILE
 _DEFAULT_YAML_BACKUP_SOCKET = YAML_BACKUP_SOCKET
 MAX_PASSWORD_BYTES = 1024
+PLATFORM_PASSWORD_FIELDS = ("eth", "ib", "nvl")
+PLATFORM_FORM_FIELD_NAMES = frozenset(f"{name}_password" for name in PLATFORM_PASSWORD_FIELDS)
 CONTROL_AUTH_UNAVAILABLE_REASON = "control authentication module unavailable"
 CONTROL_SCRIPT_NAMES = frozenset((
     "/monitor/control/switch-collection",
@@ -292,11 +294,45 @@ def send_memory_request(message):
         raise OSError(errno.EIO, "incomplete YAML backup request")
 
 
-def send_yaml_backup_request(password):
-    send_memory_request({
+def _extract_backup_passwords(fields):
+    passwords = fields.get("password", [])
+    has_platform_field = any(name in fields for name in PLATFORM_FORM_FIELD_NAMES)
+    if len(passwords) > 1 or (len(passwords) == 0 and not has_platform_field):
+        return None, None, "exactly one password field is required"
+    raw_base = passwords[0] if len(passwords) == 1 else ""
+    base_password = validate_yaml_backup_password(raw_base)
+    overrides = {}
+    for plat in PLATFORM_PASSWORD_FIELDS:
+        form_key = f"{plat}_password"
+        if form_key not in fields:
+            continue
+        values = fields[form_key]
+        if len(values) != 1:
+            return None, None, f"at most one {form_key} field is allowed"
+        validated = validate_yaml_backup_password(values[0])
+        if validated:
+            overrides[plat] = validated
+    if overrides or (len(passwords) == 0 and has_platform_field):
+        platform_passwords = {
+            plat: overrides.get(plat, base_password)
+            for plat in PLATFORM_PASSWORD_FIELDS
+        }
+    else:
+        platform_passwords = None
+    return base_password, platform_passwords, ""
+
+
+def send_yaml_backup_request(password, passwords=None):
+    message = {
         "action": "yaml_backup",
         "password": validate_yaml_backup_password(password),
-    })
+    }
+    if passwords:
+        message["passwords"] = {
+            plat: validate_yaml_backup_password(passwords.get(plat, ""))
+            for plat in PLATFORM_PASSWORD_FIELDS
+        }
+    send_memory_request(message)
 
 
 def request_action():
@@ -474,11 +510,17 @@ def main():
                  "process_alive": True})
         return
     if action == "continuous_backup_start":
-        passwords = fields.get("password", [])
         intervals = fields.get("interval_minutes", [])
+        allowed_fields = {"action", "password", "interval_minutes"} | PLATFORM_FORM_FIELD_NAMES
+        has_pw = len(fields.get("password", [])) == 1 or (
+            "password" not in fields and any(name in fields for name in PLATFORM_FORM_FIELD_NAMES)
+        )
         if (
-            len(passwords) != 1 or len(intervals) != 1
-            or set(fields) != {"action", "password", "interval_minutes"}
+            not has_pw
+            or len(intervals) != 1
+            or "action" not in fields
+            or "interval_minutes" not in fields
+            or not set(fields).issubset(allowed_fields)
         ):
             respond({"error": "password and interval_minutes are required"},
                     "400 Bad Request")
@@ -492,13 +534,18 @@ def main():
                     "409 Conflict")
             return
         try:
+            base_pw, platform_pws, pw_err = _extract_backup_passwords(fields)
+            if pw_err:
+                raise ValueError(pw_err)
             message = {
                 "action": "continuous_backup_start",
-                "password": validate_yaml_backup_password(passwords[0]),
+                "password": base_pw,
                 "interval_minutes": validate_continuous_interval(
                     intervals[0], action,
                 ),
             }
+            if platform_pws:
+                message["passwords"] = platform_pws
             send_memory_request(message)
         except ValueError as exc:
             respond({"error": str(exc)}, "400 Bad Request")
@@ -527,8 +574,13 @@ def main():
                  "process_alive": True}, "409 Conflict")
         return
     if action == "yaml_backup":
+        allowed_backup_fields = {"action", "password"} | PLATFORM_FORM_FIELD_NAMES
+        if not set(fields).issubset(allowed_backup_fields):
+            respond({"error": "unsupported YAML backup field"}, "400 Bad Request")
+            return
         passwords = fields.get("password", [])
-        if len(passwords) != 1:
+        has_platform_pw = any(name in fields for name in PLATFORM_FORM_FIELD_NAMES)
+        if len(passwords) > 1 or (len(passwords) == 0 and not has_platform_pw):
             respond({"error": "exactly one password field is required"}, "400 Bad Request")
             return
         if continuous_backup_enabled:
@@ -543,7 +595,13 @@ def main():
                      "process_alive": True}, "409 Conflict")
             return
         try:
-            send_yaml_backup_request(passwords[0])
+            base_pw, platform_pws, pw_err = _extract_backup_passwords(fields)
+            if pw_err:
+                raise ValueError(pw_err)
+            if platform_pws:
+                send_yaml_backup_request(base_pw, passwords=platform_pws)
+            else:
+                send_yaml_backup_request(base_pw)
         except ValueError as exc:
             respond({"error": str(exc)}, "400 Bad Request")
             return

@@ -47,11 +47,18 @@ def _norm_mac(value: str) -> str:
         return (value or "").strip()
 
 
+_EMPTY_MAC_WORDS = frozenset({"", "na", "n/a", "none", "null", "tbd", "-"})
+
+
 def _valid_mac(value: str) -> bool:
     try:
         return bool(device_identity.normalize_mac(value or ""))
     except ValueError:
         return False
+
+
+def _is_empty_mac(value: str) -> bool:
+    return (value or "").strip().lower() in _EMPTY_MAC_WORDS
 
 
 def load_inventory(path: str, environment: str) -> list[Identity]:
@@ -158,20 +165,33 @@ def classify_identity(actual_hostname: str, actual_mac: str, prod: Identity, air
         ) if _valid_mac(value)
     }
     if expected_macs:
+        matched_env = signals[0] if len(set(signals)) == 1 else None
+        matched_identity = (
+            prod if matched_env == "prod"
+            else (air if matched_env == "air" else None)
+        )
+        matched_side_mac_empty = (
+            matched_identity is not None
+            and matched_env not in expected_macs
+            and _is_empty_mac(matched_identity.mac)
+        )
         if not _valid_mac(actual_mac):
-            raise RuntimeError(f"cannot read a valid eth0 MAC at {prod.ip}: {actual_mac!r}")
-        mac_matches = {
-            environment for environment, value in expected_macs.items()
-            if actual_mac == value
-        }
-        if len(mac_matches) == 1:
-            signals.extend(mac_matches)
-        elif not mac_matches:
-            raise RuntimeError(f"unknown eth0 MAC at {prod.ip}: {actual_mac!r}")
+            if not (matched_side_mac_empty and not actual_mac):
+                raise RuntimeError(f"cannot read a valid eth0 MAC at {prod.ip}: {actual_mac!r}")
         else:
-            raise RuntimeError(
-                f"ambiguous eth0 MAC at {prod.ip}: {actual_mac!r} matches Production and AIR"
-            )
+            mac_matches = {
+                environment for environment, value in expected_macs.items()
+                if actual_mac == value
+            }
+            if len(mac_matches) == 1:
+                signals.extend(mac_matches)
+            elif not mac_matches:
+                if not matched_side_mac_empty:
+                    raise RuntimeError(f"unknown eth0 MAC at {prod.ip}: {actual_mac!r}")
+            else:
+                raise RuntimeError(
+                    f"ambiguous eth0 MAC at {prod.ip}: {actual_mac!r} matches Production and AIR"
+                )
     if len(set(signals)) > 1:
         raise RuntimeError(
             f"identity conflict at {prod.ip}: hostname={actual_hostname!r}, mac={actual_mac!r}"
@@ -221,9 +241,17 @@ def detect_environment(
         }]
     if not pairs:
         raise RuntimeError("Production/AIR inventories have no overlapping eth0 IP to probe")
+    probe_pairs = sorted(
+        pairs,
+        key=lambda pair: (
+            not (_valid_mac(pair[0].mac) and _valid_mac(pair[1].mac)),
+            not (_valid_mac(pair[0].mac) or _valid_mac(pair[1].mac)),
+            pair[0].ip,
+        ),
+    )
     votes: list[str] = []
     details = []
-    for prod, air in pairs[:max_probes]:
+    for prod, air in probe_pairs[:max_probes]:
         # AIR rows intentionally omit generated configuration fields.  The
         # Production twin supplies same-subnet SVI transport fallbacks while
         # hostname/MAC remain the authoritative environment identity.

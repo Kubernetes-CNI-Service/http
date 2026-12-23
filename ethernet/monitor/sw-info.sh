@@ -98,7 +98,10 @@ ETH_CMDS=(
 
 # IB-only commands (NVOS / Q*)
 IB_CMDS=(
-   "nv show ib device"
+    "nv show ib device"
+    "ip -br link show eth1 2>/dev/null || true"
+    "ip -o link show eth1 2>/dev/null || true"
+    "ip addr show eth1 2>/dev/null || true"
 )
 
 # NV-only commands (NVOS / MNV*)
@@ -106,6 +109,9 @@ NV_CMDS=(
     "nv show ib device"
     "nv show platform environment leakage"
     "nv show cluster apps running"
+    "ip -br link show eth1 2>/dev/null || true"
+    "ip -o link show eth1 2>/dev/null || true"
+    "ip addr show eth1 2>/dev/null || true"
 )
 
 # ── Build final command list ──────────────────────────────────────────────────

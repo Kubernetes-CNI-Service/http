@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="HTTP-ZTP v3.1.23 网络自动化开局、升级、运维与三网监控完整离线用户手册">
-<title>HTTP-ZTP v3.1.23 User Manual</title>
+<meta name="description" content="HTTP-ZTP v3.1.24 网络自动化开局、升级、运维与三网监控完整离线用户手册">
+<title>HTTP-ZTP v3.1.24 User Manual</title>
 <style>
   :root {
     --green: #76b900;
@@ -225,7 +225,7 @@
 
 <div class="toolbar" role="search">
   <div class="toolbar-meta">
-    <span class="version-badge">v3.1.23</span>
+    <span class="version-badge">v3.1.24</span>
     <span>离线完整版 · Native &amp; Ubuntu 24.04 Docker 双闭环</span>
   </div>
   <div class="search-wrap">
@@ -236,14 +236,14 @@
 
 <div class="layout">
   <aside class="sidebar">
-    <p class="sidebar-title">v3.1.23 章节导航</p>
+    <p class="sidebar-title">v3.1.24 章节导航</p>
     <div class="tree-actions" aria-label="目录展开控制">
       <button type="button" data-tree-action="expand">全部展开</button>
       <button type="button" data-tree-action="collapse">全部收起</button>
     </div>
     <p class="tree-hint">点击章节或子项直达对应位置；顶部搜索框自动筛选展开匹配卡片并用高亮标记关键词。</p>
     <nav aria-label="用户手册章节">
-      <ol class="chapter-tree" data-version-nav="v3.1.23">
+      <ol class="chapter-tree" data-version-nav="v3.1.24">
         <li><a href="#sec-deploy-modes">1. 部署模式总览与双闭环</a></li>
         <li><a href="#sec-day0-inputs">2. DAY0 项目输入契约</a></li>
         <li><a href="#sec-day0-ztp">3. 静态体检、发布与 ZTP</a></li>
@@ -258,9 +258,9 @@
   <main id="manual-content" tabindex="-1">
     <p class="empty-search" id="empty-search">当前未找到匹配的章节或命令卡片，请尝试缩短关键词（如输入 <code>--diff</code>、<code>replace</code>、<code>Unhealthy</code> 或 <code>deploy.sh</code>）。</p>
 
-    <article data-manual-version="v3.1.23" data-visible-in="v3.1.23">
-      <div class="breadcrumb"><a href="index.html">首页</a> / User Manual / v3.1.23</div>
-      <h1>HTTP-ZTP v3.1.23 部署与运维手册</h1>
+    <article data-manual-version="v3.1.24" data-visible-in="v3.1.24">
+      <div class="breadcrumb"><a href="index.html">首页</a> / User Manual / v3.1.24</div>
+      <h1>HTTP-ZTP v3.1.24 部署与运维手册</h1>
       <p class="lede">本手册直接面向架构、实施与驻场运维工程师，完整覆盖 Ethernet（Cumulus / SPX / Fabric Studio）、InfiniBand（NVOS + UFM）与 NVLink（GB200 NVSW + NMX）三网统一开局、升级、边部署边改与监控排障全流程。全页零外部依赖，支持完全离线浏览。</p>
 
       <section id="sec-deploy-modes" data-chapter>
@@ -374,7 +374,7 @@ sha256sum -c SHA256SUMS
             <tr data-path-pattern="apps/ubuntu-24.04/&lt;arch&gt;/"><td><code>apps/ubuntu-24.04/&lt;arch&gt;/</code></td><td>Ubuntu 离线 APT 仓库（含 <code>repository.meta</code>、<code>Packages.gz</code> 与完整依赖闭包）。</td></tr>
             <tr data-path-pattern="download/*"><td><code>download/*</code></td><td><code>tar-for-download.py</code> 导出的 <code>0600</code> 全景备份归档存放区，由 <code>import-from-download.py</code> 校验 <code>archive-manifest.json</code> 后安全审阅导入。</td></tr>
             <tr data-path-pattern="monitor/status/*"><td><code>monitor/status/*</code></td><td>采集周期台账、请求队列与持续任务控制文件，由持锁 worker 串行维护。</td></tr>
-            <tr data-path-pattern="DAY0-Prepare/&lt;project&gt;/99-output-trace/"><td><code>&lt;project&gt;/99-output-trace/</code></td><td><code>v3.1.23</code> 脚本执行自证黑匣子默认 <code>0700</code> 目录（含 <code>metrics-30d.jsonl</code>、<code>sessions/</code>、<code>periodic/</code>、<code>crashes/</code> 四池），与公开 Web 路径严格零重叠。</td></tr>
+            <tr data-path-pattern="DAY0-Prepare/&lt;project&gt;/99-output-trace/"><td><code>&lt;project&gt;/99-output-trace/</code></td><td><code>v3.1.24</code> 脚本执行自证黑匣子默认 <code>0700</code> 目录（含 <code>metrics-30d.jsonl</code>、<code>sessions/</code>、<code>periodic/</code>、<code>crashes/</code> 四池），与公开 Web 路径严格零重叠。</td></tr>
           </tbody>
         </table>
 
@@ -422,7 +422,7 @@ python3 DAY0-Prepare/01-a-setup.py --validate -p &lt;project&gt; --json</code></
         </ul>
 
         <h3 id="ztp-load-diff-keepalive" data-nav-title="3.2 11-load.py 预览、保活与租约门禁">3.2 <code>11-load.py</code> 变更影响面预览、Apache 零断流保活与单 IP 租约门禁</h3>
-        <p><code>DAY0-Prepare/11-load.py</code> 在 <code>v3.1.23</code> 提供从只读差异预览、摘要防篡改绑定到在途连接无损发布的完整保护链：</p>
+        <p><code>DAY0-Prepare/11-load.py</code> 在 <code>v3.1.24</code> 提供从只读差异预览、摘要防篡改绑定到在途连接无损发布的完整保护链：</p>
         <pre><code># 1) 纯只读免 sudo 预览六类设备级变更影响面与 DHCP 地址池余量，获取快照摘要
 python3 DAY0-Prepare/11-load.py --diff -p &lt;project&gt;
 python3 DAY0-Prepare/11-load.py --diff --prod --switch ib -p &lt;project&gt; --json
@@ -501,7 +501,7 @@ python3 infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py --project-dir 
       </section>
       <section id="sec-day2-ops" data-chapter>
         <h2>5. 边部署边改与 Day-2 运维工具箱</h2>
-        <p>机房施工期常出现边上电边改表、换坏件、调拓扑规则或升级线上脚本的需求。<code>v3.1.23</code> 按影响域严格分级，提供免中断最短运维路径：</p>
+        <p>机房施工期常出现边上电边改表、换坏件、调拓扑规则或升级线上脚本的需求。<code>v3.1.24</code> 按影响域严格分级，提供免中断最短运维路径：</p>
 
         <table>
           <thead><tr><th>现场变更场景</th><th>推荐最短命令入口</th><th>是否需 <code>sudo</code> / 重跑 <code>11-load</code></th></tr></thead>
@@ -697,7 +697,7 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <div class="script-body"><dl><dt>作用：</dt><dd>Ubuntu 24.04 linux/amd64 通用 Docker 容器唯一宿主生命周期入口（双路径 :ro 挂载、runtime-env 持久化与 0600 宿主回执）。</dd><dt>是否直接运行：</dt><dd>是；通用 Docker 模式下管理容器全生命周期的唯一标准入口。</dd><dt>运行环境：</dt><dd>具备 rootful Linux Docker 的 Ubuntu 24.04 amd64 管理服务器宿主机。</dd><dt>使用场景：</dt><dd>执行 up | load | status | health | restart | archive [--stop-services] | unload | down | logs。</dd><dt>主要参数：</dt><dd>up, load, status, health, restart, archive, unload, down, logs, --project-dir, --deployment-scope, --ztp-monitor-scope, --switch, --monitor-interval, --no-upgrade, --start-services, --start-ztp-monitor, --import-configs, --import-network, --stop-services, -o, --output, --overwrite, --expect-project, --require-manifest, --require-active, --serving-only, --json, --tail, -f, --follow, -y, --yes, -h, --help</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/host-tools/deploy.md"><code>docs/scripts/host-tools/deploy.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>./host-tools/deploy.sh up --project-dir /home/&lt;operator&gt;/projects/&lt;project&gt; --deployment-scope prod --require-manifest</code></pre></div>
         </details>
-        <h3 id="cli-group-tools" data-nav-title="tools/ 命令组">tools/ — 14 个命令入口</h3>
+        <h3 id="cli-group-tools" data-nav-title="tools/ 命令组">tools/ — 16 个命令入口</h3>
         <details data-script-reference="tools/exec_trace.py" class="script-reference">
           <summary><code>tools/exec_trace.py</code> — 生产部署脚本运行自证黑匣子管理工具（off/light/verbose 热开关、200MB 四池报表与 0600 零凭据脱敏导出）。</summary>
           <div class="script-body"><dl><dt>作用：</dt><dd>生产部署脚本运行自证黑匣子管理工具（off/light/verbose 热开关、200MB 四池报表与 0600 零凭据脱敏导出）。</dd><dt>是否直接运行：</dt><dd>是；驻场免改 01-global.yaml、免重跑 load 即可动态热启停与导出排障包。</dd><dt>运行环境：</dt><dd>项目电脑、Native 管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>开启/关闭脚本追踪、查看耗时与 crashes/ 异常栈摘要、导出 --anonymize 匿名脱敏包。</dd><dt>主要参数：</dt><dd>on, off, status, report, export, --mode, -p, --project, -o, --output, --anonymize, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/exec_trace.md"><code>docs/scripts/tools/exec_trace.md</code></a></dd></dl>
@@ -762,6 +762,16 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <summary><code>tools/generation_report.py</code> — 只读输出当前项目发布代次实际注入并对外发布的管理公钥报告。</summary>
           <div class="script-body"><dl><dt>作用：</dt><dd>只读输出当前项目发布代次实际注入并对外发布的管理公钥报告。</dd><dt>是否直接运行：</dt><dd>是；只读审计公钥来源与指纹。</dd><dt>运行环境：</dt><dd>项目电脑或管理服务器。</dd><dt>使用场景：</dt><dd>核验 laptop.pub 与 mgmt-server.pub 的实际发布记录。</dd><dt>主要参数：</dt><dd>--project-dir, --json, --published-dir</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/generation_report.md"><code>docs/scripts/tools/generation_report.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>python3 -B tools/generation_report.py --project-dir DAY0-Prepare/&lt;project&gt; --json</code></pre></div>
+        </details>
+        <details data-script-reference="tools/helper-extract-snmac.py" class="script-reference">
+          <summary><code>tools/helper-extract-snmac.py</code> — 从四网监控 .info 归档及备份 CSV 自动提取硬件 sn、eth0_mac、eth1_mac 并安全对账回填 02-devices_config.csv。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>从四网监控 .info 归档及备份 CSV 自动提取硬件 sn、eth0_mac、eth1_mac 并安全对账回填 02-devices_config.csv。</dd><dt>是否直接运行：</dt><dd>是；支持 --check 只读核对与冲突告警拦截。</dd><dt>运行环境：</dt><dd>管理服务器或项目电脑（无需 sudo）。</dd><dt>使用场景：</dt><dd>存量上线机房首轮采集后一键补齐数百台交换机与 UFM 节点的序列号与双管理口 MAC。</dd><dt>主要参数：</dt><dd>-p, --project, --csv, --info, --scope, --check, --overwrite-conflicts, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/helper-extract-snmac.md"><code>docs/scripts/tools/helper-extract-snmac.md</code></a></dd></dl>
+          <p><strong>示例：</strong></p><pre><code>python3 -B tools/helper-extract-snmac.py -p &lt;project&gt; --check --json</code></pre></div>
+        </details>
+        <details data-script-reference="tools/helper-nv-verify.py" class="script-reference">
+          <summary><code>tools/helper-nv-verify.py</code> — 现场交换机只读 NVUE 文本与 -o json 双格式对账、车队耗时对比及 --probe-batch 批量命令探针工具。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>现场交换机只读 NVUE 文本与 -o json 双格式对账、车队耗时对比及 --probe-batch 批量命令探针工具。</dd><dt>是否直接运行：</dt><dd>是；支持 --dry-run 预览命令计划与 --replay 离线回放。</dd><dt>运行环境：</dt><dd>管理服务器或工作站。</dd><dt>使用场景：</dt><dd>实机验证 Cumulus / IB / NVLink 批量 JSON 采集字段等价性与耗时基准。</dd><dt>主要参数：</dt><dd>--csv, --mode, --cumulus, --ib, --nvlink, --targets-from, --all, --probe-batch, --skip-config, --dry-run, --cumulus-user, --nvos-user, --jobs, --rounds, --samples, --ranges, --projection, --timeout, --delay, --out, --replay, --http-root, --ber-threshold</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/helper-nv-verify.md"><code>docs/scripts/tools/helper-nv-verify.md</code></a></dd></dl>
+          <p><strong>示例：</strong></p><pre><code>python3 -B tools/helper-nv-verify.py --csv DAY0-Prepare/&lt;project&gt;/02-devices_config.csv --dry-run</code></pre></div>
         </details>
         <details data-script-reference="tools/helper-info-collect.py" class="script-reference">
           <summary><code>tools/helper-info-collect.py</code> — 按同目录 .sh 清单对交换机与服务器执行只读信息批量抓取（支持 NVSW acp* 口与 --full 预设）。</summary>
@@ -939,7 +949,7 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
   </aside>
 </div>
 
-<footer>HTTP-ZTP v3.1.23 User Manual · Native &amp; Ubuntu 24.04 Generic Docker · 离线自包含文档</footer>
+<footer>HTTP-ZTP v3.1.24 User Manual · Native &amp; Ubuntu 24.04 Generic Docker · 离线自包含文档</footer>
 
 <script>
 (() => {
@@ -955,9 +965,9 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
   const themeBtn = document.getElementById("theme-toggle");
 
   const availableVersions = articles.map(a => a.dataset.manualVersion).filter(Boolean);
-  let currentVersion = availableVersions.includes("v3.1.23")
-    ? "v3.1.23"
-    : (availableVersions.includes("v2") ? "v2" : (availableVersions[0] || "v3.1.23"));
+  let currentVersion = availableVersions.includes("v3.1.24")
+    ? "v3.1.24"
+    : (availableVersions.includes("v2") ? "v2" : (availableVersions[0] || "v3.1.24"));
 
   if (themeBtn && document.documentElement) {
     try {

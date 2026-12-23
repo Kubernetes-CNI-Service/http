@@ -57,6 +57,27 @@ UNRESOLVED_COLUMNS = LINK_COLUMNS + [
 MEDIA_UNPLUGGED_REMEDIATION = "Insert, Reseat or Replace Cable/Transceiver"
 MISWIRING_REMEDIATION = "Fix miswiring"
 BER_REMEDIATION = "Pre-staging: Link Bit Error Rate is high. Reseat the connector."
+_LOCAL_HCA_MISMATCH_GUIDANCE = (
+    "Observed HCA differs from batch expectation; check local host configuration "
+    "and do NOT modify the shared Server Profile."
+)
+
+_UNPROVISIONED_IMAGE_HOSTS: frozenset[str] = frozenset({
+    "scout",
+    "localhost",
+    "localhost.localdomain",
+})
+_DEFAULT_GB300_CX8_PORT_ALIASES: dict[str, str] = {
+    "ibp3s0": "mlx5_0",
+    "ibp2p3s0": "mlx5_1",
+    "ibp16p3s0": "mlx5_2",
+    "ibp18p3s0": "mlx5_3",
+}
+_CX8_DUAL_PORT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("mlx5_0", "mlx5_1"),
+    ("mlx5_2", "mlx5_3"),
+)
+_CX8_SIBLING_GUID_STEP = 0x30
 
 _RUN_TIMESTAMP_RE = re.compile(
     r"Running timestamp\s*:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}).*?([+-]\d{4})\s*$"
@@ -181,6 +202,7 @@ class _WireObservation:
     active: bool
     remote_node: str
     remote_port: str
+    remote_guid: str = ""
 
 
 @dataclass
@@ -322,6 +344,8 @@ def _build_device_key_resolver_from_names(
         key = device_key(value)
         if not key or key in planned_keys:
             return key
+        if key.rstrip(".") in _UNPROVISIONED_IMAGE_HOSTS:
+            return key
         if aliases is not None:
             for tok in (_alias_token(value), _device_label_key(key), _device_suffix_key(key)):
                 matched = unique_aliases.get(tok)
@@ -403,6 +427,175 @@ def is_switch_type(value: object) -> bool:
 
 def is_host_type(value: object) -> bool:
     return clean_text(value).casefold() in {"host", "hca", "server"}
+
+
+def _is_unprovisioned_image_host(hostname: object) -> bool:
+    return clean_text(hostname).rstrip(".").casefold() in _UNPROVISIONED_IMAGE_HOSTS
+
+
+def _parse_guid_int(value: object) -> int | None:
+    text = clean_text(value).lower()
+    if not text:
+        return None
+    try:
+        parsed = int(text, 16)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+class _CvtDataRef:
+    """Zero-deepcopy holder for `CvtPlanMetadata` inside `DataFrame.attrs` (prevents O(N^2) pandas `__finalize__`)."""
+    __slots__ = ("value",)
+
+    def __init__(self, value: CvtPlanMetadata) -> None:
+        self.value = value
+
+    def __copy__(self) -> "_CvtDataRef":
+        return self
+
+    def __deepcopy__(self, _memo: Any) -> "_CvtDataRef":
+        return self
+
+
+def build_hca_port_normalizer(
+    planned: pd.DataFrame | None = None,
+    *,
+    cvt_data: CvtPlanMetadata | None = None,
+    aliases: Any = None,
+    resolve_dev: Callable[[object], str] | None = None,
+) -> Callable[..., str]:
+    """Build a host-port alias normalizer (`NICOSName` / `CustomNICName` -> `RDMAName`)."""
+    eff_cvt = cvt_data.value if isinstance(cvt_data, _CvtDataRef) else cvt_data
+    if eff_cvt is None and planned is not None and hasattr(planned, "attrs"):
+        cand = planned.attrs.get("cvt_data")
+        if isinstance(cand, _CvtDataRef):
+            eff_cvt = cand.value
+        elif isinstance(cand, CvtPlanMetadata):
+            eff_cvt = cand
+
+    if resolve_dev is None:
+        names: list[object] = []
+        if planned is not None:
+            for col in ("SrcDevice", "DstDevice"):
+                if col in planned.columns:
+                    names.extend(planned[col].tolist())
+        if eff_cvt is not None:
+            names.extend(n.name for n in eff_cvt.nodes.values())
+        resolve_dev = _build_device_key_resolver_from_names(names, aliases=aliases)
+
+    per_host_map: dict[str, dict[str, str]] = {}
+    host_profile_by_key: dict[str, str] = {}
+    global_candidates: dict[str, set[str]] = defaultdict(set)
+
+    if eff_cvt is not None:
+        for prof_ports in eff_cvt.profiles.values():
+            for p_port in prof_ports:
+                rdma = clean_text(p_port.rdma_name)
+                if not rdma:
+                    continue
+                for raw_alias in (p_port.nic_os_name, p_port.custom_nic_name):
+                    ak = port_key(raw_alias)
+                    if ak and not ak.isdigit():
+                        global_candidates[ak].add(rdma)
+
+        for nkey, ninfo in eff_cvt.nodes.items():
+            if is_switch_type(ninfo.node_type):
+                continue
+            prof_cf = clean_text(ninfo.server_profile).casefold()
+            host_profile_by_key[nkey] = prof_cf
+            resolved_nk = resolve_dev(ninfo.name)
+            if resolved_nk:
+                host_profile_by_key[resolved_nk] = prof_cf
+            h_map: dict[str, str] = {}
+            cat_entries = _catalog_port_map(
+                eff_cvt.catalog, ninfo.name, ninfo.node_type, ninfo.server_profile
+            )
+            for ak, rdma in cat_entries.items():
+                if ak and not ak.isdigit() and rdma:
+                    h_map[ak] = rdma
+            for p_port in eff_cvt.profiles.get(prof_cf, []):
+                rdma = clean_text(p_port.rdma_name)
+                if not rdma:
+                    continue
+                for raw_alias in (p_port.nic_os_name, p_port.custom_nic_name):
+                    ak = port_key(raw_alias)
+                    if ak and not ak.isdigit():
+                        h_map[ak] = rdma
+            if h_map:
+                per_host_map[nkey] = h_map
+                if resolved_nk:
+                    per_host_map[resolved_nk] = h_map
+
+        cat_candidates: dict[str, set[str]] = defaultdict(set)
+        for row in eff_cvt.catalog:
+            if clean_text(row.get("NodeType")).casefold() not in {"", "host", "hca", "server"}:
+                continue
+            ak = port_key(row.get("LinkPort"))
+            rdma = clean_text(row.get("PhysicalPort"))
+            if ak and not ak.isdigit() and rdma and not re.fullmatch(r"ib\d+", ak):
+                cat_candidates[ak].add(rdma)
+        for ak, rdmas in cat_candidates.items():
+            if ak not in global_candidates:
+                global_candidates[ak].update(rdmas)
+
+    global_map: dict[str, str] = {}
+    ambiguous_keys: set[str] = set()
+    for ak, rdmas in global_candidates.items():
+        by_cf = {r.casefold(): r for r in rdmas}
+        if len(by_cf) == 1:
+            global_map[ak] = next(iter(by_cf.values()))
+        elif len(by_cf) > 1:
+            ambiguous_keys.add(ak)
+
+    def _host_allows_default_gb300_aliases(actual_host: object, planned_host: object) -> bool:
+        if eff_cvt is None:
+            return True
+        for raw_h in (actual_host, planned_host):
+            htxt = clean_text(raw_h)
+            if not htxt or _is_unprovisioned_image_host(htxt):
+                continue
+            rk = resolve_dev(htxt)
+            dk = device_key(htxt)
+            if rk in host_profile_by_key:
+                prof = host_profile_by_key[rk]
+                return prof == "" or prof.startswith("gb300")
+            if dk in host_profile_by_key:
+                prof = host_profile_by_key[dk]
+                return prof == "" or prof.startswith("gb300")
+        return True
+
+    def normalize(
+        raw_port: object,
+        *,
+        actual_host: object = "",
+        planned_host: object = "",
+    ) -> str:
+        text = port_alias(raw_port)
+        pk = port_key(text)
+        if not pk or re.fullmatch(r"mlx5_\d+|hca-\d+", pk, re.IGNORECASE):
+            return text
+        if clean_text(actual_host) and not _is_unprovisioned_image_host(actual_host):
+            ah_key = resolve_dev(actual_host)
+            h_map = per_host_map.get(ah_key) or per_host_map.get(device_key(actual_host))
+            if h_map and pk in h_map:
+                return h_map[pk]
+        if clean_text(planned_host):
+            ph_key = resolve_dev(planned_host)
+            h_map = per_host_map.get(ph_key) or per_host_map.get(device_key(planned_host))
+            if h_map and pk in h_map:
+                return h_map[pk]
+        if pk in global_map:
+            return global_map[pk]
+        if (
+            pk in _DEFAULT_GB300_CX8_PORT_ALIASES
+            and pk not in ambiguous_keys
+            and _host_allows_default_gb300_aliases(actual_host, planned_host)
+        ):
+            return _DEFAULT_GB300_CX8_PORT_ALIASES[pk]
+        return text
+
+    return normalize
 
 
 def _normalize_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -920,6 +1113,7 @@ def parse_cvt_plan(
         links=planned_wire_links,
         catalog=list(catalog),
     )
+    links.attrs["cvt_data"] = _CvtDataRef(cvt_meta)
 
     return PlanResult(
         format_name="cvt",
@@ -1005,10 +1199,14 @@ def build_actual_links(ibdiagnet_dir: Any) -> ActualResult:
                 "DstDevice": dst_device,
                 "DstPort": dst_port,
                 "_dst_is_sw": neighbor_is_switch,
+                "_dst_guid": neighbor_guid,
             }
             if not record["DstDevice"] or not record["DstPort"]:
                 unresolved.append({
-                    **record,
+                    "SrcDevice": record["SrcDevice"],
+                    "SrcPort": record["SrcPort"],
+                    "DstDevice": record["DstDevice"],
+                    "DstPort": record["DstPort"],
                     "NeighborGUID": neighbor_guid,
                     "NeighborDescription": desc,
                     "Reason": "neighbor hostname or physical port is unavailable",
@@ -1063,10 +1261,14 @@ def build_actual_links_from_iblinkinfo(path: Any) -> tuple[ActualResult, pd.Data
                 "DstDevice": clean_text(record["DstDevice"]),
                 "DstPort": clean_text(record["DstPort"]),
                 "_dst_is_sw": record["DstType"] == "switch",
+                "_dst_guid": _normalize_guid(clean_text(record.get("DstGUID", ""))),
             }
             if not link["DstDevice"] or not link["DstPort"]:
                 unresolved.append({
-                    **link,
+                    "SrcDevice": link["SrcDevice"],
+                    "SrcPort": link["SrcPort"],
+                    "DstDevice": link["DstDevice"],
+                    "DstPort": link["DstPort"],
                     "NeighborGUID": "",
                     "NeighborDescription": clean_text(record["DstDescription"]),
                     "Reason": (
@@ -1100,8 +1302,9 @@ def build_actual_links_from_iblinkinfo(path: Any) -> tuple[ActualResult, pd.Data
 
 def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
                   mapping_failed: pd.DataFrame | None = None,
-                  aliases: Any = None) -> CompareResult:
-    result = _compare_mapped_links(actual, planned, aliases=aliases)
+                  aliases: Any = None,
+                  cvt_data: CvtPlanMetadata | None = None) -> CompareResult:
+    result = _compare_mapped_links(actual, planned, aliases=aliases, cvt_data=cvt_data)
     if mapping_failed is None or mapping_failed.empty or result.undefined.empty:
         return result
 
@@ -1122,6 +1325,9 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
     )
     keep = []
     for row in result.undefined.itertuples():
+        if getattr(row, "Status", "") == "PENDING_HOST_OS":
+            keep.append(True)
+            continue
         source = (resolve(row.SrcDevice), port_key(row.SrcPort))
         keep.append(peers.get(source) != [resolve(row.DstDevice)])
     result.undefined = result.undefined.loc[keep].reset_index(drop=True)
@@ -1129,8 +1335,12 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
 
 
 def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
-                          aliases: Any = None) -> CompareResult:
+                          aliases: Any = None,
+                          cvt_data: CvtPlanMetadata | None = None) -> CompareResult:
     actual_valid, actual_conflicts = _find_endpoint_conflicts(actual)
+    actual_conflicts = actual_conflicts.drop(
+        columns=["_dst_is_sw", "_dst_guid"], errors="ignore"
+    )
     if planned.empty or actual_valid.empty:
         missing_empty = planned.copy()
         if not missing_empty.empty or set(PLAN_COLUMNS).issubset(missing_empty.columns):
@@ -1142,7 +1352,9 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
         return CompareResult(
             matching=pd.DataFrame(columns=PLAN_COLUMNS),
             missing=missing_empty,
-            undefined=actual_valid.drop(columns=["_dst_is_sw"], errors="ignore").copy(),
+            undefined=actual_valid.drop(
+                columns=["_dst_is_sw", "_dst_guid"], errors="ignore"
+            ).copy(),
             miswired=pd.DataFrame(columns=[
                 "SrcDevice", "SrcPort_Alias", "SrcPort",
                 "Expected_DstDevice", "Expected_DstPort_Alias", "Expected_DstPort",
@@ -1151,9 +1363,90 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
             actual_conflicts=actual_conflicts,
         )
 
+    eff_cvt = cvt_data
+    if eff_cvt is None and hasattr(planned, "attrs"):
+        cand_cvt = planned.attrs.get("cvt_data")
+        if isinstance(cand_cvt, _CvtDataRef):
+            eff_cvt = cand_cvt.value
+        elif isinstance(cand_cvt, CvtPlanMetadata):
+            eff_cvt = cand_cvt
+
     left = planned.copy()
-    right = actual_valid.drop(columns=["_dst_is_sw"], errors="ignore").copy()
+    left.attrs = {}
     resolve_actual_device = _actual_device_key_resolver(left, aliases=aliases)
+    normalize_hca_port = build_hca_port_normalizer(
+        left, cvt_data=eff_cvt, aliases=aliases, resolve_dev=resolve_actual_device
+    )
+
+    guid_col_vals = [""] * len(actual_valid)
+    for g_cand in ("_dst_guid", "DstGUID", "NeighborGUID"):
+        if g_cand in actual_valid.columns:
+            guid_col_vals = [
+                _normalize_guid(clean_text(v)) for v in actual_valid[g_cand].tolist()
+            ]
+            break
+
+    has_dst_is_sw = "_dst_is_sw" in actual_valid.columns
+    dst_is_sw_flags = (
+        [bool(v) for v in actual_valid["_dst_is_sw"].tolist()]
+        if has_dst_is_sw
+        else [False] * len(actual_valid)
+    )
+
+    planned_sw_keys: set[str] = set()
+    planned_hca_peer_by_src: dict[tuple[str, str], str] = {}
+    has_src_type = "SrcType" in left.columns
+    has_dst_type = "DstType" in left.columns
+    for p_row in left.to_dict("records"):
+        sk = device_key(p_row.get("SrcDevice"))
+        spk = port_key(p_row.get("SrcPort"))
+        dk = device_key(p_row.get("DstDevice"))
+        st = p_row.get("SrcType", "") if has_src_type else "switch"
+        dt = p_row.get("DstType", "") if has_dst_type else ""
+        if is_switch_type(st):
+            planned_sw_keys.add(sk)
+        if is_switch_type(dt):
+            planned_sw_keys.add(dk)
+        elif is_host_type(dt) or not dt:
+            planned_hca_peer_by_src[(sk, spk)] = clean_text(p_row.get("DstDevice"))
+
+    any_host_src = bool(has_src_type and left["SrcType"].map(is_host_type).any())
+
+    right = actual_valid.drop(
+        columns=["_dst_is_sw", "_dst_guid", "DstGUID", "NeighborGUID"], errors="ignore"
+    ).copy()
+    right.attrs = {}
+    norm_src_ports: list[str] = []
+    norm_dst_ports: list[str] = []
+    for idx_pos, r_row in enumerate(right.to_dict("records")):
+        raw_sd = clean_text(r_row.get("SrcDevice"))
+        raw_sp = clean_text(r_row.get("SrcPort"))
+        raw_dd = clean_text(r_row.get("DstDevice"))
+        raw_dp = clean_text(r_row.get("DstPort"))
+        res_sd = resolve_actual_device(raw_sd)
+        res_dd = resolve_actual_device(raw_dd)
+
+        if any_host_src and res_sd and res_sd not in planned_sw_keys:
+            norm_sp = normalize_hca_port(raw_sp, actual_host=raw_sd)
+        else:
+            norm_sp = raw_sp
+
+        is_sw_dst = dst_is_sw_flags[idx_pos] if has_dst_is_sw else (res_dd in planned_sw_keys)
+        if not is_sw_dst:
+            planned_peer = planned_hca_peer_by_src.get((res_sd, port_key(norm_sp)), "")
+            norm_dp = normalize_hca_port(
+                raw_dp, actual_host=raw_dd, planned_host=planned_peer
+            )
+        else:
+            norm_dp = raw_dp
+
+        norm_src_ports.append(norm_sp)
+        norm_dst_ports.append(norm_dp)
+
+    right["SrcPort"] = norm_src_ports
+    right["DstPort"] = norm_dst_ports
+    right["_ActualDstGUID"] = guid_col_vals
+
     left["_SrcDeviceKey"] = left["SrcDevice"].map(device_key)
     left["_SrcPortKey"] = left["SrcPort"].map(port_key)
     left["_DstDeviceKey"] = left["DstDevice"].map(device_key)
@@ -1178,45 +1471,199 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
     )
     matching = merged.loc[match_mask].copy()
     miswired = merged.loc[(merged["_merge"] == "both") & ~match_mask].copy()
-    # Same planned server, different observed HCA: advise a local check, not a profile change.
-    # A cable to another host or switch remains an ordinary wrong destination.
+
+    # Record same-server HCA port mismatch via internal flag (do NOT emit "Operator action" column).
     if not miswired.empty and "DstType" in miswired:
         hca = r"(?:mlx5_\d+|hca-\d+)"
-        local_hca = (miswired["DstType"].map(is_host_type)
-                     & miswired["_DstDeviceKey"].eq(miswired["_ActualDstDeviceKey"])
-                     & miswired["_DstPortKey"].str.fullmatch(hca, na=False)
-                     & miswired["_ActualDstPortKey"].str.fullmatch(hca, na=False))
-        if local_hca.any():
-            miswired.loc[local_hca, "Operator action"] = (
-                "Observed HCA differs from batch expectation; check local host configuration and do NOT modify the shared Server Profile."
-            )
+        local_hca = (
+            miswired["DstType"].map(is_host_type)
+            & miswired["_DstDeviceKey"].eq(miswired["_ActualDstDeviceKey"])
+            & miswired["_DstPortKey"].str.fullmatch(hca, na=False)
+            & miswired["_ActualDstPortKey"].str.fullmatch(hca, na=False)
+        )
+        miswired["_local_hca_mismatch"] = local_hca
+
+    # Rule 4: Unprovisioned live-image hostnames (`scout`, `localhost`, `localhost.localdomain`)
+    # + ConnectX-8 dual-port `NodeGUID + 0x30` cross-wire detection (scoped strictly to <= 4-rail CX8 dual-port hosts).
+    allowed_cx8_rails = {"mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"}
+    cvt_meta_for_cx8: CvtPlanMetadata | None = None
+    if isinstance(getattr(planned, "attrs", None), dict):
+        cand_meta = planned.attrs.get("cvt_data")
+        if isinstance(cand_meta, _CvtDataRef):
+            cvt_meta_for_cx8 = cand_meta.value
+        elif isinstance(cand_meta, CvtPlanMetadata):
+            cvt_meta_for_cx8 = cand_meta
+
+    planned_host_rails: dict[str, set[str]] = defaultdict(set)
+    for p_row in merged.loc[merged["_merge"].isin(["both", "left_only"])].to_dict("records"):
+        if is_switch_type(p_row.get("SrcType", "switch")) and is_host_type(p_row.get("DstType", "")):
+            hk_p = clean_text(p_row.get("_DstDeviceKey"))
+            rk_p = clean_text(p_row.get("_DstPortKey"))
+            if hk_p and rk_p:
+                planned_host_rails[hk_p].add(rk_p)
+
+    def _is_cx8_dual_port_host(hk_cand: str) -> bool:
+        rails = planned_host_rails.get(hk_cand, set())
+        if not rails or len(rails) > 4 or not (rails <= allowed_cx8_rails):
+            return False
+        if cvt_meta_for_cx8 is not None:
+            ninfo = cvt_meta_for_cx8.nodes.get(hk_cand)
+            if ninfo is not None and ninfo.server_profile:
+                prof_ports = cvt_meta_for_cx8.profiles.get(ninfo.server_profile.casefold(), [])
+                if len(prof_ports) > 4:
+                    return False
+                prof_rdmas = {port_key(p.rdma_name) for p in prof_ports if clean_text(p.rdma_name)}
+                if prof_rdmas and not (prof_rdmas <= allowed_cx8_rails):
+                    return False
+        return True
+
+    paired_actual = merged.loc[merged["_merge"] == "both"]
+    guid_to_obs: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    host_rail_obs: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for m_idx, m_row in zip(paired_actual.index, paired_actual.to_dict("records")):
+        if not (is_switch_type(m_row.get("SrcType", "switch")) and is_host_type(m_row.get("DstType", ""))):
+            continue
+        g_hex = clean_text(m_row.get("_ActualDstGUID"))
+        g_int = _parse_guid_int(g_hex)
+        if g_int is None:
+            continue
+        obs_entry = {
+            "idx": m_idx,
+            "exp_host_key": clean_text(m_row.get("_DstDeviceKey")),
+            "exp_host": clean_text(m_row.get("DstDevice")),
+            "exp_port_key": clean_text(m_row.get("_DstPortKey")),
+            "exp_port": clean_text(m_row.get("DstPort")),
+            "act_dev": clean_text(m_row.get("Actual_DstDevice")),
+            "act_port_key": clean_text(m_row.get("_ActualDstPortKey")),
+            "src_dev": clean_text(m_row.get("SrcDevice")),
+            "src_port": clean_text(m_row.get("SrcPort")),
+            "guid_int": g_int,
+            "guid_hex": g_hex,
+        }
+        guid_to_obs[g_int].append(obs_entry)
+        if obs_entry["act_port_key"] == obs_entry["exp_port_key"]:
+            host_rail_obs[obs_entry["exp_host_key"]][obs_entry["exp_port_key"]] = obs_entry
+
+    crosswire_by_idx: dict[Any, tuple[str, str]] = {}
+    for exp_h_key, rails_map in host_rail_obs.items():
+        if not _is_cx8_dual_port_host(exp_h_key):
+            continue
+        for r_even, r_odd in _CX8_DUAL_PORT_PAIRS:
+            if r_even not in rails_map or r_odd not in rails_map:
+                continue
+            ev = rails_map[r_even]
+            od = rails_map[r_odd]
+            if not (_is_unprovisioned_image_host(ev["act_dev"]) and _is_unprovisioned_image_host(od["act_dev"])):
+                continue
+            if od["guid_int"] - ev["guid_int"] == _CX8_SIBLING_GUID_STEP:
+                continue
+            plus_peers = [
+                o for o in guid_to_obs.get(ev["guid_int"] + _CX8_SIBLING_GUID_STEP, [])
+                if o["exp_host_key"] != exp_h_key
+                and _is_unprovisioned_image_host(o["act_dev"])
+                and o["exp_port_key"] == r_odd
+                and o["act_port_key"] == r_odd
+                and _is_cx8_dual_port_host(o["exp_host_key"])
+            ]
+            minus_peers = [
+                o for o in guid_to_obs.get(od["guid_int"] - _CX8_SIBLING_GUID_STEP, [])
+                if o["exp_host_key"] != exp_h_key
+                and _is_unprovisioned_image_host(o["act_dev"])
+                and o["exp_port_key"] == r_even
+                and o["act_port_key"] == r_even
+                and _is_cx8_dual_port_host(o["exp_host_key"])
+            ]
+            if not plus_peers and not minus_peers:
+                continue
+            ref_peer = plus_peers[0] if plus_peers else minus_peers[0]
+            grp_hosts = "|".join(sorted([exp_h_key, ref_peer["exp_host_key"]]))
+            grp_key = f"{grp_hosts}|{r_even}:{r_odd}"
+            for side_item, side_peers, delta_lbl, sib_val in (
+                (ev, plus_peers, "+0x30", ev["guid_int"] + _CX8_SIBLING_GUID_STEP),
+                (od, minus_peers, "-0x30", od["guid_int"] - _CX8_SIBLING_GUID_STEP),
+            ):
+                p_hit = side_peers[0] if side_peers else ref_peer
+                sib_hex = f"0x{sib_val:016x}"
+                msg = (
+                    f"[CX8-GUID-Cross] Dual-port CX8 NodeGUID + 0x30 cross-wire on {ev['exp_host']} "
+                    f"({r_even}={ev['guid_hex']}, {r_odd}={od['guid_hex']}, diff != +0x30): "
+                    f"sibling GUID {sib_hex} ({delta_lbl}) observed at {p_hit['src_dev']}:{p_hit['src_port']} "
+                    f"(expected {p_hit['exp_host']}:{p_hit['exp_port']}) - "
+                    f"verify host cable labels and swap cross-wired rail between {ev['exp_host']} and {p_hit['exp_host']}"
+                )
+                crosswire_by_idx[side_item["idx"]] = (grp_key, msg)
+
+    pending_undefined_rows: list[dict[str, object]] = []
+    if not miswired.empty:
+        keep_miswired_mask: list[bool] = []
+        cw_groups: list[str] = []
+        cw_actions: list[str] = []
+        for m_idx, m_row in zip(miswired.index, miswired.to_dict("records")):
+            is_sw_hca = is_switch_type(m_row.get("SrcType", "switch")) and is_host_type(m_row.get("DstType", ""))
+            act_dev = clean_text(m_row.get("Actual_DstDevice"))
+            if is_sw_hca and _is_unprovisioned_image_host(act_dev):
+                if clean_text(m_row.get("_ActualDstPortKey")) != clean_text(m_row.get("_DstPortKey")):
+                    keep_miswired_mask.append(True)
+                    cw_groups.append("")
+                    cw_actions.append("")
+                elif m_idx in crosswire_by_idx:
+                    grp_k, act_msg = crosswire_by_idx[m_idx]
+                    keep_miswired_mask.append(True)
+                    cw_groups.append(grp_k)
+                    cw_actions.append(act_msg)
+                else:
+                    keep_miswired_mask.append(False)
+                    exp_dev = clean_text(m_row.get("DstDevice"))
+                    pending_undefined_rows.append({
+                        "SrcDevice": clean_text(m_row.get("SrcDevice")) or clean_text(m_row.get("Actual_SrcDevice")),
+                        "SrcPort": clean_text(m_row.get("SrcPort")) or clean_text(m_row.get("Actual_SrcPort")),
+                        "DstDevice": f"{act_dev} (expected {exp_dev})",
+                        "DstPort": clean_text(m_row.get("Actual_DstPort")),
+                        "Status": "PENDING_HOST_OS",
+                        "Reason": f"Host booted in provisioning image ({act_dev}); rail port matches Server Profile",
+                        "Source-Ref": clean_text(m_row.get("Source-Ref")),
+                        "_planned_dst_device": exp_dev,
+                        "_planned_dst_port": clean_text(m_row.get("DstPort")),
+                        "_planned_src_port_alias": clean_text(m_row.get("SrcPort_Alias")),
+                        "_planned_dst_port_alias": clean_text(m_row.get("DstPort_Alias")),
+                    })
+            else:
+                keep_miswired_mask.append(True)
+                cw_groups.append("")
+                cw_actions.append("")
+        miswired = miswired.loc[keep_miswired_mask].copy()
+        miswired["_cross_wire_group"] = cw_groups
+        miswired["_cross_wire_action"] = cw_actions
+
     missing = merged.loc[merged["_merge"] == "left_only"].copy()
     undefined = merged.loc[merged["_merge"] == "right_only"].copy()
 
     # The live SW-SW table is bidirectional while a plan contains one physical
     # link row. Remove the reverse live row for both Matching and Miswired
     # source endpoints; otherwise every miswire is also counted as Undefined.
-    paired_actual = merged.loc[merged["_merge"] == "both"]
-    reverse_keys = {
-        (
-            row["_ActualDstDeviceKey"], row["_ActualDstPortKey"],
-            row["_SrcDeviceKey"], row["_SrcPortKey"],
+    reverse_keys = set(
+        zip(
+            paired_actual["_ActualDstDeviceKey"],
+            paired_actual["_ActualDstPortKey"],
+            paired_actual["_SrcDeviceKey"],
+            paired_actual["_SrcPortKey"],
         )
-        for _, row in paired_actual.iterrows()
-    }
+    )
     if not undefined.empty:
-        reverse_mask = undefined.apply(
-            lambda row: (
-                row["_SrcDeviceKey"], row["_SrcPortKey"],
-                row["_ActualDstDeviceKey"], row["_ActualDstPortKey"],
-            ) in reverse_keys,
-            axis=1,
+        undef_keys = list(
+            zip(
+                undefined["_SrcDeviceKey"],
+                undefined["_SrcPortKey"],
+                undefined["_ActualDstDeviceKey"],
+                undefined["_ActualDstPortKey"],
+            )
         )
-        undefined = undefined.loc[~reverse_mask].copy()
+        reverse_mask = [uk in reverse_keys for uk in undef_keys]
+        undefined = undefined.loc[[not m for m in reverse_mask]].copy()
 
     internal = [
         "_SrcDeviceKey", "_SrcPortKey", "_DstDeviceKey", "_DstPortKey",
-        "_ActualDstDeviceKey", "_ActualDstPortKey", "_merge",
+        "_ActualDstDeviceKey", "_ActualDstPortKey", "_ActualDstGUID", "_merge",
     ]
     actual_display = [
         "Actual_SrcDevice", "Actual_SrcPort", "Actual_DstDevice", "Actual_DstPort",
@@ -1238,6 +1685,21 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
             "Actual_DstDevice": "DstDevice", "Actual_DstPort": "DstPort",
         }
     )
+    if pending_undefined_rows:
+        if not undefined.empty:
+            undefined = undefined.copy()
+            undefined["Status"] = ""
+            undefined["Reason"] = ""
+            undefined["Source-Ref"] = ""
+            undefined["_planned_dst_device"] = ""
+            undefined["_planned_dst_port"] = ""
+            undefined["_planned_src_port_alias"] = ""
+            undefined["_planned_dst_port_alias"] = ""
+            undefined = pd.concat(
+                [undefined, pd.DataFrame(pending_undefined_rows)], ignore_index=True
+            )
+        else:
+            undefined = pd.DataFrame(pending_undefined_rows)
     return CompareResult(
         matching=matching.reset_index(drop=True), missing=missing.reset_index(drop=True),
         undefined=undefined.reset_index(drop=True), miswired=miswired.reset_index(drop=True),
@@ -1764,6 +2226,9 @@ def _ports_match_equivalent(
     *,
     peer_is_switch: bool,
     peer_model: str = "",
+    normalize_hca_port: Callable[..., str] | None = None,
+    actual_host: str = "",
+    planned_host: str = "",
 ) -> bool:
     obs_k = port_key(observed_port)
     exp_k = port_key(expected_port)
@@ -1780,6 +2245,15 @@ def _ports_match_equivalent(
             return True
         if exp_k.isdigit() and obs_norm == port_key(ib_port_to_switch_port(exp_k, switch_description=peer_model)):
             return True
+    elif normalize_hca_port is not None:
+        obs_hca = port_key(
+            normalize_hca_port(observed_port, actual_host=actual_host, planned_host=planned_host)
+        )
+        exp_hca = port_key(
+            normalize_hca_port(expected_port, actual_host=planned_host, planned_host=planned_host)
+        )
+        if obs_hca and obs_hca == exp_hca:
+            return True
     return False
 
 
@@ -1792,6 +2266,7 @@ def _topology_matches(
     *,
     peer_is_switch: bool,
     peer_model: str = "",
+    normalize_hca_port: Callable[..., str] | None = None,
 ) -> tuple[bool, bool]:
     by_plane = _unique_by_plane(observations)
     if len(by_plane) != expected_planes:
@@ -1803,7 +2278,13 @@ def _topology_matches(
     )
     port_match = all(
         obs.active and _ports_match_equivalent(
-            obs.remote_port, remote_port, peer_is_switch=peer_is_switch, peer_model=peer_model,
+            obs.remote_port,
+            remote_port,
+            peer_is_switch=peer_is_switch,
+            peer_model=peer_model,
+            normalize_hca_port=normalize_hca_port,
+            actual_host=obs.remote_node,
+            planned_host=remote_node,
         )
         for obs in by_plane.values()
     )
@@ -1821,6 +2302,7 @@ def _endpoint_report(
     expected_planes: int,
     *,
     suppress_ok_or_port_fault: bool = False,
+    pending_host_os: bool = False,
 ) -> tuple[str | None, str]:
     if node is None or not node.managed:
         return None, ""
@@ -1839,6 +2321,11 @@ def _endpoint_report(
         # completely different classified device, or stay No Report; NEVER emit "Ok" / "Pass"!
         if topology_available and not node_match:
             return None, ""
+        return None, ""
+
+    if pending_host_os:
+        if ber_result is False:
+            return "Anomalous-port (Signal, Temperature)", BER_REMEDIATION
         return None, ""
 
     if topology_available and not node_match:
@@ -1862,6 +2349,89 @@ def _circuit_status_from_reports(a_report: str | None, z_report: str | None) -> 
     return "Fail", False
 
 
+def _resolve_link_a_su(a_su: str, z_su: str) -> str:
+    """Resolve `A-SU` via `prefer_a_fallback_z_su` (`#26` + Owner `q3`)."""
+    a_val = clean_text(a_su)
+    z_val = clean_text(z_su)
+    if a_val and a_val.casefold() != "core":
+        return a_val
+    if z_val and z_val.casefold() != "core":
+        return z_val
+    if a_val or z_val:
+        return "Core"
+    return ""
+
+
+def _auto_discover_location_payload() -> Mapping[str, object] | None:
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    argv = _sys.argv[1:]
+    loc_arg: str | None = None
+    for idx, tok in enumerate(argv):
+        if tok == "--location-json" and idx + 1 < len(argv):
+            loc_arg = argv[idx + 1]
+            break
+        if tok.startswith("--location-json="):
+            loc_arg = tok.split("=", 1)[1]
+            break
+    if not loc_arg:
+        return None
+    try:
+        try:
+            from p2p_standardize import read_location_json
+        except ImportError:
+            from ztp.tools.p2p_standardize import read_location_json  # type: ignore[no-redef]
+        loaded = read_location_json(_Path(loc_arg).expanduser(), allow_missing=True)
+        return loaded if isinstance(loaded, Mapping) else None
+    except Exception:
+        return None
+
+
+def _lookup_ib_node_su_from_location(
+    device_name: object,
+    location_payload: Mapping[str, object] | None,
+    aliases: Any = None,
+) -> str:
+    if not location_payload:
+        return ""
+    raw = clean_text(device_name)
+    if not raw:
+        return ""
+    locs = location_payload.get("locations")
+    scoped = location_payload.get("scoped_locations")
+    if not isinstance(locs, Mapping) and not isinstance(scoped, Mapping):
+        for cand_k in (raw, raw.casefold(), device_key(raw)):
+            direct_ent = location_payload.get(cand_k)
+            if isinstance(direct_ent, Mapping):
+                su_v = clean_text(direct_ent.get("su") or direct_ent.get("su_pod") or direct_ent.get("location"))
+                if su_v:
+                    return su_v
+            elif isinstance(direct_ent, str) and clean_text(direct_ent):
+                return clean_text(direct_ent)
+        return ""
+    status = str(location_payload.get("status") or "").strip().casefold()
+    has_entries = (isinstance(locs, Mapping) and bool(locs)) or (isinstance(scoped, Mapping) and bool(scoped))
+    if status and status != "loaded" and not has_entries:
+        return ""
+    if not status and not has_entries:
+        return ""
+    try:
+        try:
+            from p2p_standardize import lookup_device_location
+        except ImportError:
+            from ztp.tools.p2p_standardize import lookup_device_location  # type: ignore[no-redef]
+        loc = lookup_device_location(location_payload, raw, network="ib", aliases=aliases)
+        if loc != "Core":
+            return loc
+        stripped = _device_suffix_key(raw)
+        if stripped and stripped != device_key(raw):
+            loc = lookup_device_location(location_payload, stripped, network="ib", aliases=aliases)
+        return loc
+    except Exception:
+        return ""
+
+
 def _evaluate_cvt_circuits(
     cvt_meta: CvtPlanMetadata,
     *,
@@ -1874,11 +2444,125 @@ def _evaluate_cvt_circuits(
     expected_planes: int,
     run_timestamp: float | None,
     degraded_iblinkinfo: bool = False,
+    aliases: Any = None,
+    location_payload: Mapping[str, object] | None = None,
 ) -> list[dict[str, Any]]:
     thresholds = _WireThresholds()
     circuits: list[dict[str, Any]] = []
+    normalize_hca_port = build_hca_port_normalizer(
+        cvt_data=cvt_meta, aliases=aliases, resolve_dev=resolve_dev
+    )
+
+    # Pre-scan planned SW-HCA circuits for ConnectX-8 dual-port `NodeGUID + 0x30` cross-wires
+    allowed_cx8_rails = {"mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"}
+    wire_planned_rails: dict[str, set[str]] = defaultdict(set)
+    for pre_link in cvt_meta.links:
+        if pre_link.is_unchecked or pre_link.is_conflict:
+            continue
+        pa_info = cvt_meta.nodes.get(device_key(pre_link.a_node))
+        pz_info = cvt_meta.nodes.get(device_key(pre_link.z_node))
+        pa_sw = bool(pa_info and is_switch_type(pa_info.node_type))
+        pz_sw = bool(pz_info and is_switch_type(pz_info.node_type))
+        if pa_sw == pz_sw:
+            continue
+        h_node, h_port = (pre_link.z_node, pre_link.z_port) if pa_sw else (pre_link.a_node, pre_link.a_port)
+        _, h_rt_port = _resolve_cvt_profile_port(cvt_meta, h_node, h_port)
+        hk_pre = resolve_dev(h_node)
+        rk_pre = port_key(h_rt_port)
+        if hk_pre and rk_pre:
+            wire_planned_rails[hk_pre].add(rk_pre)
+
+    def _wire_is_cx8_dual_port_host(hk_cand: str) -> bool:
+        rails = wire_planned_rails.get(hk_cand, set())
+        if not rails or len(rails) > 4 or not (rails <= allowed_cx8_rails):
+            return False
+        ninfo = cvt_meta.nodes.get(hk_cand)
+        if ninfo is not None and ninfo.server_profile:
+            prof_ports = cvt_meta.profiles.get(ninfo.server_profile.casefold(), [])
+            if len(prof_ports) > 4:
+                return False
+            prof_rdmas = {port_key(p.rdma_name) for p in prof_ports if clean_text(p.rdma_name)}
+            if prof_rdmas and not (prof_rdmas <= allowed_cx8_rails):
+                return False
+        return True
+
+    wire_guid_to_obs: dict[int, set[tuple[str, str]]] = defaultdict(set)
+    wire_host_rails: dict[str, dict[str, tuple[int, str]]] = defaultdict(dict)
+    for pre_link in cvt_meta.links:
+        if pre_link.is_unchecked or pre_link.is_conflict:
+            continue
+        pa_info = cvt_meta.nodes.get(device_key(pre_link.a_node))
+        pz_info = cvt_meta.nodes.get(device_key(pre_link.z_node))
+        pa_sw = bool(pa_info and is_switch_type(pa_info.node_type))
+        pz_sw = bool(pz_info and is_switch_type(pz_info.node_type))
+        if pa_sw == pz_sw:
+            continue
+        if pa_sw:
+            sw_node, sw_port, sw_model = pre_link.a_node, pre_link.a_port, (pa_info.model if pa_info else "")
+            h_node, h_port = pre_link.z_node, pre_link.z_port
+        else:
+            sw_node, sw_port, sw_model = pre_link.z_node, pre_link.z_port, (pz_info.model if pz_info else "")
+            h_node, h_port = pre_link.a_node, pre_link.a_port
+        _, sw_rt_port = _resolve_cvt_profile_port(cvt_meta, sw_node, sw_port)
+        _, h_rt_port = _resolve_cvt_profile_port(cvt_meta, h_node, h_port)
+        sw_keys = _port_lookup_keys(resolve_dev, sw_node, sw_rt_port, ib_to_phys, switch_description=sw_model)
+        sw_obs = _lookup_first(topology_obs, sw_keys, [])
+        if not _topology_is_up(sw_obs, expected_planes):
+            continue
+        active_obs = [o for o in sw_obs if o.active]
+        if not active_obs or not all(_is_unprovisioned_image_host(o.remote_node) for o in active_obs if clean_text(o.remote_node)):
+            continue
+        _, p_ok = _topology_matches(
+            sw_obs, h_node, h_rt_port, expected_planes, resolve_dev,
+            peer_is_switch=False, normalize_hca_port=normalize_hca_port,
+        )
+        g_ints = [
+            g for g in (_parse_guid_int(o.remote_guid) for o in active_obs)
+            if g is not None
+        ]
+        if not g_ints or not p_ok:
+            continue
+        g_val = g_ints[0]
+        hk = resolve_dev(h_node)
+        rk = port_key(h_rt_port)
+        wire_guid_to_obs[g_val].add((hk, rk))
+        wire_host_rails[hk][rk] = (g_val, circuit_identifier(pre_link))
+
+    crosswired_cids: set[str] = set()
+    for hk, rmap in wire_host_rails.items():
+        if not _wire_is_cx8_dual_port_host(hk):
+            continue
+        for r_even, r_odd in _CX8_DUAL_PORT_PAIRS:
+            if r_even not in rmap or r_odd not in rmap:
+                continue
+            g0, cid0 = rmap[r_even]
+            g1, cid1 = rmap[r_odd]
+            if g1 - g0 == _CX8_SIBLING_GUID_STEP:
+                continue
+            other_plus = {
+                peer_hk for peer_hk, peer_rk in wire_guid_to_obs.get(g0 + _CX8_SIBLING_GUID_STEP, set())
+                if peer_hk != hk and peer_rk == r_odd and _wire_is_cx8_dual_port_host(peer_hk)
+            }
+            other_minus = {
+                peer_hk for peer_hk, peer_rk in wire_guid_to_obs.get(g1 - _CX8_SIBLING_GUID_STEP, set())
+                if peer_hk != hk and peer_rk == r_even and _wire_is_cx8_dual_port_host(peer_hk)
+            }
+            if other_plus or other_minus:
+                crosswired_cids.add(cid0)
+                crosswired_cids.add(cid1)
+
+    rack_loc_sus: dict[str, set[str]] = defaultdict(set)
+    if location_payload:
+        for n_info in cvt_meta.nodes.values():
+            if not n_info.rack:
+                continue
+            loc_su = _json_text(_lookup_ib_node_su_from_location(n_info.name, location_payload, aliases=aliases))
+            if loc_su and loc_su.strip().casefold() != "core":
+                rack_loc_sus[n_info.rack.casefold()].add(loc_su)
+    multi_su_racks = {rk for rk, sus in rack_loc_sus.items() if len(sus) > 1}
 
     for link in cvt_meta.links:
+        cid = circuit_identifier(link)
         a_node_info = cvt_meta.nodes.get(device_key(link.a_node))
         z_node_info = cvt_meta.nodes.get(device_key(link.z_node))
         a_rack = cvt_meta.racks.get(a_node_info.rack.casefold()) if a_node_info and a_node_info.rack else None
@@ -1912,15 +2596,36 @@ def _evaluate_cvt_circuits(
 
         node_match, port_match = _topology_matches(
             a_observations, link.z_node, z_runtime_port, expected_planes, resolve_dev,
-            peer_is_switch=z_is_sw, peer_model=z_model,
+            peer_is_switch=z_is_sw, peer_model=z_model, normalize_hca_port=normalize_hca_port,
         )
         z_node_match, z_port_match = _topology_matches(
             z_observations, link.a_node, a_runtime_port, expected_planes, resolve_dev,
-            peer_is_switch=a_is_sw, peer_model=a_model,
+            peer_is_switch=a_is_sw, peer_model=a_model, normalize_hca_port=normalize_hca_port,
         )
         forward_up = _topology_is_up(a_observations, expected_planes)
+        reverse_up = _topology_is_up(z_observations, expected_planes)
 
         suppress = link.is_unchecked or link.is_conflict
+        a_pending_host_os = bool(
+            not suppress
+            and a_is_sw
+            and not z_is_sw
+            and forward_up
+            and port_match
+            and cid not in crosswired_cids
+            and a_observations
+            and all(_is_unprovisioned_image_host(o.remote_node) for o in a_observations if o.active)
+        )
+        z_pending_host_os = bool(
+            not suppress
+            and z_is_sw
+            and not a_is_sw
+            and reverse_up
+            and z_port_match
+            and cid not in crosswired_cids
+            and z_observations
+            and all(_is_unprovisioned_image_host(o.remote_node) for o in z_observations if o.active)
+        )
 
         def build_side(
             expected_node: str,
@@ -1938,6 +2643,7 @@ def _evaluate_cvt_circuits(
             n_match: bool,
             p_match: bool,
             peer_forward_up: bool,
+            side_pending_os: bool = False,
         ) -> dict[str, Any]:
             rt_records: list[_WirePortRuntime] = _lookup_first(runtime_map, lookup_keys, [])
             if rt_records:
@@ -2014,6 +2720,7 @@ def _evaluate_cvt_circuits(
                 ber_res,
                 expected_planes,
                 suppress_ok_or_port_fault=suppress,
+                pending_host_os=side_pending_os,
             )
             return {
                 "node": _output_node_name(expected_node),
@@ -2031,7 +2738,20 @@ def _evaluate_cvt_circuits(
                 "is_internal": False,
                 "rack": _rack_display_name(node_obj.rack) if node_obj else None,
                 "unit": node_obj.unit if node_obj else None,
-                "su_number": _json_text(rack_obj.scalable_unit) if rack_obj else None,
+                "su_number": (
+                    (
+                        _json_text(rack_obj.scalable_unit)
+                        if (
+                            rack_obj
+                            and _json_text(rack_obj.scalable_unit)
+                            and str(rack_obj.scalable_unit).strip().casefold() != "core"
+                            and (not node_obj or not node_obj.rack or node_obj.rack.casefold() not in multi_su_racks)
+                        )
+                        else None
+                    )
+                    or _json_text(_lookup_ib_node_su_from_location(expected_node, location_payload, aliases=aliases))
+                    or (_json_text(rack_obj.scalable_unit) if rack_obj else None)
+                ),
                 "data_hall": (
                     _json_text(rack_obj.data_hall)
                     if rack_obj and _json_text(rack_obj.data_hall)
@@ -2055,18 +2775,26 @@ def _evaluate_cvt_circuits(
             link.a_node, link.a_port, a_node_info, a_rack, a_prof_port, a_keys,
             actual_a_node, actual_a_port, link.a_module_pn, link.a_connector, link.a_mpo_connector,
             a_observations, node_match, port_match, forward_up,
+            side_pending_os=a_pending_host_os,
         )
         z_ep = build_side(
             link.z_node, link.z_port, z_node_info, z_rack, z_prof_port, z_keys,
             actual_z_node, actual_z_port, "", "", link.z_mpo_connector,
             z_observations, z_node_match, z_port_match, forward_up,
+            side_pending_os=z_pending_host_os,
         )
+        resolved_a_su = _resolve_link_a_su(
+            str(a_ep.get("su_number") or ""),
+            str(z_ep.get("su_number") or ""),
+        )
+        if resolved_a_su:
+            a_ep["su_number"] = resolved_a_su
 
         status, healthy = _circuit_status_from_reports(a_ep["report"], z_ep["report"])
         if suppress and status == "Pass":
             status, healthy = None, None
         circuits.append({
-            "circuit_id": circuit_identifier(link),
+            "circuit_id": cid,
             "a_endpoint": a_ep,
             "z_endpoint": z_ep,
             "healthy": healthy,
@@ -2086,6 +2814,7 @@ def build_cvt_payload_from_ibdiagnet(
     actual_input: Any = None,
     collected_epoch: float | None = None,
     aliases: Any = None,
+    location_payload: Mapping[str, object] | None = None,
 ) -> list[dict[str, Any]]:
     from pathlib import Path as _Path
     if plan.format_name != "cvt" or plan.cvt_data is None:
@@ -2095,10 +2824,14 @@ def build_cvt_payload_from_ibdiagnet(
     resolve_dev = _build_device_key_resolver_from_names(
         [n.name for n in cvt_meta.nodes.values()], aliases=aliases
     )
+    normalize_hca_port = build_hca_port_normalizer(
+        cvt_data=cvt_meta, aliases=aliases, resolve_dev=resolve_dev
+    )
 
     ntmap = build_node_type_map(ibdir) if (ibdir / "ibdiagnet2.db_csv").is_file() else {}
     ib_to_phys: dict[tuple[str, str], str] = {}
     guid_port_to_node_phys: dict[tuple[str, str], tuple[str, str]] = {}
+    sw_port_plane_guid: dict[tuple[str, str, int], str] = {}
     planes_seen: set[int] = set()
     run_timestamps: list[float] = []
 
@@ -2125,6 +2858,14 @@ def build_cvt_payload_from_ibdiagnet(
                 planes_seen.add(plane_num)
                 ib_p = str(int(r.get("ib_port") or 0))
                 sw_g = _normalize_guid(clean_text(r.get("sw_guid")))
+                nguid_pre = _normalize_guid(clean_text(r.get("neighbor_guid")))
+                if nguid_pre and phys_p:
+                    for nk_pre in {rhost, device_key(host)}:
+                        if not nk_pre:
+                            continue
+                        for pk_pre in {port_key(phys_p), port_key(normalize_switch_port(phys_p))}:
+                            if pk_pre:
+                                sw_port_plane_guid[(nk_pre, pk_pre, plane_num)] = nguid_pre
                 if ib_p != "0" and phys_p:
                     ib_to_phys[(rhost, ib_p)] = phys_p
                     ib_to_phys[(device_key(host), ib_p)] = phys_p
@@ -2135,6 +2876,14 @@ def build_cvt_payload_from_ibdiagnet(
     if iblink_path.is_file():
         ibl_lines = iblink_path.read_text(encoding="utf-8", errors="replace").splitlines()
         ibl_obs, ibl_planes, ibl_ts = _parse_iblinkinfo_observations(ibl_lines, resolve_dev)
+        for ek, obs_items in ibl_obs.items():
+            if "|" in ek:
+                nk_part, pk_part = ek.split("|", 1)
+                for obs_item in obs_items:
+                    if not obs_item.remote_guid:
+                        obs_item.remote_guid = sw_port_plane_guid.get(
+                            (nk_part, pk_part, int(obs_item.plane)), ""
+                        )
         topology_obs.update(ibl_obs)
         planes_seen.update(ibl_planes)
         if ibl_ts is not None:
@@ -2166,7 +2915,13 @@ def build_cvt_payload_from_ibdiagnet(
                         rem_port = clean_text(hp)
                 else:
                     rem_node, rem_port = "", ""
-                obs = _WireObservation(plane=plane_num, active=active, remote_node=rem_node, remote_port=rem_port)
+                obs = _WireObservation(
+                    plane=plane_num,
+                    active=active,
+                    remote_node=rem_node,
+                    remote_port=rem_port,
+                    remote_guid=nguid,
+                )
                 rhost = resolve_dev(host)
                 for nk in {rhost, device_key(host)}:
                     if not nk:
@@ -2226,6 +2981,8 @@ def build_cvt_payload_from_ibdiagnet(
                     p_candidates = {port_key(port)}
                     if ty == "SW":
                         p_candidates.add(port_key(normalize_switch_port(port)))
+                    else:
+                        p_candidates.add(port_key(normalize_hca_port(port, actual_host=node)))
                     for pk in p_candidates:
                         if pk:
                             runtime_map[f"{nk}|{pk}"].append(rt)
@@ -2287,6 +3044,7 @@ def build_cvt_payload_from_ibdiagnet(
         else (run_timestamps[0] if run_timestamps else None)
     )
 
+    eff_loc = location_payload if location_payload is not None else _auto_discover_location_payload()
     return _evaluate_cvt_circuits(
         cvt_meta,
         topology_obs=topology_obs,
@@ -2298,6 +3056,8 @@ def build_cvt_payload_from_ibdiagnet(
         expected_planes=expected_planes,
         run_timestamp=eff_timestamp,
         degraded_iblinkinfo=False,
+        aliases=aliases,
+        location_payload=eff_loc,
     )
 
 
@@ -2307,6 +3067,7 @@ def build_cvt_payload_from_iblinkinfo(
     *,
     collected_epoch: float | None = None,
     aliases: Any = None,
+    location_payload: Mapping[str, object] | None = None,
 ) -> list[dict[str, Any]]:
     from pathlib import Path as _Path
     if plan.format_name != "cvt" or plan.cvt_data is None:
@@ -2319,6 +3080,7 @@ def build_cvt_payload_from_iblinkinfo(
     topology_obs, planes_seen, ibl_ts = _parse_iblinkinfo_observations(lines, resolve_dev)
     expected_planes = 4 if any(p >= 2 for p in planes_seen) else 1
     eff_timestamp = float(collected_epoch) if collected_epoch is not None else ibl_ts
+    eff_loc = location_payload if location_payload is not None else _auto_discover_location_payload()
 
     return _evaluate_cvt_circuits(
         cvt_meta,
@@ -2331,6 +3093,8 @@ def build_cvt_payload_from_iblinkinfo(
         expected_planes=expected_planes,
         run_timestamp=eff_timestamp,
         degraded_iblinkinfo=True,
+        aliases=aliases,
+        location_payload=eff_loc,
     )
 
 
@@ -2625,10 +3389,15 @@ def attribute_ib_compare_result(
                 if col in frame.columns:
                     names.extend(frame[col].tolist())
     resolve_dev = _build_device_key_resolver_from_names(names, aliases=aliases)
+    normalize_hca_port = build_hca_port_normalizer(
+        planned, aliases=aliases, resolve_dev=resolve_dev
+    )
 
     miswired_inputs = []
+    miswired_rows_list: list[dict[str, Any]] = []
     if compared.miswired is not None and not compared.miswired.empty:
-        for idx, (_, row) in enumerate(compared.miswired.iterrows()):
+        for idx, row in enumerate(compared.miswired.to_dict("records")):
+            miswired_rows_list.append(row)
             src_d = clean_text(row.get("SrcDevice"))
             src_p = clean_text(row.get("SrcPort"))
             exp_d = clean_text(row.get("Expected_DstDevice"))
@@ -2637,6 +3406,11 @@ def attribute_ib_compare_result(
             act_p = clean_text(row.get("Actual_DstPort"))
             src_sw = is_switch_type(row.get("SrcType")) or not row.get("SrcType")
             dst_sw = is_switch_type(row.get("DstType"))
+            act_p_norm = (
+                normalize_switch_port(act_p)
+                if dst_sw
+                else normalize_hca_port(act_p, actual_host=act_d, planned_host=exp_d)
+            )
             miswired_inputs.append(
                 mod.MiswiredEdgeInput(
                     index=idx,
@@ -2651,7 +3425,7 @@ def attribute_ib_compare_result(
                     act_dst_device=act_d,
                     act_dst_port=act_p,
                     act_dst_key_device=resolve_dev(act_d),
-                    act_dst_key_port=port_key(normalize_switch_port(act_p)),
+                    act_dst_key_port=port_key(act_p_norm),
                     is_sw_sw=bool(src_sw and dst_sw),
                     b_collected=True,
                     evidence_confidence="per_port",
@@ -2660,7 +3434,7 @@ def attribute_ib_compare_result(
 
     missing_inputs = []
     if compared.missing is not None and not compared.missing.empty:
-        for idx, (_, row) in enumerate(compared.missing.iterrows()):
+        for idx, row in enumerate(compared.missing.to_dict("records")):
             src_d = clean_text(row.get("SrcDevice"))
             src_p = clean_text(row.get("SrcPort"))
             exp_d = clean_text(row.get("Expected_DstDevice"))
@@ -2685,11 +3459,14 @@ def attribute_ib_compare_result(
 
     undefined_inputs = []
     if compared.undefined is not None and not compared.undefined.empty:
-        for idx, (_, row) in enumerate(compared.undefined.iterrows()):
+        for idx, row in enumerate(compared.undefined.to_dict("records")):
+            if clean_text(row.get("Status")) == "PENDING_HOST_OS":
+                continue
             src_d = clean_text(row.get("SrcDevice"))
             src_p = clean_text(row.get("SrcPort"))
             act_d = clean_text(row.get("DstDevice"))
             act_p = clean_text(row.get("DstPort"))
+            act_p_norm = normalize_hca_port(act_p, actual_host=act_d)
             undefined_inputs.append(
                 mod.UndefinedEdgeInput(
                     index=idx,
@@ -2700,7 +3477,7 @@ def attribute_ib_compare_result(
                     act_dst_device=act_d,
                     act_dst_port=act_p,
                     act_dst_key_device=resolve_dev(act_d),
-                    act_dst_key_port=port_key(normalize_switch_port(act_p)),
+                    act_dst_key_port=port_key(normalize_switch_port(act_p_norm)),
                 )
             )
 
@@ -2710,16 +3487,35 @@ def attribute_ib_compare_result(
         undefined=undefined_inputs,
     )
 
+    next_fix_num = int(summary.counts.get("groups", 0)) + 1
+    cw_group_ids: dict[str, str] = {}
     by_src_ep: dict[tuple[str, str], tuple[str, str, str]] = {}
     mis_groups, mis_actions, mis_patterns = [], [], []
     for item in miswired_inputs:
         attr = summary.miswired.get(item.index, mod.RowAttribution())
-        mis_groups.append(attr.fix_group)
-        mis_actions.append(attr.suggested_action)
-        mis_patterns.append(attr.pattern)
-        if attr.pattern:
+        raw_row = miswired_rows_list[item.index] if item.index < len(miswired_rows_list) else None
+        fg = attr.fix_group
+        sa = attr.suggested_action
+        pat = attr.pattern
+        if not sa and raw_row is not None:
+            cw_act = clean_text(raw_row.get("_cross_wire_action"))
+            cw_grp = clean_text(raw_row.get("_cross_wire_group"))
+            if cw_act:
+                if cw_grp:
+                    if cw_grp not in cw_group_ids:
+                        cw_group_ids[cw_grp] = f"FIX-{next_fix_num:02d}"
+                        next_fix_num += 1
+                    fg = cw_group_ids[cw_grp]
+                sa = cw_act
+                pat = "cx8_guid_crosswire"
+            elif bool(raw_row.get("_local_hca_mismatch")):
+                sa = _LOCAL_HCA_MISMATCH_GUIDANCE
+        mis_groups.append(fg)
+        mis_actions.append(sa)
+        mis_patterns.append(pat)
+        if pat:
             by_src_ep[(item.src_key_device, item.src_key_port)] = (
-                attr.fix_group, attr.suggested_action, attr.pattern,
+                fg, sa, pat,
             )
 
     miss_groups, miss_actions, miss_patterns = [], [], []

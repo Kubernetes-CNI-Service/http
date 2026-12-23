@@ -41,17 +41,18 @@ MANAGED_LINK_PATH = ROOT / "ethernet/monitor/analyze-tool"
 CABLETRACKER_RUNNER = ROOT / "monitor/issue-tracker/cabletracker/cabletracker_runner.py"
 
 EXPECTED_RESULT_HEADERS = [
+    "ID",
     "SU/POD",
     "Link Type",
     "Status",
     "Device A",
     "Interface A",
     "A Oper",
-    "A Remote Host",
-    "A Remote Port",
     "Expected Device B",
     "Expected_DstDevice_Alias",
     "Expected Interface B",
+    "A Remote Host",
+    "A Remote Port",
     "B Oper",
     "B Remote Host",
     "B Remote Port",
@@ -59,7 +60,30 @@ EXPECTED_RESULT_HEADERS = [
     "Source Ref",
 ]
 
+EXPECTED_ANOMALY_HEADERS = [
+    "ID",
+    "SU/POD",
+    "Link Type",
+    "Status",
+    "Device A",
+    "Interface A",
+    "A Oper",
+    "Expected Device B",
+    "Expected_DstDevice_Alias",
+    "Expected Interface B",
+    "A Remote Host",
+    "A Remote Port",
+    "B Oper",
+    "B Remote Host",
+    "B Remote Port",
+    "Detail",
+    "Fix_Group",
+    "Suggested_Action",
+    "Source Ref",
+]
+
 EXPECTED_UNDEFINED_HEADERS = [
+    "ID",
     "SU/POD",
     "Device",
     "Interface",
@@ -70,6 +94,7 @@ EXPECTED_UNDEFINED_HEADERS = [
 ]
 
 FORBIDDEN_WIRE_KEYS = frozenset({
+    "ID",
     "SU/POD",
     "su_pod",
     "Expected_DstDevice_Alias",
@@ -199,6 +224,7 @@ class ManagedEntrypointAndSnapshotTests(unittest.TestCase):
             "tools/lldp-analyze-tool/analyze_lldp.py",
             "tools/lldp-analyze-tool/build_report.py",
             "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
+            "monitor/tools/link_id_ledger.py",
             "ztp/tools/topology_rules.py",
             "ztp/tools/p2p_standardize.py",
         ):
@@ -430,8 +456,9 @@ class ManagedEntrypointAndSnapshotTests(unittest.TestCase):
         self.assertTrue(expected_report.is_file(), first.stdout + first.stderr)
         rows = _read_sheet_rows(expected_report, "Matching_Links")
         self.assertEqual(EXPECTED_RESULT_HEADERS, rows[0])
-        self.assertEqual("SU2", rows[1][0])
-        self.assertEqual("leaf01", rows[1][3])
+        self.assertEqual("100001", str(rows[1][0]))
+        self.assertEqual("SU2", rows[1][1])
+        self.assertEqual("leaf01", rows[1][4])
 
         # Backdate report mtime to prove zero-byte/zero-inode touch on idempotent rerun
         os.utime(expected_report, (1700000000, 1700000000))
@@ -456,7 +483,8 @@ class ManagedEntrypointAndSnapshotTests(unittest.TestCase):
         )
         self.assertEqual(0, third.returncode, third.stdout + third.stderr)
         rebuilt_rows = _read_sheet_rows(expected_report, "Matching_Links")
-        self.assertEqual("Rack10-Leaf2", rebuilt_rows[1][9])
+        self.assertEqual("100001", str(rebuilt_rows[1][0]))
+        self.assertEqual("Rack10-Leaf2", rebuilt_rows[1][8])
         self.assertNotEqual(before_bytes, expected_report.read_bytes())
 
 
@@ -582,68 +610,70 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         matching = _read_sheet_rows(report, "Matching_Links")
         self.assertEqual(EXPECTED_RESULT_HEADERS, matching[0])
         self.assertEqual(3, len(matching))  # header + 2 matching links
-        by_iface = {row[4]: row for row in matching[1:]}
+        by_iface = {row[5]: row for row in matching[1:]}
+        self.assertTrue(str(by_iface["swp1"][0]).isdigit())
         self.assertEqual(
             ("SU2", "SW-SW", "CONFIRMED_BOTH_SIDE", "leaf02", "leaf10", "Rack10-SW"),
             (
-                by_iface["swp1"][0],
                 by_iface["swp1"][1],
                 by_iface["swp1"][2],
                 by_iface["swp1"][3],
+                by_iface["swp1"][4],
+                by_iface["swp1"][7],
                 by_iface["swp1"][8],
-                by_iface["swp1"][9],
             ),
         )
         self.assertEqual(
             ("SU2", "SW-OTHER", "CONFIRMED_SW_SIDE", "leaf02", "gpu-srv01", "Compute-01A, Compute-01B"),
             (
-                by_iface["swp2"][0],
                 by_iface["swp2"][1],
                 by_iface["swp2"][2],
                 by_iface["swp2"][3],
+                by_iface["swp2"][4],
+                by_iface["swp2"][7],
                 by_iface["swp2"][8],
-                by_iface["swp2"][9],
             ),
         )
 
         # 2) Check Miswired_Links: Expected_DstDevice_Alias MUST be expected peer's aliases, NEVER actual rogue-host!
-        # v3.1.22 REQ18 appends ['Fix_Group', 'Suggested_Action'] to Miswired_Links & Missing_Links;
-        # v3.1.22 REQ26 routes up non-LLDP host ports lacking host-interface/FDB proof (swp4) to Undefined_Links.
-        expected_attributed_headers = EXPECTED_RESULT_HEADERS + ["Fix_Group", "Suggested_Action"]
+        # v3.1.24 prepends ID, places Expected* before A Remote*, and places Source Ref at the very end!
+        expected_attributed_headers = EXPECTED_ANOMALY_HEADERS
         miswired = _read_sheet_rows(report, "Miswired_Links")
         self.assertEqual(expected_attributed_headers, miswired[0])
         self.assertEqual(2, len(miswired))
-        mis_by_iface = {row[4]: row for row in miswired[1:]}
-        self.assertEqual("SU10", mis_by_iface["swp3"][0])
-        self.assertEqual("SW_LLDP_PRESENT", mis_by_iface["swp3"][2])
-        self.assertEqual("rogue-host", mis_by_iface["swp3"][6])
-        self.assertEqual("gpu-srv02", mis_by_iface["swp3"][8])
-        self.assertEqual("ExpectedGPU02-Primary, ExpectedGPU02-Secondary", mis_by_iface["swp3"][9])
-        self.assertNotIn("Rogue-Alias", mis_by_iface["swp3"][9])
+        mis_by_iface = {row[5]: row for row in miswired[1:]}
+        self.assertEqual("SU10", mis_by_iface["swp3"][1])
+        self.assertEqual("SW_LLDP_PRESENT", mis_by_iface["swp3"][3])
+        self.assertEqual("gpu-srv02", mis_by_iface["swp3"][7])
+        self.assertEqual("ExpectedGPU02-Primary, ExpectedGPU02-Secondary", mis_by_iface["swp3"][8])
+        self.assertNotIn("Rogue-Alias", mis_by_iface["swp3"][8])
+        self.assertEqual("rogue-host", mis_by_iface["swp3"][10])
+        self.assertTrue(str(mis_by_iface["swp3"][18]).startswith("DOT:"))
 
         # 3) Check Missing_Links: POD1 source location & empty alias string when peer leaf02 has no valid alias
         missing = _read_sheet_rows(report, "Missing_Links")
         self.assertEqual(expected_attributed_headers, missing[0])
         self.assertEqual(2, len(missing))
         # Ordered pair for SW-SW: leaf02 (SU2) < spine01 (POD1), so Device A is leaf02 -> SU2, Expected Device B is spine01 -> ""
-        self.assertEqual("DOWN", missing[1][2])
-        self.assertEqual("", missing[1][9])
+        self.assertEqual("DOWN", missing[1][3])
+        self.assertEqual("", missing[1][8])
 
-        # 4) Check Undefined_Links: 7 columns starting with SU/POD, NO Expected_DstDevice_Alias!
+        # 4) Check Undefined_Links: 8 columns starting with ID, SU/POD, NO Expected_DstDevice_Alias!
         undefined = _read_sheet_rows(report, "Undefined_Links")
         self.assertEqual(EXPECTED_UNDEFINED_HEADERS, undefined[0])
         self.assertNotIn("Expected_DstDevice_Alias", undefined[0])
         self.assertEqual(3, len(undefined))
-        undef_by_iface = {row[2]: row for row in undefined[1:]}
+        undef_by_iface = {row[3]: row for row in undefined[1:]}
+        self.assertTrue(str(undef_by_iface["swp99"][0]).isdigit())
         self.assertEqual(
             ["Core", "core01", "swp99", "up", "mystery-peer", "eth1",
              "local interface is Up but absent from the expected DOT"],
-            undef_by_iface["swp99"],
+            undef_by_iface["swp99"][1:],
         )
-        self.assertEqual("leaf10", undef_by_iface["swp4"][1])
-        self.assertIn("gpu-srv03:eth0", undef_by_iface["swp4"][6])
+        self.assertEqual("leaf10", undef_by_iface["swp4"][2])
+        self.assertIn("gpu-srv03:eth0", undef_by_iface["swp4"][7])
 
-        # 5) Check Summary status counts (proving status_column=2 / row[2], NOT row[1]!)
+        # 5) Check Summary status counts (proving status_column=3 / row[3], NOT row[2]!)
         summary_rows = _read_sheet_rows(report, "Summary")
         summary_map = {str(r[0]): r[1] for r in summary_rows[1:] if r}
         self.assertEqual(2, summary_map["Matching Links"])
@@ -660,7 +690,7 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         self.assertIn("wrong_column_count", summary_notes["Collection Warnings"])
         self.assertIn("alias_conflicts_owner", summary_notes["Collection Warnings"])
 
-        # 6) Check XLSX conditional formatting target column is C (index 2, Status) in worksheet XML
+        # 6) Check XLSX conditional formatting target column is D (index 3, Status) in worksheet XML
         with zipfile.ZipFile(report) as zf:
             wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
             ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
@@ -668,7 +698,7 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
                 el.attrib["name"] for el in wb_xml.findall("x:sheets/x:sheet", ns)
             ].index("Matching_Links") + 1
             sheet_xml = zf.read(f"xl/worksheets/sheet{sheet_index}.xml").decode("utf-8")
-            self.assertIn('sqref="C2:C3"', sheet_xml)
+            self.assertIn('sqref="D2:D3"', sheet_xml)
 
     def test_missing_location_json_defaults_core_and_corrupt_location_json_fails_closed(self) -> None:
         dot = self.base / "simple-lldpq.dot"
@@ -702,8 +732,8 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         matching = _read_sheet_rows(
             out_dir / "20261115-1200-prod-ethernet-topology-validation.xlsx", "Matching_Links"
         )
-        self.assertEqual("Core", matching[1][0])
-        self.assertEqual("", matching[1][9])
+        self.assertEqual("Core", matching[1][1])
+        self.assertEqual("", matching[1][8])
 
         # Corrupt / non-existent explicit --location-json must fail closed (exit 2)
         bad_loc = self.base / "corrupt-location.json"
@@ -776,9 +806,9 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
             out_legacy / "20261115-1215-prod-ethernet-topology-validation.xlsx",
             "Matching_Links",
         )
-        by_iface = {r[4]: r for r in rows[1:]}
-        self.assertEqual("LegacyLeaf2", by_iface["swp1"][9])
-        self.assertEqual("LegacyGPU9-A, LegacyGPU9-B", by_iface["swp2"][9])
+        by_iface = {r[5]: r for r in rows[1:]}
+        self.assertEqual("LegacyLeaf2", by_iface["swp1"][8])
+        self.assertEqual("LegacyGPU9-A, LegacyGPU9-B", by_iface["swp2"][8])
 
         # CSV where alias collides with DOT canonical `leaf02` (which has no CSV row of its own)
         collision_csv = self.base / "collision-aliases.csv"
@@ -932,10 +962,10 @@ class SinglePassDualOutputWireTests(unittest.TestCase):
         self.assertTrue(xlsx_t1.is_file())
         self.assertTrue(payload_t1.is_file())
 
-        # XLSX has SU/POD and Expected_DstDevice_Alias
+        # XLSX has ID, SU/POD, and Expected_DstDevice_Alias
         xlsx_matching = _read_sheet_rows(xlsx_t1, "Matching_Links")
-        self.assertEqual("SU3", xlsx_matching[1][0])
-        self.assertEqual("RackZ-Leaf", xlsx_matching[1][9])
+        self.assertEqual("SU3", xlsx_matching[1][1])
+        self.assertEqual("RackZ-Leaf", xlsx_matching[1][8])
 
         # Wire JSON MUST NOT contain any display-only columns anywhere in its tree!
         wire_doc_t1 = json.loads(payload_t1.read_text(encoding="utf-8"))
@@ -1031,7 +1061,7 @@ class SinglePassDualOutputWireTests(unittest.TestCase):
             scratch_work / "20261115-1400-prod-ethernet-topology-validation.xlsx",
             "Matching_Links",
         )
-        self.assertEqual("SyncAlias-Z", xlsx_rows[1][9])
+        self.assertEqual("SyncAlias-Z", xlsx_rows[1][8])
 
 
 class MutationFlipVerificationTests(unittest.TestCase):
@@ -1048,6 +1078,12 @@ class MutationFlipVerificationTests(unittest.TestCase):
             "rows": [{"local_device": "leaf01", "su_pod": "SU1"}],
         }
         self.assertTrue(_collect_all_dict_keys(mutated_wire) & FORBIDDEN_WIRE_KEYS)
+        mutated_wire_id = {
+            "schema_version": 1,
+            "domain": "lldp_results",
+            "rows": [{"local_device": "leaf01", "ID": "100001"}],
+        }
+        self.assertTrue(_collect_all_dict_keys(mutated_wire_id) & FORBIDDEN_WIRE_KEYS)
 
         # 2) Mutation: building XLSX with wrong column count or wrong Summary status index
         with tempfile.TemporaryDirectory(prefix="wt3a-mut-") as tmp:
@@ -1098,12 +1134,13 @@ class MutationFlipVerificationTests(unittest.TestCase):
             summary_map = {str(r[0]): r[1] for r in summary_rows[1:] if r}
 
             self.assertEqual(EXPECTED_RESULT_HEADERS, matching_rows[0])
-            self.assertEqual(16, len(matching_rows[1]))
-            self.assertEqual(("SU2", "CONFIRMED_BOTH_SIDE", "AliasLeaf2"),
-                             (matching_rows[1][0], matching_rows[1][2], matching_rows[1][9]))
+            self.assertEqual(17, len(matching_rows[1]))
+            self.assertEqual(("100001", "SU2", "CONFIRMED_BOTH_SIDE", "AliasLeaf2"),
+                             (str(matching_rows[1][0]), matching_rows[1][1], matching_rows[1][3], matching_rows[1][8]))
             self.assertEqual(EXPECTED_UNDEFINED_HEADERS, undefined_rows[0])
-            self.assertEqual(7, len(undefined_rows[1]))
-            self.assertEqual("SU5", undefined_rows[1][0])
+            self.assertEqual(8, len(undefined_rows[1]))
+            self.assertEqual("100002", str(undefined_rows[1][0]))
+            self.assertEqual("SU5", undefined_rows[1][1])
             self.assertEqual(1, summary_map["CONFIRMED_BOTH_SIDE"])
 
             # Verify flipping result_rows back to 14 cols would immediately fail header/length parity

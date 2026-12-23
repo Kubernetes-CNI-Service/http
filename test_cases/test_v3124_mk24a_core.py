@@ -181,7 +181,7 @@ class Mk24aCoreContractTests(unittest.TestCase):
                 "release_id": rel_id,
                 "generated_at": "2026-12-22T09:00:00+00:00",
                 "validation": "passed",
-                "ztp_delivery_sha256": h1["ztp_delivery_sha256"],
+                "ztp_delivery_sha256": "f" * 64,  # simulate legacy v3.1.23 algorithm digest!
                 "independent_ops_sha256": h1["independent_ops_sha256"],
                 **basis,
             }
@@ -194,6 +194,15 @@ class Mk24aCoreContractTests(unittest.TestCase):
 
             opened = project_contract.open_release_inventory(proj)
             self.assertEqual("site-a", opened.source_path.parent.name)
+
+            # http-doctor baseline resolver must also re-hash sealed frozen global rather than stale parent digest
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("http_doctor_mod", ROOT / "tools/http-doctor.py")
+            assert spec and spec.loader
+            doctor_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(doctor_mod)
+            resolved_dom = doctor_mod._resolve_baseline_global_domains(proj, parent_doc)
+            self.assertEqual(h1["ztp_delivery_sha256"], resolved_dom["ztp_delivery_sha256"])
 
             # Mutating HTTP port (ZTP/infra delivery field) MUST still fail closed!
             (proj / "01-global.yaml").write_text(
@@ -252,6 +261,77 @@ class Mk24aCoreContractTests(unittest.TestCase):
                 exec_trace._atomic_write_0600(tdir / "sessions/s1/session.json", b"{}\n")
                 self.assertTrue(any(call.args[1:3] == (1003, 1005) for call in m_chown.call_args_list))
                 self.assertTrue(any(call.args[1:3] == (1003, 1005) for call in m_fchown.call_args_list))
+
+    def test_collection_v2_emitter_maps_legacy_operation_to_operations_list(self) -> None:
+        from monitor.tools import collection_v2_emitter as emitter
+        from test_cases.test_collection_v2_emitter_contract import CollectionV2EmitterContractTests
+
+        helper = CollectionV2EmitterContractTests()
+        with tempfile.TemporaryDirectory(prefix="mk24a-v2emit-") as td:
+            root = Path(td).resolve()
+            args = helper.fixture(root)
+            # Expand planned inventory to 3 switches: 1 succeeded, 2 failed (single-op & multi-op)
+            ctx = json.loads(args.context_file.read_bytes())
+            inv_path = Path(ctx["artifacts"]["input_inventory"])
+            frozen = (
+                b"hostname,type,eth0_ip\n"
+                b"leaf-ib-01,ib,192.0.2.11\n"
+                b"leaf-ib-02,ib,192.0.2.12\n"
+                b"leaf-ib-03,ib,192.0.2.13\n"
+            )
+            inv_path.write_bytes(frozen)
+            ctx["input_inventory_sha256"] = hashlib.sha256(frozen).hexdigest()
+            args.context_file.write_bytes(emitter.canonical(ctx))
+            args.planned_file.write_text("leaf-ib-01\nleaf-ib-02\nleaf-ib-03\n", encoding="utf-8")
+            args.legacy_result_file.write_text(
+                emitter.PREFIX
+                + json.dumps(
+                    {
+                        "schema_version": 1,
+                        "task": "switch_collection",
+                        "state": "partial",
+                        "planned": 3,
+                        "succeeded": 1,
+                        "failed_count": 2,
+                        "failed_devices": [
+                            {
+                                "hostname": "leaf-ib-02",
+                                "operation": "ssh_prepare",
+                                "reason": "SSH key authentication rejected",
+                            },
+                            {
+                                "hostname": "leaf-ib-03",
+                                "operation": "collection,ssh_prepare",
+                                "reason": "SSH command timed out",
+                            },
+                        ],
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(emitter, "ROOT", root):
+                child, _ev, _env, _sdir = emitter.build_result(args)
+            self.assertEqual("partial", child["state"])
+            self.assertEqual(3, child["planned"])
+            self.assertEqual(1, child["succeeded"])
+            self.assertEqual(2, child["failed_count"])
+            self.assertEqual(
+                [
+                    {
+                        "hostname": "leaf-ib-02",
+                        "operations": ["ssh_prepare"],
+                        "reason": "SSH key authentication rejected",
+                    },
+                    {
+                        "hostname": "leaf-ib-03",
+                        "operations": ["collection", "ssh_prepare"],
+                        "reason": "SSH command timed out",
+                    },
+                ],
+                child["failed_devices"],
+            )
 
 
 if __name__ == "__main__":

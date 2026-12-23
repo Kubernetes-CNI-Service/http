@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from contextlib import ExitStack
 import ctypes
@@ -93,7 +94,8 @@ YAML_BACKUP_SOCKET = STATUS_DIR / ".yaml-backup.sock"
 YAML_BACKUP_SCRIPT = HTTP_ROOT / "ztp/backup/yaml-collect.py"
 YAML_BACKUP_COOLDOWN_SECONDS = 10 * 60
 MAX_PASSWORD_BYTES = 1024
-MAX_MEMORY_REQUEST_BYTES = 2048
+MAX_MEMORY_REQUEST_BYTES = 4096
+PLATFORM_PASSWORD_KEYS = ("eth", "ib", "nvl")
 TASK_RESULT_PREFIX = "[HTTP_ZTP_TASK_RESULT] "
 MAX_TASK_RESULT_DEVICES = COLLECTION_CYCLE_MAX_FAILED_DEVICES
 MAX_TASK_RESULT_TEXT_BYTES = COLLECTION_CYCLE_MAX_FAILED_DEVICE_TEXT_BYTES
@@ -157,6 +159,7 @@ _CONTINUOUS_COLLECTION_INTERVAL_SECONDS = 0
 _CONTINUOUS_COLLECTION_NEXT_RUN = 0.0
 _CONTINUOUS_COLLECTION_STOP_REQUESTED = False
 _CONTINUOUS_BACKUP_PASSWORD = None
+_CONTINUOUS_BACKUP_PASSWORDS: dict[str, str] | None = None
 _CONTINUOUS_BACKUP_INTERVAL_SECONDS = 0
 _CONTINUOUS_BACKUP_NEXT_RUN = 0.0
 _CONTINUOUS_BACKUP_STOP_REQUESTED = False
@@ -1125,6 +1128,16 @@ def _validated_password(value) -> str:
     return value
 
 
+def _validated_passwords_map(value) -> dict[str, str]:
+    if not isinstance(value, dict) or not set(value).issubset(PLATFORM_PASSWORD_KEYS):
+        raise ValueError("passwords must be an eth/ib/nvl mapping")
+    return {
+        key: _validated_password(value[key])
+        for key in PLATFORM_PASSWORD_KEYS
+        if key in value
+    }
+
+
 def decode_yaml_backup_request(payload: bytes) -> dict:
     """Decode one strict in-memory CGI request without logging its secret."""
     if not isinstance(payload, bytes) or len(payload) > MAX_MEMORY_REQUEST_BYTES:
@@ -1137,9 +1150,18 @@ def decode_yaml_backup_request(payload: bytes) -> dict:
         raise ValueError("invalid YAML backup request schema")
     action = message["action"]
     if action == "yaml_backup":
-        if set(message) != {"action", "password"}:
-            raise ValueError("invalid YAML backup request schema")
-        return {"action": action, "password": _validated_password(message["password"])}
+        if set(message) == {"action", "password"}:
+            return {"action": action, "password": _validated_password(message["password"])}
+        if "passwords" in message and set(message).issubset({"action", "password", "passwords"}):
+            pw_map = _validated_passwords_map(message["passwords"])
+            if not pw_map and "password" not in message:
+                raise ValueError("invalid YAML backup request schema")
+            shared_pw = _validated_password(message.get("password", ""))
+            decoded = {"action": action, "password": shared_pw}
+            if pw_map:
+                decoded["passwords"] = pw_map
+            return decoded
+        raise ValueError("invalid YAML backup request schema")
     if action == "continuous_collection_start":
         if set(message) != {"action", "interval_minutes"}:
             raise ValueError("invalid continuous collection request schema")
@@ -1149,14 +1171,32 @@ def decode_yaml_backup_request(payload: bytes) -> dict:
             "interval_minutes": interval,
         }
     if action == "continuous_backup_start":
-        if set(message) != {"action", "password", "interval_minutes"}:
-            raise ValueError("invalid continuous backup request schema")
-        interval = _validated_interval(message, action)
-        return {
-            "action": action,
-            "password": _validated_password(message["password"]),
-            "interval_minutes": interval,
-        }
+        if set(message) == {"action", "password", "interval_minutes"}:
+            interval = _validated_interval(message, action)
+            return {
+                "action": action,
+                "password": _validated_password(message["password"]),
+                "interval_minutes": interval,
+            }
+        if (
+            "passwords" in message
+            and "interval_minutes" in message
+            and set(message).issubset({"action", "password", "passwords", "interval_minutes"})
+        ):
+            interval = _validated_interval(message, action)
+            pw_map = _validated_passwords_map(message["passwords"])
+            if not pw_map and "password" not in message:
+                raise ValueError("invalid continuous backup request schema")
+            shared_pw = _validated_password(message.get("password", ""))
+            decoded = {
+                "action": action,
+                "password": shared_pw,
+                "interval_minutes": interval,
+            }
+            if pw_map:
+                decoded["passwords"] = pw_map
+            return decoded
+        raise ValueError("invalid continuous backup request schema")
     if action in {
         "continuous_collection_stop", "continuous_backup_stop",
     } and set(message) == {"action"}:
@@ -1359,6 +1399,12 @@ def _signal_collector_group(process: subprocess.Popen, sig: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError as exc:
+        if process.returncode is None:
+            try:
+                os.kill(process.pid, sig)
+                return True
+            except (ProcessLookupError, PermissionError):
+                pass
         print(
             f"[{timestamp()}] [WARN] cannot signal collector process group "
             f"{process.pid}: {exc}",
@@ -1453,14 +1499,28 @@ def _validate_lane(lane: str) -> str:
     return lane
 
 
+def _active_processes_for_lane(lane: str) -> tuple[subprocess.Popen, ...]:
+    entry = _ACTIVE_COLLECTORS[lane]
+    if entry is None:
+        return ()
+    if isinstance(entry, tuple):
+        return entry
+    if isinstance(entry, (list, set)):
+        return tuple(entry)
+    return (entry,)
+
+
 def _set_active_collector(
     process: subprocess.Popen, lane: str = COLLECTION_LANE,
 ) -> None:
     lane = _validate_lane(lane)
     with _ACTIVE_COLLECTOR_LOCK:
-        if _ACTIVE_COLLECTORS[lane] is not None:
+        current = _active_processes_for_lane(lane)
+        if lane == BACKUP_LANE and current:
             raise RuntimeError(f"another {lane} process is already active")
-        _ACTIVE_COLLECTORS[lane] = process
+        if any(item is process for item in current):
+            return
+        _ACTIVE_COLLECTORS[lane] = (*current, process)
 
 
 def _clear_active_collector(
@@ -1468,8 +1528,11 @@ def _clear_active_collector(
 ) -> None:
     lane = _validate_lane(lane)
     with _ACTIVE_COLLECTOR_LOCK:
-        if _ACTIVE_COLLECTORS[lane] is process:
-            _ACTIVE_COLLECTORS[lane] = None
+        remaining = tuple(
+            item for item in _active_processes_for_lane(lane)
+            if item is not process
+        )
+        _ACTIVE_COLLECTORS[lane] = remaining if remaining else None
 
 
 def lane_cancelled(lane: str) -> bool:
@@ -1536,8 +1599,8 @@ def request_lane_stop(lane: str, *, origin: str | None = None) -> bool:
             return False
         _LANE_CANCEL[lane].set()
     with _ACTIVE_COLLECTOR_LOCK:
-        process = _ACTIVE_COLLECTORS[lane]
-    if process is not None:
+        processes = _active_processes_for_lane(lane)
+    for process in processes:
         _signal_collector_group(process, signal.SIGTERM)
     return True
 
@@ -1560,8 +1623,7 @@ def _request_shutdown(signum: int, _frame) -> None:
         _SHUTDOWN_SIGNAL = int(signum)
     for lane in VALID_LANES:
         _LANE_CANCEL[lane].set()
-        process = _ACTIVE_COLLECTORS[lane]
-        if process is not None:
+        for process in _active_processes_for_lane(lane):
             _signal_collector_group(process, signal.SIGTERM)
 
 
@@ -1573,8 +1635,9 @@ def stop_all_collectors() -> list[int]:
     targets = collection_process_ids()
     for lane in VALID_LANES:
         _LANE_CANCEL[lane].set()
-        process = _ACTIVE_COLLECTORS[lane]
-        if process is not None:
+        with _ACTIVE_COLLECTOR_LOCK:
+            processes = _active_processes_for_lane(lane)
+        for process in processes:
             targets.add(process.pid)
             terminate_collector_process(process)
     targets.update(collection_process_ids())
@@ -1636,6 +1699,14 @@ def run_interruptible(
                     process.wait(timeout=min(0.2, remaining))
                 except subprocess.TimeoutExpired:
                     pass
+            if (
+                not cancelled
+                and not timed_out
+                and (_shutdown_requested() or lane_cancelled(lane))
+                and isinstance(process.returncode, int)
+                and process.returncode < 0
+            ):
+                cancelled = True
         finally:
             # This also handles exceptions in request processing and prevents
             # a detached session from surviving an unexpected worker failure.
@@ -1665,8 +1736,158 @@ def run_interruptible(
                 "stdout": stdout, "stderr": stderr}, cancelled
 
 
-def _yaml_backup_scope(scope: str) -> str:
-    return scope if scope in {"air", "prod"} else "auto"
+def _read_project_deployment_scope(project_dir: Path | str | None = None) -> str | None:
+    try:
+        proj = Path(project_dir) if project_dir is not None else active_project_dir(HTTP_ROOT)
+        if proj is None:
+            return None
+        rel_path = proj / "99-output-ztp/current-release.json"
+        if not os.path.lexists(rel_path):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(rel_path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 16 * 1024 * 1024:
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                fd = -1
+                doc = json.load(stream)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if isinstance(doc, dict):
+            dep = str(doc.get("deployment_scope") or "").strip().lower()
+            if dep in {"prod", "air"}:
+                return dep
+    except Exception:
+        return None
+    return None
+
+
+def _yaml_backup_scope(scope: str, project_dir: Path | str | None = None) -> str:
+    if scope in {"air", "prod"}:
+        return scope
+    if scope == "all":
+        dep = _read_project_deployment_scope(project_dir)
+        if dep in {"air", "prod"}:
+            return dep
+    return "auto"
+
+
+def _native_project_operator(project_dir: Path | str | None = None):
+    """Return `(project_path, operator)` when root runs under Native systemd for a non-root project owner."""
+    if os.geteuid() != 0 or os.environ.get("HTTP_ZTP_RUNTIME_BACKEND", "systemd") != "systemd":
+        return None
+    try:
+        proj = Path(project_dir) if project_dir is not None else active_project_dir(HTTP_ROOT)
+        if proj is None or not os.path.lexists(proj):
+            return None
+        from operator_identity import resolve_operator
+
+        op = resolve_operator(proj, euid=0).operator
+        if op is not None and op.uid != 0:
+            return proj, op
+    except Exception:
+        return None
+    return None
+
+
+def _apply_operator_ssh_env(base_env: dict[str, str], operator) -> dict[str, str]:
+    base_env["HTTP_ZTP_OPERATOR_SSH_HOME"] = operator.home
+    ssh_dir = Path(operator.home) / ".ssh"
+    try:
+        if os.path.lexists(ssh_dir) and not ssh_dir.is_symlink() and ssh_dir.is_dir():
+            base_env["HTTP_ZTP_SSH_IDENTITY_DIR"] = str(ssh_dir)
+    except OSError:
+        pass
+    return base_env
+
+
+def _chown_root_tree_nofollow(target_dir: Path, uid: int, gid: int) -> None:
+    """Recursively hand uid-0 regular files/dirs inside `target_dir` to `(uid, gid)` without following symlinks."""
+    try:
+        if not os.path.lexists(target_dir):
+            return
+        top_st = target_dir.lstat()
+        if stat.S_ISLNK(top_st.st_mode) or not stat.S_ISDIR(top_st.st_mode):
+            return
+    except OSError:
+        return
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    use_dir_fd_chown = (
+        os.chown in getattr(os, "supports_dir_fd", set())
+        and os.chown in getattr(os, "supports_follow_symlinks", set())
+    )
+
+    def _walk(cur_path: Path, dir_fd: int) -> None:
+        try:
+            st_self = os.fstat(dir_fd)
+            if st_self.st_uid == 0:
+                try:
+                    os.fchown(dir_fd, uid, gid)
+                except OSError:
+                    pass
+            entries = list(os.scandir(dir_fd))
+        except OSError:
+            return
+        for entry in entries:
+            child_path = cur_path / entry.name
+            try:
+                est = child_path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                cfd = -1
+                try:
+                    cfd = os.open(entry.name, dir_flags, dir_fd=dir_fd)
+                    _walk(child_path, cfd)
+                except OSError:
+                    pass
+                finally:
+                    if cfd >= 0:
+                        os.close(cfd)
+            elif stat.S_ISREG(est.st_mode) and est.st_uid == 0:
+                try:
+                    if use_dir_fd_chown:
+                        os.chown(entry.name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+                    else:
+                        os.chown(child_path, uid, gid, follow_symlinks=False)
+                except OSError:
+                    pass
+
+    top_fd = -1
+    try:
+        top_fd = os.open(target_dir, dir_flags)
+        _walk(target_dir, top_fd)
+    except OSError:
+        pass
+    finally:
+        if top_fd >= 0:
+            os.close(top_fd)
+
+
+def _reclaim_project_outputs_to_operator(project_dir: Path | str | None = None) -> None:
+    op_ctx = _native_project_operator(project_dir)
+    if op_ctx is None:
+        return
+    proj_path, op = op_ctx
+    try:
+        pst = proj_path.lstat()
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            return
+    except OSError:
+        return
+    for subdir_name in ("99-output-monitor", "99-output-p2p", "99-output-backup"):
+        _chown_root_tree_nofollow(proj_path / subdir_name, op.uid, op.gid)
 
 
 _FAILED_DEVICE_OPERATION_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -2641,10 +2862,35 @@ def _collection_activity_selected_workbook(fixed: Path) -> tuple[Path, str, tupl
     canonical = project / "p2p.xlsx"
     inner = _collection_activity_link_identity(canonical)
     target_name = inner[1]
-    if not target_name or target_name in {".", "..", "p2p.xlsx"} \
-            or os.path.isabs(target_name) or os.path.basename(target_name) != target_name \
-            or not target_name.lower().endswith(".xlsx"):
+    if (
+        not target_name
+        or "\x00" in target_name
+        or "\\" in target_name
+        or os.path.isabs(target_name)
+        or target_name.startswith(("/", "./", "../"))
+        or target_name.endswith("/")
+        or "//" in target_name
+    ):
         raise ValueError("activity P2P selected workbook name is invalid")
+    target_parts = target_name.split("/")
+    if len(target_parts) == 1:
+        leaf_name = target_parts[0]
+        if leaf_name in {"", ".", ".."} or leaf_name.casefold() == "p2p.xlsx":
+            raise ValueError("activity P2P selected workbook name is invalid")
+    elif len(target_parts) == 2 and target_parts[0] == "p2p":
+        leaf_name = target_parts[1]
+        if leaf_name in {"", ".", ".."} or leaf_name.casefold() == "p2p.xlsx":
+            raise ValueError("activity P2P selected workbook name is invalid")
+        p2p_subdir = canonical.parent / "p2p"
+        p2p_meta = p2p_subdir.lstat()
+        if not stat.S_ISDIR(p2p_meta.st_mode):
+            raise ValueError("activity P2P p2p/ directory is not real")
+    else:
+        raise ValueError("activity P2P selected workbook name is invalid")
+    if not leaf_name.lower().endswith(".xlsx") or leaf_name.lower() == ".xlsx":
+        raise ValueError("activity P2P selected workbook name is invalid")
+    if re.search(r"intra[-_ ]?rack", Path(leaf_name).stem, re.IGNORECASE):
+        raise ValueError("activity P2P selected workbook cannot be an intra-rack workbook")
     selected = canonical.parent / target_name
     metadata = selected.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
@@ -2662,6 +2908,11 @@ def _collection_activity_verify_selection(selection: tuple, digest: str) -> None
     if not links_unchanged():
         raise ValueError("activity P2P selection changed during snapshot")
     canonical, inner = links[-1]
+    if "/" in inner[1]:
+        p2p_subdir = canonical.parent / "p2p"
+        p2p_meta = p2p_subdir.lstat()
+        if not stat.S_ISDIR(p2p_meta.st_mode):
+            raise ValueError("activity P2P p2p/ directory is not real")
     target = canonical.parent / inner[1]
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(target, flags)
@@ -2770,7 +3021,10 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_
     selected_stem = workbook.stem
     if workbook.is_symlink():
         selected, selected_stem, selection = _collection_activity_selected_workbook(workbook)
-        project = selected.parent
+        canonical, _inner = selection[2]
+        project = active_project_dir(HTTP_ROOT)
+        if project is None or project != canonical.parent:
+            raise ValueError("activity P2P selection changed during snapshot")
         pointer, pointed = selection[1]
     else:
         project = active_project_dir(HTTP_ROOT)
@@ -2836,6 +3090,10 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_
             parent_fd = fd
         proj_dir_fd = dir_fds[1]
         rules_fd = parent_fd
+        if selection is not None and selected.parent == project / "p2p":
+            p2p_fd = os.open("p2p", dir_flags, dir_fd=proj_dir_fd)
+            held.callback(os.close, p2p_fd)
+            directories.append((project / "p2p", os.fstat(p2p_fd)))
         rule_stats = {"inventory": os.stat("01-inventory.log", dir_fd=rules_fd, follow_symlinks=False)}
         alias_initial_stat = None
         if use_project_aliases:
@@ -3218,12 +3476,28 @@ def run_collection_slots(
         if os.geteuid() == 0
         else dict(os.environ)
     )
-    outcomes: list[dict[str, object]] = []
-    for slot, command in zip(slots, commands):
+    if len(slots) > 1:
+        collector_env["HTTP_TOPOLOGY_REFRESH_DEFER_HTML"] = "1"
+    op_ctx = _native_project_operator()
+    if op_ctx is not None:
+        _apply_operator_ssh_env(collector_env, op_ctx[1])
+
+    slot_invoking = [threading.Event() for _ in slots]
+    slot_done = [threading.Event() for _ in slots]
+    area_locks = {area: threading.Lock() for area in ("ethernet", "infiniband", "nvlink")}
+
+    def _run_single_slot(slot_idx: int, slot: str, command: list[str]) -> dict[str, object]:
+        if slot_idx > 0:
+            slot_invoking[slot_idx - 1].wait()
+            slot_done[slot_idx - 1].wait(timeout=0.05)
         empty_result = {"returncode": 1, "stdout": "", "stderr": ""}
         evidence_result = empty_result
         context = None
         cron_lock_fd = None
+        area = slot.split("/", 1)[0]
+        area_lock = area_locks.get(area)
+        if area_lock is not None:
+            area_lock.acquire()
         try:
             script = next(
                 (Path(argument) for argument in command
@@ -3232,7 +3506,6 @@ def run_collection_slots(
             )
             cwd = script.parent if script != HTTP_ROOT else HTTP_ROOT
             bindings = artifact_bindings.get(slot)
-            area = slot.split("/", 1)[0]
             if area == "ethernet":
                 current_project = active_project_dir(HTTP_ROOT)
                 if current_project is None:
@@ -3247,7 +3520,9 @@ def run_collection_slots(
             ).is_file()
             if script != HTTP_ROOT and script.is_file() and inventory_available:
                 cron_lock_fd = os.open(
-                    cwd / "cron.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+                    cwd / "cron.lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
                 )
                 if os.geteuid() == 0 and os.environ.get(
                     "HTTP_ZTP_RUNTIME_BACKEND", "systemd"
@@ -3320,11 +3595,10 @@ def run_collection_slots(
                             f"[SKIP] slot={slot} cycle={validated_identity['sequence']}: "
                             "清单里没有这类设备",
                         )
-                        outcomes.append(_collection_slot_wrapper(
+                        return _collection_slot_wrapper(
                             slot, "no_devices", None,
                             {"returncode": 0, "stdout": "", "stderr": ""}, validated_identity,
-                        ))
-                        continue
+                        )
                 slot_command = list(command)
                 if area == "infiniband":
                     ib_warnings: list[str] = []
@@ -3349,11 +3623,10 @@ def run_collection_slots(
                             f"[SKIP] slot={slot} cycle={validated_identity['sequence']}: "
                             f"{skip_reason}",
                         )
-                        outcomes.append(_collection_slot_wrapper(
+                        return _collection_slot_wrapper(
                             slot, "no_devices", None,
                             {"returncode": 0, "stdout": "", "stderr": ""}, validated_identity,
-                        ))
-                        continue
+                        )
                     if ib_devices_override:
                         from tools import hostname_ranges
                         ib_selector = ",".join(ib_devices_override)
@@ -3369,10 +3642,11 @@ def run_collection_slots(
                         "--emit-target-plan-fd", str(plan_file.fileno()),
                         "--preheld-lock-fd", str(cron_lock_fd),
                     ]
+                    slot_invoking[slot_idx].set()
                     plan_result, plan_cancelled = run_interruptible(
                         planner_command, cwd, timeout,
                         pass_fds=(plan_context.fileno(), plan_file.fileno(), cron_lock_fd),
-                        lane=COLLECTION_LANE, env=collector_env,
+                        lane=COLLECTION_LANE, env=dict(collector_env),
                     )
                     # I-053: logged before any check -- a failed plan is the run that most needs it
                     _append_lane_cron_log(
@@ -3414,7 +3688,7 @@ def run_collection_slots(
                     process_result, cancelled = run_interruptible(
                         managed_command, cwd, timeout,
                         pass_fds=(context_file.fileno(), cron_lock_fd), lane=COLLECTION_LANE,
-                        env=collector_env,
+                        env=dict(collector_env),
                     )
                     _append_lane_cron_log(
                         cwd, area,
@@ -3426,20 +3700,19 @@ def run_collection_slots(
                 # No input inventory means this cannot be an A4 evidence run.
                 # Preserve the existing operational/legacy collector path so
                 # process supervision remains testable, never v2 qualifying.
+                slot_invoking[slot_idx].set()
                 process_result, cancelled = run_interruptible(
-                    command, cwd, timeout, lane=COLLECTION_LANE, env=collector_env,
+                    command, cwd, timeout, lane=COLLECTION_LANE, env=dict(collector_env),
                 )
             evidence_result = process_result
             if cancelled:
-                outcomes.append(_collection_slot_wrapper(
+                return _collection_slot_wrapper(
                     slot, "cancelled", None, process_result, validated_identity
-                ))
-                continue
+                )
             if process_result["returncode"] < 0:
-                outcomes.append(_collection_slot_wrapper(
+                return _collection_slot_wrapper(
                     slot, "crashed", None, process_result, validated_identity
-                ))
-                continue
+                )
             try:
                 child = parse_collection_slot_result(
                     process_result["stdout"],
@@ -3447,70 +3720,122 @@ def run_collection_slots(
                     expected_slot=slot,
                 )
             except CollectionSlotParseError as exc:
-                outcomes.append(_collection_slot_wrapper(
+                return _collection_slot_wrapper(
                     slot, exc.outcome, None, process_result, validated_identity
-                ))
-                continue
+                )
             returncode = process_result["returncode"]
             if (
                 (returncode != 0 and child["state"] != "failed")
                 or (returncode == 0 and child["state"] == "failed")
             ):
-                outcomes.append(_collection_slot_wrapper(
+                return _collection_slot_wrapper(
                     slot, "returncode_conflict", None, process_result,
                     validated_identity,
-                ))
-                continue
+                )
             if child["schema_version"] == 2 and not _collection_slot_artifacts_match(
                 child, bindings, context
             ):
-                outcomes.append(_collection_slot_wrapper(
+                return _collection_slot_wrapper(
                     slot, "artifact_mismatch", None, process_result,
                     validated_identity,
-                ))
-                continue
-            outcomes.append(_collection_slot_wrapper(
+                )
+            return _collection_slot_wrapper(
                 slot, "accepted", child, process_result, validated_identity
-            ))
+            )
         except Exception:
             # Exactly one terminal wrapper is still emitted for this declared
             # slot.  A later slot may proceed, but this wrapper is never
             # replaced or upgraded to accepted.
             process_result = evidence_result
-            outcomes.append(_collection_slot_wrapper(
+            return _collection_slot_wrapper(
                 slot, "worker_error", None, process_result, validated_identity
-            ))
+            )
         finally:
             if cron_lock_fd is not None:
                 fcntl.flock(cron_lock_fd, fcntl.LOCK_UN)
                 os.close(cron_lock_fd)
+            if area_lock is not None:
+                area_lock.release()
+            slot_invoking[slot_idx].set()
+            slot_done[slot_idx].set()
+
+    if len(slots) <= 1:
+        outcomes = [
+            _run_single_slot(idx, slot, cmd)
+            for idx, (slot, cmd) in enumerate(zip(slots, commands))
+        ]
+    else:
+        # N20-01: Pre-create the shared cycle artifact directory & .publish.lock in parent before parallel fan-out
+        try:
+            cycle_art_dir = (
+                HTTP_ROOT
+                / "monitor/status/collection-cycles"
+                / validated_identity["project_key"]
+                / validated_identity["scope"]
+                / "switch_collection/artifacts"
+                / f"{validated_identity['sequence']:020d}"
+            )
+            if not cycle_art_dir.is_symlink():
+                cycle_art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (cycle_art_dir / "inputs").mkdir(mode=0o700, exist_ok=True)
+                pre_lfd = os.open(
+                    cycle_art_dir / ".publish.lock",
+                    os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                os.close(pre_lfd)
+        except OSError:
+            pass
+        with ThreadPoolExecutor(max_workers=len(slots)) as executor:
+            futures = [
+                executor.submit(_run_single_slot, idx, slot, cmd)
+                for idx, (slot, cmd) in enumerate(zip(slots, commands))
+            ]
+            outcomes = [fut.result() for fut in futures]
 
     summary = None
-    if all(item["outcome"] == "accepted" for item in outcomes) and all(
-        item["child_result"]["schema_version"] == 2 for item in outcomes
-    ):
+    all_accepted_v2 = all(
+        item["outcome"] == "accepted" and item["child_result"]["schema_version"] == 2
+        for item in outcomes
+    )
+    accepted_v2_with_no_devices = (
+        set(item["outcome"] for item in outcomes) <= {"accepted", "no_devices"}
+        and any(item["outcome"] == "accepted" for item in outcomes)
+        and all(
+            item["child_result"]["schema_version"] == 2
+            for item in outcomes
+            if item["outcome"] == "accepted"
+        )
+    )
+    if accepted_v2_with_no_devices:
+        html_cmd = [sys.executable, str(HTML_SCRIPT), "--no-p2p-convert"]
+        if validated_identity.get("scope") in {"prod", "air"}:
+            html_cmd.extend(["--scope", str(validated_identity["scope"])])
         html_result = subprocess.run(
-            [sys.executable, str(HTML_SCRIPT)],
+            html_cmd,
             cwd=HTTP_ROOT,
             text=True,
             capture_output=True,
             timeout=timeout,
             check=False,
         )
-        html_error = html_result.stderr or html_result.stdout
-        html_annotation = {
-            "attempted": True,
-            "state": "success" if html_result.returncode == 0 else "failed",
-            "error_sha256": (
-                None if html_result.returncode == 0
-                else hashlib.sha256(html_error.encode("utf-8")).hexdigest()
-            ),
-        }
-        summary = summarize_collection_cycle_results(
-            validated_identity,
-            [item["child_result"] for item in outcomes],
-            html_annotation=html_annotation,
-        )
+        if all_accepted_v2:
+            html_error = html_result.stderr or html_result.stdout
+            html_annotation = {
+                "attempted": True,
+                "state": "success" if html_result.returncode == 0 else "failed",
+                "error_sha256": (
+                    None if html_result.returncode == 0
+                    else hashlib.sha256(html_error.encode("utf-8")).hexdigest()
+                ),
+            }
+            summary = summarize_collection_cycle_results(
+                validated_identity,
+                [item["child_result"] for item in outcomes],
+                html_annotation=html_annotation,
+            )
+    if op_ctx is not None:
+        _reclaim_project_outputs_to_operator(op_ctx[0])
     return {
         "identity": validated_identity,
         "outcomes": outcomes,
@@ -3730,12 +4055,21 @@ def _task_result_status_fields(result: dict) -> dict:
     }
 
 
-def run_yaml_backup(password: str, scope: str, timeout: int, lock_wait: int) -> bool:
-    """Run the existing YAML collector with a shared password on an anonymous FD."""
+def run_yaml_backup(
+    password: str,
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    *,
+    passwords: dict[str, str] | None = None,
+) -> bool:
+    """Run the existing YAML collector with a shared or per-platform password on an anonymous FD."""
     started_at = timestamp()
     write_yaml_backup_status("collecting", scope=scope, started_at=started_at)
+    op_ctx = None
     try:
         project = active_project_identity(HTTP_ROOT)
+        op_ctx = _native_project_operator(project)
         targets = project_inventory_targets(project, scope)
         if targets == ():
             write_yaml_backup_status(
@@ -3778,27 +4112,50 @@ def run_yaml_backup(password: str, scope: str, timeout: int, lock_wait: int) -> 
                 )
                 return False
             password = _validated_password(password)
+            validated_map = _validated_passwords_map(passwords) if passwords else {}
+            eff_scope = _yaml_backup_scope(scope, project)
             read_fd, write_fd = os.pipe()
             try:
                 try:
-                    encoded = password.encode("utf-8")
+                    if validated_map:
+                        merged_map = {
+                            key: validated_map.get(key, password)
+                            for key in PLATFORM_PASSWORD_KEYS
+                        }
+                        encoded = json.dumps(
+                            merged_map, ensure_ascii=False, separators=(",", ":"),
+                        ).encode("utf-8")
+                    else:
+                        encoded = password.encode("utf-8")
                     view = memoryview(encoded)
                     while view:
                         written = os.write(write_fd, view)
                         view = view[written:]
                 finally:
                     os.close(write_fd)
+                fd_flag = "--passwords-json-fd" if validated_map else "--password-fd"
                 command = [
                     sys.executable, str(YAML_BACKUP_SCRIPT), "-y", "--scope",
-                    _yaml_backup_scope(scope), "--password-fd", str(read_fd),
+                    eff_scope, fd_flag, str(read_fd),
                 ]
+                run_kwargs: dict[str, object] = {
+                    "pass_fds": (read_fd,),
+                    "lane": BACKUP_LANE,
+                }
+                if op_ctx is not None:
+                    backup_env = _apply_operator_ssh_env(
+                        {**os.environ, ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE},
+                        op_ctx[1],
+                    )
+                    run_kwargs["env"] = backup_env
                 result, cancelled = run_interruptible(
                     command, YAML_BACKUP_SCRIPT.parent, timeout,
-                    pass_fds=(read_fd,),
-                    lane=BACKUP_LANE,
+                    **run_kwargs,
                 )
             finally:
                 os.close(read_fd)
+                if op_ctx is not None:
+                    _reclaim_project_outputs_to_operator(op_ctx[0])
             if cancelled:
                 write_yaml_backup_status(
                     "idle", scope=scope, stopped_at=timestamp(),
@@ -3870,10 +4227,16 @@ def run_yaml_backup(password: str, scope: str, timeout: int, lock_wait: int) -> 
 
 
 def run_yaml_backup_safely(
-    password: str, scope: str, timeout: int, lock_wait: int,
+    password: str,
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    passwords: dict[str, str] | None = None,
 ) -> bool:
     """Keep the persistent scheduler alive after an unexpected backup failure."""
     try:
+        if passwords:
+            return run_yaml_backup(password, scope, timeout, lock_wait, passwords=passwords)
         return run_yaml_backup(password, scope, timeout, lock_wait)
     except Exception as exc:  # defensive boundary for the long-running worker
         finished_at = timestamp()
@@ -3959,11 +4322,17 @@ def configure_continuous_collection(message: dict) -> None:
 
 
 def configure_continuous_backup(message: dict) -> None:
-    global _CONTINUOUS_BACKUP_PASSWORD, _CONTINUOUS_BACKUP_INTERVAL_SECONDS
+    global _CONTINUOUS_BACKUP_PASSWORD, _CONTINUOUS_BACKUP_PASSWORDS
+    global _CONTINUOUS_BACKUP_INTERVAL_SECONDS
     global _CONTINUOUS_BACKUP_NEXT_RUN
     global _CONTINUOUS_BACKUP_STOP_REQUESTED
     interval = _validated_interval(message, "continuous_backup_start")
-    password = _validated_password(message.get("password"))
+    password = _validated_password(message.get("password", ""))
+    passwords_map = (
+        _validated_passwords_map(message["passwords"])
+        if message.get("passwords")
+        else None
+    )
     next_run = time.monotonic()
     with _CONTINUOUS_STATE_LOCK:
         write_continuous_backup_status(
@@ -3971,6 +4340,7 @@ def configure_continuous_backup(message: dict) -> None:
             message="password is held only in worker memory",
         )
         _CONTINUOUS_BACKUP_PASSWORD = password
+        _CONTINUOUS_BACKUP_PASSWORDS = passwords_map
         _CONTINUOUS_BACKUP_INTERVAL_SECONDS = interval * 60
         _CONTINUOUS_BACKUP_NEXT_RUN = next_run
         _CONTINUOUS_BACKUP_STOP_REQUESTED = False
@@ -3999,7 +4369,8 @@ def stop_continuous_collection_mode(reason: str) -> None:
 
 
 def stop_continuous_backup_mode(reason: str) -> None:
-    global _CONTINUOUS_BACKUP_PASSWORD, _CONTINUOUS_BACKUP_INTERVAL_SECONDS
+    global _CONTINUOUS_BACKUP_PASSWORD, _CONTINUOUS_BACKUP_PASSWORDS
+    global _CONTINUOUS_BACKUP_INTERVAL_SECONDS
     global _CONTINUOUS_BACKUP_NEXT_RUN
     global _CONTINUOUS_BACKUP_STOP_REQUESTED
     with _CONTINUOUS_STATE_LOCK:
@@ -4008,6 +4379,9 @@ def stop_continuous_backup_mode(reason: str) -> None:
             or _CONTINUOUS_BACKUP_STOP_REQUESTED
         )
         _CONTINUOUS_BACKUP_PASSWORD = None
+        if isinstance(_CONTINUOUS_BACKUP_PASSWORDS, dict):
+            _CONTINUOUS_BACKUP_PASSWORDS.clear()
+        _CONTINUOUS_BACKUP_PASSWORDS = None
         _CONTINUOUS_BACKUP_INTERVAL_SECONDS = 0
         _CONTINUOUS_BACKUP_NEXT_RUN = 0.0
         if was_enabled and lane_busy(BACKUP_LANE, origin="continuous"):
@@ -4161,6 +4535,11 @@ def run_continuous_backup_cycle(
     global _CONTINUOUS_BACKUP_NEXT_RUN
     with _CONTINUOUS_STATE_LOCK:
         password = _CONTINUOUS_BACKUP_PASSWORD
+        passwords_map = (
+            dict(_CONTINUOUS_BACKUP_PASSWORDS)
+            if _CONTINUOUS_BACKUP_PASSWORDS
+            else None
+        )
         if password is None:
             return False
         interval_seconds = _CONTINUOUS_BACKUP_INTERVAL_SECONDS
@@ -4202,7 +4581,10 @@ def run_continuous_backup_cycle(
             "running", enabled=True, interval_minutes=interval_minutes,
             started_at=timestamp(),
         )
-    result = run_yaml_backup_safely(password, scope, timeout, lock_wait)
+    if passwords_map:
+        result = run_yaml_backup_safely(password, scope, timeout, lock_wait, passwords_map)
+    else:
+        result = run_yaml_backup_safely(password, scope, timeout, lock_wait)
     with _CONTINUOUS_STATE_LOCK:
         if _CONTINUOUS_BACKUP_STOP_REQUESTED:
             _finalize_continuous_stop_if_requested(BACKUP_LANE)
@@ -4319,7 +4701,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
             # Legacy operational runs remain nonqualifying but preserve the
             # existing HTML refresh before cooldown success is recorded.
             if not errors and run_result["summary"] is None:
-                html_command = [sys.executable, str(HTML_SCRIPT)]
+                html_command = [sys.executable, str(HTML_SCRIPT), "--no-p2p-convert"]
                 if scope in {"air", "prod"}:
                     html_command += ["--scope", scope]
                 result = subprocess.run(
@@ -4331,6 +4713,15 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                         (result.stderr.strip() or result.stdout.strip()
                          or "monitor.html generation failed")[-2000:]
                     )
+            elif errors and succeeded > 0 and run_result["summary"] is None:
+                html_command = [sys.executable, str(HTML_SCRIPT), "--no-p2p-convert"]
+                if scope in {"air", "prod"}:
+                    html_command += ["--scope", scope]
+                subprocess.run(
+                    html_command, cwd=HTTP_ROOT, text=True,
+                    capture_output=True, timeout=180, check=False,
+                )
+            _reclaim_project_outputs_to_operator(project)
             finished_at = timestamp()
             if errors:
                 write_status(
@@ -4405,9 +4796,14 @@ def handle_memory_request(message: dict, scope: str, timeout: int, lock_wait: in
         if continuous_backup_enabled():
             raise ValueError("manual YAML backup is disabled during continuous backup")
         write_yaml_backup_status("queued", scope=scope, queued_at=timestamp())
+        backup_args: tuple[object, ...] = (
+            (message["password"], scope, timeout, lock_wait, dict(message["passwords"]))
+            if message.get("passwords")
+            else (message["password"], scope, timeout, lock_wait)
+        )
         if not start_lane_task(
             BACKUP_LANE, "manual", run_yaml_backup_safely,
-            message["password"], scope, timeout, lock_wait,
+            *backup_args,
         ):
             raise ValueError("another backup task is already running")
     elif action == "continuous_collection_start":
@@ -4549,6 +4945,10 @@ def main() -> int:
                 finally:
                     if "password" in message:
                         message["password"] = ""
+                    if "passwords" in message and isinstance(message["passwords"], dict):
+                        for key in list(message["passwords"]):
+                            message["passwords"][key] = ""
+                        message["passwords"].clear()
             action = claim_request()
             if action == "collect":
                 if continuous_collection_enabled():

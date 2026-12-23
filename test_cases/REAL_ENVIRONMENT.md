@@ -6055,4 +6055,55 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - [x] 已纳入全量 discovery
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
 
+## TC-REAL-V3124-UBUNTU2604-PARALLEL-MONITOR-AND-BACKUP-001 — Ubuntu 26.04 LTS + ExecCGI、三网 64 并发并行采集、分平台备份与在线工单 A-SU 真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3124-UBUNTU2604-PARALLEL-MONITOR-AND-BACKUP-001`
+- 名称：Ubuntu 26.04 LTS (`resolute` / Python 3.14) Native 部署与 Apache `+ExecCGI`、`11-load.py` 操作员家目录 `0750 + ACL` 与初始 `monitor.html`、`switch-collection-worker.py` 三网并行 64 并发采集与 `collection_v2_emitter` 部分失败发布、分平台 3 口令 64MiB `yaml-collect.py`、BF3 固件态 LLDP + BCM 联动及在线 Google Sheet `A-SU` 列同步真机验证。
+- 类型：real-environment / integration / monitoring-ui / apache-cgi。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.24` 4K GB300 集群实测收口全集（`#1`～`#42` 及 Codex 第 19 轮审查 `F01`～`F09`）。
+- 自动化文件与测试方法：`test_cases/test_v3124_mk24a_core.py`、`test_cases/test_v3124_infra_ubuntu2604_cgi.py`、`test_cases/test_v3124_load_home_acl_and_perms.py`、`test_cases/test_v3124_parallel_worker_and_collector.py`、`test_cases/test_v3124_extract_snmac_and_backup.py`、`test_cases/test_v3124_lldp_bf3_asu_and_refresh.py`、`test_cases/test_v3124_monitor_ui_and_switch_status.py`（本机已完成离线单元测试、Node v24 前端 DOM 测试及 907 节点归档数据端到端回放；真实 Ubuntu 26.04 Apache CGI、百台级并发 SSH 与在线 Google Sheet 写入在目标管理机实测留证）。
+- 适用平台：Ubuntu 24.04 / 26.04 LTS Native 管理服务器 + ETH/SPX/IB/NVL 交换机与 UFM + 现代桌面浏览器。
+
+### 风险与目标
+
+- 要防止的故障：Ubuntu 26.04 LTS 被硬编码版本表拦截或 `/usr/lib/cgi-bin` 缺 `+ExecCGI` 返回 HTTP `403`；`/home/<operator>/http` 默认 `0750` 被误判拒载；三网串行采集耗时超 30 分钟或部分节点不可达触发 v2 发布 `ValueError` 导致整域误报失败；千端口交换机 `startup.yaml > 64 KiB` 备份截断失败；数百台失败节点名撑爆 `monitor.html` 顶栏遮挡主表。
+- 涉及的模块和状态边界：`infra/`、`DAY0-Prepare/11-load.py`、`monitor/switch-collection-worker.py`、`monitor/collector-cron.py`、`monitor/tools/collection_v2_emitter.py`、`ztp/backup/yaml-collect.py`、`tools/helper-extract-snmac.py`、`tools/lldp-analyze-tool/analyze_lldp.py`、`monitor/issue-tracker/issue-tracker-sync.py`、`monitor/generate-monitor-html.py` 及 `monitor/templates/`。
+- 成功标准：Ubuntu 26.04 管理机 `infra-setup.py --mgmt`、`deps.py install` 与 `11-load.py --no-upgrade --prod` 一次通过且生成初始 `monitor.html`；浏览器点击 `Collect Switch Info`（三网并行）与 `Backup Switch Config`（折叠三口令）返回 HTTP `200` 并正常推进，部分不可达设备精准归入 `failed_devices` 不污染已成功设备；顶栏状态摘要自适应压缩限高不遮挡表格；`Switch Status` / `Link Monitor` 新增筛选与折叠按钮交互符合预期。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得 `v3.1.24` 全量测试证明；目标项目位于 `/home/<operator>/http/DAY0-Prepare/<project>`，配置 `ber-threshold: 1.5E-12` 及可选 `bcm` / `issue-tracker`。
+- 外部依赖：Ubuntu 24.04 / 26.04 LTS 管理机、Apache2、可达交换机群及（可选）测试用 Google Sheet。
+- 所需权限：操作员 `<operator>` 具备 `sudo` 权限及 Web 控制账户凭据。
+- 初始状态：记录管理机 `lsb_release -a`、`python3 --version`、`getfacl /home/<operator>` 及交换机可达基线。
+
+### 步骤
+
+1. **Ubuntu 26.04 准入、家目录 ACL 与初始 `monitor.html` 验证**：执行 `sudo python3 infra/infra-setup.py --mgmt --http-root /home/<operator>/http`、`python3 infra/deps.py check` 与 `sudo python3 DAY0-Prepare/11-load.py -p <project> --no-upgrade --prod -y`，核查 `monitor/monitor.html` 立即生成、`generations/<id>` 可供非 root 监控脚本只读校验、修改 `ber-threshold` 后 `http-doctor.py` 不报欠 `load`。
+2. **Web CGI `+ExecCGI`、三网并行采集、顶栏限高与分平台 64MiB 备份验证**：浏览器登录 `monitor.html`，测试 `Auto-Refresh` 显示 `Checked HH:MM:SS`；点击 `Collect Switch Info` 观察 ETH/IB/NVL 三槽位并行运行及耗时下降，且含不可达节点时状态准确报告 `partial (succeeded/failed)` 且顶栏单行/双行限高不挤压主表；点击 `Backup Switch Config` 展开平台 `sudo` 密码框执行备份，验证 `> 64 KiB` 的 `startup.yaml` 完整落盘且 `helper-extract-snmac.py --check` 零冲突通过。
+3. **监控 UI 增强、BF3 固件态核线与在线工单 `A-SU` 验证**：核查 `Switch Status`（浅蓝子表头、`SN2201_M` `-` 无误报、NVLink `nmx-c`/`nmx-t`、蓝色 `Collapse All` 按钮）、`Link Monitor`（绿色 `Show Good`、蓝色 `Collapse Devices`、`Effective-Error` 着黄、三级 `BER`、7 天历史窗口及 `0` 增量显示）及 `issue-tracker-sync.py` 自动选用 `cabletracker` venv 同步 `A-SU` 列。
+
+### 预期结果
+
+- 正向结果：全链路一次通过无手工改权限/改配置绕行，采集与备份耗时显著缩短，UI 交互清晰稳定。
+- 拒绝/失败结果：只读账户 `nvis` 调用写操作 CGI 仍严格返回 `403`；修改交付域配置（如 `eth0_ip` 或 HTTP 端口）仍严格阻断提示重跑 `11-load.py`；口令不落盘、不进 `ps`/日志/`exec_trace`。
+- 不允许发生的副作用：单台交换机不可达导致整域采集中断；大屏顶栏溢出遮挡主表滚动区。
+- 需要保存的证据：`11-load.py` / `http-doctor.py` 输出、`switch-collection.status.json` 三槽位时间戳、`monitor.html` 各标签页脱敏截图及 `tar-for-download.py` 产出的 `<project>-download-<YYYYMMDD>.tar.gz` 清单校验回执。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅通过隔离项目副本测试 `01-global.yaml` 交付域与运维域变更门禁，不篡改生产交换机运行配置。
+- 清理/回滚验证：测试完成后确认无残留 `.partial-*` 备份目录与挂起锁。
+- 重复执行与幂等性：重复执行采集、备份、`topology_refresh.py` 与 `helper-extract-snmac.py --check` 均完全幂等。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3124_*.py` 七套自动化回归模块
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
 
