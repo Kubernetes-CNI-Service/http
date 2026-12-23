@@ -963,6 +963,187 @@ class YamlCollectV3124Tests(unittest.TestCase):
         self.assertGreaterEqual(len(chowned_fds), 7)  # batch + 4 families + yaml + collection.json
         self.assertTrue(all(pair == (1000, 1000) for pair in chowned_fds), chowned_fds)
 
+    def test_codex26b_mixed_sudo_errors_and_non_rc1_never_send_password(self) -> None:
+        """Verify Codex 2.6b: mixed auth/account/policy/plugin/file sudo errors or rc!=1 never retry `sudo -S`."""
+        helper = getattr(self.backup, "_sudo_nopass_can_retry_with_password")
+        for ok_prompt in (
+            "sudo: a password is required",
+            "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper",
+            "[sudo] password for cumulus: ",
+            "Password:",
+            "  password:  ",
+        ):
+            self.assertTrue(helper(1, ok_prompt), ok_prompt)
+
+        # Non-1 exit codes must NEVER retry even with a clean password prompt!
+        for bad_rc in (0, 2, 124, 125, 126, 127, 255):
+            self.assertFalse(helper(bad_rc, "sudo: a password is required"), f"rc={bad_rc}")
+
+        # Mixed / non-recoverable markers must NEVER retry even when rc==1 and "password" appears!
+        for mixed_err in (
+            "sudo: a password is required\nsudo: account validation failure, is your account locked?",
+            ": ".join(("sudo", "password", "authentication failed")),
+            "sudo: PAM authentication failure; [sudo] password for admin:",
+            "sudo: pam_acct_mgmt: User account has expired; a password is required",
+            "sudo: sorry, try again.\n[sudo] password for admin:",
+            "sudo: incorrect password attempts; a password is required",
+            "user1 is not in the sudoers file; a password is required",
+            "Sorry, user admin is not allowed to execute '/bin/cat /etc/nvue.d/startup.yaml'; a password is required",
+            "sudo: error in /etc/sudo.conf, line 0 while loading plugin 'sudoers_policy'; a password is required",
+            "cat: /etc/nvue.d/startup.yaml: Permission denied\nsudo: a password is required",
+            "cat: /etc/nvue.d/startup.yaml: No such file or directory\nsudo: a password is required",
+            "sudo: unknown user: root; a password is required",
+            "sudo: unable to resolve host leaf01; [sudo] password for cumulus: account locked",
+            "[output exceeded 67108864-byte limit]\nsudo: a password is required",
+        ):
+            self.assertFalse(helper(1, mixed_err), mixed_err)
+
+        # End-to-end `collect_device` check on mixed account+password failure (`rc=1`) and `rc=2` + password prompt
+        dev = {
+            "hostname": "leaf-mix01",
+            "fmt": "eth",
+            "eth0_ip": "192.0.2.15",
+            "eth0_pfx": "24",
+            "eth0_gw": "192.0.2.1",
+            "eth0_mac": "02:00:00:00:00:15",
+            "eth1_ip": "",
+            "eth1_pfx": "",
+            "eth1_gw": "",
+            "eth1_mac": "",
+            "alternate_ssh_ips": [],
+            "transition_ssh_ips": [],
+            "dynamic_dhcp": False,
+        }
+        for idx, (sim_rc, sim_err) in enumerate(
+            (
+                (1, "sudo: a password is required\nsudo: account validation failure, is your account locked?"),
+                (1, ": ".join(("sudo", "password", "authentication failed"))),
+                (2, "sudo: a password is required"),
+            ),
+            start=1,
+        ):
+            out_dir = self.base / f"mix-{idx}/run-backup"
+            (out_dir / "eth").mkdir(parents=True, mode=0o700)
+            sudo_calls: list[tuple[str, object]] = []
+
+            def _fake_mix_ssh(_u, _pw, _ip, cmd, _rc=sim_rc, _err=sim_err, **kw):
+                if cmd.startswith("sudo "):
+                    sudo_calls.append((cmd, kw.get("stdin_text")))
+                if cmd.startswith("hostname"):
+                    return "leaf-mix01\n", "", 0
+                if "eth0/address" in cmd:
+                    return "02:00:00:00:00:15\n", "", 0
+                if cmd == self.backup.SN_CMD:
+                    return "MT2624MIX001\n", "", 0
+                if cmd.startswith("sudo -n cat "):
+                    return "", _err, _rc
+                if cmd.startswith("sudo -S"):
+                    raise AssertionError(f"must NEVER send password on rc={_rc} err={_err!r}")
+                if "__HTTP_NET_META_BEGIN__" in cmd:
+                    return "__HTTP_NET_META_BEGIN__\n__HTTP_NET_META_END__\n", "", 0
+                return "", "", 0
+
+            with mock.patch.object(self.backup, "_ENVIRONMENT", "prod"), mock.patch.object(
+                self.backup, "_ssh", side_effect=_fake_mix_ssh
+            ):
+                _lg, res_mix = self.backup.collect_device(dev, str(out_dir), "SecretPass123", "", "")
+            self.assertIsNotNone(res_mix)
+            self.assertFalse(res_mix["yaml_ok"])
+            self.assertEqual(1, len(sudo_calls))
+            self.assertIsNone(sudo_calls[0][1])
+
+    def test_codex26b_invalid_utf8_startup_yaml_refused_without_corrupt_file_or_receipt(self) -> None:
+        """Verify Codex 2.6b: raw bytes `61 3a 20 31 ff 32 0a` are refused (no stripped 6-byte YAML, yaml_ok=False)."""
+        collector, proj = self._stage_collector_tree()
+        csv_path = proj / "02-devices_config.csv"
+        csv_path.write_text(
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n"
+            "leaf-badutf8,eth,leaf,192.0.2.71,24,192.0.2.1,02:00:00:00:00:71\n"
+            "leaf-fffd-ok,eth,leaf,192.0.2.72,24,192.0.2.1,02:00:00:00:00:72\n",
+            encoding="utf-8",
+        )
+        (collector.parent / "02-devices_config.csv").symlink_to(csv_path)
+
+        corrupt_bytes = bytes.fromhex("613a2031ff320a")  # 7 bytes: b"a: 1\xff2\n"
+        self.assertEqual(7, len(corrupt_bytes))
+        valid_fffd_text = "- set:\n    system:\n      description: literal-\ufffd-utf8\n"
+        corrupt_file = self.base / "corrupt-startup.bin"
+        corrupt_file.write_bytes(corrupt_bytes)
+        valid_fffd_file = self.base / "valid-fffd.yaml"
+        valid_fffd_file.write_bytes(valid_fffd_text.encode("utf-8"))
+
+        fake_bin = self.base / "bin-utf8"
+        fake_bin.mkdir()
+        fake_ssh = fake_bin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['-V']:\n"
+            "    sys.stderr.write('OpenSSH_9.9p1\\n'); sys.exit(0)\n"
+            "if '-G' in args:\n"
+            "    sys.stdout.write('knownhostscommand /usr/bin/printf\\n'); sys.exit(0)\n"
+            "target = args[-2]\n"
+            "cmd = args[-1]\n"
+            "is_bad = target.endswith('192.0.2.71')\n"
+            "if cmd == 'true':\n"
+            "    sys.exit(0)\n"
+            "if cmd.startswith('hostname'):\n"
+            "    sys.stdout.write(('leaf-badutf8\\n' if is_bad else 'leaf-fffd-ok\\n')); sys.exit(0)\n"
+            "if 'eth0/address' in cmd:\n"
+            "    sys.stdout.write(('02:00:00:00:00:71\\n' if is_bad else '02:00:00:00:00:72\\n')); sys.exit(0)\n"
+            "if 'serial-number' in cmd:\n"
+            "    sys.stdout.write(('MT2624BAD71\\n' if is_bad else 'MT2624OK072\\n')); sys.exit(0)\n"
+            "if cmd.startswith('sudo -S'):\n"
+            "    sys.stderr.write('UNEXPECTED_SUDO_S_RETRY\\n'); sys.exit(99)\n"
+            "if cmd.startswith('sudo -n cat '):\n"
+            f"    p = pathlib.Path({str(corrupt_file)!r} if is_bad else {str(valid_fffd_file)!r})\n"
+            "    sys.stdout.buffer.write(p.read_bytes())\n"
+            "    sys.exit(0)\n"
+            "if '__HTTP_NET_META_BEGIN__' in cmd:\n"
+            "    sys.stdout.write('__HTTP_NET_META_BEGIN__\\n__HTTP_NET_META_END__\\n'); sys.exit(0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+
+        rfd, wfd = os.pipe()
+        os.write(wfd, b"SomePassword")
+        os.close(wfd)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(collector), "-y", "--scope", "prod", "--password-fd", str(rfd)],
+                cwd=collector.parent,
+                env={**os.environ, "PATH": f"{fake_bin}:/usr/bin:/bin", "TMPDIR": str(self.base)},
+                pass_fds=(rfd,),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        finally:
+            os.close(rfd)
+
+        batches = [p for p in (proj / "99-output-backup").iterdir() if p.is_dir() and p.name.endswith("-prod-backup")]
+        self.assertEqual(1, len(batches), proc.stdout + proc.stderr)
+        batch_dir = batches[0]
+        # Corrupt UTF-8 device MUST NOT have a `.yaml` written on disk!
+        self.assertFalse((batch_dir / "eth/leaf-badutf8.yaml").exists())
+        # Valid UTF-8 containing literal U+FFFD MUST be written intact byte-for-byte!
+        self.assertEqual(valid_fffd_text.encode("utf-8"), (batch_dir / "eth/leaf-fffd-ok.yaml").read_bytes())
+        self.assertIn("非法 UTF-8 字节（原始长度 7 字节），拒绝写入损坏备份", proc.stdout)
+        self.assertNotIn("UNEXPECTED_SUDO_S_RETRY", proc.stdout + proc.stderr)
+
+        markers = [
+            json.loads(ln.split(" ", 1)[1])
+            for ln in proc.stdout.splitlines()
+            if ln.startswith("[HTTP_ZTP_TASK_RESULT] ")
+        ]
+        self.assertEqual(1, len(markers))
+        self.assertEqual("partial", markers[0]["state"])
+        self.assertEqual((2, 1, 1), (markers[0]["planned"], markers[0]["succeeded"], markers[0]["failed_count"]))
+        self.assertEqual(["leaf-badutf8"], [d["hostname"] for d in markers[0]["failed_devices"]])
+
 
 class TarForDownloadV3124Tests(unittest.TestCase):
     """Tests for `tools/tar-for-download.py` (`#40`)."""

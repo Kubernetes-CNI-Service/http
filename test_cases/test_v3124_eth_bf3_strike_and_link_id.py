@@ -1076,6 +1076,97 @@ class SystemdRootVenvDiscoveryAndFaultMapExportTests(unittest.TestCase):
             )
         self.assertGreaterEqual(fchown_calls.count((op_uid, op_gid)), 3)
 
+    def test_codex_r22_root_engine_exec_identity_drops_to_project_owner_and_refuses_foreign_uid(self) -> None:
+        """Codex R22 2.6a (P1): `_engine_exec_identity_kwargs` drops root privileges to verified project owner."""
+        op_uid, op_gid = 1042, 1042
+        owner_home = self.workdir / "op-exec-home"
+        owner_py = self._make_venv_home(owner_home)
+        proj = self.workdir / "DAY0-Prepare/2026-op-exec"
+        proj.mkdir(parents=True, exist_ok=True)
+        fake_pw = pwd.struct_passwd(("t1029u", "x", op_uid, op_gid, "", str(owner_home), "/bin/bash"))
+
+        real_lstat = os.lstat
+        real_stat = os.stat
+
+        def _owner_stat_for(target_uid: int):
+            def _stat_fn(p, *args, **kwargs):
+                st = real_stat(p, *args, **kwargs)
+                ps = str(Path(p).resolve(strict=False))
+                if ps == str(proj.resolve(strict=False)):
+                    vals = list(st)
+                    vals[4], vals[5] = op_uid, op_gid
+                    return os.stat_result(vals)
+                if str(owner_home.resolve(strict=False)) in ps:
+                    vals = list(st)
+                    vals[4], vals[5] = target_uid, op_gid
+                    return os.stat_result(vals)
+                return st
+            return _stat_fn
+
+        def _owner_lstat_for(target_uid: int):
+            def _lstat_fn(p, *args, **kwargs):
+                st = real_lstat(p, *args, **kwargs)
+                ps = str(Path(p))
+                if Path(p).resolve(strict=False) == proj.resolve(strict=False):
+                    vals = list(st)
+                    vals[4], vals[5] = op_uid, op_gid
+                    return os.stat_result(vals)
+                if str(owner_home) in ps or str(owner_home.resolve(strict=False)) in ps:
+                    vals = list(st)
+                    vals[4], vals[5] = target_uid, op_gid
+                    return os.stat_result(vals)
+                return st
+            return _lstat_fn
+
+        priv_ops: list[tuple[str, object]] = []
+        logs: list[str] = []
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(os, "stat", side_effect=_owner_stat_for(op_uid)),
+            mock.patch.object(os, "lstat", side_effect=_owner_lstat_for(op_uid)),
+            mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+            mock.patch.object(os, "initgroups", side_effect=lambda u, g: priv_ops.append(("initgroups", (u, g)))),
+            mock.patch.object(os, "setgid", side_effect=lambda g: priv_ops.append(("setgid", g))),
+            mock.patch.object(os, "setuid", side_effect=lambda u: priv_ops.append(("setuid", u))),
+        ):
+            kw = self.sync_mod._engine_exec_identity_kwargs(
+                str(owner_py), proj, base_env={"PATH": "/usr/bin", "HOME": "/root", "USER": "root"}, log=logs.append
+            )
+            self.assertIn("preexec_fn", kw)
+            self.assertEqual(str(owner_home), kw["env"]["HOME"])
+            self.assertEqual("t1029u", kw["env"]["USER"])
+            self.assertEqual("t1029u", kw["env"]["LOGNAME"])
+            self.assertTrue(any(str(op_uid) in m and str(owner_py.resolve()) in m for m in logs), logs)
+            kw["preexec_fn"]()
+            self.assertEqual(
+                [("initgroups", ("t1029u", op_gid)), ("setgid", op_gid), ("setuid", op_uid)],
+                priv_ops,
+            )
+
+        # Foreign UID interpreter (99999 != project_owner_uid 1042) MUST raise SyncError!
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(os, "stat", side_effect=_owner_stat_for(99999)),
+            mock.patch.object(os, "lstat", side_effect=_owner_lstat_for(99999)),
+            mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+        ):
+            with self.assertRaises(self.sync_mod.SyncError):
+                self.sync_mod._engine_exec_identity_kwargs(str(owner_py), proj)
+
+        # Group-writable venv directory (`0o775`) MUST raise SyncError under root!
+        (owner_home / ".venvs/http/cabletracker").chmod(0o775)
+        try:
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "stat", side_effect=_owner_stat_for(op_uid)),
+                mock.patch.object(os, "lstat", side_effect=_owner_lstat_for(op_uid)),
+                mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+            ):
+                with self.assertRaises(self.sync_mod.SyncError):
+                    self.sync_mod._engine_exec_identity_kwargs(str(owner_py), proj)
+        finally:
+            (owner_home / ".venvs/http/cabletracker").chmod(0o755)
+
 
 class IntraRackLoadFreeWildcardAndBf3OobTests(unittest.TestCase):
     """#53 (`t1066u`, `t1067u`, `t1068u`) + `P0-2`/`P0-3`/`P1-3`:
@@ -1643,6 +1734,147 @@ class P2pHotConversionAndDoctorZtpDisabledTests(unittest.TestCase):
             counts,
         )
         tpl_wb.close()
+
+    def test_codex_r22_intra_rack_slot_preservation_missing_sw02_duplicate_slot_and_partial_external_psu(self) -> None:
+        """Codex R22 2.3 (P1): Preserve actual 1-based hardware slot numbers in intra-rack auto-binding."""
+        tpl_path = ROOT / "DAY0-Prepare/template/intra-rack.xlsx"
+
+        def _build_gb300_rack_proj(
+            name: str,
+            *,
+            nvl_slots: list[str],
+            psus: list[str] = (),
+            ext_oob_rows: list[list[str]] = (),
+        ) -> Path:
+            proj = self.workdir / name
+            proj.mkdir(parents=True, exist_ok=True)
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Basicdata"
+            ws.append(["Name", "hostname", "Fixed parameters", "Data Hall", "ROW", "RACK", "U", "Seq", "ROLE"])
+            for i in range(1, 19):
+                u_val = 10 + i if i <= 8 else 19 + i
+                ws.append([
+                    f"gb300-102-r02rack06-su1-ct-{i:02d}",
+                    f"su01-gpu-gb300-{i + 18:03d}.site.example.invalid",
+                    "gb300", 102, "02", "06", str(u_val), f"{i:02d}", "",
+                ])
+            ws.append(["gb300-102-02r06-oob-01", "oob-leaf014", "gb300", 102, "02", "06", "45", "01", "oob"])
+            ws.append(["gb300-102-02r06-oob-02", "oob-leaf015", "gb300", 102, "02", "06", "46", "02", "oob"])
+            if ext_oob_rows:
+                ws_oob = wb.create_sheet("OOB Network-LF")
+                ws_oob.append(["Source Hostname", "Source Port", "Dest Hostname", "Dest Port"])
+                for r in ext_oob_rows:
+                    ws_oob.append(r)
+            wb.save(proj / "p2p.xlsx")
+            wb.close()
+
+            dev_lines = ["hostname,type", "oob-leaf014,eth", "oob-leaf015,eth"]
+            for nv_hn in nvl_slots:
+                dev_lines.append(f"{nv_hn},nvl")
+            (proj / "02-devices_config.csv").write_text("\n".join(dev_lines) + "\n", encoding="utf-8")
+
+            if psus:
+                hi_lines = ["source,hostname,sn,interface,mac,ip,bond_master,timestamp"]
+                for idx, p_hn in enumerate(psus, start=1):
+                    hi_lines.append(f"bcm,{p_hn},,eth0,02:00:00:88:00:{idx:02x},192.0.2.{100 + idx},,")
+                (proj / "04-host-interfaces.csv").write_text("\n".join(hi_lines) + "\n", encoding="utf-8")
+            return proj
+
+        # 1) Complete rack without PSUs: 72 links, swp10 & swp29 -> sw02, complete=True
+        p_full = _build_gb300_rack_proj(
+            "r22-ir-full",
+            nvl_slots=[f"nvlsw-102-r02rack06-sw{i:02d}" for i in range(1, 10)],
+        )
+        rep_full = P2P_STD.inspect_intra_rack_binding(tpl_path, project_dir=p_full)
+        links_full = P2P_STD.load_intra_rack_links(tpl_path, project_dir=p_full)
+        self.assertEqual(72, len(links_full))
+        self.assertEqual(links_full, rep_full["links"])
+        self.assertTrue(rep_full["racks"]["102-r02rack06"]["complete"])
+        self.assertEqual([], rep_full["racks"]["102-r02rack06"]["missing_slots"])
+        by_swp_full = {(sw, sp): (pd, pp) for sw, sp, pd, pp in links_full}
+        self.assertEqual(("nvlsw-102-r02rack06-sw02", "BMC"), by_swp_full[("oob-leaf015", "swp10")])
+        self.assertEqual(("nvlsw-102-r02rack06-sw02", "eth0"), by_swp_full[("oob-leaf015", "swp29")])
+
+        # 2) Missing sw02 in the middle: 70 links, swp10/swp29 UNBOUND, swp11/swp30 stay sw03, sw09 stays swp17/swp36!
+        p_no_sw02 = _build_gb300_rack_proj(
+            "r22-ir-no-sw02",
+            nvl_slots=[f"nvlsw-102-r02rack06-sw{i:02d}" for i in (1, 3, 4, 5, 6, 7, 8, 9)],
+        )
+        rep_no_sw02 = P2P_STD.inspect_intra_rack_binding(tpl_path, project_dir=p_no_sw02)
+        links_no_sw02 = P2P_STD.load_intra_rack_links(tpl_path, project_dir=p_no_sw02)
+        self.assertEqual(70, len(links_no_sw02))
+        self.assertFalse(rep_no_sw02["racks"]["102-r02rack06"]["complete"])
+        self.assertEqual(["NVSW_02"], rep_no_sw02["racks"]["102-r02rack06"]["missing_slots"])
+        by_swp_gap = {(sw, sp): (pd, pp) for sw, sp, pd, pp in links_no_sw02}
+        self.assertNotIn(("oob-leaf015", "swp10"), by_swp_gap)
+        self.assertNotIn(("oob-leaf015", "swp29"), by_swp_gap)
+        self.assertEqual(("nvlsw-102-r02rack06-sw01", "BMC"), by_swp_gap[("oob-leaf015", "swp9")])
+        self.assertEqual(("nvlsw-102-r02rack06-sw03", "BMC"), by_swp_gap[("oob-leaf015", "swp11")])
+        self.assertEqual(("nvlsw-102-r02rack06-sw03", "eth0"), by_swp_gap[("oob-leaf015", "swp30")])
+        self.assertEqual(("nvlsw-102-r02rack06-sw09", "BMC"), by_swp_gap[("oob-leaf015", "swp17")])
+        self.assertEqual(("nvlsw-102-r02rack06-sw09", "eth0"), by_swp_gap[("oob-leaf015", "swp36")])
+
+        # 3) Missing first & last (sw01 and sw09 removed): 68 links, sw02 stays swp10/swp29
+        p_no_ends = _build_gb300_rack_proj(
+            "r22-ir-no-ends",
+            nvl_slots=[f"nvlsw-102-r02rack06-sw{i:02d}" for i in range(2, 9)],
+        )
+        rep_no_ends = P2P_STD.inspect_intra_rack_binding(tpl_path, project_dir=p_no_ends)
+        by_swp_ends = {(sw, sp): (pd, pp) for sw, sp, pd, pp in rep_no_ends["links"]}
+        self.assertEqual(68, len(rep_no_ends["links"]))
+        self.assertEqual(["NVSW_01", "NVSW_09"], rep_no_ends["racks"]["102-r02rack06"]["missing_slots"])
+        self.assertNotIn(("oob-leaf015", "swp9"), by_swp_ends)
+        self.assertNotIn(("oob-leaf015", "swp17"), by_swp_ends)
+        self.assertEqual(("nvlsw-102-r02rack06-sw02", "BMC"), by_swp_ends[("oob-leaf015", "swp10")])
+
+        # 4) Zero NVSwitches provided on NVSwitches_Per_Rack=9 rack: 54 tray links, complete=False, NVSW_01..09 missing
+        p_zero_nvl = _build_gb300_rack_proj("r22-ir-zero-nvl", nvl_slots=[])
+        rep_zero_nvl = P2P_STD.inspect_intra_rack_binding(tpl_path, project_dir=p_zero_nvl)
+        self.assertEqual(54, len(rep_zero_nvl["links"]))
+        self.assertFalse(rep_zero_nvl["racks"]["102-r02rack06"]["complete"])
+        self.assertEqual([f"NVSW_{i:02d}" for i in range(1, 10)], rep_zero_nvl["racks"]["102-r02rack06"]["missing_slots"])
+
+        # 5) Duplicate slot number (`sw02` claimed by two distinct devices in Basicdata/CSV) -> rejected (0 links)!
+        p_dup = _build_gb300_rack_proj(
+            "r22-ir-dup-sw02",
+            nvl_slots=[f"nvlsw-102-r02rack06-sw{i:02d}" for i in range(1, 10)],
+        )
+        wb_dup = openpyxl.load_workbook(p_dup / "p2p.xlsx")
+        wb_dup["Basicdata"].append(["nvlsw-102-r02rack06-sw02", "nvlsw-102-r02rack06-alt-sw02", "gb300", 102, "02", "06", "20", "02", "nvl"])
+        wb_dup.save(p_dup / "p2p.xlsx")
+        wb_dup.close()
+        rep_dup = P2P_STD.inspect_intra_rack_binding(tpl_path, project_dir=p_dup)
+        self.assertEqual([], rep_dup["links"])
+        self.assertEqual("conflict", rep_dup["racks"]["102-r02rack06"]["status"])
+        self.assertIn("NVSW_02", rep_dup["racks"]["102-r02rack06"]["duplicate_slots"])
+
+        # 6) Partial external PSU (`psu1A`, `psu1B` wired in main_p2p -> `psu1C` stays `{PSU_03}` on `swp43`, NOT `swp41`!)
+        all_8_psus = [
+            f"psu-102-r02rack06-psu{sh}{u}" for sh in (1, 2) for u in ("A", "B", "C", "D")
+        ]
+        p_psu = _build_gb300_rack_proj(
+            "r22-ir-ext-psu",
+            nvl_slots=[f"nvlsw-102-r02rack06-sw{i:02d}" for i in range(1, 10)],
+            psus=all_8_psus,
+            ext_oob_rows=[
+                ["ext-oob-sw01", "swp1", "psu-102-r02rack06-psu1A", "eth0"],
+                ["ext-oob-sw01", "swp2", "psu-102-r02rack06-psu1B", "eth0"],
+                # Also occupy 2 ToR ports directly in main_p2p (`oob-leaf014:1` and `oob-leaf015:9`)
+                ["oob-leaf014", "1", "custom-mgmt-dev01", "eth0"],
+                ["oob-leaf015", "9", "custom-mgmt-dev02", "eth0"],
+            ],
+        )
+        links_psu = P2P_STD.load_intra_rack_links(tpl_path, project_dir=p_psu)
+        by_swp_psu = {(sw, sp): (pd, pp) for sw, sp, pd, pp in links_psu}
+        # 80 full links - 2 external PSUs (swp41, swp42) - 2 main_p2p occupied ports (leaf014:swp1, leaf015:swp9) = 76!
+        self.assertEqual(76, len(links_psu))
+        self.assertNotIn(("oob-leaf015", "swp41"), by_swp_psu)
+        self.assertNotIn(("oob-leaf015", "swp42"), by_swp_psu)
+        self.assertNotIn(("oob-leaf014", "swp1"), by_swp_psu)
+        self.assertNotIn(("oob-leaf015", "swp9"), by_swp_psu)
+        self.assertEqual(("psu-102-r02rack06-psu1C", "eth0"), by_swp_psu[("oob-leaf015", "swp43")])
+        self.assertEqual(("psu-102-r02rack06-psu2D", "eth0"), by_swp_psu[("oob-leaf015", "swp48")])
 
 
 if __name__ == "__main__":

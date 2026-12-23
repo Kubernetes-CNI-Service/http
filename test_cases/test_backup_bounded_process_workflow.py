@@ -78,8 +78,9 @@ PINS = {
     # 2026-12-20 v3.1.23 FB13B (M4a/M5): re-pinned after static & transition MAC/SN fail-closed identity hardening;
     # 2026-12-20 v3.1.23 D-03: re-pinned after lazy fail-open exec_trace CLI activation hook in ztp/backup/yaml-collect.py;
     # 2026-12-23 v3.1.24 WT-24-1D: re-pinned after 64-worker SSH merge, 64 MiB startup.yaml cap, and sudo -n first;
+    # 2026-12-23 v3.1.24 R22-C: re-pinned after mixed-sudo retry guard and strict UTF-8 startup.yaml integrity check;
     # the bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
-    SOURCE: "6d35bdfdd08d9f5ad609dac6051e22e7dbd75dc66760d8cb740348a3b72ae2fd",
+    SOURCE: "77f02c319fcdc213aa6144fb39f6520134e58a87a457cd98ee1eeb21cd5442da",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",

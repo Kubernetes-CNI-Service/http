@@ -939,7 +939,9 @@ class CollectionCycleStore:
             run_result = completion["run_result"]
             outcomes = [item["outcome"] for item in run_result["outcomes"]]
             if success is None and set(outcomes) <= {"accepted", "no_devices"} and any(
-                item["outcome"] == "accepted" and item["child_result"]["succeeded"] > 0
+                item["outcome"] == "accepted"
+                and item["child_result"]["state"] != "failed"
+                and item["child_result"]["succeeded"] > 0
                 for item in run_result["outcomes"]
             ):
                 success = sequence
@@ -1936,9 +1938,36 @@ def parse_task_result(
         "schema_version", "task", "state", "planned", "succeeded",
         "failed_count", "failed_devices",
     }
-    if not isinstance(payload, dict) or set(payload) != required:
+    if not isinstance(payload, dict) or not required.issubset(payload):
         raise ValueError("invalid task result schema")
-    if payload["schema_version"] != 1 or payload["task"] != expected_task:
+    extra_keys = set(payload) - required
+    publication_failed = False
+    if extra_keys:
+        if (
+            expected_task != "switch_collection"
+            or payload.get("state") != "failed"
+            or "publication_status" not in extra_keys
+            or not extra_keys.issubset({"publication_status", "publication_error"})
+        ):
+            raise ValueError("invalid task result schema")
+        pub_status = payload["publication_status"]
+        if not isinstance(pub_status, str) or pub_status != "failed":
+            raise ValueError("invalid publication_status")
+        if "publication_error" in payload:
+            pub_err = payload["publication_error"]
+            if (
+                not isinstance(pub_err, str)
+                or not pub_err.strip()
+                or len(pub_err.encode("utf-8")) > MAX_TASK_RESULT_TEXT_BYTES
+                or any(marker in pub_err for marker in ("\x00", "\r", "\n"))
+            ):
+                raise ValueError("invalid publication_error")
+        publication_failed = True
+    if (
+        isinstance(payload["schema_version"], bool)
+        or payload["schema_version"] != 1
+        or payload["task"] != expected_task
+    ):
         raise ValueError("task result identity mismatch")
     if payload["state"] not in {"success", "partial", "failed"}:
         raise ValueError("invalid task result state")
@@ -1992,9 +2021,29 @@ def parse_task_result(
         payload["succeeded"] > 0 and payload["failed_count"] > 0
     ):
         raise ValueError("partial task result requires success and failure")
-    if state == "failed" and payload["succeeded"] != 0:
+    if state == "failed" and not publication_failed and payload["succeeded"] != 0:
         raise ValueError("failed task result contains successes")
     return payload
+
+
+def _validate_worker_legacy_collection_result(payload: object) -> dict[str, object]:
+    """Validate bounded v1 collection child (including v2 publication-failed markers)."""
+    if isinstance(payload, dict) and "publication_status" in payload:
+        encoded = TASK_RESULT_PREFIX + json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"),
+        )
+        validated = parse_task_result(
+            encoded,
+            "switch_collection",
+            permitted_operations=COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+        )
+        normalized = dict(validated)
+        normalized["failed_devices"] = sorted(
+            (dict(item) for item in validated["failed_devices"]),
+            key=lambda item: item["hostname"].casefold(),
+        )
+        return normalized
+    return _validate_collection_cycle_legacy_result(payload)
 
 
 class CollectionSlotParseError(ValueError):
@@ -2062,7 +2111,7 @@ def parse_collection_slot_result(
     version = payload.get("schema_version")
     try:
         if type(version) is int and version == 1:
-            return _validate_collection_cycle_legacy_result(payload)
+            return _validate_worker_legacy_collection_result(payload)
         if type(version) is not int or version != 2:
             raise ValueError("unsupported collection slot schema")
 
@@ -2170,7 +2219,7 @@ def validate_collection_slot_outcome(
         if not isinstance(child, dict):
             raise ValueError("accepted collection slot outcome requires a child")
         if type(child.get("schema_version")) is int and child["schema_version"] == 1:
-            normalized_child = _validate_collection_cycle_legacy_result(child)
+            normalized_child = _validate_worker_legacy_collection_result(child)
         else:
             normalized_child = validate_collection_cycle_result(
                 child,
@@ -3483,6 +3532,7 @@ def run_collection_slots(
         _apply_operator_ssh_env(collector_env, op_ctx[1])
 
     slot_invoking = [threading.Event() for _ in slots]
+    slot_collect_invoking = [threading.Event() for _ in slots]
     slot_done = [threading.Event() for _ in slots]
     area_locks = {area: threading.Lock() for area in ("ethernet", "infiniband", "nvlink")}
 
@@ -3685,6 +3735,10 @@ def run_collection_slots(
                         *slot_command, "--worker-context-fd", str(context_file.fileno()),
                         "--preheld-lock-fd", str(cron_lock_fd),
                     ]
+                    if slot_idx > 0:
+                        slot_collect_invoking[slot_idx - 1].wait()
+                        slot_done[slot_idx - 1].wait(timeout=0.25)
+                    slot_collect_invoking[slot_idx].set()
                     process_result, cancelled = run_interruptible(
                         managed_command, cwd, timeout,
                         pass_fds=(context_file.fileno(), cron_lock_fd), lane=COLLECTION_LANE,
@@ -3701,6 +3755,10 @@ def run_collection_slots(
                 # Preserve the existing operational/legacy collector path so
                 # process supervision remains testable, never v2 qualifying.
                 slot_invoking[slot_idx].set()
+                if slot_idx > 0:
+                    slot_collect_invoking[slot_idx - 1].wait()
+                    slot_done[slot_idx - 1].wait(timeout=0.25)
+                slot_collect_invoking[slot_idx].set()
                 process_result, cancelled = run_interruptible(
                     command, cwd, timeout, lane=COLLECTION_LANE, env=dict(collector_env),
                 )
@@ -3757,6 +3815,7 @@ def run_collection_slots(
             if area_lock is not None:
                 area_lock.release()
             slot_invoking[slot_idx].set()
+            slot_collect_invoking[slot_idx].set()
             slot_done[slot_idx].set()
 
     if len(slots) <= 1:
@@ -3766,26 +3825,43 @@ def run_collection_slots(
         ]
     else:
         # N20-01: Pre-create the shared cycle artifact directory & .publish.lock in parent before parallel fan-out
-        try:
-            cycle_art_dir = (
-                HTTP_ROOT
-                / "monitor/status/collection-cycles"
-                / validated_identity["project_key"]
-                / validated_identity["scope"]
-                / "switch_collection/artifacts"
-                / f"{validated_identity['sequence']:020d}"
-            )
-            if not cycle_art_dir.is_symlink():
-                cycle_art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                (cycle_art_dir / "inputs").mkdir(mode=0o700, exist_ok=True)
-                pre_lfd = os.open(
-                    cycle_art_dir / ".publish.lock",
-                    os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
+        has_managed_slot = any(
+            any(isinstance(arg, str) and arg.endswith("/cron.sh") and Path(arg).is_file() for arg in cmd)
+            and (
+                SCRIPTS[slot.split("/", 1)[0]].parent
+                / {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}[slot.split("/", 1)[0]]
+            ).is_file()
+            for slot, cmd in zip(slots, commands)
+        )
+        if has_managed_slot:
+            try:
+                first_bind = next(
+                    (b for b in artifact_bindings.values() if isinstance(b, dict) and isinstance(b.get("evidence"), str)),
+                    None,
                 )
-                os.close(pre_lfd)
-        except OSError:
-            pass
+                cycle_art_dir = (
+                    Path(first_bind["evidence"]).parent.parent
+                    if first_bind is not None
+                    else (
+                        HTTP_ROOT
+                        / "monitor/status/collection-cycles"
+                        / validated_identity["project_key"]
+                        / validated_identity["scope"]
+                        / "switch_collection/artifacts"
+                        / f"{validated_identity['sequence']:020d}"
+                    )
+                )
+                if not cycle_art_dir.is_symlink():
+                    cycle_art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    (cycle_art_dir / "inputs").mkdir(mode=0o700, exist_ok=True)
+                    pre_lfd = os.open(
+                        cycle_art_dir / ".publish.lock",
+                        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    os.close(pre_lfd)
+            except OSError:
+                pass
         with ThreadPoolExecutor(max_workers=len(slots)) as executor:
             futures = [
                 executor.submit(_run_single_slot, idx, slot, cmd)
@@ -4041,18 +4117,29 @@ def run_collection_cycle_coordinator(
 
 def _task_result_status_fields(result: dict) -> dict:
     if result["state"] == "failed":
-        summary = f"all {result['failed_count']} selected device(s) failed"
+        if result.get("publication_status") == "failed":
+            summary = (
+                f"evidence publication failed ({result['succeeded']}/{result['planned']} "
+                f"device(s) collected; {result['failed_count']} device(s) failed)"
+            )
+        else:
+            summary = f"all {result['failed_count']} selected device(s) failed"
     else:
         summary = (
             f"completed with warnings: {result['failed_count']} device(s) failed"
         )
-    return {
+    fields: dict[str, object] = {
         "planned": result["planned"],
         "succeeded": result["succeeded"],
         "failed_count": result["failed_count"],
         "failed_devices": result["failed_devices"],
         "summary": summary,
     }
+    if result.get("publication_status") == "failed":
+        fields["publication_status"] = "failed"
+        if result.get("publication_error"):
+            fields["publication_error"] = result["publication_error"]
+    return fields
 
 
 def run_yaml_backup(
@@ -4650,6 +4737,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                 lock_wait=lock_wait,
             )
             errors = []
+            publication_failures = []
             task_results = []
             for outcome in run_result["outcomes"]:
                 if outcome["outcome"] == "no_devices":
@@ -4659,7 +4747,11 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                         flush=True,
                     )
                 elif outcome["outcome"] == "accepted":
-                    task_results.append(outcome["child_result"])
+                    child = outcome["child_result"]
+                    task_results.append(child)
+                    if child.get("publication_status") == "failed":
+                        pub_err = child.get("publication_error") or "v2 evidence publication failed"
+                        publication_failures.append(f"{outcome['source_slot']}: {pub_err}")
                 else:
                     errors.append(
                         f"{outcome['source_slot']}: {outcome['outcome']}"
@@ -4677,8 +4769,14 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
             planned = sum(task_result["planned"] for task_result in task_results)
             succeeded = sum(task_result["succeeded"] for task_result in task_results)
             failed_count = len(failed_devices)
+            prev_last_success = getattr(decision, "last_success_at", None)
+            prev_success_kw = (
+                {"last_success_at": prev_last_success}
+                if isinstance(prev_last_success, str) and prev_last_success
+                else {}
+            )
             finished_at = timestamp()
-            if not errors and planned == 0:
+            if not errors and not publication_failures and planned == 0:
                 write_status(
                     "failed", scope=scope, started_at=started_at,
                     finished_at=finished_at, reason="no devices selected",
@@ -4686,21 +4784,28 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     failed_devices=[], summary="no devices selected",
                 )
                 return False
-            if not errors and planned > 0 and succeeded == 0:
+            if not errors and not publication_failures and planned > 0 and succeeded == 0:
                 write_status(
                     "failed", scope=scope, started_at=started_at,
                     finished_at=finished_at,
                     reason="all selected devices failed",
                     planned=planned, succeeded=0, failed_count=failed_count,
                     failed_devices=failed_devices,
+                    publication_status="ok",
                     summary=f"all {failed_count} selected device(s) failed",
+                    **prev_success_kw,
                 )
                 return False
 
             # Schema-v2 runs already bind HTML generation into their summary.
             # Legacy operational runs remain nonqualifying but preserve the
             # existing HTML refresh before cooldown success is recorded.
-            if not errors and run_result["summary"] is None:
+            run_summary = run_result.get("summary")
+            if isinstance(run_summary, dict):
+                html_ann = run_summary.get("html_annotation")
+                if isinstance(html_ann, dict) and html_ann.get("state") == "failed":
+                    errors.append("monitor.html generation failed")
+            if not errors and not publication_failures and run_summary is None:
                 html_command = [sys.executable, str(HTML_SCRIPT), "--no-p2p-convert"]
                 if scope in {"air", "prod"}:
                     html_command += ["--scope", scope]
@@ -4713,20 +4818,61 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                         (result.stderr.strip() or result.stdout.strip()
                          or "monitor.html generation failed")[-2000:]
                     )
-            elif errors and succeeded > 0 and run_result["summary"] is None:
+            elif (errors or publication_failures) and succeeded > 0 and run_summary is None:
                 html_command = [sys.executable, str(HTML_SCRIPT), "--no-p2p-convert"]
                 if scope in {"air", "prod"}:
                     html_command += ["--scope", scope]
-                subprocess.run(
+                result = subprocess.run(
                     html_command, cwd=HTTP_ROOT, text=True,
                     capture_output=True, timeout=180, check=False,
                 )
+                if result.returncode:
+                    errors.append(
+                        (result.stderr.strip() or result.stdout.strip()
+                         or "monitor.html generation failed")[-2000:]
+                    )
             _reclaim_project_outputs_to_operator(project)
             finished_at = timestamp()
+            if publication_failures:
+                pub_error_text = " | ".join(publication_failures)
+                reason_parts = [*publication_failures, *errors]
+                pub_summary = (
+                    f"evidence publication failed ({succeeded}/{planned} "
+                    f"device(s) collected; {failed_count} device(s) failed)"
+                )
+                print(
+                    f"[{finished_at}] [FAILED] {pub_summary}: {pub_error_text}",
+                    flush=True,
+                )
+                write_status(
+                    "failed", scope=scope, started_at=started_at,
+                    finished_at=finished_at,
+                    reason=" | ".join(reason_parts),
+                    planned=planned, succeeded=succeeded,
+                    failed_count=failed_count,
+                    failed_devices=failed_devices,
+                    publication_status="failed",
+                    publication_error=pub_error_text,
+                    summary=pub_summary,
+                    **prev_success_kw,
+                )
+                return False
             if errors:
+                err_counts = (
+                    {
+                        "planned": planned,
+                        "succeeded": succeeded,
+                        "failed_count": failed_count,
+                        "failed_devices": failed_devices,
+                        "publication_status": "ok",
+                    }
+                    if task_results else {}
+                )
                 write_status(
                     "failed", scope=scope, started_at=started_at,
                     finished_at=finished_at, reason=" | ".join(errors),
+                    **err_counts,
+                    **prev_success_kw,
                 )
                 return False
             successful_at = gate.mark_success()
@@ -4741,12 +4887,13 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     datetime.fromtimestamp(next_epoch).astimezone()
                     .isoformat(timespec="seconds")
                 ),
+                planned=planned,
+                succeeded=succeeded,
+                failed_count=failed_count,
+                failed_devices=failed_devices,
+                publication_status="ok",
                 **(
                     {
-                        "planned": planned,
-                        "succeeded": succeeded,
-                        "failed_count": failed_count,
-                        "failed_devices": failed_devices,
                         "summary": (
                             f"completed with warnings: {failed_count} device(s) failed"
                         ),

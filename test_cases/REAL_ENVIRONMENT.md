@@ -6106,4 +6106,61 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - [x] 已纳入全量 discovery
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
 
+## TC-REAL-V3124-NV-VERIFY-BENCHMARK-001 — `tools/helper-nv-verify.py` 三平台 NVUE 文本/JSON 采证对照、纯 NV 探针门禁与消费回放真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3124-NV-VERIFY-BENCHMARK-001`
+- 名称：`tools/helper-nv-verify.py` 在 Cumulus（SPX/ETH）、NVOS IB、NVOS NVLink 真机上的 `--dry-run` 与实采命令计划一致性、默认纯 NV 批量探针（`--probe-batch`）与显式非 NV 探针门禁（`--allow-non-nv-probes`）、基准/探针指标隔离留档及 `--replay --http-root` 离线消费一致性验证。
+- 类型：real-environment / integration / benchmark-verification。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.24` Codex 第 22 轮复审 `2.5`（预览与实执命令计划统一、纯 NV 默认边界、非 NV 探针原始 `stderr`/退出码留存、探针指标与基准隔离，以及移出 `helper-*` 窄例外纳入正式测试治理）。
+- 自动化文件与测试方法：`test_cases/test_v3124_parallel_worker_and_collector.py`（`HelperNvVerifyGovernanceAndParityTests`）与 `test_cases/test_all_script_entrypoints.py`（本机已完成三平台 `--dry-run` 对 `measure_device` 命令逐条比对、探针指标分离、非 NV 门禁拦截与原始 `stderr`/非零返回码保留、空输出/超时边界及联调 `monitor/generate-monitor-html.py` 离线 `--replay` 消费核验；真实 SSH ControlMaster 耗时分布与硬件计数器语义在现场只读验证）。
+- 适用平台：management-server + Cumulus Linux（ETH/SPX）+ NVOS IB（QM9700/Q3400）+ NVOS NVLink（N5500_LD/MNV3400）。
+
+### 风险与目标
+
+- 要防止的故障：`--dry-run` 预览展示了 `ProbeBatch` 但 `CSV candidate`/`compare` 阶段未实际执行导致现场采集包缺失探针证据；默认模式夹带 `/sbin/ip`、`ethtool`、`perfquery` 等非 NV Shell 命令违背纯 NV 只读承诺；`perfquery` 使用 `2>/dev/null || true` 吞没权限/驱动报错并将失败伪装为 `rc=0` 空输出；探针耗时和字节混入 `calls`/`command_ms`/`stdout_bytes` 污染新旧方案提速比；`settings.json` 缺失探针开关记录导致离线归档不可追溯。
+- 涉及的模块和状态边界：`tools/helper-nv-verify.py`、`monitor/generate-monitor-html.py`（`--replay --http-root` 只读离线消费边界）及 `02-devices_config.csv` 只读清单输入。
+- 成功标准：三平台 `--dry-run` 输出的命令序列与 `commands.csv` 实录命令 100% 一致；未加 `--allow-non-nv-probes` 时仅执行 `nv show ...` 命令；显式开启 `--probe-batch --allow-non-nv-probes` 时完整保留各探针原始 `stdout`/`stderr` 与真实退出码，且 `devices.csv`/`phases.csv` 中基准 `calls`/`command_ms`/`stdout_bytes` 不受探针污染（探针单独记入 `probe_calls`/`probe_ms`/`probe_bytes`）；`--mode verify --all` 产物经 `--replay --http-root` 复核生成完整 `consumer.json` 与 `settings.json`。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前版本全量测试证明；准备包含至少各 1 台可达 `eth`/`spx`、`ib`、`nvl` 交换机的只读 `02-devices_config.csv` 副本（确认 `known_hosts` 已完成严格主机公钥登记）。
+- 外部依赖：管理服务器 OpenSSH 客户端（支持 `ControlMaster`）、免密只读或运维 SSH 密钥、可选本机 `PyYAML`。
+- 所需权限：管理机普通操作员 `<operator>` 权限及交换机只读 `nv show` 执行权限；全程不修改任何交换机配置或监控运行目录。
+- 初始状态：创建独立输出目录（权限 `0700`），记录 `helper-nv-verify.py` SHA-256 与目标交换机 `nv show system version`。
+
+### 步骤
+
+1. **纯 NV 默认预览与实执计划一致性核验**：
+   - 运行 `python3 -B tools/helper-nv-verify.py --csv <csv> --mode candidate --skip-config --probe-batch --dry-run` 保存预览输出；确认仅含 `nv show ...` 探针，不包含 `ip`/`ethtool`/`perfquery`，且单独传 `--allow-non-nv-probes`（不带 `--probe-batch`）立即以 `rc=2` 拒绝；
+   - 分别在不带 `--probe-batch` 与带 `--probe-batch`（不带 `--allow-non-nv-probes`）下对同一测试 CSV 执行 `--mode candidate --skip-config --out <dir>`：核对 `settings.json` 准确记录 `"probe_batch"` 与 `"allow_non_nv_probes"`，`commands.csv` 中 `ProbeBatch` 行与 `--dry-run` 逐条一致，且 `devices.csv` 的基准 `calls` 在两次运行中保持不变、探针单独计入 `probe_calls`/`probe_ms`/`probe_bytes`。
+2. **显式 `--allow-non-nv-probes` 原始错误流留存与 `compare` 对照核验**：
+   - 在维护允许范围内运行 `python3 -B tools/helper-nv-verify.py --csv <csv> --mode compare --rounds 2 --jobs 8 --skip-config --probe-batch --allow-non-nv-probes --out <dir>`；
+   - 解压核查 `r01/candidate/*/raw.zip` 与 `commands.csv`：确认 Cumulus/IB/NVLink 非 NV 探针按预览计划完整执行，若某台设备无 `perfquery` 权限或接口缺失，原始 `stderr` 字节与非零 `rc` 原样保存在 `.stderr` 与 `commands.csv` 中，绝不被抹平为 `rc=0`。
+3. **双格式 `--mode verify --all` 与离线 `--replay --http-root` 消费一致性核验**：
+   - 对代表性三平台样本运行 `python3 -B tools/helper-nv-verify.py --csv <sample_csv> --mode verify --all --samples 4 --skip-config --out <dir>`；
+   - 在断网或纯本地条件下运行 `python3 -B tools/helper-nv-verify.py --replay <capture_dir> --http-root /home/<operator>/http --out <replay_dir>`：核对 `settings.json`、`summary.json`、`differences.csv` 与 `consumer.json`，确认 `text`/`single`/`batch` 三路经 `generate-monitor-html.py` 解析后的端口集、告警计数与导出摘要可逐项审计。
+
+### 预期结果
+
+- 正向结果：预览、实采、压缩归档与离线回放四环节命令计划与元数据严密闭环，基准计时纯净可比，敏感输出目录保持 `0700` 私有权限。
+- 拒绝/失败结果：未显式传入 `--allow-non-nv-probes` 时绝不触发非 NV 命令；SSH 主机密钥未登记、超时（`rc=124`）或空输出设备被诚实标为 `error` 或 `review`，不计入无异常提速分母。
+- 不允许发生的副作用：向交换机下发任何写配置命令；改动项目 `99-output-monitor/`、`99-output-backup/` 或线上监控状态文件；在公开页面暴露原始配置输出。
+- 需要保存的证据：脱敏后的 `settings.json`、`phases.csv`、`devices.csv`、`comparison.csv`、`commands.csv` 探针行摘录及离线回放产出的 `summary.md` 与 `consumer.json`。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：用极小 `--timeout 1` 或隔离不可达测试行验证超时记 `rc=124` 且自动关闭 `ControlMaster` 套接字无残留进程。
+- 清理/回滚验证：核查 `/tmp/nv-*` 控制套接字目录已自动清理；测试生成的含配置归档按敏感资料规程妥善归档或安全清理。
+- 重复执行与幂等性：脚本全程只读查询交换机状态并输出至新建时间戳子目录，重复执行对交换机与现有项目目录完全无副作用。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3124_parallel_worker_and_collector.py` 与 `test_cases/test_all_script_entrypoints.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
 

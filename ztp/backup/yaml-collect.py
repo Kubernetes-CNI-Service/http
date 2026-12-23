@@ -2257,7 +2257,12 @@ def _run_bounded_process(argv, timeout, env=None, stdin_text=None, *, max_output
     )
     stdout_bytes, stderr_bytes = observed.stdout, observed.stderr
     stop_reason = observed.stop_reason
-    stdout = stdout_bytes.decode("utf-8", errors="ignore")
+    try:
+        stdout = stdout_bytes.decode("utf-8")
+        stdout_utf8_valid = True
+    except UnicodeDecodeError:
+        stdout = stdout_bytes.decode("utf-8", errors="ignore")
+        stdout_utf8_valid = False
     stderr = stderr_bytes.decode("utf-8", errors="ignore")
     if stop_reason == "overflow":
         returncode = 125
@@ -2270,7 +2275,10 @@ def _run_bounded_process(argv, timeout, env=None, stdin_text=None, *, max_output
             stderr = f"timeout after {timeout}s"
     else:
         returncode = observed.returncode
-    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    completed = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    completed.stdout_utf8_valid = stdout_utf8_valid
+    completed.raw_stdout_bytes_len = len(stdout_bytes)
+    return completed
 
 
 def _bound_executable(name, path_value, identity_value, environment=None):
@@ -2956,7 +2964,7 @@ def _password_ssh_attempt(
 
 def _ssh(
     user, password, ip, cmd, timeout=30, stdin_text=None, project_output=None,
-    scope=None, max_output_bytes=None,
+    scope=None, max_output_bytes=None, *, strict_utf8=False,
 ):
     """
     先用无副作用的 ``true`` 确定认证方式，再执行远端命令。
@@ -3027,24 +3035,55 @@ def _ssh(
                 return result.stdout, safe_error, result.returncode
     finally:
         _SSH_TLS.max_output_bytes = prev_limit
+    if strict_utf8 and result.returncode == 0 and getattr(result, "stdout_utf8_valid", True) is False:
+        raw_len = getattr(result, "raw_stdout_bytes_len", len(result.stdout.encode("utf-8")))
+        return (
+            "",
+            f"远端返回非法 UTF-8 字节（原始长度 {raw_len} 字节），拒绝写入损坏备份",
+            126,
+        )
     return result.stdout, result.stderr.strip(), result.returncode
 
-def _sudo_stderr_needs_password(stderr_text: str) -> bool:
-    err_low = (stderr_text or "").lower()
-    if (
-        "exceed" in err_low
-        or "no such file" in err_low
-        or "not allowed" in err_low
-        or "sudoers" in err_low
-        or "permission denied" in err_low
-    ):
+
+_SUDO_NON_RECOVERABLE_MARKERS = (
+    "not in the sudoers",
+    "sudoers",
+    "is not allowed",
+    "not allowed",
+    "not allowed to execute",
+    "authentication failure",
+    "authentication failed",
+    "sorry, try again",
+    "incorrect password",
+    "account",
+    "expired",
+    "locked",
+    "pam_",
+    "plugin",
+    "permission denied",
+    "no such file",
+    "exceed",
+    "unknown user",
+    "unable to resolve",
+)
+
+
+def _sudo_nopass_can_retry_with_password(yaml_rc: int, yaml_err: str) -> bool:
+    if isinstance(yaml_rc, bool) or yaml_rc != 1:
+        return False
+    err_low = (yaml_err or "").lower()
+    if any(marker in err_low for marker in _SUDO_NON_RECOVERABLE_MARKERS):
         return False
     return (
-        "password is required" in err_low
+        "a password is required" in err_low
         or "a terminal is required" in err_low
-        or "password for " in err_low
-        or "password:" in err_low
+        or "[sudo] password" in err_low
+        or err_low.strip() == "password:"
     )
+
+
+def _sudo_stderr_needs_password(stderr_text: str) -> bool:
+    return _sudo_nopass_can_retry_with_password(1, stderr_text)
 
 
 def _compact_error(message, limit=180):
@@ -3421,31 +3460,27 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                 log.append(f"######## End of info collection for {hostname}")
                 return log, result
 
-    # ── startup.yaml（始终优先尝试免密 sudo -n；仅在需要密码且提供密码时回退 sudo -S）──
+    # ── startup.yaml（始终优先尝试免密 sudo -n；仅在明确可恢复的密码提示且提供密码时回退 sudo -S）──
     yaml_ok = False
     yaml_error = ""
     yaml_cmd_nopass = f"sudo -n cat {shlex.quote(yaml_remote)}"
     yaml_out, yaml_err, yaml_rc = _ssh(
         user, password, connect_target, yaml_cmd_nopass, stdin_text=None,
         project_output=project_output, scope=_ENVIRONMENT,
-        max_output_bytes=MAX_YAML_OUTPUT_BYTES,
+        max_output_bytes=MAX_YAML_OUTPUT_BYTES, strict_utf8=True,
     )
-    nopass_needs_pw = yaml_rc not in (0, 255) and _sudo_stderr_needs_password(yaml_err)
+    nopass_needs_pw = _sudo_nopass_can_retry_with_password(yaml_rc, yaml_err)
     if nopass_needs_pw and password:
         yaml_cmd_pass = f"sudo -S -p '' -- cat {shlex.quote(yaml_remote)}"
         yaml_out, yaml_err, yaml_rc = _ssh(
             user, password, connect_target, yaml_cmd_pass,
             stdin_text=password + "\n",
             project_output=project_output, scope=_ENVIRONMENT,
-            max_output_bytes=MAX_YAML_OUTPUT_BYTES,
+            max_output_bytes=MAX_YAML_OUTPUT_BYTES, strict_utf8=True,
         )
     if yaml_rc != 0 or not yaml_out.strip():
         yaml_error = yaml_err or f"远端命令退出码 {yaml_rc}，且没有返回 YAML 内容"
-        if not password and (
-            "password is required" in yaml_error.lower()
-            or "a terminal is required" in yaml_error.lower()
-            or "sudo" in yaml_error.lower()
-        ):
+        if not password and nopass_needs_pw:
             yaml_error += "；SSH 公钥可用，但 sudo 需要密码，请重新运行并输入 SSH/sudo 共用密码"
         log.append(f"[WARN] 无法获取 startup.yaml：{yaml_error}")
     else:

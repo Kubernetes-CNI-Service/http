@@ -1259,6 +1259,27 @@ def _read_location_json_stdlib_fallback(
     return parsed
 
 
+def _p2p_has_basicdata_sheet(p2p_path: Path) -> bool:
+    try:
+        with p2p_path.open("rb") as fh:
+            if fh.read(4) != b"PK\x03\x04":
+                return False
+        import xml.etree.ElementTree as _ET
+        import zipfile as _zipfile
+
+        with _zipfile.ZipFile(p2p_path, "r") as zf:
+            if "xl/workbook.xml" not in zf.namelist():
+                return False
+            wb_root = _ET.fromstring(zf.read("xl/workbook.xml"))
+        for el in wb_root.iter():
+            if el.tag.endswith("}sheet") or el.tag == "sheet":
+                if str(el.attrib.get("name") or "").strip().casefold() == "basicdata":
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _validate_ib_location_json(
     output_dir: Path,
     *,
@@ -1270,6 +1291,7 @@ def _validate_ib_location_json(
     expected_sha: Optional[str] = None
     p2p_stem: Optional[str] = None
     has_real_p2p = False
+    p2p_real: Optional[Path] = None
 
     if p2p_link.is_file():
         p2p_real = p2p_link.resolve()
@@ -1282,14 +1304,35 @@ def _validate_ib_location_json(
                 expected_sha = sha256(p2p_real)
         except OSError:
             pass
-    elif cvt.name.endswith("-cvt.xlsx"):
-        p2p_stem = cvt.name[:-len("-cvt.xlsx")]
+    else:
+        cvt_prov_path = Path(f"{cvt}.provenance.json")
+        if cvt_prov_path.is_file():
+            try:
+                prov_doc = json.loads(cvt_prov_path.read_text(encoding="utf-8"))
+                p2p_src = ((prov_doc.get("sources") or {}).get("p2p") or {}) if isinstance(prov_doc, dict) else {}
+                cand_p2p = Path(str(p2p_src.get("resolved_path") or ""))
+                if cand_p2p.is_file():
+                    with cand_p2p.open("rb") as fh:
+                        if fh.read(4) == b"PK\x03\x04":
+                            p2p_real = cand_p2p
+                            has_real_p2p = True
+                            expected_sha = str(p2p_src.get("sha256") or "") or sha256(cand_p2p)
+            except Exception:
+                pass
+        if cvt.name.endswith("-cvt.xlsx"):
+            p2p_stem = cvt.name[:-len("-cvt.xlsx")]
 
     if not p2p_stem:
         return None, "not_applicable"
 
     loc_path = resolved_out / f"{p2p_stem}-location.json"
     if not os.path.lexists(loc_path):
+        if p2p_real is not None and _p2p_has_basicdata_sheet(p2p_real):
+            log(
+                f"[LOCATION] WARN: {loc_path.name} absent for BasicData workbook {p2p_real.name}; "
+                "falling back to Core for local SU/POD report, online sync withheld"
+            )
+            return None, "unverified_missing"
         if has_real_p2p or os.path.lexists(Path(f"{cvt}.provenance.json")):
             log(f"[LOCATION] {loc_path.name} absent; falling back to Core for SU/POD locations")
         return None, "fallback_core"
@@ -1448,6 +1491,7 @@ def publish_ib_point_b(
     report_sidecar: Path,
     staged_payload: Optional[Path],
     aliases_info: dict,
+    location_verified: Optional[bool] = None,
 ) -> Path:
     """Validate staged artifacts and atomically publish `.12 §1.3` `ib-post-collect-b-v1`."""
     ensure_status_dir(status_dir)
@@ -1505,6 +1549,8 @@ def publish_ib_point_b(
         "payload": payload_entry,
         "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if location_verified is False:
+        b_record["location_verified"] = False
 
     per_run_b = status_dir / f"{stem}.b-receipt.json"
     latest_b = status_dir / "latest-b.json"
@@ -1687,6 +1733,7 @@ def _execute_ib_round(
                         report_sidecar=sidecar,
                         staged_payload=staged_payload,
                         aliases_info=aliases_info,
+                        location_verified=(False if _loc_status == "unverified_missing" else None),
                     )
                     staged_payload = None
                 receipt = write_receipt(report, named, archive, resolved_cvt, sidecar)

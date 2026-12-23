@@ -64,6 +64,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -838,10 +839,177 @@ def _write_json(document: object, destination: Path) -> None:
         raise
 
 
-def _run(command: list, log: Callable[[str], Any], timeout: int, cwd: Path | None = None, echo: bool = True) -> int:
+def _resolve_effective_project_for_identity(project: Path | None) -> Path | None:
+    if project is None:
+        activate_link = HTTP_ROOT / "DAY0-Prepare/activate-project"
+        if os.path.islink(activate_link):
+            try:
+                raw_target = os.readlink(activate_link)
+                if raw_target and "/" not in raw_target and "\\" not in raw_target and raw_target not in {".", "..", "template"}:
+                    day0_root = (HTTP_ROOT / "DAY0-Prepare").resolve(strict=True)
+                    cand_proj = day0_root / raw_target
+                    if not os.path.islink(cand_proj) and cand_proj.is_dir():
+                        return cand_proj
+            except OSError:
+                return None
+        return None
+    try:
+        cand_proj = Path(project)
+        if cand_proj.is_symlink():
+            cand_proj = cand_proj.resolve(strict=True)
+        if cand_proj.is_dir():
+            return cand_proj
+    except OSError:
+        return None
+    return None
+
+
+def _engine_exec_identity_kwargs(
+    engine_python: str,
+    project: Path | None,
+    base_env: Mapping[str, str] | None = None,
+    log: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Codex R22 2.6a: When running as EUID 0 with a non-root user interpreter, verify project ownership
+    and permissions (`0o022 == 0`) and drop child privileges to `(owner_uid, owner_gid)`."""
+    if os.geteuid() != 0:
+        return {"env": dict(base_env)} if base_env is not None else {}
+
+    raw_py = str(engine_python or "").strip()
+    if not raw_py:
+        raise SyncError("ENGINE: empty engine_python path")
+    if "/" not in raw_py:
+        found = shutil.which(raw_py)
+        if found:
+            raw_py = found
+
+    eng_path = Path(raw_py)
+    try:
+        lst = os.lstat(eng_path)
+        real_path = Path(os.path.realpath(eng_path))
+        rst = os.stat(real_path)
+    except OSError as exc:
+        raise SyncError(f"ENGINE: cannot inspect interpreter {eng_path}: {exc}") from None
+
+    nonroot_uids = {u for u in (lst.st_uid, rst.st_uid) if u != 0}
+    try:
+        parent_lst = os.lstat(eng_path.parent)
+        if parent_lst.st_uid != 0:
+            nonroot_uids.add(parent_lst.st_uid)
+    except OSError:
+        pass
+
+    if not nonroot_uids:
+        return {"env": dict(base_env)} if base_env is not None else {}
+
+    if len(nonroot_uids) > 1:
+        raise SyncError(
+            f"ENGINE: refusing to execute interpreter {eng_path} with mixed non-root ownership {sorted(nonroot_uids)}"
+        )
+    owner_uid = next(iter(nonroot_uids))
+
+    eff_project = _resolve_effective_project_for_identity(project)
+    if eff_project is None:
+        raise SyncError(
+            f"ENGINE: refusing to execute non-root interpreter {real_path} (uid={owner_uid}) as root without verified project"
+        )
+    try:
+        project_owner_uid = os.lstat(eff_project).st_uid
+    except OSError as exc:
+        raise SyncError(f"ENGINE: cannot stat project {eff_project}: {exc}") from None
+
+    if project_owner_uid != owner_uid:
+        raise SyncError(
+            f"ENGINE: refusing untrusted interpreter {real_path} (uid={owner_uid} != project owner uid={project_owner_uid})"
+        )
+
+    check_targets: list[Path] = [real_path, real_path.parent, eng_path.parent]
+    if eng_path.parent.name == "bin":
+        check_targets.append(eng_path.parent.parent)
+    for chk in check_targets:
+        if not str(chk):
+            continue
+        try:
+            cst = os.stat(chk)
+        except OSError as exc:
+            raise SyncError(f"ENGINE: cannot stat interpreter path component {chk}: {exc}") from None
+        if cst.st_uid not in {0, owner_uid} or (cst.st_mode & 0o022) != 0:
+            raise SyncError(
+                f"ENGINE: refusing unsafe user interpreter path {chk} (uid={cst.st_uid}, mode={oct(cst.st_mode & 0o777)})"
+            )
+
+    try:
+        import pwd
+        pw = pwd.getpwuid(owner_uid)
+    except (ImportError, KeyError) as exc:
+        raise SyncError(f"ENGINE: cannot resolve passwd entry for interpreter owner uid={owner_uid}: {exc}") from None
+
+    target_uid = owner_uid
+    target_gid = pw.pw_gid
+    target_user = pw.pw_name
+    env = dict(base_env if base_env is not None else os.environ)
+    env["HOME"] = pw.pw_dir
+    env["USER"] = target_user
+    env["LOGNAME"] = target_user
+
+    if log is not None:
+        log(
+            f"ENGINE: dropping root privileges for {real_path} (owner uid={owner_uid}) "
+            f"-> uid={target_uid} gid={target_gid} ({target_user})"
+        )
+
+    def _drop_privs() -> None:
+        os.initgroups(target_user, target_gid)
+        os.setgid(target_gid)
+        os.setuid(target_uid)
+
+    return {"preexec_fn": _drop_privs, "env": env}
+
+
+def _chown_paths_for_exec_kwargs(paths: Iterable[Path | None], exec_kwargs: Mapping[str, Any], project: Path | None) -> None:
+    if "preexec_fn" not in exec_kwargs or os.geteuid() != 0:
+        return
+    eff_project = _resolve_effective_project_for_identity(project)
+    if eff_project is None:
+        return
+    try:
+        pst = os.lstat(eff_project)
+        uid, gid = pst.st_uid, pst.st_gid
+    except OSError:
+        return
+    if uid == 0:
+        return
+    for p in paths:
+        if p is None or not os.path.lexists(p):
+            continue
+        try:
+            os.chown(p, uid, gid, follow_symlinks=False)
+            if p.is_dir() and not p.is_symlink():
+                for child in p.iterdir():
+                    os.chown(child, uid, gid, follow_symlinks=False)
+        except OSError:
+            pass
+
+
+def _run(
+    command: list,
+    log: Callable[[str], Any],
+    timeout: int,
+    cwd: Path | None = None,
+    echo: bool = True,
+    *,
+    project: Path | None = None,
+) -> int:
+    exec_kwargs: dict[str, Any] = {}
+    if command and Path(str(command[0])) != Path(sys.executable):
+        exec_kwargs = _engine_exec_identity_kwargs(str(command[0]), project, log=log)
+        _chown_paths_for_exec_kwargs((cwd,), exec_kwargs, project)
+    elif os.geteuid() == 0 and command:
+        exec_kwargs = _engine_exec_identity_kwargs(str(command[0]), project, log=log)
+        _chown_paths_for_exec_kwargs((cwd,), exec_kwargs, project)
     try:
         completed = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                                   text=True, timeout=timeout, check=False)
+                                   text=True, timeout=timeout, check=False, **exec_kwargs)
     except subprocess.TimeoutExpired:
         raise StepError(f"{Path(command[1]).name} did not finish within {timeout} s") from None
     except OSError as exc:
@@ -860,7 +1028,92 @@ def _ensure_ib_analyzer_import_path() -> None:
             sys.path.insert(0, entry_str)
 
 
-def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any]) -> None:
+def _p2p_has_basicdata_sheet(p2p_path: Path) -> bool:
+    try:
+        with p2p_path.open("rb") as fh:
+            if fh.read(4) != b"PK\x03\x04":
+                return False
+        import xml.etree.ElementTree as _ET
+        import zipfile as _zipfile
+
+        with _zipfile.ZipFile(p2p_path, "r") as zf:
+            if "xl/workbook.xml" not in zf.namelist():
+                return False
+            wb_root = _ET.fromstring(zf.read("xl/workbook.xml"))
+        for el in wb_root.iter():
+            if el.tag.endswith("}sheet") or el.tag == "sheet":
+                if str(el.attrib.get("name") or "").strip().casefold() == "basicdata":
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _verify_ib_project_location_json(
+    project: Path,
+    cvt: Path,
+    *,
+    cvt_record: Mapping[str, Any] | None = None,
+    online: bool = True,
+    log: Callable[[str], Any] | None = None,
+) -> Mapping[str, object] | None:
+    p2p_real: Path | None = None
+    expected_p2p_sha: str | None = None
+    p2p_link = project / "p2p.xlsx"
+    if p2p_link.is_file():
+        try:
+            cand = p2p_link.resolve(strict=True)
+            with cand.open("rb") as fh:
+                if fh.read(4) == b"PK\x03\x04":
+                    p2p_real = cand
+                    expected_p2p_sha = sha256(cand)
+        except OSError:
+            pass
+    if p2p_real is None and isinstance(cvt_record, Mapping):
+        p2p_src = ((cvt_record.get("sources") or {}).get("p2p") or {})
+        if isinstance(p2p_src, Mapping) and p2p_src.get("resolved_path"):
+            cand = Path(str(p2p_src["resolved_path"]))
+            if cand.is_file():
+                try:
+                    with cand.open("rb") as fh:
+                        if fh.read(4) == b"PK\x03\x04":
+                            p2p_real = cand
+                            expected_p2p_sha = str(p2p_src.get("sha256") or "") or sha256(cand)
+                except OSError:
+                    pass
+
+    cvt_stem = cvt.name[:-len("-cvt.xlsx")] if cvt.name.casefold().endswith("-cvt.xlsx") else cvt.stem
+    loc_candidate = cvt.parent / f"{cvt_stem}-location.json"
+    if not os.path.lexists(loc_candidate):
+        alt_loc = _find_project_location_json(project)
+        if alt_loc is not None:
+            loc_candidate = alt_loc
+
+    if os.path.lexists(loc_candidate):
+        if loc_candidate.is_symlink() or not loc_candidate.is_file():
+            raise SyncError(f"IB: unsafe or unreadable location JSON: {loc_candidate}")
+        try:
+            from ztp.tools.p2p_standardize import read_location_json
+            return read_location_json(
+                loc_candidate,
+                expected_p2p_sha256=expected_p2p_sha,
+                allow_missing=False,
+            )
+        except Exception as exc:
+            raise SyncError(f"IB: invalid or stale location JSON {loc_candidate.name}: {exc}") from None
+
+    if p2p_real is not None and _p2p_has_basicdata_sheet(p2p_real):
+        if online:
+            raise SyncError(
+                f"IB: refusing online sync because BasicData location JSON {loc_candidate.name} is missing; "
+                "run topology refresh or post-collect first"
+            )
+        if log is not None:
+            log(f"IB: WARN: {loc_candidate.name} absent; connectivity output has unverified SU attribution")
+    return None
+
+
+def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any], *, online: bool = False) -> None:
     """Build wire `ib-cvt.json` directly via `tools/ibdiagnet-analyze-tool` (zero locked-converter calls)."""
     from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
 
@@ -888,7 +1141,7 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any
         command = [sys.executable, str(GENERATE_REPORT), "--p2p", str(cvt), "--ibdiagnet-tar", str(tgz),
                    "--output", str(destination), "--summary-output", str(summary), "--force"]
         log(f"IB: converting {tgz.name} with {cvt.name}")
-        returncode = _run(command, log, STEP_TIMEOUT, echo=False)
+        returncode = _run(command, log, STEP_TIMEOUT, echo=False, project=cvt.resolve().parent.parent)
         if returncode != 0 or not destination.is_file():
             raise StepError(f"{Path(GENERATE_REPORT).name} exited {returncode}")
         try:
@@ -926,15 +1179,13 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any
     if (candidate_project / "04-device-aliases.csv").is_file():
         _, aliases = _verify_project_aliases(candidate_project, "IB")
 
-    loc_payload = None
-    cvt_stem = cvt.name[:-len("-cvt.xlsx")] if cvt.name.casefold().endswith("-cvt.xlsx") else cvt.stem
-    loc_candidate = cvt.parent / f"{cvt_stem}-location.json"
-    if loc_candidate.is_file() and not loc_candidate.is_symlink():
-        try:
-            from ztp.tools.p2p_standardize import read_location_json
-            loc_payload = read_location_json(loc_candidate, allow_missing=True)
-        except Exception:
-            loc_payload = None
+    loc_payload = _verify_ib_project_location_json(
+        candidate_project,
+        cvt,
+        cvt_record=cvt_record,
+        online=online,
+        log=log,
+    )
 
     snap_match = IB_B_SNAPSHOT.fullmatch(tgz.name)
     snap_epoch = (
@@ -1155,7 +1406,7 @@ def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Lo
         str(payload_path),
     ]
     log(f"ETH: analyzing {archive.name} against {dot.name}")
-    returncode = _run(command, log, STEP_TIMEOUT)
+    returncode = _run(command, log, STEP_TIMEOUT, project=project)
     # analyze_lldp exits 1 when the report was written and shows mismatches
     if returncode not in (0, 1) or not payload_path.is_file():
         raise StepError(f"analyze_lldp.py exited {returncode}")
@@ -1181,6 +1432,7 @@ def consume_ib_b_group(
     p2p: Path,
     b_path: Path,
     log: Log,
+    online: bool = True,
 ) -> tuple[Path, dict, list[dict] | None]:
     """Strictly verify `ib-status/latest-b.json` (`ib-post-collect-b-v1`) and return `(source_input, inputs, circuits)`."""
     from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
@@ -1192,6 +1444,10 @@ def consume_ib_b_group(
         raise SyncError("IB: latest-b.json project_key does not match current project")
     if b_receipt.get("environment") != domain.environment:
         raise SyncError(f"IB: latest-b.json environment {b_receipt.get('environment')!r} != {domain.environment!r}")
+    if online and b_receipt.get("location_verified") is False:
+        raise SyncError(
+            "IB: refusing online sync because latest-b.json has unverified BasicData location attribution"
+        )
 
     run_id = _string(b_receipt.get("run_id"), "IB B-group run_id")
     node = _string(b_receipt.get("node"), "IB B-group node")
@@ -1270,15 +1526,24 @@ def consume_ib_b_group(
     must_have_cvt_prov = bool(expected_cvt_prov_sha) or (
         GENERATE_REPORT is None and "DAY0-Prepare" in selected_cvt.resolve().parts
     )
+    cvt_rec_checked: dict | None = None
     if must_have_cvt_prov or os.path.lexists(cvt_sc):
         if not cvt_sc.is_file():
             raise SyncError(f"IB: CVT provenance sidecar is missing: {cvt_sc.name}")
         if expected_cvt_prov_sha and sha256(cvt_sc) != expected_cvt_prov_sha:
             raise SyncError("IB: CVT provenance sidecar SHA-256 drifted since latest-b.json was published")
         try:
-            read_cvt_provenance(selected_cvt)
+            cvt_rec_checked = read_cvt_provenance(selected_cvt)
         except ProvenanceError as exc:
             raise SyncError(f"IB: {exc}") from None
+
+    _verify_ib_project_location_json(
+        project,
+        selected_cvt,
+        cvt_record=cvt_rec_checked,
+        online=online,
+        log=log,
+    )
 
     alias_sha, _ = _verify_project_aliases(project, "IB", b_receipt.get("aliases"))
 
@@ -1738,10 +2003,21 @@ def engine_command(
     return command
 
 
-def _precheck(python: str, arguments: list) -> tuple:
+def _precheck(
+    python: str,
+    arguments: list,
+    *,
+    project: Path | None = None,
+    chown_paths: Iterable[Path | None] = (),
+    log: Callable[[str], Any] | None = None,
+) -> tuple:
+    exec_kwargs: dict[str, Any] = {}
+    if Path(python) != Path(sys.executable) or os.geteuid() == 0:
+        exec_kwargs = _engine_exec_identity_kwargs(python, project, log=log)
+        _chown_paths_for_exec_kwargs(chown_paths, exec_kwargs, project)
     try:
         completed = subprocess.run([python, str(FORMAT_PRECHECK), *arguments], stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=STEP_TIMEOUT, check=False)
+                                   capture_output=True, text=True, timeout=STEP_TIMEOUT, check=False, **exec_kwargs)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise StepError(f"format check could not run: {_redact_log_text(exc)}") from None
     lines = (completed.stdout or "").strip().splitlines()
@@ -1752,7 +2028,15 @@ def _precheck(python: str, arguments: list) -> tuple:
     return completed, report
 
 
-def format_gate(python: str, command: list, credentials: Path, work: Path, log: Log) -> tuple[Path, str | None]:
+def format_gate(
+    python: str,
+    command: list,
+    credentials: Path,
+    work: Path,
+    log: Log,
+    *,
+    project: Path | None = None,
+) -> tuple[Path, str | None]:
     """The online Issue Tracker is a standard format: the engine may only fill rows. A shadow run of
     this exact engine command (reads real, writes intercepted) must not create a worksheet, touch a
     title/header row or another worksheet. Returns `(snapshot_path, resolved_import_sheet)`."""
@@ -1760,8 +2044,13 @@ def format_gate(python: str, command: list, credentials: Path, work: Path, log: 
     command_file = work / "engine-command.json"
     command_file.write_text(json.dumps(command[2:]), encoding="utf-8")
     snapshot = work / "format-before.json"
-    completed, report = _precheck(python, ["--credentials", str(credentials), "--engine-command-json",
-                                           str(command_file), "--snapshot", str(snapshot)])
+    completed, report = _precheck(
+        python,
+        ["--credentials", str(credentials), "--engine-command-json", str(command_file), "--snapshot", str(snapshot)],
+        project=project,
+        chown_paths=(work, command_file),
+        log=log,
+    )
     if completed.returncode == 3:
         for change in report.get("changes", []):
             log(f"  format change refused: {change}")
@@ -1784,6 +2073,7 @@ def format_after_check(
     log: Log,
     *,
     google_proxy: str | None = None,
+    project: Path | None = None,
 ) -> None:
     """After the real run: the worksheets and header rows must be exactly as before (modulo narrow v3.0 audit append)."""
     precheck_args = [
@@ -1796,7 +2086,13 @@ def format_after_check(
     ]
     if google_proxy:
         precheck_args += ["--google-proxy", google_proxy]
-    completed, report = _precheck(python, precheck_args)
+    completed, report = _precheck(
+        python,
+        precheck_args,
+        project=project,
+        chown_paths=(snapshot.parent, snapshot),
+        log=log,
+    )
     if completed.returncode == 3:
         for change in report.get("changes", []):
             log(f"  FORMAT CHANGED BY THE ENGINE: {change}")
@@ -2174,9 +2470,12 @@ def sync_eth_ib_switch_sheet(
                     "precheck_only": precheck_only,
                     "strict_subset_error": strict_subset_error,
                 }, handle)
+            exec_kwargs = _engine_exec_identity_kwargs(engine_python, project, log=emit)
+            _chown_paths_for_exec_kwargs((Path(tmp), cfg_file), exec_kwargs, project)
             proc = subprocess.run(
                 [engine_python, "-B", "-c", helper_code, str(Path(__file__).resolve()), str(cfg_file)],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=ENGINE_TIMEOUT, check=False,
+                **exec_kwargs,
             )
         if proc.returncode != 0:
             tail = _redact_log_text((proc.stderr or proc.stdout).strip()[-500:])
@@ -2388,35 +2687,97 @@ def _build_fault_alias_map(project: Path) -> dict[str, str]:
     return out
 
 
+def _norm_cabling_dev(raw: str, alias_map: Mapping[str, str]) -> str:
+    cleaned = str(raw or "").strip().rstrip(".").casefold()
+    if not cleaned:
+        return ""
+    short = cleaned.split(".", 1)[0]
+    mapped = alias_map.get(cleaned) or alias_map.get(short) or cleaned
+    return mapped.strip().rstrip(".").split(".", 1)[0].casefold()
+
+
+def _norm_cabling_port(raw: str) -> str:
+    return re.sub(r"\s+", "", str(raw or "").strip()).casefold()
+
+
+def _resolve_cabling_sheet_columns(
+    hdr_cells: Sequence[str],
+    *,
+    require_su: bool,
+    require_z_node: bool,
+) -> tuple[dict[str, int | None] | None, str | None]:
+    col_specs: tuple[tuple[str, set[str], bool], ...] = (
+        ("fault", {"fault id", "fault_id"}, True),
+        ("status", {"status"}, True),
+        ("su", {"a-su", "a su", "local su number"}, require_su),
+        ("a_dev", {"a-node", "a node", "local device"}, True),
+        ("a_port", {"a-port", "a port", "local port"}, True),
+        ("z_dev", {"z-node", "z node", "remote device", "expected device"}, require_z_node),
+        ("z_port", {"z-port", "z port", "remote port", "expected port"}, False),
+    )
+    resolved: dict[str, int | None] = {}
+    missing_required = False
+    for key, tokens, is_req in col_specs:
+        matches = [i for i, h in enumerate(hdr_cells) if h in tokens]
+        if len(matches) > 1:
+            return None, "duplicate-columns"
+        if not matches:
+            if is_req:
+                missing_required = True
+            resolved[key] = None
+        else:
+            resolved[key] = matches[0]
+    if missing_required:
+        return None, "missing-columns"
+    return resolved, None
+
+
 def _extract_cabling_fault_entries(
     existing_rows: Sequence[Sequence[object]],
     h_row: int,
-) -> list[dict[str, str]] | None:
+    *,
+    alias_map: Mapping[str, str] | None = None,
+    excluded_fault_ids: set[str] | frozenset[str] = frozenset(),
+) -> tuple[list[dict[str, str]] | None, str | None, set[str]]:
     if len(existing_rows) < h_row or h_row < 1:
-        return None
+        return None, "missing-columns", set()
     hdr_cells = [_normalize_switch_header_token(c) for c in existing_rows[h_row - 1]]
-    fault_col = next((i for i, h in enumerate(hdr_cells) if h in {"fault id", "fault_id"}), None)
-    status_col = next((i for i, h in enumerate(hdr_cells) if h == "status"), None)
-    a_dev_col = next((i for i, h in enumerate(hdr_cells) if h in {"a-node", "a node", "local device"}), None)
-    a_port_col = next((i for i, h in enumerate(hdr_cells) if h in {"a-port", "a port", "local port"}), None)
-    z_dev_col = next((i for i, h in enumerate(hdr_cells) if h in {"z-node", "z node", "remote device", "expected device"}), None)
-    z_port_col = next((i for i, h in enumerate(hdr_cells) if h in {"z-port", "z port", "remote port", "expected port"}), None)
-    if fault_col is None or a_dev_col is None or a_port_col is None:
-        return None
-    entries: list[dict[str, str]] = []
+    cols, hdr_err = _resolve_cabling_sheet_columns(hdr_cells, require_su=False, require_z_node=False)
+    if cols is None:
+        return None, hdr_err, set()
+
+    fault_col = cols["fault"]
+    status_col = cols["status"]
+    a_dev_col = cols["a_dev"]
+    a_port_col = cols["a_port"]
+    z_dev_col = cols["z_dev"]
+    z_port_col = cols["z_port"]
+    assert fault_col is not None and status_col is not None and a_dev_col is not None and a_port_col is not None
+
+    eff_aliases = alias_map or {}
+    active_by_fid: dict[str, list[tuple[str, str, str]]] = {}
+    raw_entries: list[dict[str, str]] = []
     for row_1based in range(h_row + 1, len(existing_rows) + 1):
         row = existing_rows[row_1based - 1]
         fid = _cell_str(row, fault_col)
         if not fid:
             continue
-        status_val = _cell_str(row, status_col) if status_col is not None else ""
+        status_val = _cell_str(row, status_col)
         a_dev = _cell_str(row, a_dev_col)
         a_port = _cell_str(row, a_port_col)
         z_dev = _cell_str(row, z_dev_col) if z_dev_col is not None else ""
         z_port = _cell_str(row, z_port_col) if z_port_col is not None else ""
         if not a_dev or not a_port:
             continue
-        entries.append({
+        if status_val.casefold() != "closed" and SWITCH_NV_ID_RE.fullmatch(fid):
+            fid_u = fid.upper()
+            ep_key = (
+                _norm_cabling_dev(a_dev, eff_aliases),
+                _norm_cabling_port(a_port),
+                _norm_cabling_dev(z_dev, eff_aliases),
+            )
+            active_by_fid.setdefault(fid_u, []).append(ep_key)
+        raw_entries.append({
             "fault_id": fid,
             "status": status_val,
             "local_device": a_dev,
@@ -2424,7 +2785,14 @@ def _extract_cabling_fault_entries(
             "z_node": z_dev,
             "z_port": z_port,
         })
-    return entries
+
+    conflicted = {fid_u for fid_u, eps in active_by_fid.items() if len(eps) > 1}
+    skip_ids = conflicted | {x.upper() for x in excluded_fault_ids}
+    filtered = [
+        ent for ent in raw_entries
+        if ent["status"].casefold() != "closed" and ent["fault_id"].upper() not in skip_ids
+    ]
+    return filtered, None, conflicted
 
 
 def export_cabling_fault_id_map(
@@ -2440,6 +2808,7 @@ def export_cabling_fault_id_map(
     service: Any = None,
     preloaded_rows: Sequence[Sequence[object]] | None = None,
     header_row_1based: int | None = None,
+    excluded_fault_ids: set[str] | frozenset[str] = frozenset(),
     log: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Read `ETH Cabling` / `IB Cabling` active `Fault ID`s and persist `fault-id-map.json` fail-open."""
@@ -2459,6 +2828,7 @@ def export_cabling_fault_id_map(
                     "    domain_name=cfg['domain_name'], spreadsheet_id=cfg['spreadsheet_id'],\n"
                     "    cabling_sheet=cfg['cabling_sheet'], credentials=Path(cfg['credentials']),\n"
                     "    google_proxy=cfg.get('google_proxy'), engine_python=sys.executable,\n"
+                    "    excluded_fault_ids=set(cfg.get('excluded_fault_ids') or ()),\n"
                     "    log=logs.append,\n"
                     ")\n"
                     "print(json.dumps({'result': res, 'logs': logs}, ensure_ascii=False))\n"
@@ -2475,10 +2845,14 @@ def export_cabling_fault_id_map(
                             "cabling_sheet": cabling_sheet,
                             "credentials": str(credentials),
                             "google_proxy": google_proxy,
+                            "excluded_fault_ids": sorted(excluded_fault_ids),
                         }, handle)
+                    exec_kwargs = _engine_exec_identity_kwargs(engine_python, project, log=emit)
+                    _chown_paths_for_exec_kwargs((Path(tmp), cfg_file), exec_kwargs, project)
                     proc = subprocess.run(
                         [engine_python, "-B", "-c", helper_code, str(Path(__file__).resolve()), str(cfg_file)],
                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=ENGINE_TIMEOUT, check=False,
+                        **exec_kwargs,
                     )
                 if proc.returncode != 0:
                     tail = _redact_log_text((proc.stderr or proc.stdout).strip()[-300:])
@@ -2508,22 +2882,95 @@ def export_cabling_fault_id_map(
                 ).execute().get("values", [])
             )
 
-        entries = _extract_cabling_fault_entries(preloaded_rows, header_row_1based)
+        alias_map = _build_fault_alias_map(project)
+        entries, hdr_err, conflicted = _extract_cabling_fault_entries(
+            preloaded_rows,
+            header_row_1based,
+            alias_map=alias_map,
+            excluded_fault_ids=excluded_fault_ids,
+        )
         if entries is None:
-            return {"status": "missing-columns", "count": 0}
+            status_code = hdr_err or "missing-columns"
+            emit(f"{domain_name.upper()}: WARN: skipping fault-id-map export for '{cabling_sheet}' ({status_code})")
+            return {"status": status_code, "count": 0}
 
         from monitor.tools import link_id_ledger
-        alias_map = _build_fault_alias_map(project)
         link_id_ledger.write_fault_id_map(
             monitor_dir,
             domain_name,
             entries,
             alias_map=alias_map,
         )
-        return {"status": "exported", "count": len(entries)}
+        return {"status": "exported", "count": len(entries), "conflicts": len(conflicted)}
+    except SyncError:
+        raise
     except Exception as exc:
         emit(f"{domain_name.upper()}: WARN: skipping fault-id-map export ({_redact_log_text(exc)})")
         return {"status": "error", "count": 0}
+
+
+def _load_current_eth_lldpq_endpoints(
+    project: Path,
+    monitor_dir: Path | None,
+    alias_map: Mapping[str, str],
+) -> set[tuple[str, str]] | None:
+    eff_mon = monitor_dir if monitor_dir is not None else (project / "99-output-monitor")
+    candidates: list[Path] = []
+    it_payload = eff_mon / "ethernet/issue-tracker/eth-lldpq.json"
+    if it_payload.is_file() and not it_payload.is_symlink():
+        candidates.append(it_payload)
+
+    for st_dir in (eff_mon / "ethernet/eth-status", project / "99-output-monitor/ethernet/eth-status"):
+        if not st_dir.is_dir():
+            continue
+        lb = st_dir / "latest-b.json"
+        if lb.is_file() and not lb.is_symlink():
+            try:
+                lb_doc = json.loads(lb.read_text(encoding="utf-8"))
+                pay_p = Path(str(((lb_doc.get("payload") or {}).get("path")) or ""))
+                if pay_p.is_file() and not pay_p.is_symlink() and pay_p not in candidates:
+                    candidates.append(pay_p)
+            except Exception:
+                pass
+        dated = sorted(
+            (p for p in st_dir.glob("*-eth-lldpq.json") if p.is_file() and not p.is_symlink()),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        for dp in dated:
+            if dp not in candidates:
+                candidates.append(dp)
+
+    for cand in candidates:
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            if not isinstance(doc, dict):
+                continue
+            endpoints: set[tuple[str, str]] = set()
+            if isinstance(doc.get("rows"), list):
+                for row in doc["rows"]:
+                    if not isinstance(row, dict):
+                        continue
+                    ld = str(row.get("local_device") or "").strip()
+                    lp = str(row.get("local_port") or "").strip()
+                    if ld and lp:
+                        endpoints.add((_norm_cabling_dev(ld, alias_map), _norm_cabling_port(lp)))
+                        endpoints.add((ld.rstrip(".").split(".", 1)[0].casefold(), _norm_cabling_port(lp)))
+                return endpoints
+            if any(isinstance(doc.get(k), list) for k in ("matching_links", "miswired_links", "missing_links")):
+                for grp_k in ("matching_links", "miswired_links", "missing_links"):
+                    for row in doc.get(grp_k) or ():
+                        if not isinstance(row, dict):
+                            continue
+                        ld = str(row.get("device_a") or row.get("local_device") or "").strip()
+                        lp = str(row.get("interface_a") or row.get("local_port") or "").strip()
+                        if ld and lp:
+                            endpoints.add((_norm_cabling_dev(ld, alias_map), _norm_cabling_port(lp)))
+                            endpoints.add((ld.rstrip(".").split(".", 1)[0].casefold(), _norm_cabling_port(lp)))
+                return endpoints
+        except Exception:
+            continue
+    return None
 
 
 def sync_eth_cabling_a_su(
@@ -2583,9 +3030,12 @@ def sync_eth_cabling_a_su(
                     "google_proxy": google_proxy,
                     "monitor_dir": str(monitor_dir) if monitor_dir is not None else None,
                 }, handle)
+            exec_kwargs = _engine_exec_identity_kwargs(engine_python, project, log=emit)
+            _chown_paths_for_exec_kwargs((Path(tmp), cfg_file), exec_kwargs, project)
             proc = subprocess.run(
                 [engine_python, "-B", "-c", helper_code, str(Path(__file__).resolve()), str(cfg_file)],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=ENGINE_TIMEOUT, check=False,
+                **exec_kwargs,
             )
         if proc.returncode != 0:
             tail = _redact_log_text((proc.stderr or proc.stdout).strip()[-500:])
@@ -2597,6 +3047,7 @@ def sync_eth_cabling_a_su(
 
     from tools.device_identity import read_device_aliases
     aliases = read_device_aliases(project / "04-device-aliases.csv", allow_missing=True)
+    alias_map = _build_fault_alias_map(project)
 
     precheck_mod = _load_module(FORMAT_PRECHECK, "issue_tracker_format_precheck")
     ro_service = service
@@ -2620,8 +3071,77 @@ def sync_eth_cabling_a_su(
             range=f"'{escaped_title}'!A1:AZ",
         ).execute().get("values", [])
     )
+    if len(existing_rows) < h_row or h_row < 1:
+        emit(f"ETH: WARN: skipping A-SU backfill in '{resolved_title}' (missing header row)")
+        return {"status": "missing-columns", "updated": 0, "conflicts": 0, "fault_map_exported": False}
+
+    hdr_cells = [_normalize_switch_header_token(c) for c in existing_rows[h_row - 1]]
+    cols, hdr_err = _resolve_cabling_sheet_columns(hdr_cells, require_su=True, require_z_node=True)
+    if cols is None:
+        status_code = hdr_err or "missing-columns"
+        emit(f"ETH: WARN: skipping A-SU backfill in '{resolved_title}' ({status_code})")
+        return {"status": status_code, "updated": 0, "conflicts": 0, "fault_map_exported": False}
+
+    fault_col = cols["fault"]
+    status_col = cols["status"]
+    su_col = cols["su"]
+    a_dev_col = cols["a_dev"]
+    a_port_col = cols["a_port"]
+    z_dev_col = cols["z_dev"]
+    assert (
+        fault_col is not None
+        and status_col is not None
+        and su_col is not None
+        and a_dev_col is not None
+        and a_port_col is not None
+        and z_dev_col is not None
+    )
+
+    def _scan_conflicts(rows_seq: Sequence[Sequence[object]]) -> set[str]:
+        by_fid_rows: dict[str, int] = {}
+        by_fid_eps: dict[str, set[tuple[str, str, str]]] = {}
+        by_fid_sus: dict[str, set[str]] = {}
+        for r_1b in range(h_row + 1, len(rows_seq) + 1):
+            r = rows_seq[r_1b - 1]
+            fid_raw = _cell_str(r, fault_col)
+            if not SWITCH_NV_ID_RE.fullmatch(fid_raw):
+                continue
+            if _cell_str(r, status_col).casefold() == "closed":
+                continue
+            fid_u = fid_raw.upper()
+            by_fid_rows[fid_u] = by_fid_rows.get(fid_u, 0) + 1
+            ad = _cell_str(r, a_dev_col)
+            ap = _cell_str(r, a_port_col)
+            zd = _cell_str(r, z_dev_col)
+            by_fid_eps.setdefault(fid_u, set()).add((
+                _norm_cabling_dev(ad, alias_map),
+                _norm_cabling_port(ap),
+                _norm_cabling_dev(zd, alias_map),
+            ))
+            c_su = _cell_str(r, su_col)
+            if c_su:
+                by_fid_sus.setdefault(fid_u, set()).add(c_su)
+            elif ad and ap:
+                t_su = _resolve_link_a_su(
+                    _lookup_eth_cabling_device_su(loc_payload, ad, aliases),
+                    _lookup_eth_cabling_device_su(loc_payload, zd, aliases) if zd else "",
+                )
+                if t_su:
+                    by_fid_sus.setdefault(fid_u, set()).add(t_su)
+        return {
+            fid_u for fid_u, cnt in by_fid_rows.items()
+            if cnt > 1 or len(by_fid_eps.get(fid_u, ())) > 1 or len(by_fid_sus.get(fid_u, ())) > 1
+        }
+
+    conflicted_ids = _scan_conflicts(existing_rows)
+    for cf_id in sorted(conflicted_ids):
+        emit(
+            f"ETH: WARN: conflicting Fault ID {cf_id} in '{resolved_title}' across multiple active rows/endpoints; "
+            "isolating with zero writes"
+        )
+
     fmap_done = False
-    if monitor_dir is not None and len(existing_rows) >= h_row:
+    if monitor_dir is not None:
         fmap_res = export_cabling_fault_id_map(
             project=project,
             monitor_dir=monitor_dir,
@@ -2630,58 +3150,134 @@ def sync_eth_cabling_a_su(
             cabling_sheet=cabling_sheet,
             preloaded_rows=existing_rows,
             header_row_1based=h_row,
+            excluded_fault_ids=conflicted_ids,
             log=emit,
         )
         fmap_done = fmap_res.get("status") == "exported"
+
     if len(existing_rows) <= h_row:
-        return {"status": "empty", "updated": 0, "fault_map_exported": fmap_done}
+        return {"status": "empty", "updated": 0, "conflicts": 0, "fault_map_exported": fmap_done}
 
-    hdr_cells = [_normalize_switch_header_token(c) for c in existing_rows[h_row - 1]]
-    fault_col = next((i for i, h in enumerate(hdr_cells) if h in {"fault id", "fault_id"}), None)
-    status_col = next((i for i, h in enumerate(hdr_cells) if h == "status"), None)
-    su_col = next((i for i, h in enumerate(hdr_cells) if h in {"a-su", "a su", "local su number"}), None)
-    a_dev_col = next((i for i, h in enumerate(hdr_cells) if h in {"a-node", "a node", "local device"}), None)
-    a_port_col = next((i for i, h in enumerate(hdr_cells) if h in {"a-port", "a port", "local port"}), None)
-    z_dev_col = next((i for i, h in enumerate(hdr_cells) if h in {"z-node", "z node"}), None)
-    if (
-        fault_col is None
-        or su_col is None
-        or a_dev_col is None
-        or a_port_col is None
-        or z_dev_col is None
-    ):
-        emit(f"ETH: WARN: skipping A-SU backfill in '{resolved_title}' (missing required columns)")
-        return {"status": "missing-columns", "updated": 0, "fault_map_exported": fmap_done}
-
-    su_col_letter = _col_letter_1based(su_col + 1)
-    data_updates: list[dict[str, Any]] = []
+    eligible_endpoints = _load_current_eth_lldpq_endpoints(project, monitor_dir, alias_map)
+    planned_candidates: list[tuple[str, str, str, str, str]] = []
     for row_1based in range(h_row + 1, len(existing_rows) + 1):
         row = existing_rows[row_1based - 1]
         fault_id = _cell_str(row, fault_col)
         if not SWITCH_NV_ID_RE.fullmatch(fault_id):
             continue
-        status_val = _cell_str(row, status_col) if status_col is not None else ""
-        if status_val.casefold() == "closed":
+        fid_u = fault_id.upper()
+        if fid_u in conflicted_ids:
+            continue
+        if _cell_str(row, status_col).casefold() == "closed":
             continue
         a_dev = _cell_str(row, a_dev_col)
         a_port = _cell_str(row, a_port_col)
         if not a_dev or not a_port:
             continue
-        cur_su = _cell_str(row, su_col)
-        if cur_su != "":
+        if _cell_str(row, su_col) != "":
+            continue
+        a_dev_norm = _norm_cabling_dev(a_dev, alias_map)
+        a_port_norm = _norm_cabling_port(a_port)
+        if eligible_endpoints is not None and (a_dev_norm, a_port_norm) not in eligible_endpoints:
             continue
         z_dev = _cell_str(row, z_dev_col)
+        z_dev_norm = _norm_cabling_dev(z_dev, alias_map)
         a_su = _lookup_eth_cabling_device_su(loc_payload, a_dev, aliases)
         z_su = _lookup_eth_cabling_device_su(loc_payload, z_dev, aliases) if z_dev else ""
         target_su = _resolve_link_a_su(a_su, z_su)
         if target_su:
-            data_updates.append({
-                "range": f"'{escaped_title}'!{su_col_letter}{row_1based}",
-                "values": [[target_su]],
-            })
+            planned_candidates.append((fid_u, a_dev_norm, a_port_norm, z_dev_norm, target_su))
+
+    if not planned_candidates:
+        return {
+            "status": "conflict" if conflicted_ids else "unchanged",
+            "updated": 0,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": fmap_done,
+        }
+
+    # Pre-commit re-read & row-relocation guard right before batchUpdate (`Codex R22 2.1`)
+    fresh_rows = (
+        ro_service.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id,
+            range=f"'{escaped_title}'!A1:AZ",
+        ).execute().get("values", [])
+    )
+    if len(fresh_rows) <= h_row:
+        emit(f"ETH: WARN: '{resolved_title}' rows disappeared before commit; aborting A-SU backfill")
+        return {
+            "status": "concurrent-modification",
+            "updated": 0,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": fmap_done,
+        }
+    fresh_hdr_cells = [_normalize_switch_header_token(c) for c in fresh_rows[h_row - 1]]
+    fresh_cols, fresh_hdr_err = _resolve_cabling_sheet_columns(fresh_hdr_cells, require_su=True, require_z_node=True)
+    if fresh_cols != cols or fresh_hdr_err is not None:
+        emit(f"ETH: WARN: '{resolved_title}' header row changed before commit; aborting A-SU backfill")
+        return {
+            "status": fresh_hdr_err or "concurrent-modification",
+            "updated": 0,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": fmap_done,
+        }
+
+    fresh_conflicts = _scan_conflicts(fresh_rows)
+    for ncf in sorted(fresh_conflicts - conflicted_ids):
+        emit(f"ETH: WARN: conflicting Fault ID {ncf} detected on pre-commit re-read; skipping")
+    conflicted_ids |= fresh_conflicts
+
+    fresh_index: dict[tuple[str, str, str, str], list[int]] = {}
+    for r_1b in range(h_row + 1, len(fresh_rows) + 1):
+        fr = fresh_rows[r_1b - 1]
+        fid_raw = _cell_str(fr, fault_col)
+        if not SWITCH_NV_ID_RE.fullmatch(fid_raw):
+            continue
+        ad = _cell_str(fr, a_dev_col)
+        ap = _cell_str(fr, a_port_col)
+        zd = _cell_str(fr, z_dev_col)
+        if not ad or not ap:
+            continue
+        k4 = (
+            fid_raw.upper(),
+            _norm_cabling_dev(ad, alias_map),
+            _norm_cabling_port(ap),
+            _norm_cabling_dev(zd, alias_map),
+        )
+        fresh_index.setdefault(k4, []).append(r_1b)
+
+    su_col_letter = _col_letter_1based(su_col + 1)
+    data_updates: list[dict[str, Any]] = []
+    expected_readback: list[tuple[int, str, str]] = []
+    seen_rows_written: set[int] = set()
+    for fid_u, a_dev_norm, a_port_norm, z_dev_norm, target_su in planned_candidates:
+        if fid_u in conflicted_ids:
+            continue
+        hits = fresh_index.get((fid_u, a_dev_norm, a_port_norm, z_dev_norm), [])
+        if len(hits) != 1:
+            continue
+        target_row_1b = hits[0]
+        if target_row_1b in seen_rows_written:
+            continue
+        fresh_row = fresh_rows[target_row_1b - 1]
+        if _cell_str(fresh_row, status_col).casefold() == "closed":
+            continue
+        if _cell_str(fresh_row, su_col) != "":
+            continue
+        seen_rows_written.add(target_row_1b)
+        data_updates.append({
+            "range": f"'{escaped_title}'!{su_col_letter}{target_row_1b}",
+            "values": [[target_su]],
+        })
+        expected_readback.append((target_row_1b, fid_u, target_su))
 
     if not data_updates:
-        return {"status": "unchanged", "updated": 0, "fault_map_exported": fmap_done}
+        return {
+            "status": "conflict" if conflicted_ids else "unchanged",
+            "updated": 0,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": fmap_done,
+        }
 
     policy = precheck_mod.Policy(doc_gate, [resolved_title])
     try:
@@ -2701,8 +3297,36 @@ def sync_eth_cabling_a_su(
         spreadsheetId=spreadsheet_id,
         body={"valueInputOption": "RAW", "data": data_updates},
     ).execute()
+
+    readback_mismatches = 0
+    try:
+        verify_rows = (
+            ro_service.spreadsheets().values().get(
+                spreadsheetId=spreadsheet_id,
+                range=f"'{escaped_title}'!A1:AZ",
+            ).execute().get("values", [])
+        )
+        for r_1b, fid_u, exp_su in expected_readback:
+            if (
+                r_1b > len(verify_rows)
+                or _cell_str(verify_rows[r_1b - 1], fault_col).upper() != fid_u
+                or _cell_str(verify_rows[r_1b - 1], su_col) != exp_su
+            ):
+                readback_mismatches += 1
+                emit(
+                    f"ETH: WARN: post-write read-back mismatch on '{resolved_title}' row {r_1b} ({fid_u})"
+                )
+    except Exception as exc:
+        emit(f"ETH: WARN: post-write read-back check failed ({_redact_log_text(exc)})")
+
     emit(f"ETH: updated {len(data_updates)} A-SU cell(s) in '{resolved_title}'")
-    return {"status": "synced", "updated": len(data_updates), "fault_map_exported": fmap_done}
+    return {
+        "status": "synced" if readback_mismatches == 0 else "readback-mismatch",
+        "updated": len(data_updates),
+        "conflicts": len(conflicted_ids),
+        "readback_mismatches": readback_mismatches,
+        "fault_map_exported": fmap_done,
+    }
 
 
 def _switch_kinds_for_only(only: str | None) -> tuple[str, ...]:
@@ -3049,7 +3673,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
         destination = output / "ib-cvt.json"
         if os.path.lexists(latest_b):
             source_input, inputs, circuits = consume_ib_b_group(
-                domain, project=project, p2p=p2p, b_path=latest_b, log=log
+                domain, project=project, p2p=p2p, b_path=latest_b, log=log, online=not args.convert_only
             )
             if (
                 not args.resync
@@ -3070,7 +3694,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                     counts["records"], counts["pass"], counts["fail"], counts["no_report"]))
             else:
                 planned = _load_module(IB_POST_COLLECT, "ib_post_collect").select_cvt(p2p)
-                convert_ib(source_input, planned, destination, log)
+                convert_ib(source_input, planned, destination, log, online=not args.convert_only)
         elif args.convert_only or GENERATE_REPORT is not None:
             # Offline `--convert-only` or legacy stand-in unit test when post-collect has not published latest-b.json
             source_input = newest_ib_input(project, domain.environment)
@@ -3106,7 +3730,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
             ):
                 log(f"IB: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
                 return "unchanged"
-            convert_ib(source_input, planned, destination, log)
+            convert_ib(source_input, planned, destination, log, online=not args.convert_only)
         else:
             raw_candidate = newest_ib_input(project, domain.environment)
             if raw_candidate is None:
@@ -3212,13 +3836,13 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
         with tempfile.TemporaryDirectory(prefix=".precheck-", dir=output) as work:
             work_path = Path(work)
             command = engine_command(args.engine_python, config, domain, destination, credentials, work=work_path)
-            format_gate(args.engine_python, command, credentials, work_path, log)
+            format_gate(args.engine_python, command, credentials, work_path, log, project=project)
         log(f"{domain.name.upper()}: pre-check passed; nothing written (--precheck-only)")
         return "prechecked"
     with tempfile.TemporaryDirectory(prefix=".engine-", dir=output) as engine_cwd:
         cwd_path = Path(engine_cwd)
         command = engine_command(args.engine_python, config, domain, destination, credentials, work=cwd_path)
-        snapshot, resolved_import = format_gate(args.engine_python, command, credentials, cwd_path, log)
+        snapshot, resolved_import = format_gate(args.engine_python, command, credentials, cwd_path, log, project=project)
         eff_import = resolved_import or domain.import_sheet
         if resolved_import and resolved_import != domain.import_sheet:
             command = engine_command(
@@ -3231,7 +3855,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 import_sheet_override=resolved_import,
             )
         log(f"{domain.name.upper()}: syncing into '{eff_import}' and '{domain.cabling_sheet}'")
-        returncode = _run(command, log, ENGINE_TIMEOUT, cwd=cwd_path)
+        returncode = _run(command, log, ENGINE_TIMEOUT, cwd=cwd_path, project=project)
         if (
             returncode == 0
             and Path(FORMAT_PRECHECK).resolve() == (BASE / "format_precheck.py").resolve()
@@ -3253,7 +3877,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                     log(
                         f"ETH: WARN: A-SU backfill for '{domain.cabling_sheet}' reported status={asu_status!r}"
                     )
-                if not asu_res.get("fault_map_exported"):
+                if not asu_res.get("fault_map_exported") and asu_status not in {"missing-columns", "duplicate-columns"}:
                     export_cabling_fault_id_map(
                         project=project,
                         monitor_dir=mon_root,
@@ -3284,6 +3908,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
             snapshot,
             log,
             google_proxy=config.google_proxy,
+            project=project,
         )
     if returncode != 0:
         raise StepError(f"cabletracker_runner.py exited {returncode}")

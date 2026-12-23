@@ -3788,6 +3788,16 @@
       ]
     },
     {
+      "id": "v3124_helper_nv_verify_direct",
+      "paths": [
+        "tools/helper-nv-verify.py"
+      ],
+      "tests": [
+        "test_cases.test_v3124_parallel_worker_and_collector",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
       "id": "v3124_helper_extract_snmac_direct",
       "paths": [
         "tools/helper-extract-snmac.py"
@@ -7187,6 +7197,7 @@
         "monitor/switch-collection-worker.py",
         "monitor/switch-collection-control.cgi",
         "monitor/collector-cron.py",
+        "tools/helper-nv-verify.py",
         "tools/ufm_rest_snapshot.py",
         "ztp/tools/environment_probe.py",
         "ethernet/monitor/sw-info.sh",

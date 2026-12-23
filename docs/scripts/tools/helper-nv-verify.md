@@ -4,7 +4,7 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`tools/helper-nv-verify.py` 是面向现场管理服务器的 **只读 NVUE 命令集双格式（文本 vs `-o json`）对账、耗时基准与批量替代命令实机探针辅助脚本**（`helper-*` 窄例外脚本）。它用于在真机环境验证 Cumulus（ETH / SPX）、NVOS InfiniBand 与 NVOS NVLink 交换机的采集命令等价性、并发墙钟耗时以及单次批量命令替代逐口查询的可行性，不修改任何受管项目文件或运行台账。
+`tools/helper-nv-verify.py` 是面向现场管理服务器的 **只读 NVUE 命令集双格式（文本 vs `-o json`）对账、耗时基准与批量替代命令实机探针验证脚本**（纳入完整 direct / workflow 自动化单测与 `REAL_ENVIRONMENT.md` 真机卡治理，不适用 `helper-*` 无测试窄例外）。默认仅执行纯 NVUE 只读查询命令（非 NV 探针须显式传 `--allow-non-nv-probes` 放行），用于在真机环境验证 Cumulus（ETH / SPX）、NVOS InfiniBand 与 NVOS NVLink 交换机的采集命令等价性、并发墙钟耗时以及单次批量命令替代逐口查询的可行性，不修改任何受管项目文件或运行台账。
 
 - **上游触发方**：驻场或研发工程师人工 CLI 执行（不被任何自动部署、监控或 `11-load.py` 脚本调用或导入）。
 - **输入来源**：显式指定的设备参数（`--cumulus` / `--ib` / `--nvlink`）、`--csv <02-devices_config.csv>` 只读设备表，或 `--replay <capture-dir>` 离线采集包。
@@ -35,7 +35,7 @@
 - `--mode {compare,legacy,candidate,verify}`：指定运行模式（CSV 默认 `compare`）。
 - `--cumulus <USER@IP>` / `--ib <USER@IP>` / `--nvlink <USER@IP>` / `--targets-from <FILE>`：按平台单机指定测试目标。
 - `--all`：包含 `sw-link` 全端口双格式核对；`--samples <N>`、`--ranges`、`--projection` 控制采样与视图探测。
-- `--probe-batch`：额外执行批量替代逐口候选探针命令并保存原始输出供等价性核对。
+- `--probe-batch`：额外执行纯 NV 批量替代逐口候选探针命令并独立记录探针耗时与字节数（若需一并采集 `ip` / `ethtool` / `perfquery` 等非 NV 底层探针，须显式传 `--allow-non-nv-probes`）。
 - `--skip-config`：跳过敏感的 `nv config show`；`--dry-run`：只读预览命令计划。
 - `--cumulus-user` / `--nvos-user`、`--jobs <1..32>`、`--rounds <1..10>`、`--timeout <SEC>`、`--delay <SEC>`、`--out <DIR>`、`--replay <DIR>`、`--http-root <DIR>`、`--ber-threshold <FLOAT>`。
 

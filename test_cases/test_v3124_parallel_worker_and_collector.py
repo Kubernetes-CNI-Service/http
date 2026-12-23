@@ -577,6 +577,7 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.collector = _load_module("v3124_collector_cron", COLLECTOR_PY)
+        cls.worker = _load_module("v3124_switch_worker_col", WORKER_PY)
         cls.snapshot = _load_module("v3124_ufm_snapshot", SNAPSHOT_PY)
         cls.probe = _load_module("v3124_env_probe", PROBE_PY)
 
@@ -986,6 +987,626 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
             )
             self.assertEqual(0, res_absent.returncode, res_absent.stderr)
             self.assertIn("# Collect complete\n", (work_no_eth1 / "monitor/sw-xdr01.info").read_text(encoding="utf-8"))
+
+    def test_codex24_publication_failure_preserves_device_counts_and_blocks_v2_authority(self) -> None:
+        """Verify Codex 2.4: separate device collection counts from v2 evidence publication failure across cron & worker."""
+        planned_nvl = [f"nvl-sw{i:03d}" for i in range(1, 595)]
+        failures_nvl = [(f"nvl-sw{i:03d}", "collection", "ssh timeout") for i in range(305, 595)]
+        base_payload, base_rc = self.collector.build_collection_result_payload(planned_nvl, failures_nvl)
+        self.assertEqual(0, base_rc)
+        self.assertEqual("partial", base_payload["state"])
+        self.assertEqual((594, 304, 290), (base_payload["planned"], base_payload["succeeded"], base_payload["failed_count"]))
+
+        with tempfile.TemporaryDirectory(prefix="v3124-pubfail-", dir=_owned_temp_dir()) as td:
+            root = Path(td).resolve()
+            (root / "nvlink/monitor").mkdir(parents=True)
+            runner = self.collector.CollectorRun(
+                self.collector.ParsedCollectorArgs(entry_path=str(root / "nvlink/monitor/cron.sh"))
+            )
+            runner.planned_devices = list(planned_nvl)
+
+            # 1a) Early failure (base_payload=None) keeps legacy 0 succeeded / 594 failed
+            buf_early = io.StringIO()
+            with contextlib.redirect_stdout(buf_early):
+                runner.emit_failed_collection_result()
+            parsed_early = self.worker.parse_task_result(
+                buf_early.getvalue(),
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual("failed", parsed_early["state"])
+            self.assertEqual((594, 0, 594), (parsed_early["planned"], parsed_early["succeeded"], parsed_early["failed_count"]))
+            self.assertNotIn("publication_status", parsed_early)
+
+            # 1b) Post-collection v2 publication failure preserves 304 succeeded / 290 failed while keeping state="failed"
+            buf_pub = io.StringIO()
+            with contextlib.redirect_stdout(buf_pub):
+                runner.emit_failed_collection_result(
+                    base_payload,
+                    publication_error="v2 evidence publication failed\ndetail\x00line2",
+                )
+            nvl_marker_out = buf_pub.getvalue()
+            parsed_pub = self.worker.parse_task_result(
+                nvl_marker_out,
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual(1, parsed_pub["schema_version"])
+            self.assertEqual("failed", parsed_pub["state"])
+            self.assertEqual((594, 304, 290), (parsed_pub["planned"], parsed_pub["succeeded"], parsed_pub["failed_count"]))
+            self.assertEqual("failed", parsed_pub["publication_status"])
+            self.assertIn("v2 evidence publication failed", parsed_pub["publication_error"])
+            self.assertFalse(any(ch in parsed_pub["publication_error"] for ch in ("\x00", "\r", "\n")))
+
+            # 2) Worker slot parser & outcome validator accept publication-failed v1 child without promoting to v2
+            ident = _cycle_identity(scope="prod")
+            slot_child = self.worker.parse_collection_slot_result(
+                nvl_marker_out,
+                expected_context=ident,
+                expected_slot="nvlink/prod",
+            )
+            self.assertEqual("failed", slot_child["state"])
+            self.assertEqual(304, slot_child["succeeded"])
+            self.assertEqual("failed", slot_child["publication_status"])
+
+            # Without publication_status="failed", state="failed" + succeeded > 0 MUST still fail closed!
+            bad_failed = {
+                "schema_version": 1,
+                "task": "switch_collection",
+                "state": "failed",
+                "planned": 2,
+                "succeeded": 1,
+                "failed_count": 1,
+                "failed_devices": [{"hostname": "sw1", "operation": "collection", "reason": "err"}],
+            }
+            with self.assertRaisesRegex(ValueError, "contains successes"):
+                self.worker.parse_task_result(
+                    "[HTTP_ZTP_TASK_RESULT] " + json.dumps(bad_failed) + "\n",
+                    "switch_collection",
+                    permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+                )
+            # Reject publication_status on yaml_backup or non-failed state
+            for bad_case in (
+                ({**parsed_pub, "task": "yaml_backup"}, "yaml_backup"),
+                ({**parsed_pub, "state": "partial"}, "switch_collection"),
+                ({**parsed_pub, "publication_status": "ok"}, "switch_collection"),
+                ({**parsed_pub, "publication_error": "bad\nline"}, "switch_collection"),
+            ):
+                raw_obj, expected_task = bad_case
+                ops = (
+                    self.worker.YAML_BACKUP_FAILED_DEVICE_OPERATIONS
+                    if expected_task == "yaml_backup"
+                    else self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS
+                )
+                with self.assertRaises(ValueError):
+                    self.worker.parse_task_result(
+                        "[HTTP_ZTP_TASK_RESULT] " + json.dumps(raw_obj) + "\n",
+                        expected_task,
+                        permitted_operations=ops,
+                    )
+
+            # 3) Multi-domain 3-slot aggregation: ETH 207/207 (v2) + IB 104/104 (v2) + NVL 304/594 (v1 pub failed)
+            #    -> planned=905, succeeded=615, failed_count=290, state="failed", summary=None, no cooldown promotion!
+            def _make_v2_ok(slot_name: str, count: int) -> dict[str, object]:
+                return {
+                    "schema_version": 2,
+                    "cycle_id": ident["cycle_id"],
+                    "project_key": ident["project_key"],
+                    "run_token": ident["run_token"],
+                    "scope": "prod",
+                    "sequence": ident["sequence"],
+                    "source": "switch_collection",
+                    "source_slot": slot_name,
+                    "task": "switch_collection",
+                    "state": "success",
+                    "planned": count,
+                    "succeeded": count,
+                    "failed_count": 0,
+                    "failed_devices": [],
+                    "evidence": {"sha256": "a" * 64, "size_bytes": 128},
+                    "envelope": {"sha256": "b" * 64, "size_bytes": 64},
+                    "input_inventory_sha256": "c" * 64,
+                }
+
+            ev_ok = {"stdout": {"sha256": hashlib.sha256(b"").hexdigest(), "size_bytes": 0},
+                     "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "size_bytes": 0},
+                     "returncode": 0}
+            ev_fail = {**ev_ok, "returncode": 1}
+            mixed_cycle = {
+                "identity": ident,
+                "outcomes": [
+                    {"source_slot": "ethernet/prod", "outcome": "accepted", "child_result": _make_v2_ok("ethernet/prod", 207), "evidence": ev_ok},
+                    {"source_slot": "infiniband/prod", "outcome": "accepted", "child_result": _make_v2_ok("infiniband/prod", 104), "evidence": ev_ok},
+                    {"source_slot": "nvlink/prod", "outcome": "accepted", "child_result": slot_child, "evidence": ev_fail},
+                ],
+                "summary": None,
+            }
+            validated_run = self.worker._validate_collection_cycle_run_result(mixed_cycle, ident)
+            self.assertIsNone(validated_run["summary"])
+
+            recorded_statuses: list[tuple[str, dict[str, object]]] = []
+            marked_success: list[bool] = []
+
+            class _GateWithPrevSuccess:
+                cooldown_seconds = 600
+                decision = SimpleNamespace(
+                    allowed=True,
+                    reason="allowed",
+                    last_success_at="2026-12-23T09:00:00+08:00",
+                )
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def mark_success(self):
+                    marked_success.append(True)
+                    return "2026-12-23T10:00:00+08:00"
+
+            with (
+                mock.patch.object(self.worker, "active_project_identity", return_value="/v3124-fixture-project"),
+                mock.patch.object(self.worker, "CollectionGate", return_value=_GateWithPrevSuccess()),
+                mock.patch.object(self.worker, "run_collection_cycle_coordinator", return_value=validated_run),
+                mock.patch.object(self.worker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                mock.patch.object(self.worker, "write_status", side_effect=lambda st, **kw: recorded_statuses.append((st, kw))),
+            ):
+                ok = self.worker.collect("prod", 60, 0)
+
+            self.assertFalse(ok)
+            self.assertEqual([], marked_success, "publication failure must never arm success cooldown")
+            final_state, final_fields = recorded_statuses[-1]
+            self.assertEqual("failed", final_state)
+            self.assertEqual((905, 615, 290), (final_fields["planned"], final_fields["succeeded"], final_fields["failed_count"]))
+            self.assertEqual("failed", final_fields["publication_status"])
+            self.assertEqual(
+                "evidence publication failed (615/905 device(s) collected; 290 device(s) failed)",
+                final_fields["summary"],
+            )
+            self.assertEqual("2026-12-23T09:00:00+08:00", final_fields.get("last_success_at"))
+
+            # Verify single-result helper _task_result_status_fields formats publication failure accurately too
+            single_fields = self.worker._task_result_status_fields(slot_child)
+            self.assertEqual("failed", single_fields["publication_status"])
+            self.assertEqual(
+                "evidence publication failed (304/594 device(s) collected; 290 device(s) failed)",
+                single_fields["summary"],
+            )
+
+    def test_codex26a_root_issue_tracker_sync_drops_privileges_for_operator_venv(self) -> None:
+        """Verify Codex 2.6a: when euid==0 selects a project-owner venv, child drops to operator uid/gid + env."""
+        with tempfile.TemporaryDirectory(prefix="v3124-itsync-drop-", dir=_owned_temp_dir()) as td:
+            root = Path(td).resolve()
+            (root / "ethernet/monitor").mkdir(parents=True)
+            sync_py = _write_exec(root / "monitor/issue-tracker/issue-tracker-sync.py", "#!/usr/bin/env python3\n")
+            proj = root / "DAY0-Prepare/site-op"
+            proj.mkdir(parents=True)
+            (root / "DAY0-Prepare/activate-project").symlink_to("site-op")
+
+            op_home = root / "home/opuser"
+            venv_bin = op_home / ".venvs/http/cabletracker/bin"
+            venv_bin.mkdir(parents=True)
+            for d in (op_home, op_home / ".venvs", op_home / ".venvs/http", op_home / ".venvs/http/cabletracker", venv_bin):
+                d.chmod(0o755)
+            venv_py = _write_exec(venv_bin / "python", "#!/bin/sh\nexit 0\n")
+            container_py = _write_exec(root / "opt/venv/bin/python", "#!/bin/sh\nexit 0\n")
+
+            orig_path_lstat = Path.lstat
+            orig_os_lstat = os.lstat
+
+            def _patched_uid_stat(st: os.stat_result, target_str: str) -> os.stat_result:
+                p = Path(target_str)
+                if p == proj or str(p).startswith(str(op_home)):
+                    vals = list(st)
+                    vals[4], vals[5] = 1007, 1008
+                    return os.stat_result(vals)
+                if p == container_py:
+                    vals = list(st)
+                    vals[4], vals[5] = 0, 0
+                    return os.stat_result(vals)
+                return st
+
+            fake_pw = SimpleNamespace(pw_name="opuser", pw_uid=1007, pw_gid=1008, pw_dir=str(op_home))
+            captured_runs: list[dict[str, object]] = []
+
+            def _capture_run_cmd(argv, **kwargs):
+                captured_runs.append({"argv": list(argv), **kwargs})
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            runner = self.collector.CollectorRun(
+                self.collector.ParsedCollectorArgs(entry_path=str(root / "ethernet/monitor/cron.sh"))
+            )
+            runner.log = lambda _m: None
+
+            import pwd as _pwd_mod
+
+            with (
+                mock.patch.object(self.collector.os, "geteuid", return_value=0),
+                mock.patch.object(Path, "lstat", lambda self_p: _patched_uid_stat(orig_path_lstat(self_p), str(self_p))),
+                mock.patch.object(os, "lstat", side_effect=lambda p: _patched_uid_stat(orig_os_lstat(p), str(p))),
+                mock.patch.object(_pwd_mod, "getpwuid", return_value=fake_pw),
+                mock.patch.object(self.collector, "_run_cmd", side_effect=_capture_run_cmd),
+            ):
+                # A) Operator venv selected under root -> drops privileges via preexec_fn & sets operator env!
+                runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
+                # B) Root-owned container venv -> keeps root (no preexec_fn)
+                runner.issue_tracker_sync("ib", container_python=str(container_py))
+
+            self.assertEqual(2, len(captured_runs))
+            op_call = captured_runs[0]
+            self.assertIn(str(sync_py), op_call["argv"])
+            self.assertEqual(str(venv_py), op_call["argv"][op_call["argv"].index("--engine-python") + 1])
+            op_env = op_call["env"]
+            assert isinstance(op_env, dict)
+            self.assertEqual(str(op_home), op_env["HOME"])
+            self.assertEqual("opuser", op_env["USER"])
+            self.assertEqual("opuser", op_env["LOGNAME"])
+            preexec = op_call.get("preexec_fn")
+            self.assertTrue(callable(preexec), "root must drop privileges before executing user-owned venv")
+
+            priv_ops: list[tuple[str, object]] = []
+            with (
+                mock.patch.object(os, "initgroups", side_effect=lambda u, g: priv_ops.append(("initgroups", (u, g))), create=True),
+                mock.patch.object(os, "setgid", side_effect=lambda g: priv_ops.append(("setgid", g))),
+                mock.patch.object(os, "setuid", side_effect=lambda u: priv_ops.append(("setuid", u))),
+            ):
+                preexec()
+            self.assertEqual(
+                [("initgroups", ("opuser", 1008)), ("setgid", 1008), ("setuid", 1007)],
+                priv_ops,
+            )
+
+            container_call = captured_runs[1]
+            self.assertEqual(str(container_py), container_call["argv"][container_call["argv"].index("--engine-python") + 1])
+            self.assertIsNone(container_call.get("preexec_fn"))
+
+
+class HelperNvVerifyGovernanceAndParityTests(unittest.TestCase):
+    """Direct and consumer-workflow tests for `tools/helper-nv-verify.py` (`Codex 2.5`)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.nv_verify = _load_module("v3124_helper_nv_verify", ROOT / "tools/helper-nv-verify.py")
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="v3124-nvverify-", dir=_owned_temp_dir())
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name).resolve()
+
+    def _mock_switch_response(self, kind: str, remote_cmd: str, *, non_nv_fail: bool = False) -> subprocess.CompletedProcess[bytes]:
+        port_name = {"cumulus": "swp1s0", "ib": "sw1p1", "nvlink": "acp1"}[kind]
+        if non_nv_fail and ("perfquery" in remote_cmd or "ethtool" in remote_cmd):
+            return subprocess.CompletedProcess([], 2, b"", b"perfquery: iberror: failed UMAD open\n")
+        if remote_cmd.endswith("-o json"):
+            if "interface --view detail" in remote_cmd or remote_cmd == "nv show interface -o json":
+                if kind == "cumulus":
+                    body = {
+                        port_name: {
+                            "link": {
+                                "oper-status": "up",
+                                "oper-status-last-change": "2026/12/23 01:02:03",
+                                "phy": {"health": {"effective-ber": "1e-15", "effective-errors": "0"}},
+                            },
+                            "counters": {"link": {"carrier-transitions": "1"}},
+                            "lldp": {"neighbor": {"peer": {"chassis": {"system-name": "peer01"}, "port": {"name": "swp1s0"}}}},
+                        }
+                    }
+                elif kind == "ib":
+                    body = {
+                        port_name: {
+                            "link": {
+                                "state": {"up": {}},
+                                "logical-state": "Active",
+                                "phy": {"health": {"effective-ber": "1e-15", "effective-errors": "0"}},
+                            },
+                            "counters": {"carrier-down-count": "0", "qp1-drops": {"receive": "0", "transmit": "0"}},
+                        }
+                    }
+                else:
+                    body = {
+                        port_name: {
+                            "link": {
+                                "state": {"up": {}},
+                                "logical-state": "Active",
+                                "phy-detail": {"effective-ber": "1e-15", "effective-errors": "0"},
+                            },
+                            "counters": {"link-downed": "0", "qp1-drops": "0"},
+                        }
+                    }
+                return subprocess.CompletedProcess([], 0, json.dumps(body).encode("utf-8"), b"")
+            if "nv config show" in remote_cmd:
+                return subprocess.CompletedProcess([], 0, b'[{"header":{"rev-id":1}},{"set":{"system":{"hostname":"sw01"}}}]', b"")
+            if "nv show platform -o json" == remote_cmd:
+                sys_type = {"cumulus": "SN5600", "ib": "QM9700", "nvlink": "N5500_LD"}[kind]
+                return subprocess.CompletedProcess(
+                    [], 0, json.dumps({"system-type": sys_type, "serial-number": "MT2624X001", "asic-model": "ASIC1"}).encode("utf-8"), b""
+                )
+            if "nv show system version -o json" == remote_cmd:
+                return subprocess.CompletedProcess([], 0, b'{"product-release":"25.03.1015"}', b"")
+            if "nv show system health -o json" == remote_cmd:
+                return subprocess.CompletedProcess([], 0, b'{"status":"OK","status-led":"green"}', b"")
+            return subprocess.CompletedProcess([], 0, b'{"sample":{"status":"ok"}}', b"")
+        if "/sbin/ip -j" in remote_cmd:
+            return subprocess.CompletedProcess([], 0, json.dumps([{"ifname": port_name, "operstate": "UP"}]).encode("utf-8"), b"")
+        if "perfquery" in remote_cmd or "ethtool" in remote_cmd:
+            return subprocess.CompletedProcess([], 0, f"PortSelect: {port_name}\nSymbolErrorCounter: 0\n".encode("utf-8"), b"")
+        # Plain text commands (`legacy` / `verify` mode)
+        if remote_cmd == "nv show interface":
+            if kind == "cumulus":
+                txt = (
+                    "Interface  Admin Status  Oper Status  Proto  MTU   Mode  Remote Host  Remote Port\n"
+                    "---------  ------------  -----------  -----  ----  ----  -----------  -----------\n"
+                    f"{port_name}     up            up           lldp   9216  swp   peer01       swp1s0\n"
+                )
+            elif kind == "ib":
+                txt = (
+                    "Interface  State  Logical-State  Speed\n"
+                    "---------  -----  -------------  -----\n"
+                    f"{port_name}      up     Active         400G\n"
+                )
+            else:
+                txt = (
+                    "Interface  State  Logical-State  Speed  Type\n"
+                    "---------  -----  -------------  -----  ----\n"
+                    f"{port_name}       up     Active         800G   nvl\n"
+                )
+            return subprocess.CompletedProcess([], 0, txt.encode("utf-8"), b"")
+        if remote_cmd == "nv show platform":
+            sys_type = {"cumulus": "SN5600", "ib": "QM9700", "nvlink": "N5500_LD"}[kind]
+            return subprocess.CompletedProcess(
+                [], 0, f"system-type    {sys_type}\nserial-number  MT2624X001\nasic-model     ASIC1\n".encode("utf-8"), b""
+            )
+        if remote_cmd == "nv show system version":
+            return subprocess.CompletedProcess([], 0, b"product-release  25.03.1015\n", b"")
+        if remote_cmd == "nv show system health":
+            return subprocess.CompletedProcess([], 0, b"status      OK\nstatus-led  green\n", b"")
+        if remote_cmd == "nv config show":
+            return subprocess.CompletedProcess([], 0, b"- header:\n    rev-id: 1\n- set:\n    system:\n      hostname: sw01\n", b"")
+        if "phy" in remote_cmd:
+            return subprocess.CompletedProcess([], 0, b"effective-ber     1e-15\neffective-errors  0\n", b"")
+        if "counter" in remote_cmd:
+            if kind == "cumulus":
+                return subprocess.CompletedProcess(
+                    [], 0, b"carrier-transitions  1\noper-status-last-change 2026/12/23 01:02:03\nECN Marked Packets 0\nPause FramesRXTX 0 0\n", b""
+                )
+            if kind == "ib":
+                return subprocess.CompletedProcess([], 0, b"carrier-down-count  0\nqp1-drops  0  0\n", b"")
+            return subprocess.CompletedProcess([], 0, b"link-downed  0\nqp1-drops    0\n", b"")
+        return subprocess.CompletedProcess([], 0, b"item  status\n----  ------\nslot1 ok\n", b"")
+
+    def test_csv_candidate_dry_run_matches_execution_pure_nv_default_and_probe_metric_separation(self) -> None:
+        csv_file = self.base / "02-devices_config.csv"
+        csv_file.write_text(
+            "hostname,type,eth0_ip\n"
+            "spx-leaf01,spx,192.0.2.11\n"
+            "ib-leaf01,ib,192.0.2.21\n"
+            "nvl-sw01,nvl,192.0.2.31\n",
+            encoding="utf-8",
+        )
+
+        # 1) `--allow-non-nv-probes` without `--probe-batch` must be rejected (rc=2)
+        bad_cli = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools/helper-nv-verify.py"), "--csv", str(csv_file), "--allow-non-nv-probes", "--dry-run"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(2, bad_cli.returncode)
+
+        # 2) Pure-NV `--probe-batch --dry-run` vs `--probe-batch --allow-non-nv-probes --dry-run`
+        dry_pure = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "tools/helper-nv-verify.py"),
+                "--csv", str(csv_file), "--mode", "candidate", "--skip-config", "--probe-batch", "--dry-run",
+            ],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(0, dry_pure.returncode, dry_pure.stderr)
+        for forbidden in ("/sbin/ip", "ethtool", "perfquery", "2>/dev/null", "|| true"):
+            self.assertNotIn(forbidden, dry_pure.stdout)
+
+        dry_full = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "tools/helper-nv-verify.py"),
+                "--csv", str(csv_file), "--mode", "candidate", "--skip-config",
+                "--probe-batch", "--allow-non-nv-probes", "--dry-run",
+            ],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(0, dry_full.returncode, dry_full.stderr)
+        for no_mask in ("2>/dev/null", "|| true"):
+            self.assertNotIn(no_mask, dry_full.stdout)
+
+        preview_probes_by_type: dict[str, list[str]] = {"spx": [], "ib": [], "nvl": []}
+        for ln in dry_full.stdout.splitlines():
+            parts = ln.split(" ", 3)
+            if len(parts) == 4 and parts[2] == "ProbeBatch":
+                # format: `<typ> candidate ProbeBatch [<lbl>] <pcmd>`
+                preview_probes_by_type[parts[0]].append(parts[3].split("] ", 1)[1])
+        self.assertEqual(4, len(preview_probes_by_type["spx"]))
+        self.assertEqual(4, len(preview_probes_by_type["ib"]))
+        self.assertEqual(3, len(preview_probes_by_type["nvl"]))
+
+        # 3) Execute `run_csv` across all 3 platforms: (a) baseline without probes, (b) pure-NV probes,
+        #    (c) non-NV probes with perfquery/ethtool failing with rc=2 & raw stderr!
+        rows, skipped = self.nv_verify.inventory(csv_file, "cumulus", "admin")
+        by_type_kind = {r["id"]: r["kind"] for r in rows}
+
+        def _run_mode(out_sub: str, *, probe: bool, non_nv: bool, fail_non_nv: bool = False) -> Path:
+            out_dir = self.base / out_sub
+            args = SimpleNamespace(
+                mode="candidate", jobs=1, timeout=10, delay=0.0, rounds=1,
+                skip_config=True, probe_batch=probe, allow_non_nv_probes=non_nv,
+                input_sha256="deadbeef" * 8, out=out_dir,
+            )
+
+            def _fake_subproc_run(argv, **_kw):
+                if "-O" in argv and "exit" in argv:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                target = argv[-2]
+                rcmd = argv[-1]
+                dev_row = next(r for r in rows if r["target"] == target)
+                return self._mock_switch_response(dev_row["kind"], rcmd, non_nv_fail=fail_non_nv)
+
+            with mock.patch.object(self.nv_verify.subprocess, "run", side_effect=_fake_subproc_run):
+                self.nv_verify.run_csv(rows, skipped, args)
+            runs = list(out_dir.glob("benchmark-*"))
+            self.assertEqual(1, len(runs))
+            return runs[0]
+
+        run_base = _run_mode("out-base", probe=False, non_nv=False)
+        run_pure = _run_mode("out-pure", probe=True, non_nv=False)
+        run_nonnv = _run_mode("out-nonnv", probe=True, non_nv=True, fail_non_nv=True)
+
+        settings_base = json.loads((run_base / "settings.json").read_text(encoding="utf-8"))
+        settings_nonnv = json.loads((run_nonnv / "settings.json").read_text(encoding="utf-8"))
+        self.assertIs(False, settings_base["probe_batch"])
+        self.assertIs(False, settings_base["allow_non_nv_probes"])
+        self.assertIs(True, settings_nonnv["probe_batch"])
+        self.assertIs(True, settings_nonnv["allow_non_nv_probes"])
+
+        devs_base = {r["hostname"]: r for r in self.nv_verify.read_csv(run_base / "devices.csv")}
+        devs_pure = {r["hostname"]: r for r in self.nv_verify.read_csv(run_pure / "devices.csv")}
+        devs_nonnv = {r["hostname"]: r for r in self.nv_verify.read_csv(run_nonnv / "devices.csv")}
+
+        # Baseline `calls` and `stdout_bytes` MUST remain 100% identical (zero probe contamination)!
+        for host in ("spx-leaf01", "ib-leaf01", "nvl-sw01"):
+            self.assertEqual(devs_base[host]["calls"], devs_pure[host]["calls"], host)
+            self.assertEqual(devs_base[host]["calls"], devs_nonnv[host]["calls"], host)
+            self.assertEqual(devs_base[host]["stdout_bytes"], devs_pure[host]["stdout_bytes"], host)
+            self.assertEqual(devs_base[host]["stdout_bytes"], devs_nonnv[host]["stdout_bytes"], host)
+            self.assertEqual("0", devs_base[host]["probe_calls"], host)
+            self.assertEqual("2", devs_pure[host]["probe_calls"], host)
+
+        self.assertEqual("11", devs_base["ib-leaf01"]["calls"])  # skip_config=True -> 11 baseline calls on 1-port IB
+        self.assertEqual("4", devs_nonnv["ib-leaf01"]["probe_calls"])
+        self.assertGreater(int(devs_nonnv["ib-leaf01"]["probe_bytes"]), 0)
+
+        # Verify recorded ProbeBatch commands in commands.csv match `--dry-run` preview 1:1 on all 3 platforms,
+        # AND raw stderr + non-zero rc=2 are preserved in commands.csv and raw.zip!
+        import zipfile as _zipfile
+
+        for d_row in rows:
+            dev_dir = run_nonnv / "r01/candidate" / d_row["id"]
+            cmd_rows = self.nv_verify.read_csv(dev_dir / "commands.csv")
+            probe_rows = [r for r in cmd_rows if r["role"] == "ProbeBatch"]
+            self.assertEqual(
+                preview_probes_by_type[d_row["type"]],
+                [r["command"] for r in probe_rows],
+                d_row["hostname"],
+            )
+            pure_cmd_rows = self.nv_verify.read_csv(run_pure / "r01/candidate" / d_row["id"] / "commands.csv")
+            for pr in [r for r in pure_cmd_rows if r["role"] == "ProbeBatch"]:
+                self.assertTrue(pr["command"].startswith("nv show "), pr["command"])
+
+            if d_row["type"] == "ib":
+                pq_row = next(r for r in probe_rows if r["scope"] == "probe_ib_perfquery_ext")
+                self.assertEqual("2", pq_row["rc"])
+                self.assertEqual("command_error", pq_row["status"])
+                with _zipfile.ZipFile(dev_dir / "raw.zip") as zf:
+                    raw_stderr = zf.read(pq_row["stderr"])
+                self.assertEqual(b"perfquery: iberror: failed UMAD open\n", raw_stderr)
+
+    def test_empty_output_timeout_and_verify_replay_with_monitor_html_consumer(self) -> None:
+        # 1) Empty output -> status="review", timeout -> rc=124 & status="error"
+        ib_dev = {
+            "id": "d000002", "hostname": "ib-edge01", "type": "ib",
+            "ip": "192.0.2.51", "kind": "ib", "target": "admin@192.0.2.51", "links": True,
+        }
+        args = SimpleNamespace(
+            timeout=2, delay=0.0, skip_config=True, probe_batch=False, allow_non_nv_probes=False,
+        )
+
+        # 1a) Empty stdout on one info command -> status="review"
+        empty_folder = self.base / "empty-case"
+        empty_folder.mkdir()
+
+        def _empty_subproc(argv, **_kw):
+            if "-O" in argv:
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if "ib device" in argv[-1]:
+                return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+            return self._mock_switch_response("ib", argv[-1])
+
+        with mock.patch.object(self.nv_verify.subprocess, "run", side_effect=_empty_subproc):
+            rec_empty = self.nv_verify.measure_device(
+                ib_dev, "candidate", 1, empty_folder, self.base / "ctrl1", args, threading.Event()
+            )
+        self.assertEqual("review", rec_empty["status"])
+        self.assertGreaterEqual(rec_empty["empty"], 1)
+
+        # 1b) TimeoutExpired -> rc=124 in commands.csv and status="error"
+        to_folder = self.base / "timeout-case"
+        to_folder.mkdir()
+
+        def _timeout_subproc(argv, **_kw):
+            if "-O" in argv:
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=2, output=b"", stderr=b"ssh command timed out\n")
+
+        with mock.patch.object(self.nv_verify.subprocess, "run", side_effect=_timeout_subproc):
+            rec_to = self.nv_verify.measure_device(
+                ib_dev, "candidate", 1, to_folder, self.base / "ctrl2", args, threading.Event()
+            )
+        self.assertEqual("error", rec_to["status"])
+        to_cmds = self.nv_verify.read_csv(to_folder / "d000002/commands.csv")
+        self.assertEqual("124", to_cmds[0]["rc"])
+        self.assertEqual("timeout", to_cmds[0]["status"])
+
+        # 2) `--mode verify --all --probe-batch` capture + `--replay --http-root ROOT` workflow with generate-monitor-html.py!
+        verify_csv = self.base / "verify.csv"
+        verify_csv.write_text("hostname,type,eth0_ip\nib-ver01,ib,198.51.100.61\n", encoding="utf-8")
+        cap_out = self.base / "verify-out"
+        rep_out = self.base / "replay-out"
+
+        def _verify_subproc(argv, **kw):
+            if "-O" in argv and "exit" in argv:
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            resp = self._mock_switch_response("ib", argv[-1])
+            out_fh = kw.get("stdout")
+            err_fh = kw.get("stderr")
+            if out_fh is not None and hasattr(out_fh, "write"):
+                out_fh.write(resp.stdout)
+                out_fh.flush()
+            if err_fh is not None and hasattr(err_fh, "write"):
+                err_fh.write(resp.stderr)
+                err_fh.flush()
+            return subprocess.CompletedProcess(argv, resp.returncode)
+
+        with (
+            mock.patch.object(self.nv_verify.subprocess, "run", side_effect=_verify_subproc),
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "helper-nv-verify.py", "--csv", str(verify_csv), "--mode", "verify",
+                    "--all", "--skip-config", "--probe-batch", "--delay", "0", "--out", str(cap_out),
+                ],
+            ),
+        ):
+            self.nv_verify.main()
+
+        cap_dirs = [p for p in cap_out.iterdir() if p.is_dir() and p.name.startswith("capture-")]
+        self.assertEqual(1, len(cap_dirs))
+        verify_settings = json.loads((cap_dirs[0] / "settings.json").read_text(encoding="utf-8"))
+        self.assertIs(True, verify_settings["probe_batch"])
+        self.assertIs(False, verify_settings["allow_non_nv_probes"])
+
+        replay_res = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "tools/helper-nv-verify.py"),
+                "--replay", str(cap_dirs[0]), "--http-root", str(ROOT), "--out", str(rep_out),
+            ],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertIn(replay_res.returncode, (0, 1), replay_res.stdout + replay_res.stderr)
+        rep_dirs = [p for p in rep_out.iterdir() if p.is_dir() and p.name.startswith("replay-")]
+        self.assertEqual(1, len(rep_dirs))
+        consumer_files = list(rep_dirs[0].rglob("consumer.json"))
+        self.assertEqual(1, len(consumer_files), replay_res.stdout + replay_res.stderr)
+        consumer_doc = json.loads(consumer_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(1, consumer_doc["text"]["accepted"])
+        self.assertEqual(1, consumer_doc["batch"]["accepted"])
+        self.assertTrue(all(consumer_doc["batch_vs_text"].values()), consumer_doc)
 
 
 if __name__ == "__main__":

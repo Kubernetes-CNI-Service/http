@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Python 3.9+ 管理服务器运行，设备只执行只读 nv 命令。请先 --dry-run 核对设备。
+"""Python 3.9+ 管理服务器运行，默认仅向交换机执行只读 nv 命令（请先 --dry-run 核对设备与命令计划）。
 默认从当前目录 device_config.csv 取交换机，分开测旧文本和候选 JSON 命令集。
   python3 tools/helper-nv-verify.py --jobs 8 --rounds 2
   python3 tools/helper-nv-verify.py --csv 02-devices_config.csv --mode candidate
+--probe-batch 默认仅附加纯 NV 批量探针（nv show ...）；仅在显式同时指定 --allow-non-nv-probes 时
+才会附加 ip / ethtool / perfquery 等只读非 NV 诊断命令，且探针指标与基准计时隔离记录。
 指定旧 --targets-from FILE 或 --cumulus/--ib/--nvlink 时仍用原双格式核对路径。
 CSV 使用 --mode verify --all 可做相同全量核对，会产生大量文件。
 采集含敏感配置。--skip-config 为非全量。--replay DIR 可离线分析双格式核对包。
@@ -39,21 +41,45 @@ PROBE_BATCH_CMDS = {
     "cumulus": [
         ("probe_nvue_root_interface", "nv show interface -o json", "json"),
         ("probe_nvue_qos_roce", "nv show qos roce -o json", "json"),
-        ("probe_kernel_ip_link_stats", "/sbin/ip -j -s -d link show", "json"),
-        ("probe_asic_ethtool_swp", "for p in /sys/class/net/swp*; do [ -e \"$p\" ] || continue; n=${p##*/}; echo \"=== $n ===\"; /sbin/ethtool -S \"$n\" 2>/dev/null; done", "text"),
     ],
     "ib": [
         ("probe_nvue_root_interface", "nv show interface -o json", "json"),
         ("probe_nvue_link_diagnostics", "nv show interface link-diagnostics -o json", "json"),
-        ("probe_kernel_ip_link_stats", "/sbin/ip -j -s -d link show", "json"),
-        ("probe_ib_perfquery_ext", "/usr/sbin/perfquery -x 2>/dev/null || true", "text"),
     ],
     "nvlink": [
         ("probe_nvue_root_interface", "nv show interface -o json", "json"),
         ("probe_nvue_link_diagnostics", "nv show interface link-diagnostics -o json", "json"),
+    ],
+}
+
+NON_NV_PROBE_BATCH_CMDS = {
+    "cumulus": [
+        ("probe_kernel_ip_link_stats", "/sbin/ip -j -s -d link show", "json"),
+        (
+            "probe_asic_ethtool_swp",
+            'rc_eth=0; for p in /sys/class/net/swp*; do [ -e "$p" ] || continue; n=${p##*/}; echo "=== $n ==="; /sbin/ethtool -S "$n" || rc_eth=$?; done; exit $rc_eth',
+            "text",
+        ),
+    ],
+    "ib": [
+        ("probe_kernel_ip_link_stats", "/sbin/ip -j -s -d link show", "json"),
+        ("probe_ib_perfquery_ext", "/usr/sbin/perfquery -x", "text"),
+    ],
+    "nvlink": [
         ("probe_kernel_ip_link_stats", "/sbin/ip -j -s -d link show", "json"),
     ],
 }
+
+
+def candidate_probe_plan(kind, args):
+    if kind not in TARGETS:
+        raise ValueError(f"不支持的平台类型: {kind}")
+    if not getattr(args, "probe_batch", False):
+        return []
+    plan = list(PROBE_BATCH_CMDS[kind])
+    if getattr(args, "allow_non_nv_probes", False):
+        plan.extend(NON_NV_PROBE_BATCH_CMDS[kind])
+    return plan
 
 TARGETS = {"cumulus": "", "ib": "", "nvlink": ""}
 BASE = "nv show interface"
@@ -223,9 +249,8 @@ def preview(kind,args):
     for role,cmd in commands:
         cmd=shlex.join(cmd.split())
         print(f"{kind:8} {role:9}  {cmd}\n{' '*20}{cmd} -o json")
-    if getattr(args,'probe_batch',False):
-        for lbl,pcmd,_pfmt in PROBE_BATCH_CMDS.get(kind,()):
-            print(f"{kind:8} {'probe':9}  [{lbl}] {pcmd}")
+    for lbl,pcmd,_pfmt in candidate_probe_plan(kind,args):
+        print(f"{kind:8} {'ProbeBatch':9}  [{lbl}] {pcmd}")
 
 
 def capture(kind,target,dest,n,args,control,cancelled):
@@ -285,25 +310,39 @@ def capture(kind,target,dest,n,args,control,cancelled):
         for port in samples:
             for suffix in SUFFIX[kind]:
                 pair("single",port,subcommand(port,suffix))
-        if getattr(args,'probe_batch',False) and not aborted:
-            for lbl,pcmd,pfmt in PROBE_BATCH_CMDS.get(kind,()):
-                if aborted or cancelled.is_set(): break
-                count+=1; stdout=f"{count:04d}-probe-{lbl}.{'json' if pfmt=='json' else 'txt'}"; stderr=f"{count:04d}-probe-{lbl}.stderr.txt"
-                stamp=utc(); start=time.monotonic()
+        if not aborted:
+            for lbl,pcmd,pfmt in candidate_probe_plan(kind,args):
+                if aborted or cancelled.is_set():
+                    aborted=True
+                    break
+                count+=1
+                stem=f"raw/{count:05d}"
+                stdout=stem+(".json" if pfmt=="json" else ".txt")
+                stderr=stem+".stderr"
+                stamp=utc()
+                start=time.monotonic()
                 try:
-                    with (dest/stdout).open('wb') as o,(dest/stderr).open('wb') as e:
+                    with (dest/stdout).open("wb") as o,(dest/stderr).open("wb") as e:
                         done=subprocess.run(ssh+[target,pcmd],stdin=subprocess.DEVNULL,stdout=o,stderr=e,timeout=args.timeout,check=False)
                     rc=done.returncode
                 except subprocess.TimeoutExpired:
                     rc=124
                 duration=round(1000*(time.monotonic()-start),2)
-                data=(dest/stdout).read_bytes(); err=(dest/stderr).read_bytes()
+                data=(dest/stdout).read_bytes()
+                err=(dest/stderr).read_bytes()
                 st_p=check_output(rc,data,pfmt)
-                out.writerow([count,'probe',lbl,pfmt,pcmd,stamp,duration,rc,st_p,len(data),len(err),digest(data),digest(err),stdout,stderr])
+                out.writerow([count,"ProbeBatch",lbl,pfmt,pcmd,stamp,duration,rc,st_p,len(data),len(err),digest(data),digest(err),stdout,stderr])
                 log.flush()
+                if rc in (255,124):
+                    aborted=True
+                    break
+                if args.delay:
+                    cancelled.wait(args.delay)
     dump(dest/"scope.json",{"kind":kind,"host":target.split("@")[-1],"round":n,"samples":samples,
                             "range":spec,"range_ports":trial,"aborted":aborted,
-                            "with_links":args.all,"skip_config":args.skip_config})
+                            "with_links":args.all,"skip_config":args.skip_config,
+                            "probe_batch":bool(getattr(args,"probe_batch",False)),
+                            "allow_non_nv_probes":bool(getattr(args,"allow_non_nv_probes",False))})
     return not aborted
 
 
@@ -1198,6 +1237,18 @@ def port_suffixes(kind,phase):
     return ["counter"] if kind=="ib" else []
 
 
+def csv_phase_plan(d, phase, args):
+    fmt = "text" if phase == "legacy" else "json"
+    suffix = " -o json" if fmt == "json" else ""
+    fixed_items = [
+        (group, cmd, fmt, cmd + suffix)
+        for group, cmd in fixed_plan(d, phase, args.skip_config)
+    ]
+    per_port_suffixes = list(port_suffixes(d["kind"], phase)) if d["links"] else []
+    probes = candidate_probe_plan(d["kind"], args) if phase == "candidate" else []
+    return fixed_items, per_port_suffixes, probes
+
+
 def check_output(rc,data,fmt):
     if rc:
         return "timeout" if rc==124 else "ssh_error" if rc==255 else "command_error"
@@ -1234,8 +1285,10 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
     fmt="text" if phase=="legacy" else "json"
     ports=[]
     stats=Counter()
+    probe_results=[]
     errors=[]
     ssh=ssh_flags(ctrl)
+    fixed_items,per_port_suffixes,probes=csv_phase_plan(d,phase,args)
     try:
         with zipfile.ZipFile(dest/"raw.zip","x",compression=zipfile.ZIP_STORED) as raw, \
                 (dest/"commands.csv").open("x",encoding="utf-8",newline="") as f:
@@ -1243,7 +1296,7 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
             log.writerow(ORDER)
 
             def execute(group,cmd,port=""):
-                if stop.is_set() or (stats["calls"] and args.delay and stop.wait(args.delay)):
+                if stop.is_set() or ((stats["calls"]+stats["probe_calls"]) and args.delay and stop.wait(args.delay)):
                     raise InterruptedError()
                 q=cmd+(" -o json" if fmt=="json" else "")
                 stamp=utc()
@@ -1261,7 +1314,7 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
                 stats[group+"_ms"]+=ms
                 stats[group+"_calls"]+=1
                 stats["stdout_bytes"]+=len(data)
-                i=stats["calls"]
+                i=stats["calls"]+stats["probe_calls"]
                 stem=f"{i:05}"
                 name=stem+(".json" if fmt=="json" else ".txt")
                 raw.writestr(name,data)
@@ -1283,13 +1336,47 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
                                      if re.fullmatch(RX[kind],k) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}",k))
                     ports.sort(key=nat)
 
-            for group,cmd in fixed_plan(d,phase,args.skip_config):
+            def execute_probe(lbl,pcmd,pfmt):
+                if stop.is_set() or ((stats["calls"]+stats["probe_calls"]) and args.delay and stop.wait(args.delay)):
+                    raise InterruptedError()
+                stamp=utc()
+                t0=time.monotonic()
+                try:
+                    res=subprocess.run(ssh+[d["target"],pcmd],stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=args.timeout,check=False)
+                    rc,data,err=res.returncode,res.stdout,res.stderr
+                except subprocess.TimeoutExpired as exc:
+                    rc,data,err=124,exc.stdout or b"",exc.stderr or b""
+                ms=round((time.monotonic()-t0)*1000,3)
+                state=check_output(rc,data,pfmt)
+                stats["probe_calls"]+=1
+                stats["probe_ms"]+=ms
+                stats["probe_bytes"]+=len(data)
+                i=stats["calls"]+stats["probe_calls"]
+                stem=f"{i:05}-probe-{lbl}"
+                name=stem+(".json" if pfmt=="json" else ".txt")
+                err_name=stem+".stderr"
+                raw.writestr(name,data)
+                raw.writestr(err_name,err)
+                log.writerow([i,"ProbeBatch",lbl,pfmt,pcmd,stamp,ms,rc,state,len(data),len(err),digest(data),digest(err),
+                              name,err_name])
+                f.flush()
+                probe_results.append(dict(
+                    label=lbl,command=pcmd,format=pfmt,rc=rc,status=state,
+                    wall_ms=ms,bytes=len(data),err_bytes=len(err),
+                ))
+                if rc in (124,255):
+                    raise ConnectionError()
+
+            for group,cmd,_fmt,_rendered in fixed_items:
                 execute(group,cmd)
             if d["links"] and not ports:
                 errors.append("no_target_ports")
             for p in ports:
-                for suffix in port_suffixes(kind,phase):
+                for suffix in per_port_suffixes:
                     execute("Link",subcommand(p,suffix),p)
+            for lbl,pcmd,pfmt in probes:
+                execute_probe(lbl,pcmd,pfmt)
     except Exception as exc:
         errors.append(type(exc).__name__)
     finally:
@@ -1303,6 +1390,10 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
              errors=" ".join(errors))
     for k in ("calls","Device_calls","Link_calls","command_ms","Device_ms","Link_ms","stdout_bytes","empty"):
         rec[k]=round(stats[k],3)
+    rec["probe_calls"]=int(stats["probe_calls"])
+    rec["probe_ms"]=round(stats["probe_ms"],3)
+    rec["probe_bytes"]=int(stats["probe_bytes"])
+    rec["probe_results"]=probe_results
     dump(dest/"status.json",dict(rec,interfaces=ports))
     return rec
 
@@ -1332,7 +1423,7 @@ def measure_phase(rows,phase,n,run,args):
     meta=dict(round=n,phase=phase,devices=len(rows),workers=workers,start_utc=started,end_utc=utc(),
               wall_s=round(time.monotonic()-t0,4))
     records.sort(key=lambda r:r["id"])
-    for k in ("calls","Device_calls","Link_calls","command_ms","Device_ms","Link_ms","stdout_bytes","empty"):
+    for k in ("calls","Device_calls","Link_calls","command_ms","Device_ms","Link_ms","stdout_bytes","empty","probe_calls","probe_ms","probe_bytes"):
         meta[k]=round(sum(r[k] for r in records),3)
     complete=sorted(r["elapsed_s"] for r in records if r["status"]=="ok")
     meta["ok_devices"]=len(complete)
@@ -1344,10 +1435,16 @@ def measure_phase(rows,phase,n,run,args):
     return meta,records
 
 
+def _csv_cell(val):
+    if isinstance(val,(list,dict)):
+        return json.dumps(val,ensure_ascii=False,separators=(",",":"))
+    return val
+
+
 def dict_csv(path,records):
     if records:
         cols=list(records[0])
-        write_csv(path,cols,([r[k] for k in cols] for r in records))
+        write_csv(path,cols,([_csv_cell(r[k]) for k in cols] for r in records))
 
 
 def run_csv(rows,skipped,args):
@@ -1359,7 +1456,10 @@ def run_csv(rows,skipped,args):
         print("含 nv config show，原始输出和管理地址请按敏感资料保管。配置查询不等于备份。",flush=True)
     dict_csv(run/"switches.csv",rows)
     dump(run/"settings.json",dict(mode=args.mode,jobs=args.jobs,timeout_s=args.timeout,delay_s=args.delay,
-        rounds=args.rounds,skip_config=args.skip_config,skipped=skipped,script_sha256=digest(Path(__file__).read_bytes()),
+        rounds=args.rounds,skip_config=args.skip_config,
+        probe_batch=bool(getattr(args,"probe_batch",False)),
+        allow_non_nv_probes=bool(getattr(args,"allow_non_nv_probes",False)),
+        skipped=skipped,script_sha256=digest(Path(__file__).read_bytes()),
         input_sha256=args.input_sha256,transport="SSH ControlMaster per device per phase"))
     batches=[]
     devices=[]
@@ -1425,7 +1525,8 @@ def main():
     ap.add_argument("--samples",type=int,default=0,help="--all 时限制单口数量，默认 0 为全端口")
     ap.add_argument("--ranges",action="store_true",help="--all 时额外尝试相邻两口范围")
     ap.add_argument("--projection",action="store_true",help="--all 时额外尝试 Cumulus 自定义字段")
-    ap.add_argument("--probe-batch",action="store_true",help="额外采集批量替代逐口候选命令（nv 顶层接口树 / ip -j -s / ethtool -S / perfquery）")
+    ap.add_argument("--probe-batch",action="store_true",help="额外采集纯 NV 批量替代逐口候选命令（指标与基准分离）")
+    ap.add_argument("--allow-non-nv-probes",action="store_true",help="配合 --probe-batch 显式允许附加只读非 NV 诊断探针（ip / ethtool / perfquery），保留原始 stderr 与退出码")
     ap.add_argument("--timeout",type=int,default=90)
     ap.add_argument("--delay",type=float,default=0.15)
     ap.add_argument("--out",type=Path,default=Path("nv-full-evidence"))
@@ -1446,6 +1547,8 @@ def main():
         ap.error("Invalid sampling, timeout or delay")
     if not args.all and (args.ranges or args.projection or args.samples):
         ap.error("请同时指定 --all")
+    if args.allow_non_nv_probes and not args.probe_batch:
+        ap.error("--allow-non-nv-probes 需要配合 --probe-batch 使用")
     if args.replay and args.targets_from:
         ap.error("回放不使用设备参数")
     targets={k:getattr(args,k) for k in TARGETS if getattr(args,k)}
@@ -1484,15 +1587,14 @@ def main():
             if args.dry_run:
                 for typ,d in {d["type"]:d for d in rows}.items():
                     for phase in (["legacy","candidate"] if args.mode=="compare" else [args.mode]):
+                        fixed_items,per_port_suffixes,probes=csv_phase_plan(d,phase,args)
                         suffix=" -o json" if phase=="candidate" else ""
-                        for group,cmd in fixed_plan(d,phase,args.skip_config):
-                            print(typ,phase,group,cmd+suffix)
-                        if d["links"]:
-                            for tail in port_suffixes(d["kind"],phase):
-                                print(typ,phase,"Link",subcommand("<each-port>",tail)+suffix)
-                        if getattr(args,'probe_batch',False) and phase=='candidate':
-                            for lbl,pcmd,_pfmt in PROBE_BATCH_CMDS.get(d['kind'],()):
-                                print(typ,phase,'ProbeBatch',f'[{lbl}] {pcmd}')
+                        for group,_cmd,_fmt,rendered in fixed_items:
+                            print(typ,phase,group,rendered)
+                        for tail in per_port_suffixes:
+                            print(typ,phase,"Link",subcommand("<each-port>",tail)+suffix)
+                        for lbl,pcmd,_pfmt in probes:
+                            print(typ,phase,"ProbeBatch",f"[{lbl}] {pcmd}")
                 return 0
             return run_csv(rows,skipped,args)
         args.csv_index={d["id"]:d for d in rows}
@@ -1531,6 +1633,22 @@ def main():
     run=Path(tempfile.mkdtemp(prefix=("replay-" if args.replay else "capture-")+
           datetime.now().strftime("%Y%m%d-%H%M%S-"),dir=str(args.out))).resolve()
     print("Output",run,flush=True)
+    dump(run/"settings.json",dict(
+        mode=args.mode or ("replay" if args.replay else "verify"),
+        jobs=args.jobs,
+        timeout_s=args.timeout,
+        delay_s=args.delay,
+        rounds=args.rounds,
+        all=bool(args.all),
+        ranges=bool(args.ranges),
+        projection=bool(args.projection),
+        skip_config=bool(args.skip_config),
+        probe_batch=bool(args.probe_batch),
+        allow_non_nv_probes=bool(args.allow_non_nv_probes),
+        ber_threshold=str(threshold) if threshold is not None else None,
+        script_sha256=digest(Path(__file__).read_bytes()),
+        input_sha256=getattr(args,"input_sha256",None),
+    ))
     pairs=[]
     status=None
     if args.replay:
@@ -1618,7 +1736,7 @@ def main():
     lines.extend(notices)
     lines.extend(["","## 结果边界","","未映射、空输出、无法解码、缺失命令或仅比较行键均需人工复核。"
         "配置与光模块 YAML 深度比较使用本机可选 PyYAML。结构一致仅指已经核对的字段。"
-        "本工具不运行内核命令，不生成可直接发布的生产快照。",""])
+        "默认仅运行只读 nv 命令（非 NV 诊断探针须显式传入 --probe-batch --allow-non-nv-probes），不生成可直接发布的生产快照。",""])
     if any("candidate_commands" in x for x in report):
         lines.extend(["## 链路对照",""])
         for x in report:

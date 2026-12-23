@@ -231,6 +231,7 @@ def _run_cmd(
     merge_stderr: bool = False,
     pass_fds: tuple[int, ...] = (),
     timeout: Optional[float] = None,
+    preexec_fn: Optional[Callable[[], None]] = None,
 ) -> subprocess.CompletedProcess[str]:
     eff_env = dict(os.environ) if env is None else dict(env)
     custody_fd = eff_env.get("FAKE_UFM_CUSTODY_FD")
@@ -239,6 +240,7 @@ def _run_cmd(
         if cfd not in pass_fds:
             pass_fds = (*pass_fds, cfd)
     cmd = _wrap_for_bash_env(argv, eff_env)
+    extra_kwargs = {"preexec_fn": preexec_fn} if preexec_fn is not None else {}
     if merge_stderr:
         return subprocess.run(
             cmd,
@@ -252,6 +254,7 @@ def _run_cmd(
             pass_fds=pass_fds,
             timeout=timeout,
             check=False,
+            **extra_kwargs,  # type: ignore[arg-type]
         )
     return subprocess.run(
         cmd,
@@ -264,6 +267,7 @@ def _run_cmd(
         pass_fds=pass_fds,
         timeout=timeout,
         check=False,
+        **extra_kwargs,  # type: ignore[arg-type]
     )
 
 
@@ -4937,9 +4941,77 @@ class CollectorRun:
             self.log(f"[ISSUE-TRACKER] WARNING: missing {sync_script}")
             return
         engine_py = self.select_engine_python(container_python=container_python)
+        drop_env: Optional[dict[str, str]] = None
+        drop_preexec: Optional[Callable[[], None]] = None
+        if os.geteuid() == 0 and os.sep in engine_py:
+            proj_uid = 0
+            proj_gid = 0
+            try:
+                proj_dir = (self.http_root / "DAY0-Prepare/activate-project").resolve(strict=True)
+                proj_st = proj_dir.lstat()
+                proj_uid = proj_st.st_uid
+                proj_gid = proj_st.st_gid
+            except Exception:
+                pass
+            target_uid = 0
+            target_gid = 0
+            try:
+                eng_path = Path(engine_py)
+                resolved_eng = Path(os.path.realpath(eng_path))
+                eng_st = resolved_eng.lstat()
+                link_st = eng_path.lstat()
+                parent_st = eng_path.parent.lstat()
+                owner_uids = {eng_st.st_uid, link_st.st_uid, parent_st.st_uid}
+                if proj_uid > 0 and proj_uid in owner_uids:
+                    target_uid = proj_uid
+                    target_gid = proj_gid
+                elif eng_st.st_uid > 0:
+                    target_uid = eng_st.st_uid
+                    target_gid = eng_st.st_gid
+                elif link_st.st_uid > 0:
+                    target_uid = link_st.st_uid
+                    target_gid = link_st.st_gid
+            except OSError:
+                target_uid = 0
+            if target_uid > 0:
+                op_name = ""
+                op_home = ""
+                op_gid = target_gid
+                try:
+                    import pwd as _pwd
+
+                    pw = _pwd.getpwuid(target_uid)
+                    op_name = pw.pw_name
+                    op_gid = pw.pw_gid
+                    op_home = pw.pw_dir
+                except (ImportError, KeyError, OSError):
+                    op_name = f"uid{target_uid}"
+                    op_home = os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME") or os.environ.get("HOME", "")
+                drop_env = dict(os.environ)
+                if op_home:
+                    drop_env["HOME"] = op_home
+                if op_name:
+                    drop_env["USER"] = op_name
+                    drop_env["LOGNAME"] = op_name
+
+                def _drop_to_engine_owner() -> None:
+                    if hasattr(os, "initgroups") and op_name:
+                        os.initgroups(op_name, op_gid)
+                    elif hasattr(os, "setgroups"):
+                        os.setgroups([op_gid])
+                    os.setgid(op_gid)
+                    os.setuid(target_uid)
+
+                drop_preexec = _drop_to_engine_owner
+
+        run_kwargs: dict[str, object] = {"stdin": subprocess.DEVNULL}
+        if drop_env is not None:
+            run_kwargs["env"] = drop_env
+        if drop_preexec is not None:
+            run_kwargs["preexec_fn"] = drop_preexec
         res = _run_cmd(
             [_python_bin(), str(sync_script), "--only", domain, "--engine-python", engine_py],
-            stdin=subprocess.DEVNULL,
+            **run_kwargs,  # type: ignore[arg-type]
         )
         if res.returncode == 0:
             self.log(f"[ISSUE-TRACKER] {domain}: done (see 99-output-monitor/issue-tracker-sync.log)")
@@ -4951,26 +5023,46 @@ class CollectorRun:
                 "(see 99-output-monitor/issue-tracker-sync.log)"
             )
 
-    def emit_failed_collection_result(self) -> None:
-        planned = list(self.planned_devices)
-        if len(planned) > 10000:
-            raise ValueError("too many planned devices")
-        payload = {
-            "schema_version": 1,
-            "task": "switch_collection",
-            "state": "failed",
-            "planned": len(planned),
-            "succeeded": 0,
-            "failed_count": len(planned),
-            "failed_devices": [
-                {
-                    "hostname": name,
-                    "operation": "collection",
-                    "reason": "collection or evidence publication failed",
-                }
-                for name in planned
-            ],
-        }
+    def emit_failed_collection_result(
+        self,
+        base_payload: Optional[Mapping[str, object]] = None,
+        publication_error: str = "v2 evidence publication failed",
+    ) -> None:
+        if base_payload is not None:
+            clean_err = " ".join(str(publication_error or "").replace("\x00", " ").split())
+            if not clean_err:
+                clean_err = "v2 evidence publication failed"
+            payload: dict[str, object] = {
+                "schema_version": 1,
+                "task": "switch_collection",
+                "state": "failed",
+                "planned": base_payload["planned"],
+                "succeeded": base_payload["succeeded"],
+                "failed_count": base_payload["failed_count"],
+                "failed_devices": list(base_payload["failed_devices"]),  # type: ignore[arg-type]
+                "publication_status": "failed",
+                "publication_error": truncate_utf8(clean_err, 256),
+            }
+        else:
+            planned = list(self.planned_devices)
+            if len(planned) > 10000:
+                raise ValueError("too many planned devices")
+            payload = {
+                "schema_version": 1,
+                "task": "switch_collection",
+                "state": "failed",
+                "planned": len(planned),
+                "succeeded": 0,
+                "failed_count": len(planned),
+                "failed_devices": [
+                    {
+                        "hostname": name,
+                        "operation": "collection",
+                        "reason": "collection or evidence publication failed",
+                    }
+                    for name in planned
+                ],
+            }
         print(
             TASK_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             flush=True,
@@ -5389,7 +5481,13 @@ class CollectorRun:
             if em_res.stderr:
                 sys.stderr.write(em_res.stderr)
             if em_res.returncode != 0:
-                self.emit_failed_collection_result()
+                err_tail = " ".join((em_res.stderr or "").strip().split())
+                pub_msg = (
+                    f"v2 evidence publication failed (exit {em_res.returncode}): {err_tail}"
+                    if err_tail
+                    else f"v2 evidence publication failed (exit {em_res.returncode})"
+                )
+                self.emit_failed_collection_result(payload, publication_error=pub_msg)
                 self.log("========== cron finish: v2 evidence publication failed ==========")
                 return 1
         else:

@@ -47,6 +47,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -1156,6 +1157,563 @@ class TopologyRefreshProgressAndSudoFallbackTests(unittest.TestCase):
         su_su1 = ib_topo._lookup_ib_node_su_from_location("ib-leaf-su1-01", loc_map)
         self.assertEqual("SU2", su_su2)
         self.assertEqual("SU1", su_su1)
+
+
+class CodexR22EthBackfillSafetyTests(unittest.TestCase):
+    """Codex R22 2.1 (P0): ETH `sync_eth_cabling_a_su` & `export_cabling_fault_id_map` backfill safety."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(
+            dir=os.environ.get("HTTP_TEST_OWNED_ROOT") or None,
+            prefix="wt24-r22-eth-asu-",
+        )
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name).resolve()
+        self.sync_mod = _load_module("wt24_r22_it_sync", ISSUE_SYNC_PATH)
+        self.precheck_mod = _load_module("wt24_r22_precheck", FORMAT_PRECHECK_PATH)
+
+    def _setup_project(self) -> tuple[Path, Path]:
+        from ztp.tools import p2p_standardize
+
+        proj = self.workdir / "DAY0-Prepare/proj-r22-eth"
+        (proj / "99-output-p2p").mkdir(parents=True, exist_ok=True)
+        mon_dir = proj / "99-output-monitor"
+        mon_dir.mkdir(parents=True, exist_ok=True)
+        (proj / "04-device-aliases.csv").write_text(
+            "P2P Device Name,Alias\n"
+            "leaf1,su1-oob-leaf1.cm.example.invalid\n",
+            encoding="utf-8",
+        )
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "BasicData"
+        ws.append(["SU/POD", "Hostname"])
+        ws.append(["SU01", "leaf1"])
+        ws.append(["SU02", "leaf2"])
+        ws.append(["SU03", "leaf3"])
+        ws.append(["Core", "oob-core-01"])
+        p2p_file = proj / "site.xlsx"
+        wb.save(p2p_file)
+        wb.close()
+        os.symlink("site.xlsx", proj / "p2p.xlsx")
+        loc_doc = p2p_standardize.extract_basicdata_locations(
+            p2p_file, expected_sha256=_sha256_file(p2p_file)
+        )
+        p2p_standardize.write_location_json(proj / "99-output-p2p/site-location.json", loc_doc)
+        return proj, mon_dir
+
+    def _build_service(self, state: dict[str, Any]):
+        precheck_mod = self.precheck_mod
+
+        class _Req:
+            def __init__(self, fn):
+                self._fn = fn
+
+            def execute(self):
+                return self._fn()
+
+        class _Values:
+            def get(self_v, *, spreadsheetId, range):
+                def _do():
+                    rows = state["rows"]
+                    if range.endswith("!A1"):
+                        return {"values": [[rows[0][0]]]}
+                    if range.endswith("!2:2"):
+                        return {"values": [list(rows[1])]}
+                    if range.endswith("!1:2"):
+                        return {"values": [list(rows[0]), list(rows[1])]}
+                    state["full_get_count"] = state.get("full_get_count", 0) + 1
+                    snap = [list(r) for r in rows]
+                    on_after_get = state.get("on_after_full_get")
+                    if on_after_get is not None:
+                        on_after_get(state["full_get_count"], state)
+                    return {"values": snap}
+
+                return _Req(_do)
+
+            def batchUpdate(self_v, *, spreadsheetId, body):
+                def _apply():
+                    state["batches"].append(copy.deepcopy(body))
+                    rows = state["rows"]
+                    for item in body.get("data", []):
+                        _sh, r1, r2, c1, c2 = precheck_mod.parse_range(item["range"])
+                        assert r1 == r2 and c1 == c2
+                        while len(rows[r1 - 1]) < c1:
+                            rows[r1 - 1].append("")
+                        rows[r1 - 1][c1 - 1] = item["values"][0][0]
+                    return {"totalUpdatedCells": len(body.get("data", []))}
+
+                return _Req(_apply)
+
+        class _Spreadsheets:
+            def get(self_s, *, spreadsheetId, fields=None):
+                return _Req(lambda: {"sheets": [{"properties": {"sheetId": 10, "title": "ETH Cabling"}}]})
+
+            def values(self_s):
+                return _Values()
+
+        class _Svc:
+            def spreadsheets(self_s):
+                return _Spreadsheets()
+
+        return _Svc()
+
+    @staticmethod
+    def _cabling_row(headers: list[str], fid: str, a_su: str, a_node: str, a_port: str, z_node: str, status: str) -> list[str]:
+        idx = {h: i for i, h in enumerate(headers)}
+        row = [""] * len(headers)
+        row[idx["Fault ID"]] = fid
+        row[idx["A-SU"]] = a_su
+        row[idx["A-Node"]] = a_node
+        row[idx["A-Port"]] = a_port
+        row[idx["Z-Node"]] = z_node
+        row[idx["Z-Port"]] = "swp49"
+        if "Status" in idx:
+            row[idx["Status"]] = status
+        elif "Workflow" in idx:
+            row[idx["Workflow"]] = status
+        return row
+
+    def test_duplicate_nv30xxx_multi_endpoint_conflict_isolates_zero_writes_and_excludes_from_fault_map(self) -> None:
+        from monitor.tools import link_id_ledger
+
+        proj, mon_dir = self._setup_project()
+        eth_tpl = copy.deepcopy(TEMPLATE["ETH Cabling"])
+        headers = list(eth_tpl["headers"])
+        su_idx = headers.index("A-SU")
+
+        # Sub-case A: Only conflicted NV30001 on leaf1 (SU1) & leaf2 (SU2) -> 0 writes, status="conflict"
+        state_a: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+                self._cabling_row(headers, "NV30001", "", "leaf2", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        logs_a: list[str] = []
+        res_a = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "A" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_a),
+            monitor_dir=mon_dir,
+            log=logs_a.append,
+        )
+        self.assertEqual("conflict", res_a["status"])
+        self.assertEqual(0, res_a["updated"])
+        self.assertEqual(1, res_a["conflicts"])
+        self.assertEqual([], state_a["batches"])
+        self.assertEqual("", state_a["rows"][2][su_idx])
+        self.assertEqual("", state_a["rows"][3][su_idx])
+        self.assertTrue(any("NV30001" in m and "conflict" in m.casefold() for m in logs_a), logs_a)
+        fmap_a = link_id_ledger.load_fault_id_map(mon_dir, "eth")
+        self.assertEqual("", link_id_ledger.lookup_fault_id(fmap_a, "leaf1", "swp1", "oob-core-01", "swp49"))
+        self.assertEqual("", link_id_ledger.lookup_fault_id(fmap_a, "leaf2", "swp1", "oob-core-01", "swp49"))
+
+        # Sub-case B: Conflicted NV30001 isolated while valid NV30009 on leaf3 (SU3) still updates cleanly
+        state_b: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+                self._cabling_row(headers, "NV30001", "", "leaf2", "swp1", "oob-core-01", "New"),
+                self._cabling_row(headers, "NV30009", "", "leaf3", "swp2", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        res_b = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "A" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_b),
+            monitor_dir=mon_dir,
+        )
+        self.assertEqual("synced", res_b["status"])
+        self.assertEqual(1, res_b["updated"])
+        self.assertEqual(1, res_b["conflicts"])
+        self.assertEqual("", state_b["rows"][2][su_idx])
+        self.assertEqual("", state_b["rows"][3][su_idx])
+        self.assertEqual("SU3", state_b["rows"][4][su_idx])
+        fmap_b = link_id_ledger.load_fault_id_map(mon_dir, "eth")
+        self.assertEqual("", link_id_ledger.lookup_fault_id(fmap_b, "leaf1", "swp1", "oob-core-01", "swp49"))
+        self.assertEqual("NV30009", link_id_ledger.lookup_fault_id(fmap_b, "leaf3", "swp2", "oob-core-01", "swp49"))
+
+    def test_row_swap_and_concurrent_edit_between_initial_read_and_precommit_never_overwrites_manual_or_closed(self) -> None:
+        proj, mon_dir = self._setup_project()
+        eth_tpl = copy.deepcopy(TEMPLATE["ETH Cabling"])
+        headers = list(eth_tpl["headers"])
+        su_idx = headers.index("A-SU")
+        fid_idx = headers.index("Fault ID")
+
+        # 1) Codex exact counterexample: Row 3 (NV30001, New, empty) & Row 4 (NV30002, Closed, MANUAL)
+        # swap physical positions right after the first full A1:AZ read!
+        def _swap_rows_3_and_4(call_no: int, st: dict[str, Any]) -> None:
+            if call_no == 1:
+                st["rows"][2], st["rows"][3] = st["rows"][3], st["rows"][2]
+
+        state_swap: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+                self._cabling_row(headers, "NV30002", "MANUAL", "leaf2", "swp1", "oob-core-01", "Closed"),
+            ],
+            "batches": [],
+            "on_after_full_get": _swap_rows_3_and_4,
+        }
+        res_swap = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "B" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_swap),
+            monitor_dir=mon_dir,
+        )
+        # Row 3 is now NV30002 (Closed, MANUAL) -> MUST remain MANUAL!
+        self.assertEqual("NV30002", state_swap["rows"][2][fid_idx])
+        self.assertEqual("MANUAL", state_swap["rows"][2][su_idx])
+        # Row 4 is now NV30001 (New, relocated cleanly) -> updated to SU1!
+        self.assertEqual("NV30001", state_swap["rows"][3][fid_idx])
+        self.assertEqual("SU1", state_swap["rows"][3][su_idx])
+        self.assertEqual("synced", res_swap["status"])
+        self.assertEqual(1, res_swap["updated"])
+
+        # 2) Concurrent operator edit sets NV30001 to MANUAL & Closed after initial read -> 0 writes!
+        def _operator_edits_row3(call_no: int, st: dict[str, Any]) -> None:
+            if call_no == 1:
+                st["rows"][2][su_idx] = "MANUAL"
+
+        state_edit: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+            "on_after_full_get": _operator_edits_row3,
+        }
+        res_edit = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "B" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_edit),
+            monitor_dir=mon_dir,
+        )
+        self.assertEqual(0, res_edit["updated"])
+        self.assertEqual([], state_edit["batches"])
+        self.assertEqual("MANUAL", state_edit["rows"][2][su_idx])
+
+    def test_renamed_or_duplicate_status_header_refuses_backfill_and_blocks_fault_map_export(self) -> None:
+        from monitor.tools import link_id_ledger
+
+        proj, mon_dir = self._setup_project()
+        eth_tpl = copy.deepcopy(TEMPLATE["ETH Cabling"])
+        headers = list(eth_tpl["headers"])
+        su_idx = headers.index("A-SU")
+
+        # 1) Rename Status -> Workflow: must refuse backfill AND refuse publishing fault-id-map.json!
+        workflow_headers = ["Workflow" if h == "Status" else h for h in headers]
+        state_wf: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                workflow_headers,
+                self._cabling_row(workflow_headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+                self._cabling_row(workflow_headers, "NV30002", "", "leaf2", "swp1", "oob-core-01", "Closed"),
+            ],
+            "batches": [],
+        }
+        logs_wf: list[str] = []
+        res_wf = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "C" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_wf),
+            monitor_dir=mon_dir,
+            log=logs_wf.append,
+        )
+        self.assertEqual("missing-columns", res_wf["status"])
+        self.assertEqual(0, res_wf["updated"])
+        self.assertFalse(res_wf["fault_map_exported"])
+        self.assertEqual([], state_wf["batches"])
+        self.assertEqual("", state_wf["rows"][2][su_idx])
+        self.assertEqual("", state_wf["rows"][3][su_idx])
+        self.assertFalse(link_id_ledger.fault_map_path(mon_dir, "eth").exists())
+
+        fmap_direct = self.sync_mod.export_cabling_fault_id_map(
+            project=proj,
+            monitor_dir=mon_dir,
+            domain_name="eth",
+            spreadsheet_id="1" + "C" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_wf),
+        )
+        self.assertEqual("missing-columns", fmap_direct["status"])
+        self.assertFalse(link_id_ledger.fault_map_path(mon_dir, "eth").exists())
+
+        # 2) Duplicate required header (`Status` twice) -> duplicate-columns, 0 writes, fault_map_exported=False
+        dup_headers = list(headers) + ["Status"]
+        state_dup: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                dup_headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New") + ["New"],
+            ],
+            "batches": [],
+        }
+        res_dup = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "C" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_dup),
+            monitor_dir=mon_dir,
+        )
+        self.assertEqual("duplicate-columns", res_dup["status"])
+        self.assertEqual(0, res_dup["updated"])
+        self.assertFalse(res_dup["fault_map_exported"])
+        self.assertEqual([], state_dup["batches"])
+
+    def test_current_round_eth_lldpq_endpoint_eligibility_skips_stale_foreign_rows(self) -> None:
+        proj, mon_dir = self._setup_project()
+        eth_status = mon_dir / "ethernet/eth-status"
+        eth_status.mkdir(parents=True, exist_ok=True)
+        (eth_status / "20261223-0900-prod-eth-lldpq.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "domain": "lldp_results",
+                "collection_status": "complete",
+                "generated_at": 1798000000.0,
+                "row_count": 1,
+                "rows": [
+                    {
+                        "status": "FAILED",
+                        "local_device": "leaf1",
+                        "local_port": "swp1",
+                        "expected_device": "oob-core-01",
+                        "expected_port": "swp49",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        eth_tpl = copy.deepcopy(TEMPLATE["ETH Cabling"])
+        headers = list(eth_tpl["headers"])
+        su_idx = headers.index("A-SU")
+        state: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                # Current-round endpoint via alias `su1-oob-leaf1.cm.example.invalid` -> eligible (SU1)
+                self._cabling_row(headers, "NV30001", "", "su1-oob-leaf1.cm.example.invalid", "swp1", "oob-core-01", "New"),
+                # Stale/foreign row `leaf2:swp9` absent from current `*-eth-lldpq.json` -> skipped!
+                self._cabling_row(headers, "NV30002", "", "leaf2", "swp9", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        res = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "D" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state),
+            monitor_dir=mon_dir,
+        )
+        self.assertEqual("synced", res["status"])
+        self.assertEqual(1, res["updated"])
+        self.assertEqual("SU1", state["rows"][2][su_idx])
+        self.assertEqual("", state["rows"][3][su_idx])
+
+
+class CodexR22IbZEndpointCoreAndMissingLocationTests(unittest.TestCase):
+    """Codex R22 2.2 (P1): IB Z-endpoint `Core` attribution on shared bare rack & missing `location.json` guard."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(
+            dir=os.environ.get("HTTP_TEST_OWNED_ROOT") or None,
+            prefix="wt24-r22-ib-su-",
+        )
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name).resolve()
+
+    def test_bare_rack_shared_by_core_spine_and_su1_leaf_preserves_z_core_and_guards_missing_location(self) -> None:
+        from ztp.tools import p2p_standardize
+
+        cvt_mod = _load_module("wt24_r22_p2p_to_cvt", P2P_TO_CVT_PATH)
+        if str(ROOT / "tools/ibdiagnet-analyze-tool") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools/ibdiagnet-analyze-tool"))
+        topo_mod = _load_module("wt24_r22_ib_topo", IB_TOPOLOGY_LIB_PATH)
+        sync_mod = _load_module("wt24_r22_ib_sync", ISSUE_SYNC_PATH)
+
+        proj = self.workdir / "DAY0-Prepare/2026-r22-ib"
+        rules_dir = proj / "p2p-rules"
+        out_p2p = proj / "99-output-p2p"
+        ib_ufm = proj / "99-output-monitor/infiniband/ufm-ibdiagnet"
+        ib_status = proj / "99-output-monitor/infiniband/ib-status"
+        for d in (rules_dir, out_p2p, ib_ufm, ib_status):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (proj / "01-global.yaml").write_text(
+            "schema_version: 2\n"
+            "common:\n"
+            "  timezone: UTC\n"
+            "  mgmt:\n"
+            "    issue-tracker:\n"
+            "      status: enabled\n"
+            "      spreadsheet_id: " + ("1" + "F" * 43) + "\n"
+            "      credentials: cre.json\n",
+            encoding="utf-8",
+        )
+        cre_path = proj / "cre.json"
+        cre_path.write_text(
+            json.dumps({
+                "type": "service_account",
+                "project_id": "p",
+                "private_key_id": "0" * 40,
+                "private_key": "-----BEGIN " + "PRIVATE KEY-----\nsynthetic\n-----END " + "PRIVATE KEY-----\n",
+                "client_email": "bot@p.iam.gserviceaccount.com",
+                "client_id": "10001",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+                "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/bot",
+                "universe_domain": "googleapis.com",
+            }),
+            encoding="utf-8",
+        )
+        cre_path.chmod(0o600)
+
+        (proj / "02-devices_config.csv").write_text(
+            "hostname,type\n"
+            "ew-spine006,ib\n"
+            "ew-leaf003,ib\n"
+            "ew-leaf068,ib\n"
+            "ib-leaf-a104,ib\n"
+            "ib-leaf-b104,ib\n",
+            encoding="utf-8",
+        )
+        (rules_dir / "01-inventory.log").write_text(
+            "[IB-SW]\new-spine*\new-leaf*\nib-leaf-*\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(PORT_MAP_TEMPLATE_PATH, rules_dir / "02-port-mapping.log")
+        (rules_dir / "03-splitter.log").write_text("", encoding="utf-8")
+        shutil.copy2(ROOT / "DAY0-Prepare/template/p2p-rules/cvt-template.xlsx", rules_dir / "cvt-template.xlsx")
+
+        # Bare rack `16` shared by `ew-leaf003` (102-05r16 -> SU1) and `ew-spine006` (102-08r16 -> Core);
+        # Bare rack `104` shared by `ib-leaf-a104` (SU1) and `ib-leaf-b104` (SU2);
+        # Rack `18` has `ew-leaf068` (SU5).
+        p2p_file = proj / "site-ib.xlsx"
+        wb = openpyxl.Workbook()
+        ws_bd = wb.active
+        ws_bd.title = "Basicdata"
+        ws_bd.append(["Name", "hostname", "Fixed parameters", "Data Hall", "ROW", "RACK", "U", "Seq", "SU"])
+        ws_bd.append(["ibsw-102-05r16u10-su1-lf-03", "ew-leaf003", "ibsw", "102", "05", "16", "10", "03", "SU1"])
+        ws_bd.append(["ibsw-102-08r16u27-sp-06", "ew-spine006", "ibsw", "102", "08", "16", "27", "06", "Core"])
+        ws_bd.append(["ibsw-202-08r18u10-su5-lf-68", "ew-leaf068", "ibsw", "202", "08", "18", "10", "68", "SU5"])
+        ws_bd.append(["ibsw-101-01r104u10-su1-lf-01", "ib-leaf-a104", "ibsw", "101", "01", "104", "10", "01", "SU1"])
+        ws_bd.append(["ibsw-101-02r104u10-su2-lf-01", "ib-leaf-b104", "ibsw", "101", "02", "104", "10", "01", "SU2"])
+        ws_cs = wb.create_sheet("EW CL-CS")
+        ws_cs.append(["Source hostname", "Source Port", "Dest hostname", "Dest Port"])
+        ws_cs.append(["ew-leaf068", "sw42p2", "ew-spine006", "sw68p2"])
+        ws_cs.append(["ew-leaf003", "sw41p1", "ew-spine006", "sw03p1"])
+        ws_cs.append(["ib-leaf-a104", "sw1p1", "ew-spine006", "sw10p1"])
+        ws_cs.append(["ib-leaf-b104", "sw1p1", "ew-spine006", "sw11p1"])
+        wb.save(p2p_file)
+        wb.close()
+        (proj / "p2p.xlsx").symlink_to("site-ib.xlsx")
+
+        loc_payload = p2p_standardize.extract_basicdata_locations(
+            p2p_file,
+            expected_sha256=_sha256_file(p2p_file),
+            devices_csv_path=proj / "02-devices_config.csv",
+        )
+        loc_path = out_p2p / "site-ib-location.json"
+        p2p_standardize.write_location_json(loc_path, loc_payload)
+
+        out_cvt = out_p2p / "site-ib-cvt.xlsx"
+        with mock.patch.object(cvt_mod, "REPOSITORY_ROOT", self.workdir):
+            ns = cvt_mod.parse_args(["--project", str(proj), "-o", str(out_cvt), "--fabric-id", "FAB1"])
+            cvt_mod.convert(ns)
+
+        wb_cvt = openpyxl.load_workbook(out_cvt, read_only=True, data_only=True)
+        try:
+            layout_by_rack = {str(r[3]): (r[2] or "") for r in wb_cvt["DC Floor Layout"].iter_rows(min_row=2, values_only=True)}
+        finally:
+            wb_cvt.close()
+        # Shared bare racks `16` (Core + SU1) and `104` (SU1 + SU2) MUST have empty ScalableUnit in DC Floor Layout!
+        self.assertEqual("", layout_by_rack["16"])
+        self.assertEqual("", layout_by_rack["104"])
+        self.assertEqual("SU5", layout_by_rack["18"])
+
+        plan = topo_mod.parse_plan(out_cvt, ROOT / "tools/ibdiagnet-analyze-tool/config/port_profiles.csv")
+        run_id = "20261223-0910-prod-0123456789abcdef"
+        iblink_log = ib_ufm / f"{run_id}_ufm01_iblinkinfo.log"
+        iblink_log.write_text(
+            'Switch: 0x0200000000000068 MF0;ew-leaf068:QM9700/U1:\n'
+            '  10  1[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 99  1[  ] "MF0;ew-spine006:QM9700/U1" ( )\n'
+            'Switch: 0x0200000000000003 MF0;ew-leaf003:QM9700/U1:\n'
+            '  11  1[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 99  2[  ] "MF0;ew-spine006:QM9700/U1" ( )\n'
+            'Switch: 0x0200000000000104 MF0;ib-leaf-a104:QM9700/U1:\n'
+            '  12  1[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 99  3[  ] "MF0;ew-spine006:QM9700/U1" ( )\n'
+            'Switch: 0x0200000000000204 MF0;ib-leaf-b104:QM9700/U1:\n'
+            '  13  1[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 99  4[  ] "MF0;ew-spine006:QM9700/U1" ( )\n'
+            'Switch: 0x0200000000000099 MF0;ew-spine006:QM9700/U1:\n'
+            '  99  1[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 10  1[  ] "MF0;ew-leaf068:QM9700/U1" ( )\n'
+            '  99  2[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 11  1[  ] "MF0;ew-leaf003:QM9700/U1" ( )\n'
+            '  99  3[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 12  1[  ] "MF0;ib-leaf-a104:QM9700/U1" ( )\n'
+            '  99  4[  ] ==( 4X 200 Gbps Active/ LinkUp)==> 13  1[  ] "MF0;ib-leaf-b104:QM9700/U1" ( )\n',
+            encoding="utf-8",
+        )
+        loaded_loc = p2p_standardize.read_location_json(loc_path)
+
+        # 1) With location_payload: Z-endpoint ew-spine006 MUST be "Core" (never "SU1") and each A-endpoint gets its exact SU!
+        with_loc = topo_mod.build_cvt_payload_from_iblinkinfo(
+            plan, iblink_log, collected_epoch=1798000000.0, location_payload=loaded_loc
+        )
+        by_a = {c["a_endpoint"]["node"]: c for c in with_loc}
+        self.assertEqual("SU5", by_a["ew-leaf068"]["a_endpoint"]["su_number"])
+        self.assertEqual("Core", by_a["ew-leaf068"]["z_endpoint"]["su_number"])
+        self.assertEqual("SU1", by_a["ew-leaf003"]["a_endpoint"]["su_number"])
+        self.assertEqual("Core", by_a["ew-leaf003"]["z_endpoint"]["su_number"])
+        self.assertEqual("SU1", by_a["ib-leaf-a104"]["a_endpoint"]["su_number"])
+        self.assertEqual("Core", by_a["ib-leaf-a104"]["z_endpoint"]["su_number"])
+        self.assertEqual("SU2", by_a["ib-leaf-b104"]["a_endpoint"]["su_number"])
+        self.assertEqual("Core", by_a["ib-leaf-b104"]["z_endpoint"]["su_number"])
+
+        # 2) Omitted location_payload: MUST NOT emit bogus "SU1" on ew-spine006 or bare rack 16/104!
+        no_loc = topo_mod.build_cvt_payload_from_iblinkinfo(
+            plan, iblink_log, collected_epoch=1798000000.0, location_payload=None
+        )
+        by_a_noloc = {c["a_endpoint"]["node"]: c for c in no_loc}
+        self.assertIsNone(by_a_noloc["ew-leaf068"]["z_endpoint"]["su_number"])
+        self.assertIsNone(by_a_noloc["ew-leaf003"]["a_endpoint"]["su_number"])
+        self.assertIsNone(by_a_noloc["ew-leaf003"]["z_endpoint"]["su_number"])
+        self.assertIsNone(by_a_noloc["ib-leaf-a104"]["a_endpoint"]["su_number"])
+        self.assertIsNone(by_a_noloc["ib-leaf-b104"]["a_endpoint"]["su_number"])
+
+        # 3) Missing `<stem>-location.json` on BasicData-backed project:
+        # `post-collect.py` keeps local connectivity XLSX (`HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY=1`), marks `location_verified=False`,
+        # and online `issue-tracker-sync.py` refuses with exit code 2 (`SyncError`) instead of pushing unverified SUs!
+        loc_path.unlink()
+        post_env = {**os.environ, "HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY": "1"}
+        post_res = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "infiniband/monitor/post-collect.py"),
+                "--archive", str(iblink_log),
+                "--project-dir", str(proj),
+                "--status-dir", str(ib_status),
+            ],
+            cwd=ROOT, env=post_env, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(0, post_res.returncode, post_res.stdout + post_res.stderr)
+        self.assertTrue((out_p2p / f"{run_id}_ufm01-iblinkinfo-topology-validation.xlsx").is_file())
+        latest_b = json.loads((ib_status / "latest-b.json").read_text(encoding="utf-8"))
+        self.assertIs(False, latest_b.get("location_verified"))
+
+        sync_out = io.StringIO()
+        with redirect_stdout(sync_out):
+            rc_online = sync_mod.main(["--project-dir", str(proj), "--only", "ib", "--engine-python", sys.executable])
+        self.assertEqual(2, rc_online, sync_out.getvalue())
+        self.assertIn("location", sync_out.getvalue().casefold())
 
 
 if __name__ == "__main__":

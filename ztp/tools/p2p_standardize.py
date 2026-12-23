@@ -36,7 +36,7 @@ import secrets
 import stat
 import sys
 from types import MappingProxyType
-from typing import Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 from xml.etree import ElementTree as ET
 import zipfile
 
@@ -4663,24 +4663,36 @@ def _substitute_rack_vars(template_str: str, vars_cf: Mapping[str, str]) -> Opti
     return rendered
 
 
+def _extract_psu_slot_index(psu_hn: str) -> Optional[int]:
+    sk = psu_hn.strip().split(".")[0]
+    m_ab = re.search(r"-psu0*([1-9])([a-d])$", sk, re.I)
+    if m_ab:
+        return (int(m_ab.group(1)) - 1) * 4 + (ord(m_ab.group(2).lower()) - ord("a") + 1)
+    m_num = re.search(r"-psu0*([1-9]\d*)$", sk, re.I)
+    if m_num:
+        return int(m_num.group(1))
+    return None
+
+
 def _auto_bind_intra_rack_from_project(
     project_dir: Optional[Path],
     oem_rules: list[dict[str, str]],
     templates_by_name: dict[str, list[tuple[str, str, str, str]]],
-) -> list[tuple[str, str, str, str]]:
-    """Tier 2 (BasicData) & Tier 3 (Hostname rack-token) auto-binding when `Rack_Instances` has no active rows."""
+) -> dict[str, Any]:
+    """Tier 2 (BasicData) & Tier 3 (Hostname rack-token) slot-preserving auto-binding when `Rack_Instances` is empty."""
+    empty_res: dict[str, Any] = {"mode": "auto_oem_rules", "links": [], "racks": {}, "diagnostics": []}
     if project_dir is None or not project_dir.is_dir() or not oem_rules:
-        return []
+        return empty_res
     active_rules = [
         r for r in oem_rules
         if str(r.get("default_active", "yes")).strip().casefold() in {"yes", "true", "1", ""}
     ]
     if not active_rules:
-        return []
+        return empty_res
 
     oob_canon_by_sk: dict[str, str] = {}
-    nvl_by_rack: dict[str, list[tuple[int, str]]] = {}
-    seen_nvl: set[str] = set()
+    nvl_by_rack: dict[str, list[tuple[Optional[int], str]]] = {}
+    seen_nvl_csv: set[str] = set()
     all_csv_hosts: list[tuple[str, str]] = []
     dev_csv = project_dir / "02-devices_config.csv"
     if dev_csv.is_file():
@@ -4695,15 +4707,15 @@ def _auto_bind_intra_rack_from_project(
                     all_csv_hosts.append((hn, tp))
                     if tp in {"eth", "eth_spx", "spx"}:
                         oob_canon_by_sk[sk] = hn
-                    elif tp == "nvl" and sk not in seen_nvl:
+                    elif tp == "nvl" and sk not in seen_nvl_csv:
                         m_nv = re.match(r"^nvlsw-(.+)-sw0*(\d+)$", sk)
                         if m_nv:
-                            seen_nvl.add(sk)
+                            seen_nvl_csv.add(sk)
                             nvl_by_rack.setdefault(m_nv.group(1).casefold(), []).append((int(m_nv.group(2)), hn))
         except OSError:
             pass
 
-    psu_by_rack: dict[str, list[str]] = {}
+    psu_by_rack: dict[str, list[tuple[Optional[int], str]]] = {}
     host_csv = project_dir / "04-host-interfaces.csv"
     if host_csv.is_file():
         try:
@@ -4715,14 +4727,14 @@ def _auto_bind_intra_rack_from_project(
                         continue
                     sk = hn.split(".")[0].casefold()
                     m_nv = re.match(r"^nvlsw-(.+)-sw0*(\d+)$", sk)
-                    if m_nv and sk not in seen_nvl:
-                        seen_nvl.add(sk)
+                    if m_nv and sk not in seen_nvl_csv:
+                        seen_nvl_csv.add(sk)
                         nvl_by_rack.setdefault(m_nv.group(1).casefold(), []).append((int(m_nv.group(2)), hn))
                         continue
-                    m_psu = re.match(r"^psu-(.+)-(psu[0-9a-z]+)$", hn, re.I)
-                    if m_psu and hn.casefold() not in seen_psu:
-                        seen_psu.add(hn.casefold())
-                        psu_by_rack.setdefault(m_psu.group(1).casefold(), []).append(hn)
+                    m_psu = re.match(r"^psu-(.+)-(psu[0-9a-z]+)$", sk, re.I)
+                    if m_psu and sk not in seen_psu:
+                        seen_psu.add(sk)
+                        psu_by_rack.setdefault(m_psu.group(1).casefold(), []).append((_extract_psu_slot_index(hn), hn))
         except OSError:
             pass
 
@@ -4753,9 +4765,11 @@ def _auto_bind_intra_rack_from_project(
                     main_p2p = cands[-1]
                     break
 
-    rack_groups: dict[str, dict[str, list[tuple[int, str]]]] = {}
+    # Each entry in tors/trays/nvl: `(name_v, hn_v, u_num, seq_num, has_seq, dev_name)`
+    rack_groups: dict[str, dict[str, list[Any]]] = {}
     found_basicdata = False
     external_psu_names: set[str] = set()
+    occupied_main_ports: set[tuple[str, str]] = set()
     if main_p2p is not None and main_p2p.is_file():
         try:
             _p, p2p_raw_bytes, _sha = _read_verified_xlsx_bytes(main_p2p)
@@ -4764,11 +4778,41 @@ def _auto_bind_intra_rack_from_project(
             try:
                 for sh_n in wb_p2p.sheetnames:
                     if sh_n.strip().upper().startswith("OOB") and sh_n.strip().casefold() not in AUXILIARY_SHEET_NAMES:
-                        for r_vals in wb_p2p[sh_n].iter_rows(values_only=True):
-                            for cv in r_vals:
+                        oob_strike = p2p_strike_map.get(sh_n, frozenset())
+                        oob_sheet_rows: list[tuple[int, dict[int, str]]] = []
+                        for r_idx, r_vals in enumerate(wb_p2p[sh_n].iter_rows(values_only=True), start=1):
+                            if not r_vals:
+                                continue
+                            row_map: dict[int, str] = {}
+                            for c_idx, cv in enumerate(r_vals):
+                                if oob_strike and (r_idx, c_idx) in oob_strike:
+                                    continue
                                 ct = _clean_cell(cv)
-                                if ct and ("psu" in ct.casefold() or "powershelf" in ct.casefold()):
-                                    external_psu_names.add(ct.casefold())
+                                if ct:
+                                    row_map[c_idx] = ct
+                                    if "psu" in ct.casefold() or "powershelf" in ct.casefold():
+                                        external_psu_names.add(ct.casefold())
+                                        external_psu_names.add(ct.split(".")[0].casefold())
+                            if row_map:
+                                oob_sheet_rows.append((r_idx, row_map))
+                        oob_layout = _detect_sheet_layout(oob_sheet_rows)
+                        if oob_layout is not None:
+                            s_nc = oob_layout.src_side.names[-1]
+                            d_nc = oob_layout.dst_side.names[-1]
+                            s_pc = oob_layout.src_side.port
+                            d_pc = oob_layout.dst_side.port
+                            for r_idx, row_map in oob_sheet_rows:
+                                if r_idx <= oob_layout.header_row_1based:
+                                    continue
+                                for dev_c, prt_c in ((s_nc, s_pc), (d_nc, d_pc)):
+                                    d_tok = row_map.get(dev_c, "").strip()
+                                    p_tok = row_map.get(prt_c, "").strip()
+                                    if classify_cell_token(d_tok) == "real" and classify_cell_token(p_tok) == "real":
+                                        d_sk = d_tok.split(".")[0].casefold()
+                                        p_cf = p_tok.casefold()
+                                        occupied_main_ports.add((d_sk, p_cf))
+                                        if p_cf.isdigit():
+                                            occupied_main_ports.add((d_sk, f"swp{int(p_cf)}"))
 
                 bd_sheet = next((s for s in wb_p2p.sheetnames if s.strip().casefold() == "basicdata"), None)
                 if bd_sheet is not None:
@@ -4803,35 +4847,41 @@ def _auto_bind_intra_rack_from_project(
                         rk_col = bd_hdr.get("rack", bd_hdr.get("rack name", -1))
                         rack_v = _clean_cell(r_vals[rk_col]) if 0 <= rk_col < len(r_vals) else ""
                         u_col = bd_hdr.get("u", bd_hdr.get("ru", bd_hdr.get("unit", -1)))
-                        u_raw = _clean_cell(r_vals[u_col]) if 0 <= u_col < len(r_vals) else "0"
-                        seq_raw = _clean_cell(r_vals[bd_hdr["seq"]]) if "seq" in bd_hdr and bd_hdr["seq"] < len(r_vals) else "0"
+                        u_raw = _clean_cell(r_vals[u_col]) if 0 <= u_col < len(r_vals) else ""
+                        seq_raw = _clean_cell(r_vals[bd_hdr["seq"]]) if "seq" in bd_hdr and bd_hdr["seq"] < len(r_vals) else ""
                         m_u = re.search(r"\d+", u_raw)
                         m_sq = re.search(r"\d+", seq_raw)
                         u_num = int(m_u.group(0)) if m_u else 0
-                        seq_num = int(m_sq.group(0)) if m_sq else u_num
+                        has_seq = m_sq is not None
+                        seq_num = int(m_sq.group(0)) if m_sq else 0
                         dev_name = hn_v or name_v
                         if not dev_name or not rack_v:
                             continue
                         rtag = _norm_rack_tag(hall_v, row_v, rack_v)
                         grp = rack_groups.setdefault(rtag, {"tors": [], "trays": [], "nvl": [], "tags": []})
                         if fp_v:
-                            grp["tags"].append((0, fp_v))
+                            grp["tags"].append(fp_v)
                         low_combo = f"{name_v} {hn_v} {fp_v}".casefold()
-                        if rl_v == "oob" or "oob" in f"{name_v} {hn_v}".casefold() or hn_v.split(".")[0].casefold() in oob_canon_by_sk and "oob" in hn_v.casefold():
+                        if rl_v == "oob" or "oob" in f"{name_v} {hn_v}".casefold() or (
+                            hn_v.split(".")[0].casefold() in oob_canon_by_sk and "oob" in hn_v.casefold()
+                        ):
                             canon_sw = oob_canon_by_sk.get(hn_v.split(".")[0].casefold(), dev_name)
-                            grp["tors"].append((seq_num or u_num, canon_sw))
+                            grp["tors"].append((name_v, hn_v, u_num, seq_num, has_seq, canon_sw))
                         elif "nvlsw" in low_combo or "-nvl-" in low_combo or rl_v == "nvl":
-                            grp["nvl"].append((seq_num or u_num, dev_name))
-                        elif rl_v not in {"lf", "sp", "leaf", "spine"} and not dev_name.casefold().startswith(("ew-", "ns-", "ibsw-", "eth-", "psu-")) and (
+                            grp["nvl"].append((name_v, hn_v, u_num, seq_num, has_seq, dev_name))
+                        elif rl_v not in {"lf", "sp", "leaf", "spine"} and not dev_name.casefold().startswith(
+                            ("ew-", "ns-", "ibsw-", "eth-", "psu-")
+                        ) and (
                             "-ct-" in low_combo or "gb300" in low_combo or "gb200" in low_combo
                             or "b300" in low_combo or "b200" in low_combo or "hgx" in low_combo or "-ctr-" in low_combo
                         ):
-                            grp["trays"].append((u_num * 100 + seq_num, dev_name))
+                            grp["trays"].append((name_v, hn_v, u_num, seq_num, has_seq, dev_name))
             finally:
                 wb_p2p.close()
         except Exception:
             pass
 
+    diagnostics: list[str] = []
     if not found_basicdata and not rack_groups:
         rack_tok_re = re.compile(r"((?:\d+[-_])?r\d+rack\d+|\b\d+r\d+\b)", re.I)
         for hn, tp in all_csv_hosts:
@@ -4839,67 +4889,282 @@ def _auto_bind_intra_rack_from_project(
             if not m_rt:
                 continue
             rtag = m_rt.group(1).casefold()
-            grp = rack_groups.setdefault(rtag, {"tors": [], "trays": [], "nvl": [], "tags": [(0, "gb300")]})
+            grp = rack_groups.setdefault(rtag, {"tors": [], "trays": [], "nvl": [], "tags": []})
             m_tail = re.search(r"(\d+)(?:\D*)$", hn.split(".")[0])
             idx_n = int(m_tail.group(1)) if m_tail else 0
             if tp in {"eth", "eth_spx", "spx"} and ("oob" in hn.casefold() or "tor" in hn.casefold()):
-                grp["tors"].append((idx_n, hn))
+                grp["tors"].append(("", hn, 0, idx_n, idx_n > 0, hn))
             elif tp == "nvl":
-                grp["nvl"].append((idx_n, hn))
+                grp["nvl"].append(("", hn, 0, idx_n, idx_n > 0, hn))
+        if rack_groups:
+            diagnostics.append("BasicData absent; compute tray slots cannot be inferred from switch CSVs alone")
+
+    def _tor_slot_for(item: tuple[str, str, int, int, bool, str], n_tors: int) -> Optional[int]:
+        nm, hn, _u, sq, has_sq, _dev = item
+        for tok in (nm, hn):
+            sk = tok.split(".")[0]
+            m_t = re.search(r"-(?:oob|tor)-?0*([1-9]\d*)$", sk, re.I)
+            if m_t and 1 <= int(m_t.group(1)) <= max(n_tors, 1):
+                return int(m_t.group(1))
+        if has_sq and 1 <= sq <= max(n_tors, 1):
+            return sq
+        return None
+
+    def _nvl_slot_for(item: tuple[str, str, int, int, bool, str], n_nvls: int) -> Optional[int]:
+        nm, hn, _u, sq, has_sq, _dev = item
+        for tok in (hn, nm):
+            sk = tok.split(".")[0]
+            m_n = re.search(r"-(?:sw|nvl|nvsw)-?0*([1-9]\d*)$", sk, re.I)
+            if m_n:
+                return int(m_n.group(1))
+        if has_sq and 1 <= sq <= max(n_nvls, 1):
+            return sq
+        return None
+
+    def _tray_slot_for(item: tuple[str, str, int, int, bool, str], n_trays: int) -> Optional[int]:
+        nm, hn, _u, sq, has_sq, _dev = item
+        for tok in (nm, hn):
+            sk = tok.split(".")[0]
+            m_c = re.search(r"-(?:ct|ctr|tray)-?0*([1-9]\d*)$", sk, re.I)
+            if m_c and 1 <= int(m_c.group(1)) <= max(n_trays, 1):
+                return int(m_c.group(1))
+        if has_sq and 1 <= sq <= max(n_trays, 1):
+            return sq
+        return None
 
     out_links: list[tuple[str, str, str, str]] = []
+    racks_report: dict[str, dict[str, Any]] = {}
+
     for rtag in sorted(rack_groups, key=_natural_sort_parts):
         grp = rack_groups[rtag]
-        tors = [h for _, h in sorted(grp["tors"])]
-        trays = [h for _, h in sorted(grp["trays"])]
-        nvls = [h for _, h in sorted(nvl_by_rack.get(rtag, grp["nvl"]))]
-        psus = sorted(psu_by_rack.get(rtag, []), key=_natural_sort_parts)
-        tag_text = " ".join(t for _, t in grp["tags"]) + " " + " ".join(trays[:1] + nvls[:1])
+        sample_names = [it[5] for it in grp["trays"][:1]] + [it[5] for it in grp["nvl"][:1]] + [
+            h for _, h in nvl_by_rack.get(rtag, [])[:1]
+        ]
+        tag_text = (" ".join(grp["tags"]) + " " + " ".join(sample_names)).strip()
+
+        candidate_rules: list[dict[str, str]] = []
         for rule in active_rules:
             tpl_name = rule["template_name"]
+            if not templates_by_name.get(tpl_name.casefold()):
+                continue
             kw = rule.get("keyword", "").casefold()
-            n_trays = int(rule.get("trays", "18") or "18")
-            n_tors = int(rule.get("tors", "2") or "2")
-            psu_mode = rule.get("psu_mode", "auto").casefold()
-            if kw and not re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", tag_text.casefold()):
-                continue
-            if len(tors) != n_tors or len(trays) != n_trays:
-                continue
-            tpl_rows = templates_by_name.get(tpl_name.casefold(), [])
-            if not tpl_rows:
-                continue
-            vars_cf: dict[str, str] = {"tor_a": tors[0]}
-            if len(tors) >= 2:
-                vars_cf["tor_b"] = tors[1]
-            for i_t, t_hn in enumerate(trays, start=1):
-                vars_cf[f"tray_{i_t:02d}"] = t_hn
-                vars_cf[f"tray_{i_t}"] = t_hn
-            for i_n, n_hn in enumerate(nvls, start=1):
-                vars_cf[f"nvsw_{i_n:02d}"] = n_hn
-                vars_cf[f"nvsw_{i_n}"] = n_hn
-            if psu_mode not in {"none", "no"}:
-                eff_psus = [p for p in psus if p.casefold() not in external_psu_names] if psu_mode == "auto" else psus
-                for i_p, p_hn in enumerate(eff_psus, start=1):
-                    vars_cf[f"psu_{i_p:02d}"] = p_hn
-                    vars_cf[f"psu_{i_p}"] = p_hn
-            for raw_sw, raw_sp, raw_pd, raw_pp in tpl_rows:
-                sw = _substitute_rack_vars(raw_sw, vars_cf)
-                sp = _substitute_rack_vars(raw_sp, vars_cf)
-                pd_dev = _substitute_rack_vars(raw_pd, vars_cf)
-                pp = _substitute_rack_vars(raw_pp, vars_cf)
-                if sw and sp and pd_dev and pp:
-                    out_links.append((sw, sp, pd_dev, pp))
-            break
-    return out_links
+            n_trays = int(rule.get("trays", "18") or "0")
+            n_tors = int(rule.get("tors", "2") or "0")
+            if kw:
+                if not re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", tag_text.casefold()):
+                    continue
+                if n_trays > 0 and not grp["trays"]:
+                    continue
+                if n_tors > 0 and not grp["tors"]:
+                    continue
+            else:
+                if len(grp["tors"]) != n_tors or len(grp["trays"]) != n_trays:
+                    continue
+            candidate_rules.append(rule)
+
+        if not candidate_rules:
+            continue
+        if len(candidate_rules) > 1:
+            names_s = ", ".join(r["template_name"] for r in candidate_rules)
+            diagnostics.append(f"rack {rtag}: ambiguous matching active OEM_Rules ({names_s}); skipped")
+            racks_report[rtag] = {
+                "template_name": "",
+                "complete": False,
+                "status": "ambiguous_template",
+                "bound_slots": {},
+                "missing_slots": [],
+                "duplicate_slots": [],
+                "occupied_ports_skipped": [],
+                "emitted_link_count": 0,
+            }
+            continue
+
+        rule = candidate_rules[0]
+        tpl_name = rule["template_name"]
+        n_trays = int(rule.get("trays", "18") or "0")
+        n_tors = int(rule.get("tors", "2") or "0")
+        n_nvls = int(rule.get("nvswitches", "0") or "0")
+        psu_mode = rule.get("psu_mode", "auto").casefold()
+        tpl_rows = templates_by_name.get(tpl_name.casefold(), [])
+
+        duplicate_slots: list[str] = []
+
+        def _bind_category(
+            pairs: list[tuple[Optional[int], str]],
+            prefix: str,
+            max_slot: int,
+        ) -> dict[int, str]:
+            by_slot: dict[int, dict[str, str]] = {}
+            for slot_idx, dev_hn in pairs:
+                if slot_idx is None or slot_idx < 1 or (max_slot > 0 and slot_idx > max_slot):
+                    diagnostics.append(f"rack {rtag}: {dev_hn} has invalid/unrecognized {prefix} slot {slot_idx!r}")
+                    continue
+                sk = dev_hn.split(".")[0].casefold()
+                slot_bucket = by_slot.setdefault(slot_idx, {})
+                # Prefer fuller FQDN/canonical spelling for the SAME short hostname
+                if sk not in slot_bucket or len(dev_hn) > len(slot_bucket[sk]):
+                    slot_bucket[sk] = dev_hn
+            resolved: dict[int, str] = {}
+            for s_idx in sorted(by_slot):
+                bucket = by_slot[s_idx]
+                if len(bucket) > 1:
+                    dup_lbl = "TOR_A" if (prefix == "TOR" and s_idx == 1) else (
+                        "TOR_B" if (prefix == "TOR" and s_idx == 2) else f"{prefix}_{s_idx:02d}"
+                    )
+                    duplicate_slots.append(dup_lbl)
+                    diagnostics.append(
+                        f"rack {rtag}: duplicate slot {dup_lbl} claimed by {sorted(bucket.values())}"
+                    )
+                else:
+                    resolved[s_idx] = next(iter(bucket.values()))
+            return resolved
+
+        # 1) ToRs
+        raw_tor_slots = [(_tor_slot_for(it, n_tors), it[5]) for it in grp["tors"]]
+        if raw_tor_slots and all(s is None for s, _ in raw_tor_slots):
+            dedup_tors: list[str] = []
+            seen_t_sk: set[str] = set()
+            for _, _, u_v, sq_v, _, d_v in sorted(grp["tors"], key=lambda x: (x[2], x[3], _natural_sort_parts(x[5]))):
+                tsk = d_v.split(".")[0].casefold()
+                if tsk not in seen_t_sk:
+                    seen_t_sk.add(tsk)
+                    dedup_tors.append(d_v)
+            if len(dedup_tors) == n_tors:
+                raw_tor_slots = [(i, h) for i, h in enumerate(dedup_tors, start=1)]
+        tor_map = _bind_category(raw_tor_slots, "TOR", n_tors)
+
+        # 2) Compute Trays
+        raw_tray_slots = [(_tray_slot_for(it, n_trays), it[5]) for it in grp["trays"]]
+        if raw_tray_slots and all(s is None for s, _ in raw_tray_slots):
+            # Fallback when no `-ct-XX` or `Seq`: check per-rack trailing numbers 1..n_trays, else exact count == n_trays
+            tail_nums: list[tuple[Optional[int], str]] = []
+            for it in grp["trays"]:
+                m_tn = re.search(r"-(?:gpu-[a-z0-9]+|node|srv)-0*([1-9]\d*)$", it[5].split(".")[0], re.I)
+                tail_nums.append((int(m_tn.group(1)) if m_tn else None, it[5]))
+            if all(s is not None and 1 <= s <= n_trays for s, _ in tail_nums):
+                raw_tray_slots = tail_nums
+            else:
+                dedup_trays: list[str] = []
+                seen_tr_sk: set[str] = set()
+                for _, _, u_v, sq_v, _, d_v in sorted(grp["trays"], key=lambda x: (x[2], x[3], _natural_sort_parts(x[5]))):
+                    trsk = d_v.split(".")[0].casefold()
+                    if trsk not in seen_tr_sk:
+                        seen_tr_sk.add(trsk)
+                        dedup_trays.append(d_v)
+                if len(dedup_trays) == n_trays:
+                    raw_tray_slots = [(i, h) for i, h in enumerate(dedup_trays, start=1)]
+        tray_map = _bind_category(raw_tray_slots, "TRAY", n_trays)
+
+        # 3) NVSwitches: combine CSV `nvl_by_rack` + `BasicData` `grp["nvl"]` preserving actual slot numbers!
+        raw_nvl_slots: list[tuple[Optional[int], str]] = list(nvl_by_rack.get(rtag, []))
+        for it in grp["nvl"]:
+            raw_nvl_slots.append((_nvl_slot_for(it, n_nvls), it[5]))
+        nvl_map = _bind_category(raw_nvl_slots, "NVSW", n_nvls)
+
+        # 4) PowerShelves: extract actual slot BEFORE filtering external PSUs!
+        psu_map: dict[int, str] = {}
+        if psu_mode not in {"none", "no"}:
+            raw_psu_slots: list[tuple[Optional[int], str]] = []
+            for p_slot, p_hn in psu_by_rack.get(rtag, []):
+                p_cf = p_hn.casefold()
+                p_sk = p_hn.split(".")[0].casefold()
+                if psu_mode == "auto" and (p_cf in external_psu_names or p_sk in external_psu_names):
+                    continue
+                raw_psu_slots.append((p_slot, p_hn))
+            psu_map = _bind_category(raw_psu_slots, "PSU", 0)
+
+        missing_slots: list[str] = []
+        for idx_t in range(1, n_tors + 1):
+            if idx_t not in tor_map:
+                missing_slots.append("TOR_A" if idx_t == 1 else ("TOR_B" if idx_t == 2 else f"TOR_{idx_t:02d}"))
+        for idx_tr in range(1, n_trays + 1):
+            if idx_tr not in tray_map:
+                missing_slots.append(f"TRAY_{idx_tr:02d}")
+        for idx_nv in range(1, n_nvls + 1):
+            if idx_nv not in nvl_map:
+                missing_slots.append(f"NVSW_{idx_nv:02d}")
+
+        if duplicate_slots:
+            racks_report[rtag] = {
+                "template_name": tpl_name,
+                "complete": False,
+                "status": "conflict",
+                "bound_slots": {},
+                "missing_slots": missing_slots,
+                "duplicate_slots": sorted(set(duplicate_slots), key=_natural_sort_parts),
+                "occupied_ports_skipped": [],
+                "emitted_link_count": 0,
+            }
+            continue
+
+        if missing_slots:
+            diagnostics.append(f"rack {rtag}: incomplete intra-rack slots (missing {', '.join(missing_slots)})")
+
+        vars_cf: dict[str, str] = {}
+        bound_slots_display: dict[str, str] = {}
+        for idx_t, t_hn in sorted(tor_map.items()):
+            if idx_t == 1:
+                vars_cf["tor_a"] = t_hn
+                bound_slots_display["TOR_A"] = t_hn
+            elif idx_t == 2:
+                vars_cf["tor_b"] = t_hn
+                bound_slots_display["TOR_B"] = t_hn
+            vars_cf[f"tor_{idx_t:02d}"] = t_hn
+            vars_cf[f"tor_{idx_t}"] = t_hn
+        for idx_tr, tr_hn in sorted(tray_map.items()):
+            vars_cf[f"tray_{idx_tr:02d}"] = tr_hn
+            vars_cf[f"tray_{idx_tr}"] = tr_hn
+            bound_slots_display[f"TRAY_{idx_tr:02d}"] = tr_hn
+        for idx_nv, nv_hn in sorted(nvl_map.items()):
+            vars_cf[f"nvsw_{idx_nv:02d}"] = nv_hn
+            vars_cf[f"nvsw_{idx_nv}"] = nv_hn
+            bound_slots_display[f"NVSW_{idx_nv:02d}"] = nv_hn
+        for idx_p, p_hn in sorted(psu_map.items()):
+            vars_cf[f"psu_{idx_p:02d}"] = p_hn
+            vars_cf[f"psu_{idx_p}"] = p_hn
+            bound_slots_display[f"PSU_{idx_p:02d}"] = p_hn
+
+        rack_emitted = 0
+        occupied_skipped: list[tuple[str, str]] = []
+        for raw_sw, raw_sp, raw_pd, raw_pp in tpl_rows:
+            sw = _substitute_rack_vars(raw_sw, vars_cf)
+            sp = _substitute_rack_vars(raw_sp, vars_cf)
+            pd_dev = _substitute_rack_vars(raw_pd, vars_cf)
+            pp = _substitute_rack_vars(raw_pp, vars_cf)
+            if sw and sp and pd_dev and pp:
+                if (sw.split(".")[0].casefold(), sp.casefold()) in occupied_main_ports:
+                    occupied_skipped.append((sw, sp))
+                    continue
+                out_links.append((sw, sp, pd_dev, pp))
+                rack_emitted += 1
+
+        is_complete = (len(missing_slots) == 0 and len(duplicate_slots) == 0)
+        racks_report[rtag] = {
+            "template_name": tpl_name,
+            "complete": is_complete,
+            "status": "complete" if is_complete else "partial",
+            "bound_slots": bound_slots_display,
+            "missing_slots": missing_slots,
+            "duplicate_slots": [],
+            "occupied_ports_skipped": occupied_skipped,
+            "emitted_link_count": rack_emitted,
+        }
+
+    return {
+        "mode": "auto_oem_rules",
+        "links": out_links,
+        "racks": racks_report,
+        "diagnostics": diagnostics,
+    }
 
 
-def load_intra_rack_links(
+def inspect_intra_rack_binding(
     workbook_path: Path,
     *,
     project_dir: Optional[Path] = None,
     allow_plain_link_sheets: bool = True,
-) -> list[tuple[str, str, str, str]]:
-    """Expand multi-OEM `Rack_Templates` + `Rack_Instances` / `OEM_Rules` (or legacy/plain sheets) into `(sw, sw_port, peer, peer_port)`."""
+) -> dict[str, Any]:
+    """Inspect and expand `Rack_Templates` + `Rack_Instances` / `OEM_Rules` with per-rack slot completeness."""
     path, raw_bytes, _digest = _read_verified_xlsx_bytes(workbook_path)
     eff_proj = project_dir
     if eff_proj is None:
@@ -4981,6 +5246,7 @@ def load_intra_rack_links(
                             "keyword": _clean_cell(r_vals[r_hdr["device_type_keyword"]]) if "device_type_keyword" in r_hdr and r_hdr["device_type_keyword"] < len(r_vals) else "",
                             "trays": _clean_cell(r_vals[r_hdr["trays_per_rack"]]) if "trays_per_rack" in r_hdr and r_hdr["trays_per_rack"] < len(r_vals) else "18",
                             "tors": _clean_cell(r_vals[r_hdr["tors_per_rack"]]) if "tors_per_rack" in r_hdr and r_hdr["tors_per_rack"] < len(r_vals) else "2",
+                            "nvswitches": _clean_cell(r_vals[r_hdr["nvswitches_per_rack"]]) if "nvswitches_per_rack" in r_hdr and r_hdr["nvswitches_per_rack"] < len(r_vals) else "0",
                             "psu_mode": _clean_cell(r_vals[r_hdr["powershelves_mode"]]) if "powershelves_mode" in r_hdr and r_hdr["powershelves_mode"] < len(r_vals) else "auto",
                             "default_active": _clean_cell(r_vals[r_hdr["default_active"]]) if "default_active" in r_hdr and r_hdr["default_active"] < len(r_vals) else "yes",
                         })
@@ -5041,10 +5307,10 @@ def load_intra_rack_links(
 
             if active_instance_count == 0 and oem_rules:
                 return _auto_bind_intra_rack_from_project(eff_proj, oem_rules, templates_by_name)
-            return out_links
+            return {"mode": "instances", "links": out_links, "racks": {}, "diagnostics": []}
 
         if not allow_plain_link_sheets:
-            return []
+            return {"mode": "empty", "links": [], "racks": {}, "diagnostics": []}
 
         plain_links: list[tuple[str, str, str, str]] = []
         skip_exact = {"basicdata", "dc floor layout", "nodes", "server profile", "readme", "cover", "oem_rules"}
@@ -5077,9 +5343,25 @@ def load_intra_rack_links(
                 s_dev, s_port, d_dev, d_port = (vals.get(ci, "") for ci in cols_4)
                 if all(classify_cell_token(x) == "real" for x in (s_dev, s_port, d_dev, d_port)):
                     plain_links.append((s_dev, s_port, d_dev, d_port))
-        return plain_links
+        return {"mode": "plain_sheets", "links": plain_links, "racks": {}, "diagnostics": []}
     finally:
         wb.close()
+
+
+def load_intra_rack_links(
+    workbook_path: Path,
+    *,
+    project_dir: Optional[Path] = None,
+    allow_plain_link_sheets: bool = True,
+) -> list[tuple[str, str, str, str]]:
+    """Expand multi-OEM `Rack_Templates` + `Rack_Instances` / `OEM_Rules` (or legacy/plain sheets) into `(sw, sw_port, peer, peer_port)`."""
+    return list(
+        inspect_intra_rack_binding(
+            workbook_path,
+            project_dir=project_dir,
+            allow_plain_link_sheets=allow_plain_link_sheets,
+        )["links"]
+    )
 
 
 __all__ = [
@@ -5118,6 +5400,7 @@ __all__ = [
     "discover_latest_intra_rack_workbook",
     "extract_basicdata_locations",
     "extract_intra_rack_sheet",
+    "inspect_intra_rack_binding",
     "is_intra_rack_sheet_name",
     "load_intra_rack_links",
     "lookup_device_location",

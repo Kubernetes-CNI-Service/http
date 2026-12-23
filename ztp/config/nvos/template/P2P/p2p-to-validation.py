@@ -24,7 +24,7 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Any, Optional
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
@@ -1142,45 +1142,65 @@ def _extract_basicdata_device_metadata(
         elif obs:
             _ensure(dk)["su_pod"] = "Core"
 
+    loc_doc: dict[str, Any] | None = None
     if location_json_path is not None and location_json_path.is_file() and not location_json_path.is_symlink():
         try:
-            loc_doc = json.loads(location_json_path.read_text(encoding="utf-8"))
-            src_p2p = loc_doc.get("source_p2p") if isinstance(loc_doc, dict) else None
+            cand_doc = json.loads(location_json_path.read_text(encoding="utf-8"))
+            src_p2p = cand_doc.get("source_p2p") if isinstance(cand_doc, dict) else None
             sha_ok = (
                 not expected_p2p_sha256
                 or not isinstance(src_p2p, dict)
                 or not src_p2p.get("sha256")
                 or str(src_p2p.get("sha256")) == expected_p2p_sha256
             )
-            if isinstance(loc_doc, dict) and sha_ok:
-                locs = loc_doc.get("locations")
-                if isinstance(locs, dict):
-                    for k, v in locs.items():
-                        if isinstance(v, str) and v.strip():
-                            for dk in _keys_for_device(str(k)):
+            if isinstance(cand_doc, dict) and sha_ok:
+                loc_doc = cand_doc
+        except Exception:
+            loc_doc = None
+
+    if loc_doc is None:
+        p2p_std = _get_p2p_standardize()
+        if p2p_std is not None:
+            try:
+                cand_doc = p2p_std.extract_basicdata_locations(
+                    xlsx_path,
+                    expected_sha256=expected_p2p_sha256,
+                )
+                if isinstance(cand_doc, dict) and cand_doc.get("status") == "loaded":
+                    loc_doc = cand_doc
+            except Exception:
+                loc_doc = None
+
+    if isinstance(loc_doc, dict):
+        try:
+            locs = loc_doc.get("locations")
+            if isinstance(locs, dict):
+                for k, v in locs.items():
+                    if isinstance(v, str) and v.strip():
+                        for dk in _keys_for_device(str(k)):
+                            _ensure(dk)["su_pod"] = v.strip()
+            scoped = loc_doc.get("scoped_locations")
+            if isinstance(scoped, dict):
+                for sk, v in scoped.items():
+                    if isinstance(sk, str) and ":" in sk and isinstance(v, str) and v.strip():
+                        net_prefix, dev_k = sk.split(":", 1)
+                        if net_prefix in {"ib", "nvl"}:
+                            for dk in _keys_for_device(dev_k):
                                 _ensure(dk)["su_pod"] = v.strip()
-                scoped = loc_doc.get("scoped_locations")
-                if isinstance(scoped, dict):
-                    for sk, v in scoped.items():
-                        if isinstance(sk, str) and ":" in sk and isinstance(v, str) and v.strip():
-                            net_prefix, dev_k = sk.split(":", 1)
-                            if net_prefix in {"ib", "nvl"}:
-                                for dk in _keys_for_device(dev_k):
-                                    _ensure(dk)["su_pod"] = v.strip()
-                for extra_key in ("devices", "device_metadata"):
-                    extra_map = loc_doc.get(extra_key)
-                    if isinstance(extra_map, dict):
-                        for dev_k, info_obj in extra_map.items():
-                            if not isinstance(info_obj, dict):
-                                continue
-                            for dk in _keys_for_device(str(dev_k)):
-                                ent = _ensure(dk)
-                                if info_obj.get("rack") and not ent["rack"]:
-                                    ent["rack"] = clean(info_obj["rack"])
-                                if (info_obj.get("ru") or info_obj.get("unit")) and not ent["ru"]:
-                                    ent["ru"] = first_unit(str(info_obj.get("ru") or info_obj.get("unit")))
-                                if (info_obj.get("su_pod") or info_obj.get("su")) and not ent["su_pod"]:
-                                    ent["su_pod"] = clean(info_obj.get("su_pod") or info_obj.get("su"))
+            for extra_key in ("devices", "device_metadata"):
+                extra_map = loc_doc.get(extra_key)
+                if isinstance(extra_map, dict):
+                    for dev_k, info_obj in extra_map.items():
+                        if not isinstance(info_obj, dict):
+                            continue
+                        for dk in _keys_for_device(str(dev_k)):
+                            ent = _ensure(dk)
+                            if info_obj.get("rack") and not ent["rack"]:
+                                ent["rack"] = clean(info_obj["rack"])
+                            if (info_obj.get("ru") or info_obj.get("unit")) and not ent["ru"]:
+                                ent["ru"] = first_unit(str(info_obj.get("ru") or info_obj.get("unit")))
+                            if (info_obj.get("su_pod") or info_obj.get("su")) and not ent["su_pod"]:
+                                ent["su_pod"] = clean(info_obj.get("su_pod") or info_obj.get("su"))
         except Exception:
             pass
 
@@ -1264,6 +1284,7 @@ def build_nodes_and_layout(
                 "floor": info["floor"],
                 "type": "GPURack",
                 "su_set": set(),
+                "has_unassigned": False,
             })
             if not rack_info["floor"] and info["floor"]:
                 rack_info["floor"] = info["floor"]
@@ -1271,6 +1292,8 @@ def build_nodes_and_layout(
                 rack_info["type"] = "NetworkRack"
             if info.get("su_pod"):
                 rack_info["su_set"].add(info["su_pod"])  # type: ignore[union-attr]
+            else:
+                rack_info["has_unassigned"] = True
         node_rows.append([
             fabric_id,
             rack,
@@ -1286,21 +1309,22 @@ def build_nodes_and_layout(
             "",
         ])
 
-    def _resolve_rack_su(su_values: set[str]) -> str:
-        non_core = sorted({s for s in su_values if s and s.casefold() != "core"}, key=natural_key)
-        if len(non_core) == 1:
-            return non_core[0]
-        if len(non_core) > 1:
+    def _resolve_rack_su(su_values: set[str], has_unassigned: bool = False) -> str:
+        if has_unassigned:
             return ""
-        if su_values:
-            return "Core"
+        distinct_all = sorted(
+            {"Core" if s.strip().casefold() == "core" else s.strip() for s in su_values if s and s.strip()},
+            key=natural_key,
+        )
+        if len(distinct_all) == 1:
+            return distinct_all[0]
         return ""
 
     layout_rows = [
         [
             fabric_id,
             data_hall(str(racks[key]["floor"])),
-            _resolve_rack_su(racks[key]["su_set"]),  # type: ignore[arg-type]
+            _resolve_rack_su(racks[key]["su_set"], bool(racks[key].get("has_unassigned"))),  # type: ignore[arg-type]
             str(racks[key]["name"]),
             str(racks[key]["type"]),
             "",

@@ -2392,6 +2392,8 @@ def _lookup_ib_node_su_from_location(
     device_name: object,
     location_payload: Mapping[str, object] | None,
     aliases: Any = None,
+    *,
+    explicit_only: bool = False,
 ) -> str:
     if not location_payload:
         return ""
@@ -2421,6 +2423,30 @@ def _lookup_ib_node_su_from_location(
             from p2p_standardize import lookup_device_location
         except ImportError:
             from ztp.tools.p2p_standardize import lookup_device_location  # type: ignore[no-redef]
+        if explicit_only:
+            scoped_map = scoped if isinstance(scoped, Mapping) else {}
+            loc_map = locs if isinstance(locs, Mapping) else {}
+            cand_keys: list[str] = []
+            for base_tok in (raw, _device_suffix_key(raw)):
+                sk = base_tok.strip().rstrip(".").split(".", 1)[0].casefold()
+                if sk and sk not in cand_keys:
+                    cand_keys.append(sk)
+                if aliases is not None and hasattr(aliases, "alias_to_canonical"):
+                    for al_k in (base_tok.strip().rstrip(".").casefold(), sk):
+                        owner = aliases.alias_to_canonical.get(al_k)
+                        if owner:
+                            osk = str(owner).strip().rstrip(".").split(".", 1)[0].casefold()
+                            if osk and osk not in cand_keys:
+                                cand_keys.append(osk)
+            for ck in cand_keys:
+                s_val = scoped_map.get(f"ib:{ck}")
+                if isinstance(s_val, str) and s_val.strip():
+                    return s_val.strip()
+            for ck in cand_keys:
+                l_val = loc_map.get(ck)
+                if isinstance(l_val, str) and l_val.strip():
+                    return l_val.strip()
+            return ""
         loc = lookup_device_location(location_payload, raw, network="ib", aliases=aliases)
         if loc != "Core":
             return loc
@@ -2556,9 +2582,14 @@ def _evaluate_cvt_circuits(
         for n_info in cvt_meta.nodes.values():
             if not n_info.rack:
                 continue
-            loc_su = _json_text(_lookup_ib_node_su_from_location(n_info.name, location_payload, aliases=aliases))
-            if loc_su and loc_su.strip().casefold() != "core":
-                rack_loc_sus[n_info.rack.casefold()].add(loc_su)
+            loc_su = _json_text(
+                _lookup_ib_node_su_from_location(
+                    n_info.name, location_payload, aliases=aliases, explicit_only=True
+                )
+            )
+            if loc_su:
+                norm_su = "Core" if loc_su.strip().casefold() == "core" else loc_su.strip()
+                rack_loc_sus[n_info.rack.casefold()].add(norm_su)
     multi_su_racks = {rk for rk, sus in rack_loc_sus.items() if len(sus) > 1}
 
     for link in cvt_meta.links:
@@ -2722,6 +2753,29 @@ def _evaluate_cvt_circuits(
                 suppress_ok_or_port_fault=suppress,
                 pending_host_os=side_pending_os,
             )
+            explicit_loc_su = _json_text(
+                _lookup_ib_node_su_from_location(
+                    expected_node, location_payload, aliases=aliases, explicit_only=True
+                )
+            )
+            rack_su = _json_text(rack_obj.scalable_unit) if rack_obj else None
+            if explicit_loc_su and explicit_loc_su.strip().casefold() == "core":
+                resolved_side_su: str | None = "Core"
+            elif (
+                rack_su
+                and rack_su.strip().casefold() != "core"
+                and (not node_obj or not node_obj.rack or node_obj.rack.casefold() not in multi_su_racks)
+            ):
+                resolved_side_su = rack_su
+            elif explicit_loc_su:
+                resolved_side_su = explicit_loc_su
+            elif rack_su:
+                resolved_side_su = rack_su
+            else:
+                resolved_side_su = _json_text(
+                    _lookup_ib_node_su_from_location(expected_node, location_payload, aliases=aliases)
+                )
+
             return {
                 "node": _output_node_name(expected_node),
                 "node_type": clean_text(node_obj.node_type).title() if node_obj and clean_text(node_obj.node_type) else None,
@@ -2738,20 +2792,7 @@ def _evaluate_cvt_circuits(
                 "is_internal": False,
                 "rack": _rack_display_name(node_obj.rack) if node_obj else None,
                 "unit": node_obj.unit if node_obj else None,
-                "su_number": (
-                    (
-                        _json_text(rack_obj.scalable_unit)
-                        if (
-                            rack_obj
-                            and _json_text(rack_obj.scalable_unit)
-                            and str(rack_obj.scalable_unit).strip().casefold() != "core"
-                            and (not node_obj or not node_obj.rack or node_obj.rack.casefold() not in multi_su_racks)
-                        )
-                        else None
-                    )
-                    or _json_text(_lookup_ib_node_su_from_location(expected_node, location_payload, aliases=aliases))
-                    or (_json_text(rack_obj.scalable_unit) if rack_obj else None)
-                ),
+                "su_number": resolved_side_su,
                 "data_hall": (
                     _json_text(rack_obj.data_hall)
                     if rack_obj and _json_text(rack_obj.data_hall)

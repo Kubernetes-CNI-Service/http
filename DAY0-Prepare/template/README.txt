@@ -592,7 +592,7 @@ README.txt
 intra-rack.xlsx（可选多 OEM 机柜内部带外连线标准模板）
 ------------------------------------------------------
 
-本文件提供零客户隐私信息的通用 GB200/GB300 NVL72 机柜内部带外（OOB）端口映射模板（内置
-Gigabyte_GB300_NVL72 与 NVIDIA_Ref_GB300_NVL72 等 OEM 规则）。Link Validation 核线作业运行
-时动态扫描 <project>/ 与 <project>/p2p/ 下的 *intra-rack*.xlsx 并自动选择最高版本号文件；更
-新或替换该文件与 11-load.py 完全解耦，无需重新执行 load。
+本文件提供零客户隐私信息的通用 GB200/GB300 NVL72 与 HGX B300 机柜内部带外（OOB）端口映射标准模板（内置
+Gigabyte_GB300_NVL72、Dell_GB300_NVL72、Foxconn_GB300_NVL72 与 Supermicro_B300_HGX_9Node 四套 OEM 规则）。
+Link Validation 核线作业运行时动态扫描 <project>/ 与 <project>/p2p/ 下的 *intra-rack*.xlsx 并自动选择最高版本号文件；
+更新或替换该文件与 11-load.py 完全解耦，无需重新执行 load。
