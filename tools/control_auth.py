@@ -34,8 +34,8 @@ USERS = ("nvis", "admin")
 LEGACY_WEB_USERS = frozenset({"cumulus"})
 HTPASSWD_PROGRAM = "/usr/bin/htpasswd"
 FACTORY_RECORDS = (
-    b"nvis:$2y$12$RyAe0IB4w1DkmGhdXsEcO.NqV7Of5hg1jIO9C9WiDOWRvYtdj3uVm\n"
-    b"admin:$2y$12$nDnJHKMp2xaBsjw1wExP5OkQpa5L/KSzeZsz.7h7tmM9Vv5cgPkYy\n"
+    b"nvis:$2y$12$p80y40fL.Wj9gYLR.8Dc4eSl8BUk1juMLR/iWoVAj/zbxgpcTDGyu\n"
+    b"admin:$2y$12$2T6s9umUq6qHLbuKpsJe9OxbN6O1MCiWV2c9QTDhPi6/egm3LLcqa\n"
 )
 
 ROLE_READWRITE = "readwrite"

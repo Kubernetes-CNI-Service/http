@@ -162,8 +162,16 @@ def _legacy_schema1_devices_lines(project_dir: Path, devices: Path) -> Optional[
         if not stat.S_ISREG(global_stat.st_mode) or global_stat.st_nlink != 1:
             return None
         import hashlib
-        if hashlib.sha256(global_path.read_bytes()).hexdigest() != parent["inputs"].get("global"):
-            return None
+        global_bytes = global_path.read_bytes()
+        if hashlib.sha256(global_bytes).hexdigest() != parent["inputs"].get("global"):
+            try:
+                from tools.project_contract import compute_global_yaml_domain_hashes, safe_load_global_yaml
+                cur_doc = safe_load_global_yaml(global_bytes.decode("utf-8-sig", errors="strict"))
+                cur_dom = compute_global_yaml_domain_hashes(cur_doc)
+                if cur_dom.get("ztp_delivery_sha256") != parent.get("ztp_delivery_sha256"):
+                    return None
+            except Exception:
+                return None
         devices_stat = devices.lstat()
         if not stat.S_ISREG(devices_stat.st_mode) or devices_stat.st_nlink != 1:
             return None

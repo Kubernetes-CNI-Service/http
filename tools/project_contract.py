@@ -2768,30 +2768,71 @@ def _canonicalize_yaml_domain_value(value: object) -> object:
     return {"__yaml_scalar__": type(value).__name__, "value": str(value)}
 
 
+DEFAULT_BER_THRESHOLD: float = 1.5e-12
+
+
+def normalize_ber_threshold(global_or_switch_doc: object) -> float:
+    """Validate and normalize `common.switch.ber-threshold` (default `1.5e-12`, strictly in `(0, 1)`)."""
+    raw: object = None
+    if isinstance(global_or_switch_doc, Mapping):
+        if "ber-threshold" in global_or_switch_doc:
+            raw = global_or_switch_doc.get("ber-threshold")
+        else:
+            common = global_or_switch_doc.get("common")
+            if isinstance(common, Mapping):
+                sw = common.get("switch")
+                if isinstance(sw, Mapping) and "ber-threshold" in sw:
+                    raw = sw.get("ber-threshold")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_BER_THRESHOLD
+    if isinstance(raw, bool):
+        raise ValueError(f"common.switch.ber-threshold must be a positive float < 1, got {raw!r}")
+    try:
+        val = float(str(raw).strip() if isinstance(raw, str) else raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"common.switch.ber-threshold is not a valid number: {raw!r}") from exc
+    import math
+    if not math.isfinite(val) or val <= 0.0 or val >= 1.0:
+        raise ValueError(f"common.switch.ber-threshold must satisfy 0 < threshold < 1, got {raw!r}")
+    return val
+
+
+def _is_pure_monitor_non_ztp_mode(global_doc: Mapping[str, object]) -> bool:
+    """Return True when both `common.mgmt.ztp` and `common.mgmt.dhcp-server` are explicitly `disabled`."""
+    common = global_doc.get("common")
+    if not isinstance(common, Mapping):
+        return False
+    mgmt = common.get("mgmt")
+    if not isinstance(mgmt, Mapping):
+        return False
+    ztp = mgmt.get("ztp")
+    dhcp_srv = mgmt.get("dhcp-server")
+    ztp_status = str(ztp.get("status") if isinstance(ztp, Mapping) else "").strip().casefold()
+    dhcp_status = str(dhcp_srv.get("status") if isinstance(dhcp_srv, Mapping) else "").strip().casefold()
+    return ztp_status == "disabled" and dhcp_status == "disabled"
+
+
 def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[str, str]:
-    """Partition `01-global.yaml` into `ztp_delivery_sha256` and `independent_ops_sha256` (`v3.1.23 §1.5`).
+    """Partition `01-global.yaml` into `ztp_delivery_sha256` and `independent_ops_sha256` (`v3.1.24`).
 
-    `independent_ops_sha256` covers ONLY:
+    `independent_ops_sha256` covers:
       - `switches[].{ib,nvl}.upgrade` (and mapping-form `switches.{ib,nvl}.upgrade`),
-      - `ufm.upgrade` (top-level `ufm.upgrade` and/or `servers[].ufm.upgrade` ONLY —
-        never `ufm` network, VIP, HA, interfaces, or base version fields),
-      - `common.mgmt.issue-tracker`,
-      - `common.mgmt.bcm`,
-      - `common.mgmt.execution-trace`.
-
-    `ztp_delivery_sha256` covers every other field in `global_doc`, including all
-    `switches[].{eth,spx,ib,nvl}.version`, `system.aaa`, `yaml-file`,
-    `common.mgmt.{http,dhcp-server,dhcp,ztp}`, `common.{switch,dns,ntp,timezone,thresholds}`,
-    and all non-`upgrade` `ufm` fields.
+      - `switches[].{eth,spx,ib,nvl}.version` ONLY when both `ztp` and `dhcp-server` are `disabled`
+        (pure HTTP/Monitor mode where `version` is used solely for Monitor UI target comparison),
+      - `ufm.{upgrade,monitoring,rest,telemetry}` and `servers[].ufm.{upgrade,monitoring,rest,telemetry}`
+        (never `ufm` network, VIP, HA, interfaces, or base version fields),
+      - `common.mgmt.{issue-tracker,bcm,execution-trace}`,
+      - `common.switch.ber-threshold`.
     """
     if not isinstance(global_doc, Mapping):
         raise ValueError("global_doc must be a mapping")
 
+    pure_monitor_mode = _is_pure_monitor_non_ztp_mode(global_doc)
     ztp_doc = _canonicalize_yaml_domain_value(global_doc)
     assert isinstance(ztp_doc, dict)
     indep_doc: dict[str, object] = {}
 
-    # 1) common.mgmt.{issue-tracker, bcm, execution-trace}
+    # 1) common.mgmt.{issue-tracker, bcm, execution-trace} & common.switch.ber-threshold
     common = ztp_doc.get("common")
     if isinstance(common, dict):
         mgmt = common.get("mgmt")
@@ -2806,13 +2847,19 @@ def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[
                 indep_doc["common.mgmt"] = mgmt_ops
             if stripped_mgmt and not mgmt:
                 common.pop("mgmt", None)
-                if not common:
-                    ztp_doc.pop("common", None)
+        sw_common = common.get("switch")
+        if isinstance(sw_common, dict) and "ber-threshold" in sw_common:
+            indep_doc["common.switch.ber-threshold"] = sw_common.pop("ber-threshold")
+            if not sw_common:
+                common.pop("switch", None)
+        if not common:
+            ztp_doc.pop("common", None)
 
-    # 2) switches[].{ib,nvl}.upgrade (and legacy mapping-form switches.{ib,nvl}.upgrade)
+    # 2) switches[].{ib,nvl}.upgrade + pure-monitor-mode switches[].{eth,spx,ib,nvl}.version
     switches = ztp_doc.get("switches")
     if isinstance(switches, list):
         sw_ops: list[dict[str, object]] = []
+        sw_ver_ops: list[dict[str, object]] = []
         for idx, entry in enumerate(switches):
             if not isinstance(entry, dict):
                 continue
@@ -2824,27 +2871,55 @@ def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[
                         "family": fam,
                         "upgrade": fam_cfg.pop("upgrade"),
                     })
+            if pure_monitor_mode:
+                for fam in ("eth", "spx", "ib", "nvl"):
+                    fam_cfg = entry.get(fam)
+                    if isinstance(fam_cfg, dict) and "version" in fam_cfg:
+                        sw_ver_ops.append({
+                            "index": idx,
+                            "family": fam,
+                            "version": fam_cfg.pop("version"),
+                        })
         if sw_ops:
             indep_doc["switches.upgrade"] = sw_ops
+        if sw_ver_ops:
+            indep_doc["switches.monitor_version"] = sw_ver_ops
     elif isinstance(switches, dict):
         sw_map_ops: dict[str, object] = {}
+        sw_map_ver: dict[str, object] = {}
         for fam in ("ib", "nvl"):
             fam_cfg = switches.get(fam)
             if isinstance(fam_cfg, dict) and "upgrade" in fam_cfg:
                 sw_map_ops[fam] = fam_cfg.pop("upgrade")
+        if pure_monitor_mode:
+            for fam in ("eth", "spx", "ib", "nvl"):
+                fam_cfg = switches.get(fam)
+                if isinstance(fam_cfg, dict) and "version" in fam_cfg:
+                    sw_map_ver[fam] = fam_cfg.pop("version")
         if sw_map_ops:
             indep_doc["switches.upgrade"] = sw_map_ops
+        if sw_map_ver:
+            indep_doc["switches.monitor_version"] = sw_map_ver
 
-    # 3) ufm.upgrade ONLY (top-level ufm.upgrade and/or servers[].ufm.upgrade)
+    # 3) ufm.{upgrade,monitoring,rest,telemetry} (top-level and/or servers[].ufm.*)
+    _UFM_INDEP_KEYS = ("upgrade", "monitoring", "rest", "telemetry")
     ufm_top = ztp_doc.get("ufm")
-    if isinstance(ufm_top, dict) and "upgrade" in ufm_top:
-        indep_doc["ufm.upgrade"] = ufm_top.pop("upgrade")
+    if isinstance(ufm_top, dict):
+        ufm_top_ops: dict[str, object] = {}
+        for uk in _UFM_INDEP_KEYS:
+            if uk in ufm_top:
+                ufm_top_ops[uk] = ufm_top.pop(uk)
+        if "upgrade" in ufm_top_ops:
+            indep_doc["ufm.upgrade"] = ufm_top_ops.pop("upgrade")
+        if ufm_top_ops:
+            indep_doc["ufm.obs"] = ufm_top_ops
         if not ufm_top:
             ztp_doc.pop("ufm", None)
 
     servers = ztp_doc.get("servers")
     if isinstance(servers, list):
         srv_ufm_ops: list[dict[str, object]] = []
+        srv_ufm_obs: list[dict[str, object]] = []
         empty_indices: list[int] = []
         for idx, srv_entry in enumerate(servers):
             if isinstance(srv_entry, dict) and isinstance(srv_entry.get("ufm"), dict):
@@ -2854,16 +2929,21 @@ def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[
                         "index": idx,
                         "upgrade": srv_ufm.pop("upgrade"),
                     })
-                    if not srv_ufm:
-                        srv_entry.pop("ufm", None)
-                        if not srv_entry:
-                            empty_indices.append(idx)
+                obs_part = {uk: srv_ufm.pop(uk) for uk in ("monitoring", "rest", "telemetry") if uk in srv_ufm}
+                if obs_part:
+                    srv_ufm_obs.append({"index": idx, **obs_part})
+                if not srv_ufm:
+                    srv_entry.pop("ufm", None)
+                    if not srv_entry:
+                        empty_indices.append(idx)
         for idx in reversed(empty_indices):
             servers.pop(idx)
         if empty_indices and not servers:
             ztp_doc.pop("servers", None)
         if srv_ufm_ops:
             indep_doc["servers.ufm.upgrade"] = srv_ufm_ops
+        if srv_ufm_obs:
+            indep_doc["servers.ufm.obs"] = srv_ufm_obs
 
     ztp_bytes = canonical_collection_cycle_json({
         "domain": "ztp_delivery_v1",
@@ -4639,7 +4719,33 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
         global_path = project / "01-global.yaml"
         global_payload = leaf(project_fd, global_path.name, global_path)
         if parent["inputs"].get("global") != hashlib.sha256(global_payload).hexdigest():
-            raise ValueError("inventory global input SHA-256 drift")
+            domain_ok = False
+            try:
+                cur_doc = safe_load_global_yaml(global_payload.decode("utf-8-sig", errors="strict"))
+                if isinstance(cur_doc, Mapping):
+                    cur_dom = compute_global_yaml_domain_hashes(cur_doc)
+                    expected_ztp_dom = parent.get("ztp_delivery_sha256")
+                    if not expected_ztp_dom and isinstance(parent.get("global_domains"), dict):
+                        expected_ztp_dom = parent["global_domains"].get("ztp_delivery_sha256")
+                    if not expected_ztp_dom and "generation_fd" in locals():
+                        try:
+                            inputs_fd = directory(generation_fd, "inputs", generation_path / "inputs", sealed=True)
+                            frozen_global = leaf(inputs_fd, "global", generation_path / "inputs/global")
+                            old_doc = safe_load_global_yaml(frozen_global.decode("utf-8-sig", errors="strict"))
+                            if isinstance(old_doc, Mapping):
+                                expected_ztp_dom = compute_global_yaml_domain_hashes(old_doc)["ztp_delivery_sha256"]
+                        except Exception:
+                            expected_ztp_dom = None
+                    if (
+                        isinstance(expected_ztp_dom, str)
+                        and expected_ztp_dom
+                        and cur_dom["ztp_delivery_sha256"] == expected_ztp_dom
+                    ):
+                        domain_ok = True
+            except Exception:
+                domain_ok = False
+            if not domain_ok:
+                raise ValueError("inventory global input SHA-256 drift")
         effective = source
         effective_payload = source_payload
         if "generated_inputs" in parent:

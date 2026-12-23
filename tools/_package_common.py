@@ -216,6 +216,11 @@ def select_project_p2p_source(project: Path, explicit: str | None = None) -> Pat
             if parts[0].casefold() == "p2p.xlsx":
                 raise P2PSelectionError("--p2p-file 不能指向 p2p.xlsx 本身")
             path = project / parts[0]
+            if not _p2p_regular_xlsx(path) and not os.path.lexists(path):
+                nested = project / "p2p"
+                nested_candidate = nested / parts[0]
+                if nested.is_dir() and not nested.is_symlink() and _p2p_regular_xlsx(nested_candidate):
+                    path = nested_candidate
         else:
             if parts[0] != "p2p":
                 raise P2PSelectionError("--p2p-file 子目录仅允许 p2p/<工作簿>.xlsx")

@@ -891,13 +891,50 @@ def resolve_trace_policy(
     }
 
 
+def _resolve_trace_owner_ids(path: Path) -> tuple[int, int] | None:
+    """When running as root inside an operator-owned `<project>/99-output-trace`, return `(uid, gid)`."""
+    if os.geteuid() != 0:
+        return None
+    cur = Path(path)
+    for anc in (cur, *cur.parents):
+        if anc.name == "99-output-trace":
+            proj = anc.parent
+            try:
+                pst = proj.lstat()
+            except OSError:
+                return None
+            if stat.S_ISDIR(pst.st_mode) and pst.st_uid != 0:
+                return (pst.st_uid, pst.st_gid)
+            return None
+    return None
+
+
+def _maybe_fchown_trace_fd(fd: int, path: Path) -> None:
+    owner = _resolve_trace_owner_ids(path)
+    if owner is not None:
+        try:
+            os.fchown(fd, owner[0], owner[1])
+        except OSError:
+            pass
+
+
+def _maybe_chown_trace_dir(path: Path) -> None:
+    owner = _resolve_trace_owner_ids(path)
+    if owner is not None:
+        try:
+            os.chown(path, owner[0], owner[1], follow_symlinks=False)
+        except OSError:
+            pass
+
+
 def _ensure_private_dir(path: Path) -> None:
     if os.path.lexists(path):
         st = path.lstat()
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise OSError(errno.EINVAL, f"trace directory component is not a real directory: {path}")
-        if stat.S_IMODE(st.st_mode) != 0o700 and st.st_uid == os.geteuid():
+        if stat.S_IMODE(st.st_mode) != 0o700 and (st.st_uid == os.geteuid() or os.geteuid() == 0):
             os.chmod(path, 0o700)
+        _maybe_chown_trace_dir(path)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -907,8 +944,9 @@ def _ensure_private_dir(path: Path) -> None:
     st = path.lstat()
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise OSError(errno.EINVAL, f"trace directory component is not a real directory: {path}")
-    if st.st_uid == os.geteuid():
+    if st.st_uid == os.geteuid() or os.geteuid() == 0:
         os.chmod(path, 0o700)
+    _maybe_chown_trace_dir(path)
 
 
 def _ensure_trace_pools(trace_dir: Path) -> None:
@@ -924,6 +962,7 @@ def _atomic_write_0600(target: Path, payload: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     try:
         os.fchmod(fd, 0o600)
+        _maybe_fchown_trace_fd(fd, target)
         view = memoryview(payload)
         written = 0
         while written < len(view):
@@ -951,8 +990,9 @@ def _append_0600_line(target: Path, line_bytes: bytes) -> None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"metrics target is not regular: {target}")
-        if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) != 0o600:
+        if (st.st_uid == os.geteuid() or os.geteuid() == 0) and stat.S_IMODE(st.st_mode) != 0o600:
             os.fchmod(fd, 0o600)
+        _maybe_fchown_trace_fd(fd, target)
         os.write(fd, line_bytes)
     finally:
         os.close(fd)
@@ -968,8 +1008,9 @@ def _trace_mutex(trace_dir: Path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"unsafe trace lock file: {lock_path}")
-        if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) != 0o600:
+        if (st.st_uid == os.geteuid() or os.geteuid() == 0) and stat.S_IMODE(st.st_mode) != 0o600:
             os.fchmod(fd, 0o600)
+        _maybe_fchown_trace_fd(fd, lock_path)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield
@@ -1455,6 +1496,7 @@ class TraceSession:
                 lflags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
                 lfd = os.open(lock_path, lflags, 0o600)
                 os.fchmod(lfd, 0o600)
+                _maybe_fchown_trace_fd(lfd, lock_path)
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 os.ftruncate(lfd, 0)
                 os.write(
@@ -1471,6 +1513,7 @@ class TraceSession:
                 )
                 cfd = os.open(console_path, cflags, 0o600)
                 os.fchmod(cfd, 0o600)
+                _maybe_fchown_trace_fd(cfd, console_path)
                 self._console_fd = cfd
                 self._scrubber = StreamingTraceScrubber(self._write_console_sink)
 

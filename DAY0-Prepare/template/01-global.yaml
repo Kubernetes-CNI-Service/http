@@ -93,6 +93,9 @@ common:
   # 交换机跨网络族公共系统基线（会被合并进下方 switches 各族的 system 段）
   # ---------------------------------------------------------------------------
   switch:
+    # [已支持·v3.1.24] Link Monitor Effective-BER 分级告警阈值（改此值免重跑 load）：
+    #   15E-255 < Effective-BER < ber-threshold 显示黄色，>= ber-threshold 显示红色
+    ber-threshold: 1.5E-12
     system:
       config:
         auto-save:

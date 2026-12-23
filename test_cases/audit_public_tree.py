@@ -65,6 +65,14 @@ EMPTY_DIRECTORY_SENTINEL_CONTENT = (
     b"# Retain this empty runtime-output skeleton in source checkouts.\n"
 )
 
+PUBLIC_RUNTIME_SKELETON_READMES = frozenset(
+    {
+        "apps/README.md",
+        "firmware/README.md",
+        "image/README.md",
+    }
+)
+
 # REQ10B's tracked bridge points to the project-specific workspace link that
 # setup creates.  That target contains operator input and must not be public.
 SETUP_RUNTIME_BRIDGE = "infiniband/bringup/xdr-initial-setup/01-global.yaml"
@@ -253,13 +261,13 @@ EXACT_TEST_FIXTURE_EXCEPTIONS = frozenset(
 # prohibited.  Exactly two line authorities is a fail-closed invariant.
 PUBLIC_FACTORY_VERIFIER_PATH = "tools/control_auth.py"
 PUBLIC_FACTORY_VERIFIER_LINE_AUTHORITIES = (
-    (37, "a413f1a3384e97dec91a9e4922d249208698c44286f8f9261e9000d40765dfff"),
-    (38, "243f9cef831ccba33a4bc39ab543aeb971d2f447856475e5c33f16241c42b576"),
+    (37, "912b19701372081b418f767f4d57634b05e8ec90456488ada12b89222ce17348"),
+    (38, "a0ce3c8e88dc89e33c006f97a523eb4cc9b1aa0676e971610f6b64a8110b78d5"),
 )
 PUBLIC_FACTORY_VERIFIER_CONTEXT_START = 36
 PUBLIC_FACTORY_VERIFIER_CONTEXT_END = 39
 PUBLIC_FACTORY_VERIFIER_CONTEXT_DIGEST = (
-    "932ab33f81d127280b118a0c779ee29bb65ff37c46d8417e5316a15808706605"
+    "6e3347ef4641edd92563455de95ddc0a5e49cd22a28f24108042dbd74022f841"
 )
 
 PRIVATE_KEY_RE = re.compile(
@@ -655,6 +663,8 @@ def sensitive_path_finding(relative: str) -> Finding | None:
 
 
 def field_path_finding(relative: str) -> Finding | None:
+    if relative in PUBLIC_RUNTIME_SKELETON_READMES:
+        return None
     path = PurePosixPath(relative)
     parts = path.parts
     if parts[0] in FORBIDDEN_ROOTS or parts[0].startswith(".codex_tmp"):
