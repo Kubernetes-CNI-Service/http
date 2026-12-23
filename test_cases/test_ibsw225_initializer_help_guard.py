@@ -126,7 +126,7 @@ class InitializerHelpGuardTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 0)
         printed = (out.getvalue() + err.getvalue()).strip()
         self.assertRegex(initial._REPOSITORY_REVISION, r"^http-v3\.\d+\.\d+$")
-        self.assertEqual("http-v3.1.23", initial._REPOSITORY_REVISION)
+        self.assertEqual("http-v3.1.24", initial._REPOSITORY_REVISION)
         self.assertEqual(initial._REPOSITORY_REVISION, printed)
         self.assertNotIn("desktop", printed.casefold())
         self.assertIsNone(initial.REPORT_HANDLE)

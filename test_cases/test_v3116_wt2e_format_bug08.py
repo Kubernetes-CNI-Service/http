@@ -631,7 +631,7 @@ class Wp5FormatBringupCompressionTests(unittest.TestCase):
 
         # Red lines: Q-168 3-module limit, _REPOSITORY_REVISION, ATTENTION REQUIRED per-device rows
         self.assertEqual(3, len(INITIAL._H4_REPOSITORY_TOOLS))
-        self.assertEqual("http-v3.1.23", INITIAL._REPOSITORY_REVISION)
+        self.assertEqual("http-v3.1.24", INITIAL._REPOSITORY_REVISION)
         records = {
             f"ib-sw{i:02d}": {
                 "hostname": f"ib-sw{i:02d}",

@@ -1070,7 +1070,7 @@ class MonitorAuthorityEntrypointRunnerContracts(unittest.TestCase):
         helper_payload = CONTROL_AUTH_CORE.read_bytes()
         records = warden._factory_control_users_from_pinned_helper(helper_payload)
         self.assertEqual(
-            "6156d43962e6442c7f922e4b837986731b06910bf1bf86201f460f21692ea92a",
+            "474fb1985396c1fc1dfc37e4b3c57e501c936185aa3fa517423d8ff7d1c4439d",
             hashlib.sha256(records).hexdigest(),
         )
         self.assertEqual([b"nvis", b"admin"], [

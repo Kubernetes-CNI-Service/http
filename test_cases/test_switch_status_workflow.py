@@ -59,7 +59,7 @@ class SwitchStatusCronWorkflowTest(UfmCronCase):
         self.assertEqual(sorted(line.split("|", 1)[0] for line in
                                 (self.root / "planned-ufm").read_text().splitlines()), sorted(UFMS))
         order = self.order.read_text().splitlines()
-        self.assertLess(order.index("generate"), order.index("switch-status"), "after the page refresh")
+        self.assertLess(order.index("switch-status"), order.index("generate"), "before the page refresh")
         self.assertIn("[SWITCH-STATUS] stand-in called", result.stdout, "its lines reach the cron log")
 
         document = self.real("--type", "ufm", "--archive", str(archive),
@@ -137,7 +137,7 @@ class CronWiringTest(unittest.TestCase):
         html_pos = exec_body.index("html_generator, html_flag")
         status_pos = exec_body.index("# Domain 10: Switch status")
         sync_pos = exec_body.index("# Domain 11: Issue Tracker sync")
-        self.assertLess(html_pos, status_pos)
+        self.assertLess(status_pos, html_pos)
         self.assertLess(status_pos, sync_pos)
         status_block = exec_body[status_pos:sync_pos]
         self.assertIn('if env_scope == "prod":', status_block)

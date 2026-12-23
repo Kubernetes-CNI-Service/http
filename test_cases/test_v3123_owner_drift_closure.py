@@ -246,7 +246,7 @@ class D01RetireVerboseFlagsTests(unittest.TestCase):
                     self.assertEqual([], list(self.workdir.iterdir()))
 
     def test_zero_of_50_operator_scripts_accept_v_or_verbose(self) -> None:
-        self.assertEqual(50, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(52, len(REQUIRED_OPERATOR_CLIS))
 
         def _probe_one(idx_rel: tuple[int, str]) -> list[str]:
             idx, rel = idx_rel

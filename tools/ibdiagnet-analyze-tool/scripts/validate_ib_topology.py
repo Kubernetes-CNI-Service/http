@@ -66,14 +66,49 @@ from lib.topology import (  # noqa: E402
     parse_plan,
     port_key,
 )
-from monitor.tools.link_id_ledger import (  # noqa: E402
-    assign_link_ids,
-    canonical_link_key,
-    format_display_id,
-    load_fault_id_map,
-    lookup_fault_id,
-    resolve_project_monitor_dir,
-)
+try:
+    from monitor.tools.link_id_ledger import (  # noqa: E402
+        assign_link_ids,
+        canonical_link_key,
+        format_display_id,
+        load_fault_id_map,
+        lookup_fault_id,
+        resolve_project_monitor_dir,
+    )
+except ImportError:
+    # Standalone shipping fallback when monitor.tools is absent outside the full HTTP repo
+    def resolve_project_monitor_dir(_path: object) -> None:  # type: ignore[misc]
+        return None
+
+    def load_fault_id_map(_monitor_dir: object, _domain: str) -> dict[str, str]:  # type: ignore[misc]
+        return {}
+
+    def lookup_fault_id(*_args: object, **_kwargs: object) -> str:  # type: ignore[misc]
+        return ""
+
+    def format_display_id(numeric_id: str, fault_id: str = "") -> str:  # type: ignore[misc]
+        return f"{fault_id} ({numeric_id})" if fault_id and numeric_id else (fault_id or numeric_id)
+
+    def canonical_link_key(  # type: ignore[misc]
+        domain: str, a_node: object, a_port: object, z_node: object, z_port: object,
+        *, kind: str = "planned", alias_map: object = None,
+    ) -> str:
+        def _ep(n: object, p: object) -> tuple[str, str]:
+            return str(n or "").strip().rstrip(".").casefold(), str(p or "").strip().casefold()
+        lo, hi = sorted((_ep(a_node, a_port), _ep(z_node, z_port)))
+        kt = "undef" if str(kind).startswith("undef") else "plan"
+        return f"{domain}|{kt}|{lo[0]}:{lo[1]}<->{hi[0]}:{hi[1]}"
+
+    def assign_link_ids(  # type: ignore[misc]
+        domain: str, keys: list[str], *, monitor_dir: object = None, persist: bool = False,
+    ) -> dict[str, str]:
+        seq = 200001 if domain == "ib" else 100001
+        out: dict[str, str] = {}
+        for k in sorted(set(keys)):
+            if k:
+                out[k] = str(seq)
+                seq += 1
+        return out
 
 
 DEFAULT_PROFILE_CATALOG = _TOOL_ROOT / "config" / "port_profiles.csv"

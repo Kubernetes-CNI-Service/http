@@ -844,11 +844,20 @@ def _load_location_payload(
     *,
     expected_p2p_sha256: str | None = None,
 ) -> dict[str, object]:
-    """Validate and load `<p2p_stem>-location.json` via `ztp.tools.p2p_standardize`."""
+    """Validate and load `<p2p_stem>-location.json` via `ztp.tools.p2p_standardize` (with stdlib JSON fallback)."""
     try:
         from ztp.tools.p2p_standardize import read_location_json
-    except ImportError as exc:
-        raise ValueError(f"location JSON support module unavailable: {exc}") from exc
+    except ImportError:
+        try:
+            doc = json.loads(location_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"invalid location JSON {location_path}: {exc}") from exc
+        if not isinstance(doc, dict) or doc.get("schema") != "p2p-device-locations-v1":
+            raise ValueError(f"unsupported location JSON schema in {location_path}")
+        src_p2p = doc.get("source_p2p")
+        if expected_p2p_sha256 and isinstance(src_p2p, dict) and src_p2p.get("sha256") != expected_p2p_sha256:
+            raise ValueError("location JSON source_p2p sha256 mismatch")
+        return doc
     return read_location_json(
         location_path,
         expected_p2p_sha256=expected_p2p_sha256,
@@ -864,7 +873,20 @@ def resolve_eth_device_location(
     """Resolve Ethernet source device `SU/POD` location, defaulting to `'Core'`."""
     if location_payload is None:
         return "Core"
-    from ztp.tools.p2p_standardize import lookup_device_location
+    try:
+        from ztp.tools.p2p_standardize import lookup_device_location
+    except ImportError:
+        scoped = location_payload.get("scoped_locations")
+        locs = location_payload.get("locations")
+        raw = str(device_name or "").strip()
+        for cand in (raw.casefold(), raw.split(".", 1)[0].casefold()):
+            if not cand:
+                continue
+            if isinstance(scoped, Mapping) and f"eth:{cand}" in scoped and scoped[f"eth:{cand}"]:
+                return str(scoped[f"eth:{cand}"])
+            if isinstance(locs, Mapping) and cand in locs and locs[cand]:
+                return str(locs[cand])
+        return "Core"
 
     return lookup_device_location(
         location_payload,

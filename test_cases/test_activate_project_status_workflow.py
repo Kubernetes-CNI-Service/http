@@ -128,7 +128,7 @@ class UfmProjectSandbox:
         book.active["A1"] = "fixture"
         book.save(self.project / "Site P2P_v1.0.xlsx")
         self.image = self.http / "image"
-        self.image.mkdir()
+        self.image.mkdir(exist_ok=True)
         (self.image / "ufm.lic").write_bytes(b"fixture license\n")
 
     def run(self, argv: list[str]) -> subprocess.CompletedProcess:

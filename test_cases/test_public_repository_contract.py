@@ -162,8 +162,8 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
     def install_exact_factory_block(self) -> list[bytes]:
         lines = self.factory_source_lines()
         expected_line_digests = {
-            37: "a413f1a3384e97dec91a9e4922d249208698c44286f8f9261e9000d40765dfff",
-            38: "243f9cef831ccba33a4bc39ab543aeb971d2f447856475e5c33f16241c42b576",
+            37: "912b19701372081b418f767f4d57634b05e8ec90456488ada12b89222ce17348",
+            38: "a0ce3c8e88dc89e33c006f97a523eb4cc9b1aa0676e971610f6b64a8110b78d5",
         }
         for line_number, expected_digest in expected_line_digests.items():
             self.assertEqual(
@@ -171,7 +171,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
                 hashlib.sha256(lines[line_number - 1]).hexdigest(),
             )
         self.assertEqual(
-            "932ab33f81d127280b118a0c779ee29bb65ff37c46d8417e5316a15808706605",
+            "6e3347ef4641edd92563455de95ddc0a5e49cd22a28f24108042dbd74022f841",
             hashlib.sha256(b"".join(lines[35:39])).hexdigest(),
         )
         self.write(

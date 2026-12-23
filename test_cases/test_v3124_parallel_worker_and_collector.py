@@ -725,8 +725,8 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
             first_html_idx = steps_nvl.index("monitor-html")
             self.assertLess(last_sw_idx, first_html_idx, f"switch-status must run BEFORE monitor-html: {steps_nvl}")
 
-            # B) Non-root (`euid != 0`) ETH run: `post-collect.py` runs WITHOUT sudo and with `HTTP_TOPOLOGY_REFRESH_DEFER_HTML=1`,
-            #    while `MONITOR-HTML` runs via `sudo` AFTER `switch-status`!
+            # B) Non-root (`euid != 0`) ETH run (`V5-T01` + `#8`): `switch-status` runs BEFORE `ETH-CLOSED-LOOP`,
+            #    which dispatches `post-collect.py --no-p2p-convert` once via `sudo` (no duplicate `MONITOR-HTML` sudo)!
             order_log.unlink()
             r_eth = subprocess.run(
                 [sys.executable, "-B", str(root / "monitor/collector-cron.py"), "--network", "ethernet", "--scope", "prod"],
@@ -740,21 +740,21 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
             self.assertEqual(0, r_eth.returncode, r_eth.stdout + r_eth.stderr)
             events_eth = [json.loads(ln) for ln in order_log.read_text(encoding="utf-8").splitlines()]
             eth_post = next(e for e in events_eth if e["step"] == "eth-post-collect")
-            self.assertEqual("1", eth_post["defer_html"])
+            self.assertIn("--no-p2p-convert", eth_post["argv"])
 
             sudo_calls = [json.loads(ln) for ln in sudo_log.read_text(encoding="utf-8").splitlines()] if sudo_log.exists() else []
-            self.assertFalse(
-                any("post-collect.py" in " ".join(c) for c in sudo_calls),
-                f"ETH post-collect.py must NOT run via sudo on non-root runs: {sudo_calls}",
-            )
             self.assertTrue(
+                any("post-collect.py" in " ".join(c) and "--no-p2p-convert" in c for c in sudo_calls),
+                f"ETH-CLOSED-LOOP must dispatch post-collect.py --no-p2p-convert via single sudo step: {sudo_calls}",
+            )
+            self.assertFalse(
                 any("generate-monitor-html.py" in " ".join(c) for c in sudo_calls),
-                f"MONITOR-HTML should run via sudo after switch-status: {sudo_calls}",
+                f"collector-cron must NOT invoke a second duplicate generate-monitor-html.py on ETH runs: {sudo_calls}",
             )
             steps_eth = [e["step"] for e in events_eth]
             self.assertLess(
                 max(i for i, s in enumerate(steps_eth) if s == "switch-status"),
-                steps_eth.index("monitor-html"),
+                steps_eth.index("eth-post-collect"),
                 steps_eth,
             )
 

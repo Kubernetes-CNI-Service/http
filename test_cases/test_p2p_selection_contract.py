@@ -551,13 +551,21 @@ class P1ProjectRulesTemplateTests(unittest.TestCase):
             payload = b"".join(lines[first_rule:])
             # Reinsert exactly the two retired IB blocks for the old-byte
             # comparison only. Both parsers below still see the new payload.
-            boundary = b"BF-P2,enP22s22f1np1\n\n[SMC-B300]\n\n[Gigabyte]\n"
+            boundary = (
+                b"BF-P2,enP22s22f1np1\n"
+                b"P1,enP22s22f0np0\nP2,enP22s22f1np1\n\n"
+                b"[SMC-B300]\n\n"
+                b"[Gigabyte]\n"
+                b"BF-P1,enP22s22f0np0\nBF-P2,enP22s22f1np1\n"
+                b"P1,enP22s22f0np0\nP2,enP22s22f1np1\n"
+            )
             self.assertEqual(payload.count(boundary), 1)
             original = payload.replace(boundary, (
                 b"BF-P2,enP22s22f1np1\n"
                 b"G1,ibp3s0\nG2,ibP2p3s0\nG3,ibP16p3s0\nG4,ibP18p3s0\n\n[SMC-B300]\n"
                 b"1,ibp61s0\n2,ibp95s0\n3,ibp23s0\n4,ibp112s0\n"
                 b"5,ibp220s0\n6,ibp186s0\n7,ibp237s0\n8,ibp151s0\n\n[Gigabyte]\n"
+                b"BF-P1,enP22s22f0np0\nBF-P2,enP22s22f1np1\n"
             ))
             self.assertEqual(hashlib.sha256(original).hexdigest(), payload_sha)
             bare = root / "reviewed-payload.log"

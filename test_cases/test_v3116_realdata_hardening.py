@@ -638,8 +638,8 @@ class BackupSetupProjectRulesAndMonitorAirTests(unittest.TestCase):
                 "PFC-Send,Oper-Status,Peer,Peer-Interface\n"
             )
             # Historical snapshots >30 days older than wall-clock datetime.now():
-            # 20261018-1200 and 20261016-1200 are within 3 days of max_snap_ts (2026-10-18 12:00);
-            # 20261010-1200 is 8 days older than max_snap_ts and must be outside the 3-day window.
+            # 20261018-1200 and 20261016-1200 are within 8 days of max_snap_ts (2026-10-18 12:00);
+            # 20261009-1200 is 9 days older than max_snap_ts and must be outside the 8-day window.
             (spx_link / "20261018-1200.csv").write_text(
                 csv_header + "AIR-oob-leaf01,swp1,1E-12,0,1,2026-10-18,12:00:00,0,0,0,up,AIR-oob-spine01,swp1\n",
                 encoding="utf-8",
@@ -648,8 +648,8 @@ class BackupSetupProjectRulesAndMonitorAirTests(unittest.TestCase):
                 csv_header + "AIR-oob-leaf01,swp1,1E-12,0,0,2026-10-16,12:00:00,0,0,0,up,AIR-oob-spine01,swp1\n",
                 encoding="utf-8",
             )
-            (spx_link / "20261010-1200.csv").write_text(
-                csv_header + "AIR-oob-leaf99,swp9,1E-5,9,9,2026-10-10,12:00:00,0,0,0,down,AIR-oob-spine01,swp9\n",
+            (spx_link / "20261009-1200.csv").write_text(
+                csv_header + "AIR-oob-leaf99,swp9,1E-5,9,9,2026-10-09,12:00:00,0,0,0,down,AIR-oob-spine01,swp9\n",
                 encoding="utf-8",
             )
 

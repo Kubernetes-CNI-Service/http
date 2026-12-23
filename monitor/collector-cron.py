@@ -5208,11 +5208,20 @@ class CollectorRun:
         if self.nv_hosts and not self.collect_nv_link():
             collection_failed = True
 
-        # Post-collection analysis & monitor.html refresh
+        # Post-collection analysis, switch-status & monitor.html refresh
         post_collect = self.base / "post-collect.py"
         html_generator = self.http_root / "monitor/generate-monitor-html.py"
         env_scope = self.collection_env or "prod"
         eth_publish_allowed = True
+
+        # Domain 10: Switch status (runs BEFORE MONITOR-HTML so fresh statuses appear on first pass)
+        if env_scope == "prod":
+            if not self.eth_archive:
+                self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
+            self.switch_status("ib", self.ib_info_archive, self.planned_devices)
+            self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
+            if self.ufm_candidates:
+                self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
 
         if self.eth_archive:
             eth_reports = self.base / "99-output-p2p"
@@ -5223,30 +5232,41 @@ class CollectorRun:
                 if (_script_mentions(post_collect, '"--scope"') and not _script_mentions(post_collect, '"--environment"'))
                 else "--environment"
             )
-            if not post_collect.is_file():
+            if self.cron_collect_only:
+                post_rc = self.with_report_writer(
+                    eth_reports,
+                    lambda: self.run_root_step(
+                        "ETH-CLOSED-LOOP",
+                        post_collect,
+                        "--archive",
+                        self.eth_archive,
+                        post_env_flag,
+                        env_scope,
+                        "--no-p2p-convert",
+                    ),
+                )
+                if post_rc == 1:
+                    self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
+                    collection_failed = True
+            elif not post_collect.is_file():
                 self.log(f"[ETH-CLOSED-LOOP] ERROR: missing post-collection script: {post_collect}")
                 collection_failed = True
             else:
-                if env_scope == "prod" and self.eth_archive_full_complete and not self.cron_collect_only:
+                if env_scope == "prod" and self.eth_archive_full_complete:
                     eth_publish_allowed = self._check_publish_every_cycles("eth", self.eth_archive)
                 post_args = [_python_bin(), str(post_collect), "--archive", self.eth_archive, post_env_flag, env_scope]
-                if self.cron_collect_only:
-                    post_args.append("--no-p2p-convert")
                 activity_context = bool(self.context_data is not None and "activity" in self.context_data)
                 if activity_context:
                     post_args.extend(["--worker-context-fd", "0"])
-                eth_post_env = dict(os.environ)
-                eth_post_env["HTTP_TOPOLOGY_REFRESH_DEFER_HTML"] = "1"
 
                 if (
                     self.area == "ethernet"
                     and not activity_context
-                    and not self.cron_collect_only
                     and (self.base / "eth-status").is_dir()
                     and eth_publish_allowed
                 ):
                     self.eth_post_dispatched_async = True
-                    bg_env = dict(eth_post_env)
+                    bg_env = dict(os.environ)
                     bg_env["HTTP_ZTP_ETH_HANDOFF"] = "background"
                     bg_env["HTTP_ZTP_ETH_PLAN_RECORD"] = self.eth_plan_record_file
                     res = _run_cmd(post_args, env=bg_env, stdin=subprocess.DEVNULL)
@@ -5261,7 +5281,7 @@ class CollectorRun:
                             os.lseek(self.args.worker_context_fd, 0, os.SEEK_SET)  # type: ignore[arg-type]
                         except OSError:
                             pass
-                        r = _run_cmd(post_args, env=eth_post_env, stdin=self.args.worker_context_fd)
+                        r = _run_cmd(post_args, stdin=self.args.worker_context_fd)
                         if r.stdout:
                             sys.stdout.write(r.stdout)
                         if r.stderr:
@@ -5271,7 +5291,7 @@ class CollectorRun:
                     post_rc = self.with_report_writer(eth_reports, _run_act)
                 else:
                     def _run_sync_eth() -> int:
-                        r = _run_cmd(post_args, env=eth_post_env, stdin=subprocess.DEVNULL)
+                        r = _run_cmd(post_args, stdin=subprocess.DEVNULL)
                         if r.stdout:
                             sys.stdout.write(r.stdout)
                         if r.stderr:
@@ -5336,18 +5356,6 @@ class CollectorRun:
                 if r_nvl.returncode != 0:
                     self.log("[NVL-CLOSED-LOOP] WARN: NVLink post-collection handoff failed")
 
-        # Domain 10: Switch status (runs BEFORE MONITOR-HTML so fresh statuses appear on first pass)
-        if env_scope == "prod":
-            if not self.eth_archive or self.eth_post_dispatched_async or self.cron_collect_only:
-                self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
-            self.switch_status("ib", self.ib_info_archive, self.planned_devices)
-            self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
-            if self.ufm_candidates:
-                self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
-
-        self._reclaim_status_dirs_to_project_owner()
-
-        if self.eth_archive or self.info_archive or self.link_archive or self.ufm_collected:
             if os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
                 self.log(f"[MONITOR-HTML] deferred scope={env_scope} (HTTP_TOPOLOGY_REFRESH_DEFER_HTML=1)")
             else:
@@ -5373,6 +5381,8 @@ class CollectorRun:
                         collection_failed = True
                     else:
                         self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
+
+        self._reclaim_status_dirs_to_project_owner()
 
         # Domain 11: Issue Tracker sync (NEVER on --devices subset, partial, or deferred cycle!)
         is_subset_run = bool(

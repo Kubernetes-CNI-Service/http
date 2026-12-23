@@ -5884,7 +5884,12 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertFalse(hasattr(self.monitor, "render_eth_card"))
         eth_hdr = self.monitor.render_family_headers("eth")
         self.assertLess(eth_hdr.index(">BGP</th>"), eth_hdr.index(">HA</th>"))
-        self.assertIn('>NTP Sync</th><th data-col="interfaces">Interfaces (A/P/T)</th><th data-col="bgp">BGP</th><th data-col="bond">HA</th><th data-col="upgrade">Upgrade Needed</th><th data-col="health">Health</th>', eth_hdr)
+        self.assertIn(
+            '>NTP Sync</th><th data-col="interfaces" class="th-sw-net">Interfaces (A/P/T)</th>'
+            '<th data-col="bgp" class="th-sw-net">BGP</th><th data-col="bond" class="th-sw-net">HA</th>'
+            '<th data-col="upgrade" class="th-sw-hlth">Upgrade Needed</th><th data-col="health" class="th-sw-hlth">Health</th>',
+            eth_hdr,
+        )
         self.assertIn("SWITCH_LIST_COLUMN_COUNT = 23", source)
         self.assertNotIn('colspan="20"', source)
         missing = self.monitor.render_sw_list_row(
@@ -6417,7 +6422,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertIn('aria-label="用户手册章节"', text)
         self.assertIn('aria-label="本页目录"', text)
         self.assertNotRegex(text, r'<(?:script|link)[^>]+(?:src|href)=["\']https?://')
-        self.assertIn('data-manual-version="v3.1.23"', text)
+        self.assertIn('data-manual-version="v3.1.24"', text)
         self.assertIn("Native/systemd", text)
         self.assertIn("host-tools/deploy.sh", text)
 
@@ -6468,7 +6473,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
 
     def test_user_manual_starts_each_version_with_release_notes(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        self.assertIn("HTTP-ZTP v3.1.23 部署与运维手册", text)
+        self.assertIn("HTTP-ZTP v3.1.24 部署与运维手册", text)
         self.assertIn("1. 部署模式总览与双闭环", text)
 
     def test_user_manual_names_each_supported_scenario_and_its_boundary(self):

@@ -377,10 +377,11 @@ def path_without_docker(path, farm):
             kept.append(directory)
             continue
         copy = Path(farm) / str(index)
-        copy.mkdir(parents=True)
-        for entry in os.listdir(directory):
-            if entry != "docker":
-                (copy / entry).symlink_to(os.path.join(directory, entry))
+        if not copy.exists():
+            copy.mkdir(parents=True)
+            for entry in os.listdir(directory):
+                if entry != "docker":
+                    (copy / entry).symlink_to(os.path.join(directory, entry))
         kept.append(str(copy))
     return os.pathsep.join(kept)
 
