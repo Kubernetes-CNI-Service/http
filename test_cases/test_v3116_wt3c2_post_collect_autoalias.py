@@ -28,6 +28,7 @@ Covers:
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import io
@@ -764,17 +765,21 @@ if args.payload_json:
     def test_ib_post_collect_publishes_ib_post_collect_b_v1_with_underscore_node_and_rotation(self) -> None:
         # Seed a yesterday dated receipt in ib-status to prove collection_archive.py rotation runs!
         self.ib_status_dir.mkdir(parents=True, mode=0o750)
-        old_b_receipt = self.ib_status_dir / "20261216-0100-prod-0000000000000001_ufm_01.b-receipt.json"
+        now_utc = datetime.now(timezone.utc)
+        today_ymd = now_utc.strftime("%Y%m%d")
+        yday = (now_utc - timedelta(days=1)).strftime("%Y%m%d")
+        old_b_receipt = self.ib_status_dir / f"{yday}-0100-prod-0000000000000001_ufm_01.b-receipt.json"
         old_b_receipt.write_text('{"schema": "ib-post-collect-b-v1"}\n', encoding="utf-8")
 
-        run_id = "20261217-0200-prod-0123456789abcdef"
+        run_id = f"{today_ymd}-0200-prod-0123456789abcdef"
+        expected_epoch = datetime.strptime(f"{today_ymd}-0200", "%Y%m%d-%H%M").replace(tzinfo=timezone.utc).timestamp()
         archive, done = self._make_run_archive(run_id, node="ufm_01")
         completed = self._run_ib_post("--archive", str(archive))
         self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
 
         # Verify managed entrypoint `infiniband/monitor/analyze-tool` and `.12 §1.3` CLI flags!
         call = json.loads(self.log_jsonl.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(1797472800.0, call["collected_epoch"])
+        self.assertEqual(expected_epoch, call["collected_epoch"])
         self.assertEqual(str(self.loc_json.resolve()), call["location_json"])
         # Auto-alias extracted SITE01-ib-srv01 -> 04-device-aliases.csv created & passed!
         aliases_csv = self.project / "04-device-aliases.csv"
@@ -793,7 +798,7 @@ if args.payload_json:
         self.assertEqual("ufm_01", latest_b["node"])
         self.assertEqual("ibdiagnet", latest_b["kind"])
         self.assertFalse(latest_b["degraded"])
-        self.assertEqual(1797472800.0, latest_b["collected_epoch"])
+        self.assertEqual(expected_epoch, latest_b["collected_epoch"])
         self.assertEqual({"rc": "0", "reason": "", "hostname": "ufm_01.example.test"}, latest_b["collector"])
         self.assertEqual({"name": done.name, "sha256": _sha256_file(done)}, latest_b["done"])
         self.assertEqual(
@@ -832,7 +837,7 @@ if args.payload_json:
         self.assertEqual(latest_b, json.loads(per_run_b.read_text(encoding="utf-8")))
 
         # Verify yesterday's dated file in ib-status was bundled by collection_archive.py!
-        self.assertTrue((self.ib_status_dir / "20261216-daily.tar.gz").is_file())
+        self.assertTrue((self.ib_status_dir / f"{yday}-daily.tar.gz").is_file())
         self.assertFalse(old_b_receipt.exists())
 
     def test_ib_payload_json_failures_preserve_prior_latest_b_json(self) -> None:
@@ -1208,7 +1213,10 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
         )
 
         # Yesterday dated receipt in nvl-status to test collection_archive.py rotation
-        old_nvl_receipt = nvl_status_dir / "20261216-0100.b-receipt.json"
+        now_utc = datetime.now(timezone.utc)
+        today_ymd = now_utc.strftime("%Y%m%d")
+        yday = (now_utc - timedelta(days=1)).strftime("%Y%m%d")
+        old_nvl_receipt = nvl_status_dir / f"{yday}-0100.b-receipt.json"
         old_nvl_receipt.write_text('{"schema": "nvl-post-collect-b-v1"}\n', encoding="utf-8")
 
         # Today's NVLink archive (pod1-nvsw01 healthy, pod1-nvsw02 PSU fail so switch-status emits a row!)
@@ -1217,13 +1225,13 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
             "PSU1       A3          PWR-NV   SNNVPSU0001   fail   psu ",
         )
         info_archive = _make_tar_gz(
-            nvsw_info_dir / "20261217-0300.tar.gz",
+            nvsw_info_dir / f"{today_ymd}-0300.tar.gz",
             {
                 "pod1-nvsw01.info": _write_nvlink_info_text("pod1-nvsw01").encode("utf-8"),
                 "pod1-nvsw02.info": bad_nvsw02.encode("utf-8"),
             },
         )
-        link_csv = nvsw_link_dir / "20261217-0300.csv"
+        link_csv = nvsw_link_dir / f"{today_ymd}-0300.csv"
         link_csv.write_text("Device,Port,Peer,PeerPort\npod1-nvsw01,acp1,tray01,gpu1\n", encoding="utf-8")
 
         completed = subprocess.run(
@@ -1261,7 +1269,7 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
         self.assertEqual("pod1-nvsw02", sw_doc["rows"][0]["Host Name"])
 
         self.assertTrue((self.root / "monitor/monitor.html").is_file())
-        self.assertTrue((nvl_status_dir / "20261216-daily.tar.gz").is_file())
+        self.assertTrue((nvl_status_dir / f"{yday}-daily.tar.gz").is_file())
         self.assertFalse(old_nvl_receipt.exists())
 
         # Corrupt NVLink archive must fail closed (rc=2) and preserve prior latest-b.json!
