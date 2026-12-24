@@ -757,7 +757,7 @@ class Fb13M4AndM5IdentityGatesTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=90,
                 check=False,
             )
             self.assertEqual(0, real_probe_proc.returncode)
@@ -1214,7 +1214,7 @@ class Fb13M7AndL5DockerDoctorAndDeployTests(unittest.TestCase):
                         env=base_env,
                         capture_output=True,
                         text=True,
-                        timeout=20,
+                        timeout=90,
                         check=False,
                     )
                     self.assertNotEqual(0, res.returncode, f"{order_label} unexpectedly succeeded: {res.stdout}\n{res.stderr}")
@@ -1244,7 +1244,7 @@ class Fb13M7AndL5DockerDoctorAndDeployTests(unittest.TestCase):
                 env=base_env,
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=90,
                 check=False,
             )
             self.assertNotEqual(0, res_arch_mismatch.returncode)

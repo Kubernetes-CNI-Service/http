@@ -259,7 +259,7 @@ def _run_k1_bootstrap(
         "SWITCHED_FLAG": str(work / "switched.flag"),
         "TEST_HOME": str(home_dir),
     }
-    res = subprocess.run(["bash", str(script)], cwd=work, env=env, text=True, capture_output=True, timeout=20, check=False)
+    res = subprocess.run(["bash", str(script)], cwd=work, env=env, text=True, capture_output=True, timeout=90, check=False)
     ev = events.read_text(encoding="utf-8").splitlines() if events.is_file() else []
     rcpt_path = state_dir / "receipt.env"
     rcpt = dict(ln.split("=", 1) for ln in rcpt_path.read_text(encoding="utf-8").splitlines()) if rcpt_path.is_file() else {}

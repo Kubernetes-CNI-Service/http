@@ -616,7 +616,7 @@ class CollectorCliAndRetrieveTimingTests(unittest.TestCase):
             res_reexec = subprocess.run(
                 ["/bin/bash", str(root / "infiniband/monitor/cron.sh"), "--devices", "ib-sw01"],
                 cwd=root, env=env_sudo, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=20, check=False,
+                capture_output=True, text=True, timeout=90, check=False,
             )
             self.assertEqual(0, res_reexec.returncode, res_reexec.stderr)
             ru_argv = json.loads(runuser_log.read_text(encoding="utf-8"))

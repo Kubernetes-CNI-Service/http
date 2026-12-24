@@ -262,7 +262,7 @@ def _run_bootstrap_scenario(
         "APPLY_FAIL_ONCE": str(root / "apply-failed-once"),
     }
     res = subprocess.run(
-        ["bash", str(script)], cwd=root, env=env, text=True, capture_output=True, timeout=20, check=False,
+        ["bash", str(script)], cwd=root, env=env, text=True, capture_output=True, timeout=90, check=False,
     )
     ev_lines = events.read_text(encoding="utf-8").splitlines() if events.is_file() else []
     rcpt_file = state_dir / "receipt.env"

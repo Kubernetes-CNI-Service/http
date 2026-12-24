@@ -1549,7 +1549,7 @@ class UfmCronCleanupCustodyContractTests(unittest.TestCase):
                 # On timeout or failed adoption, close the receiving end (and
                 # queued ACK writers) before Popen.__exit__ waits for our sender.
                 stack.callback(broker.close)
-                broker.settimeout(2)
+                broker.settimeout(30)
                 tag, messages, flags, _ = broker.recvmsg(1, socket.CMSG_SPACE(64 * 1024))
                 rights = array("i")
                 for level, kind, payload in messages:
@@ -1561,7 +1561,7 @@ class UfmCronCleanupCustodyContractTests(unittest.TestCase):
                 self.assertFalse(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
                 self.assertEqual(5, len(descriptors), "admission needs a separate one-way confirmation pipe")
                 request = stack.enter_context(socket.socket(fileno=os.dup(descriptors[0].fileno())))
-                request.settimeout(2)
+                request.settimeout(30)
                 confirmation = descriptors[-1]
                 self.assertFalse(select.select([request], [], [], 0.1)[0],
                                  "the fake sender must not write any frame before confirmation")

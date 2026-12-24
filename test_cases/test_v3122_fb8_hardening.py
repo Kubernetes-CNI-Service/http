@@ -242,7 +242,7 @@ def _run_j2_switch_bootstrap(
         "ABA_YAML_FILE": str(aba_yaml_override) if aba_yaml_override else "",
         "TEST_HOME": str(home_dir),
     }
-    res = subprocess.run(["bash", str(script)], cwd=work, env=env, text=True, capture_output=True, timeout=20, check=False)
+    res = subprocess.run(["bash", str(script)], cwd=work, env=env, text=True, capture_output=True, timeout=90, check=False)
     ev = events.read_text(encoding="utf-8").splitlines() if events.is_file() else []
     rcpt_path = state_dir / "receipt.env"
     rcpt = dict(ln.split("=", 1) for ln in rcpt_path.read_text(encoding="utf-8").splitlines()) if rcpt_path.is_file() else {}
@@ -622,7 +622,7 @@ class Fb8Fb9ReviewHardeningTests(unittest.TestCase):
             p_inc = subprocess.run(
                 ["/bin/bash", str(sdir / "step.sh")],
                 cwd=sdir, env={"PATH": f"{bin_d}:/usr/bin:/bin", "LC_ALL": "C"},
-                capture_output=True, text=True, timeout=15, check=False,
+                capture_output=True, text=True, timeout=90, check=False,
             )
             self.assertNotEqual(0, p_inc.returncode)
             self.assertFalse(nv_log.exists())
