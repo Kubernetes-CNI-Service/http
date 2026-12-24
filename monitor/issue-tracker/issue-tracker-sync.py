@@ -2913,27 +2913,50 @@ def _load_current_eth_lldpq_endpoints(
     project: Path,
     monitor_dir: Path | None,
     alias_map: Mapping[str, str],
-) -> set[tuple[str, str]] | None:
+) -> tuple[set[tuple[str, str, str]] | None, str]:
     eff_mon = monitor_dir if monitor_dir is not None else (project / "99-output-monitor")
     candidates: list[Path] = []
+    saw_artifact = False
+
     it_payload = eff_mon / "ethernet/issue-tracker/eth-lldpq.json"
-    if it_payload.is_file() and not it_payload.is_symlink():
+    if os.path.lexists(it_payload):
+        saw_artifact = True
+        if not it_payload.is_file() or it_payload.is_symlink():
+            return None, "corrupted"
         candidates.append(it_payload)
 
+    seen_st_dirs: set[Path] = set()
     for st_dir in (eff_mon / "ethernet/eth-status", project / "99-output-monitor/ethernet/eth-status"):
-        if not st_dir.is_dir():
+        try:
+            st_real = st_dir.resolve()
+        except OSError:
             continue
+        if st_real in seen_st_dirs or not st_dir.is_dir():
+            continue
+        seen_st_dirs.add(st_real)
         lb = st_dir / "latest-b.json"
-        if lb.is_file() and not lb.is_symlink():
+        if os.path.lexists(lb):
+            saw_artifact = True
+            if not lb.is_file() or lb.is_symlink():
+                return None, "corrupted"
             try:
-                lb_doc = json.loads(lb.read_text(encoding="utf-8"))
-                pay_p = Path(str(((lb_doc.get("payload") or {}).get("path")) or ""))
-                if pay_p.is_file() and not pay_p.is_symlink() and pay_p not in candidates:
-                    candidates.append(pay_p)
+                lb_doc = json.loads(lb.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+                if not isinstance(lb_doc, dict):
+                    return None, "corrupted"
+                pay_raw = str(((lb_doc.get("payload") or {}).get("path")) or "").strip()
+                if pay_raw:
+                    pay_p = Path(pay_raw)
+                    if not pay_p.is_file() or pay_p.is_symlink():
+                        return None, "corrupted"
+                    if pay_p not in candidates:
+                        candidates.append(pay_p)
             except Exception:
-                pass
+                return None, "corrupted"
+        raw_dated = list(st_dir.glob("*-eth-lldpq.json"))
+        if raw_dated:
+            saw_artifact = True
         dated = sorted(
-            (p for p in st_dir.glob("*-eth-lldpq.json") if p.is_file() and not p.is_symlink()),
+            (p for p in raw_dated if p.is_file() and not p.is_symlink()),
             key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )
@@ -2941,36 +2964,68 @@ def _load_current_eth_lldpq_endpoints(
             if dp not in candidates:
                 candidates.append(dp)
 
-    for cand in candidates:
-        try:
-            doc = json.loads(cand.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
-            if not isinstance(doc, dict):
+    if not saw_artifact and not candidates:
+        return None, "absent"
+    if not candidates:
+        return None, "corrupted"
+
+    def _add_triple(target: set[tuple[str, str, str]], ld: str, lp: str, zd: str) -> None:
+        p_norm = _norm_cabling_port(lp)
+        a_variants = {
+            _norm_cabling_dev(ld, alias_map),
+            ld.rstrip(".").split(".", 1)[0].casefold(),
+        }
+        z_variants = {
+            _norm_cabling_dev(zd, alias_map),
+            zd.rstrip(".").split(".", 1)[0].casefold(),
+        }
+        for av in a_variants:
+            if not av:
                 continue
-            endpoints: set[tuple[str, str]] = set()
-            if isinstance(doc.get("rows"), list):
-                for row in doc["rows"]:
+            for zv in z_variants:
+                if zv:
+                    target.add((av, p_norm, zv))
+
+    cand = candidates[0]
+    try:
+        doc = json.loads(cand.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        if not isinstance(doc, dict):
+            return None, "corrupted"
+        eligible_pairs: set[tuple[str, str, str]] = set()
+        if isinstance(doc.get("rows"), list):
+            for row in doc["rows"]:
+                if not isinstance(row, dict):
+                    return None, "corrupted"
+                ld = str(row.get("local_device") or "").strip()
+                lp = str(row.get("local_port") or "").strip()
+                zd = str(row.get("expected_device") or row.get("remote_device") or "").strip()
+                if ld and lp and zd:
+                    _add_triple(eligible_pairs, ld, lp, zd)
+            return eligible_pairs, "loaded"
+        if any(isinstance(doc.get(k), list) for k in ("matching_links", "miswired_links", "missing_links")):
+            for grp_k in ("matching_links", "miswired_links", "missing_links"):
+                grp_val = doc.get(grp_k)
+                if grp_val is not None and not isinstance(grp_val, list):
+                    return None, "corrupted"
+                for row in grp_val or ():
                     if not isinstance(row, dict):
-                        continue
-                    ld = str(row.get("local_device") or "").strip()
-                    lp = str(row.get("local_port") or "").strip()
-                    if ld and lp:
-                        endpoints.add((_norm_cabling_dev(ld, alias_map), _norm_cabling_port(lp)))
-                        endpoints.add((ld.rstrip(".").split(".", 1)[0].casefold(), _norm_cabling_port(lp)))
-                return endpoints
-            if any(isinstance(doc.get(k), list) for k in ("matching_links", "miswired_links", "missing_links")):
-                for grp_k in ("matching_links", "miswired_links", "missing_links"):
-                    for row in doc.get(grp_k) or ():
-                        if not isinstance(row, dict):
-                            continue
-                        ld = str(row.get("device_a") or row.get("local_device") or "").strip()
-                        lp = str(row.get("interface_a") or row.get("local_port") or "").strip()
-                        if ld and lp:
-                            endpoints.add((_norm_cabling_dev(ld, alias_map), _norm_cabling_port(lp)))
-                            endpoints.add((ld.rstrip(".").split(".", 1)[0].casefold(), _norm_cabling_port(lp)))
-                return endpoints
-        except Exception:
-            continue
-    return None
+                        return None, "corrupted"
+                    ld = str(row.get("device_a") or row.get("local_device") or "").strip()
+                    lp = str(row.get("interface_a") or row.get("local_port") or "").strip()
+                    zd = str(
+                        row.get("expected_device_b")
+                        or row.get("planned_device_b")
+                        or row.get("expected_device")
+                        or row.get("device_b")
+                        or row.get("remote_device")
+                        or ""
+                    ).strip()
+                    if ld and lp and zd:
+                        _add_triple(eligible_pairs, ld, lp, zd)
+            return eligible_pairs, "loaded"
+    except Exception:
+        return None, "corrupted"
+    return None, "corrupted"
 
 
 def sync_eth_cabling_a_su(
@@ -2983,23 +3038,39 @@ def sync_eth_cabling_a_su(
     engine_python: str = sys.executable,
     service: Any = None,
     monitor_dir: Path | None = None,
+    allow_online_write: bool = False,
     log: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    """Backfill empty/stale `A-SU` (`Local SU Number`) cells on `ETH Cabling` via `<p2p>-location.json`."""
+    """Compute (or with `allow_online_write=True`, backfill) empty `A-SU` cells on `ETH Cabling` via `<p2p>-location.json`."""
     emit = log if log is not None else (lambda _m: None)
     loc_path = _find_project_location_json(project)
     if loc_path is None:
-        return {"status": "no-location-json", "updated": 0}
+        return {"status": "no-location-json", "updated": 0, "fault_map_exported": False}
+
+    p2p_sha256: str | None = None
+    p2p_candidate = project / "p2p.xlsx"
+    try:
+        if os.path.lexists(p2p_candidate):
+            p2p_real = p2p_candidate.resolve(strict=True)
+            if p2p_real.is_file() and p2p_real.stat().st_size > 0:
+                p2p_sha256 = sha256(p2p_real)
+    except OSError as exc:
+        emit(f"ETH: WARN: skipping A-SU backfill (unreadable p2p.xlsx: {exc})")
+        return {"status": "invalid-location-json", "updated": 0, "fault_map_exported": False}
 
     try:
         from ztp.tools.p2p_standardize import read_location_json
-        loc_payload = read_location_json(loc_path, allow_missing=True)
+        loc_payload = read_location_json(
+            loc_path,
+            expected_p2p_sha256=p2p_sha256,
+            allow_missing=True,
+        )
     except Exception as exc:
-        emit(f"ETH: skipping A-SU backfill (invalid {loc_path.name}: {exc})")
-        return {"status": "invalid-location-json", "updated": 0}
+        emit(f"ETH: WARN: skipping A-SU backfill (invalid {loc_path.name}: {exc})")
+        return {"status": "invalid-location-json", "updated": 0, "fault_map_exported": False}
 
     if str(loc_payload.get("status") or "") != "loaded":
-        return {"status": "no-location-data", "updated": 0}
+        return {"status": "no-location-data", "updated": 0, "fault_map_exported": False}
 
     if service is None and Path(engine_python) != Path(sys.executable):
         helper_code = (
@@ -3014,6 +3085,7 @@ def sync_eth_cabling_a_su(
             "    cabling_sheet=cfg['cabling_sheet'], credentials=Path(cfg['credentials']),\n"
             "    google_proxy=cfg.get('google_proxy'), engine_python=sys.executable,\n"
             "    monitor_dir=Path(cfg['monitor_dir']) if cfg.get('monitor_dir') else None,\n"
+            "    allow_online_write=bool(cfg.get('allow_online_write', False)),\n"
             "    log=logs.append,\n"
             ")\n"
             "print(json.dumps({'result': res, 'logs': logs}, ensure_ascii=False))\n"
@@ -3029,6 +3101,7 @@ def sync_eth_cabling_a_su(
                     "credentials": str(credentials),
                     "google_proxy": google_proxy,
                     "monitor_dir": str(monitor_dir) if monitor_dir is not None else None,
+                    "allow_online_write": bool(allow_online_write),
                 }, handle)
             exec_kwargs = _engine_exec_identity_kwargs(engine_python, project, log=emit)
             _chown_paths_for_exec_kwargs((Path(tmp), cfg_file), exec_kwargs, project)
@@ -3049,6 +3122,16 @@ def sync_eth_cabling_a_su(
     aliases = read_device_aliases(project / "04-device-aliases.csv", allow_missing=True)
     alias_map = _build_fault_alias_map(project)
 
+    eligible_pairs, lldpq_status = _load_current_eth_lldpq_endpoints(project, monitor_dir, alias_map)
+    if lldpq_status == "corrupted":
+        emit("ETH: WARN: skipping A-SU backfill (corrupted or unreadable eth-lldpq.json report)")
+        return {
+            "status": "invalid-lldp-report",
+            "updated": 0,
+            "conflicts": 0,
+            "fault_map_exported": False,
+        }
+
     precheck_mod = _load_module(FORMAT_PRECHECK, "issue_tracker_format_precheck")
     ro_service = service
     rw_service = service
@@ -3061,7 +3144,7 @@ def sync_eth_cabling_a_su(
     resolved_title = doc_gate.by_title.get(cabling_sheet.casefold())
     if resolved_title is None:
         emit(f"ETH: WARN: skipping A-SU backfill (sheet {cabling_sheet!r} not found)")
-        return {"status": "missing-sheet", "updated": 0}
+        return {"status": "missing-sheet", "updated": 0, "fault_map_exported": False}
 
     h_row = doc_gate.header_row(resolved_title)
     escaped_title = resolved_title.replace("'", "''")
@@ -3133,33 +3216,52 @@ def sync_eth_cabling_a_su(
             if cnt > 1 or len(by_fid_eps.get(fid_u, ())) > 1 or len(by_fid_sus.get(fid_u, ())) > 1
         }
 
-    conflicted_ids = _scan_conflicts(existing_rows)
-    for cf_id in sorted(conflicted_ids):
-        emit(
-            f"ETH: WARN: conflicting Fault ID {cf_id} in '{resolved_title}' across multiple active rows/endpoints; "
-            "isolating with zero writes"
-        )
+    eff_mon = monitor_dir if monitor_dir is not None else (project / "99-output-monitor")
 
-    fmap_done = False
-    if monitor_dir is not None:
+    def _maybe_export_fault_map(
+        rows_for_map: Sequence[Sequence[object]],
+        excluded_ids: set[str],
+    ) -> bool:
+        if monitor_dir is None:
+            return False
         fmap_res = export_cabling_fault_id_map(
             project=project,
             monitor_dir=monitor_dir,
             domain_name="eth",
             spreadsheet_id=spreadsheet_id,
             cabling_sheet=cabling_sheet,
-            preloaded_rows=existing_rows,
+            preloaded_rows=rows_for_map,
             header_row_1based=h_row,
-            excluded_fault_ids=conflicted_ids,
+            excluded_fault_ids=excluded_ids,
             log=emit,
         )
-        fmap_done = fmap_res.get("status") == "exported"
+        return fmap_res.get("status") == "exported"
+
+    initial_conflicts = _scan_conflicts(existing_rows)
+    conflicted_ids = set(initial_conflicts)
+    for cf_id in sorted(conflicted_ids):
+        emit(
+            f"ETH: WARN: conflicting Fault ID {cf_id} in '{resolved_title}' across multiple active rows/endpoints; "
+            "isolating with zero writes"
+        )
 
     if len(existing_rows) <= h_row:
+        if not allow_online_write:
+            _write_json(
+                {
+                    "schema": "eth-cabling-asu-suggestions-v1",
+                    "sheet": resolved_title,
+                    "candidate_count": 0,
+                    "candidates": [],
+                    "conflicts": [],
+                },
+                eff_mon / "ethernet/issue-tracker/eth-cabling-asu-suggestions.json",
+            )
+        fmap_done = _maybe_export_fault_map(existing_rows, conflicted_ids)
         return {"status": "empty", "updated": 0, "conflicts": 0, "fault_map_exported": fmap_done}
 
-    eligible_endpoints = _load_current_eth_lldpq_endpoints(project, monitor_dir, alias_map)
     planned_candidates: list[tuple[str, str, str, str, str]] = []
+    suggestion_items: list[dict[str, Any]] = []
     for row_1based in range(h_row + 1, len(existing_rows) + 1):
         row = existing_rows[row_1based - 1]
         fault_id = _cell_str(row, fault_col)
@@ -3168,7 +3270,8 @@ def sync_eth_cabling_a_su(
         fid_u = fault_id.upper()
         if fid_u in conflicted_ids:
             continue
-        if _cell_str(row, status_col).casefold() == "closed":
+        row_status = _cell_str(row, status_col)
+        if row_status.casefold() == "closed":
             continue
         a_dev = _cell_str(row, a_dev_col)
         a_port = _cell_str(row, a_port_col)
@@ -3176,27 +3279,88 @@ def sync_eth_cabling_a_su(
             continue
         if _cell_str(row, su_col) != "":
             continue
+        z_dev = _cell_str(row, z_dev_col)
         a_dev_norm = _norm_cabling_dev(a_dev, alias_map)
         a_port_norm = _norm_cabling_port(a_port)
-        if eligible_endpoints is not None and (a_dev_norm, a_port_norm) not in eligible_endpoints:
-            continue
-        z_dev = _cell_str(row, z_dev_col)
         z_dev_norm = _norm_cabling_dev(z_dev, alias_map)
+        a_short = a_dev.strip().rstrip(".").split(".", 1)[0].casefold()
+        z_short = z_dev.strip().rstrip(".").split(".", 1)[0].casefold()
+        if eligible_pairs is not None and not (
+            (a_dev_norm, a_port_norm, z_dev_norm) in eligible_pairs
+            or (a_short, a_port_norm, z_short) in eligible_pairs
+            or (a_dev_norm, a_port_norm, z_short) in eligible_pairs
+            or (a_short, a_port_norm, z_dev_norm) in eligible_pairs
+        ):
+            continue
         a_su = _lookup_eth_cabling_device_su(loc_payload, a_dev, aliases)
         z_su = _lookup_eth_cabling_device_su(loc_payload, z_dev, aliases) if z_dev else ""
         target_su = _resolve_link_a_su(a_su, z_su)
         if target_su:
             planned_candidates.append((fid_u, a_dev_norm, a_port_norm, z_dev_norm, target_su))
+            suggestion_items.append({
+                "row_1based": row_1based,
+                "fault_id": fid_u,
+                "status": row_status,
+                "a_node": a_dev,
+                "a_port": a_port,
+                "z_node": z_dev,
+                "a_node_norm": a_dev_norm,
+                "a_port_norm": a_port_norm,
+                "z_node_norm": z_dev_norm,
+                "current_a_su": "",
+                "suggested_a_su": target_su,
+            })
+
+    if not allow_online_write:
+        suggestions_path = eff_mon / "ethernet/issue-tracker/eth-cabling-asu-suggestions.json"
+        _write_json(
+            {
+                "schema": "eth-cabling-asu-suggestions-v1",
+                "sheet": resolved_title,
+                "candidate_count": len(planned_candidates),
+                "candidates": suggestion_items,
+                "conflicts": sorted(conflicted_ids),
+            },
+            suggestions_path,
+        )
+        advisory_status = (
+            "advisory-only"
+            if planned_candidates
+            else ("conflict" if conflicted_ids else "unchanged")
+        )
+        fmap_done = (
+            _maybe_export_fault_map(existing_rows, conflicted_ids)
+            if advisory_status in {"advisory-only", "unchanged"}
+            else False
+        )
+        if planned_candidates:
+            emit(
+                f"ETH: generated {len(planned_candidates)} A-SU suggestion(s) for '{resolved_title}' "
+                "(advisory-only; pass --backfill-eth-asu to write online)"
+            )
+        return {
+            "status": advisory_status,
+            "updated": 0,
+            "suggested": len(planned_candidates),
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": fmap_done,
+        }
 
     if not planned_candidates:
+        final_status = "conflict" if conflicted_ids else "unchanged"
+        fmap_done = (
+            _maybe_export_fault_map(existing_rows, conflicted_ids)
+            if final_status == "unchanged"
+            else False
+        )
         return {
-            "status": "conflict" if conflicted_ids else "unchanged",
+            "status": final_status,
             "updated": 0,
             "conflicts": len(conflicted_ids),
             "fault_map_exported": fmap_done,
         }
 
-    # Pre-commit re-read & row-relocation guard right before batchUpdate (`Codex R22 2.1`)
+    # Pre-commit re-read & row-relocation guard right before batchUpdate (`Codex R22 2.1` & `Codex R23 3.1/3.2`)
     fresh_rows = (
         ro_service.spreadsheets().values().get(
             spreadsheetId=spreadsheet_id,
@@ -3209,7 +3373,7 @@ def sync_eth_cabling_a_su(
             "status": "concurrent-modification",
             "updated": 0,
             "conflicts": len(conflicted_ids),
-            "fault_map_exported": fmap_done,
+            "fault_map_exported": False,
         }
     fresh_hdr_cells = [_normalize_switch_header_token(c) for c in fresh_rows[h_row - 1]]
     fresh_cols, fresh_hdr_err = _resolve_cabling_sheet_columns(fresh_hdr_cells, require_su=True, require_z_node=True)
@@ -3219,13 +3383,21 @@ def sync_eth_cabling_a_su(
             "status": fresh_hdr_err or "concurrent-modification",
             "updated": 0,
             "conflicts": len(conflicted_ids),
-            "fault_map_exported": fmap_done,
+            "fault_map_exported": False,
         }
 
     fresh_conflicts = _scan_conflicts(fresh_rows)
-    for ncf in sorted(fresh_conflicts - conflicted_ids):
-        emit(f"ETH: WARN: conflicting Fault ID {ncf} detected on pre-commit re-read; skipping")
+    new_concurrent_conflicts = fresh_conflicts - initial_conflicts
     conflicted_ids |= fresh_conflicts
+    if new_concurrent_conflicts:
+        for ncf in sorted(new_concurrent_conflicts):
+            emit(f"ETH: WARN: conflicting Fault ID {ncf} detected on pre-commit re-read; aborting A-SU backfill")
+        return {
+            "status": "conflict",
+            "updated": 0,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": False,
+        }
 
     fresh_index: dict[tuple[str, str, str, str], list[int]] = {}
     for r_1b in range(h_row + 1, len(fresh_rows) + 1):
@@ -3248,7 +3420,7 @@ def sync_eth_cabling_a_su(
 
     su_col_letter = _col_letter_1based(su_col + 1)
     data_updates: list[dict[str, Any]] = []
-    expected_readback: list[tuple[int, str, str]] = []
+    expected_readback: list[tuple[int, str, str, str, str, str]] = []
     seen_rows_written: set[int] = set()
     for fid_u, a_dev_norm, a_port_norm, z_dev_norm, target_su in planned_candidates:
         if fid_u in conflicted_ids:
@@ -3269,11 +3441,17 @@ def sync_eth_cabling_a_su(
             "range": f"'{escaped_title}'!{su_col_letter}{target_row_1b}",
             "values": [[target_su]],
         })
-        expected_readback.append((target_row_1b, fid_u, target_su))
+        expected_readback.append((target_row_1b, fid_u, a_dev_norm, a_port_norm, z_dev_norm, target_su))
 
     if not data_updates:
+        final_status = "conflict" if conflicted_ids else "unchanged"
+        fmap_done = (
+            _maybe_export_fault_map(fresh_rows, conflicted_ids)
+            if final_status == "unchanged"
+            else False
+        )
         return {
-            "status": "conflict" if conflicted_ids else "unchanged",
+            "status": final_status,
             "updated": 0,
             "conflicts": len(conflicted_ids),
             "fault_map_exported": fmap_done,
@@ -3298,7 +3476,6 @@ def sync_eth_cabling_a_su(
         body={"valueInputOption": "RAW", "data": data_updates},
     ).execute()
 
-    readback_mismatches = 0
     try:
         verify_rows = (
             ro_service.spreadsheets().values().get(
@@ -3306,25 +3483,67 @@ def sync_eth_cabling_a_su(
                 range=f"'{escaped_title}'!A1:AZ",
             ).execute().get("values", [])
         )
-        for r_1b, fid_u, exp_su in expected_readback:
-            if (
-                r_1b > len(verify_rows)
-                or _cell_str(verify_rows[r_1b - 1], fault_col).upper() != fid_u
-                or _cell_str(verify_rows[r_1b - 1], su_col) != exp_su
-            ):
-                readback_mismatches += 1
-                emit(
-                    f"ETH: WARN: post-write read-back mismatch on '{resolved_title}' row {r_1b} ({fid_u})"
-                )
     except Exception as exc:
         emit(f"ETH: WARN: post-write read-back check failed ({_redact_log_text(exc)})")
+        return {
+            "status": "readback-unverified",
+            "updated": 0,
+            "attempted": len(data_updates),
+            "verified": 0,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": False,
+        }
 
+    verify_conflicts = _scan_conflicts(verify_rows)
+    readback_mismatches = 0
+    for r_1b, fid_u, exp_a_dev, exp_a_port, exp_z_dev, exp_su in expected_readback:
+        if r_1b > len(verify_rows):
+            readback_mismatches += 1
+            emit(f"ETH: WARN: post-write read-back mismatch on '{resolved_title}' row {r_1b} ({fid_u})")
+            continue
+        v_row = verify_rows[r_1b - 1]
+        v_fid = _cell_str(v_row, fault_col).upper()
+        v_status = _cell_str(v_row, status_col).casefold()
+        v_a_dev = _norm_cabling_dev(_cell_str(v_row, a_dev_col), alias_map)
+        v_a_port = _norm_cabling_port(_cell_str(v_row, a_port_col))
+        v_z_dev = _norm_cabling_dev(_cell_str(v_row, z_dev_col), alias_map)
+        v_su = _cell_str(v_row, su_col)
+        if (
+            v_fid != fid_u
+            or v_status == "closed"
+            or (v_a_dev, v_a_port, v_z_dev) != (exp_a_dev, exp_a_port, exp_z_dev)
+            or v_su != exp_su
+            or fid_u in (verify_conflicts - conflicted_ids)
+        ):
+            readback_mismatches += 1
+            emit(
+                f"ETH: WARN: post-write read-back mismatch on '{resolved_title}' row {r_1b} ({fid_u})"
+            )
+
+    conflicted_ids |= verify_conflicts
+    if readback_mismatches > 0:
+        verified_cnt = len(data_updates) - readback_mismatches
+        return {
+            "status": "readback-mismatch",
+            "updated": verified_cnt,
+            "attempted": len(data_updates),
+            "verified": verified_cnt,
+            "mismatches": readback_mismatches,
+            "readback_mismatches": readback_mismatches,
+            "conflicts": len(conflicted_ids),
+            "fault_map_exported": False,
+        }
+
+    fmap_done = _maybe_export_fault_map(verify_rows, conflicted_ids)
     emit(f"ETH: updated {len(data_updates)} A-SU cell(s) in '{resolved_title}'")
     return {
-        "status": "synced" if readback_mismatches == 0 else "readback-mismatch",
+        "status": "synced",
         "updated": len(data_updates),
+        "attempted": len(data_updates),
+        "verified": len(data_updates),
+        "mismatches": 0,
+        "readback_mismatches": 0,
         "conflicts": len(conflicted_ids),
-        "readback_mismatches": readback_mismatches,
         "fault_map_exported": fmap_done,
     }
 
@@ -3626,6 +3845,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--backfill-eth-asu",
+        action="store_true",
+        help="显式授权向远端 Google Sheet ETH Cabling 表回填为空的 A-SU 单元格（默认仅生成本地建议清单并导出 fault-id-map.json，不自动写共享人工列）",
+    )
+    parser.add_argument(
         "--engine-python",
         default=None,
         help=(
@@ -3870,14 +4094,31 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                     google_proxy=config.google_proxy,
                     engine_python=args.engine_python,
                     monitor_dir=mon_root,
+                    allow_online_write=bool(getattr(args, "backfill_eth_asu", False)),
                     log=log,
                 )
                 asu_status = str(asu_res.get("status") or "")
-                if asu_status not in {"synced", "unchanged", "empty", "no-location-json", "no-location-data"}:
+                if asu_status not in {
+                    "synced",
+                    "advisory-only",
+                    "unchanged",
+                    "empty",
+                    "no-location-json",
+                    "no-location-data",
+                }:
                     log(
                         f"ETH: WARN: A-SU backfill for '{domain.cabling_sheet}' reported status={asu_status!r}"
                     )
-                if not asu_res.get("fault_map_exported") and asu_status not in {"missing-columns", "duplicate-columns"}:
+                if not asu_res.get("fault_map_exported") and asu_status not in {
+                    "missing-columns",
+                    "duplicate-columns",
+                    "conflict",
+                    "invalid-location-json",
+                    "invalid-lldp-report",
+                    "concurrent-modification",
+                    "readback-mismatch",
+                    "readback-unverified",
+                }:
                     export_cabling_fault_id_map(
                         project=project,
                         monitor_dir=mon_root,

@@ -1876,6 +1876,63 @@ class P2pHotConversionAndDoctorZtpDisabledTests(unittest.TestCase):
         self.assertEqual(("psu-102-r02rack06-psu1C", "eth0"), by_swp_psu[("oob-leaf015", "swp43")])
         self.assertEqual(("psu-102-r02rack06-psu2D", "eth0"), by_swp_psu[("oob-leaf015", "swp48")])
 
+        # 7) Codex R23 4.5: analyze_lldp.py surfaces [INTRA-RACK] summary, missing NVSW_02 warning, and metadata.intra_rack_binding!
+        shutil.copy2(tpl_path, p_no_sw02 / "intra-rack.xlsx")
+        rules_dir = p_no_sw02 / "p2p-rules"
+        out_p2p = p_no_sw02 / "99-output-p2p"
+        eth_info = p_no_sw02 / "99-output-monitor/ethernet/eth-info"
+        for d in (rules_dir, out_p2p, eth_info):
+            d.mkdir(parents=True, exist_ok=True)
+        (rules_dir / "01-inventory.log").write_text(
+            "[ETH-SW]\noob-leaf*\noob-spine*\n[NVL-SW]\nnvlsw-*\n[GB300]\nsu01-gpu-*\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(PORT_MAP_TEMPLATE_PATH, rules_dir / "02-port-mapping.log")
+        (rules_dir / "03-splitter.log").write_text("", encoding="utf-8")
+        dot_path = out_p2p / "expected_topology.dot"
+        dot_path.write_text(
+            'graph G {\n'
+            '  "oob-leaf014":"swp49" -- "oob-spine001":"swp1";\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        arch_path = eth_info / "20261224-0900-prod.tar.gz"
+        _write_eth_archive(
+            arch_path,
+            {
+                "oob-leaf014.info": _nv_show_interface_bytes([("swp49", "up", "oob-spine001", "swp1")]),
+                "oob-leaf015.info": _nv_show_interface_bytes([("swp9", "down", "", "")]),
+                "oob-spine001.info": _nv_show_interface_bytes([("swp1", "up", "oob-leaf014", "swp49")]),
+            },
+        )
+        payload_json = out_p2p / "r23-no-sw02-lldpq.json"
+        lldp_mod = _load_module("wt24_r23_analyze_lldp", ANALYZER_PATH)
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc_lldp = lldp_mod.main([
+                "--project-dir", str(p_no_sw02),
+                "--dot", str(dot_path),
+                "--archive", str(arch_path),
+                "--inventory-rules", str(rules_dir / "01-inventory.log"),
+                "--port-mapping-rules", str(rules_dir / "02-port-mapping.log"),
+                "--output-dir", str(out_p2p),
+                "--payload-json", str(payload_json),
+                "--collected-epoch", "1798000000",
+            ])
+        self.assertEqual(1, rc_lldp, out_buf.getvalue() + err_buf.getvalue())
+        lldp_stdout = out_buf.getvalue()
+        self.assertIn("[INTRA-RACK] racks=1 complete=0 incomplete=1 links=70", lldp_stdout)
+        self.assertIn("[INTRA-RACK] WARN:", lldp_stdout)
+        self.assertIn("NVSW_02", lldp_stdout)
+        payload_doc = json.loads(payload_json.read_text(encoding="utf-8"))
+        ir_meta = payload_doc["metadata"]["intra_rack_binding"]
+        self.assertEqual(1, ir_meta["total_racks"])
+        self.assertEqual(0, ir_meta["complete_racks"])
+        self.assertEqual(1, ir_meta["incomplete_racks"])
+        self.assertEqual(1, ir_meta["unbound_slots"])
+        self.assertTrue(any("NVSW_02" in d for d in ir_meta["diagnostics"]), ir_meta)
+
 
 if __name__ == "__main__":
     unittest.main()

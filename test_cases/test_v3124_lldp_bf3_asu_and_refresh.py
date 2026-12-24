@@ -947,6 +947,7 @@ class OnlineASuAndEngineVenvTests(unittest.TestCase):
             spreadsheet_id="1" + "S" * 43,
             cabling_sheet="ETH Cabling",
             service=fake_svc,
+            allow_online_write=True,
             log=logs.append,
         )
         self.assertEqual("synced", res["status"])
@@ -1299,6 +1300,7 @@ class CodexR22EthBackfillSafetyTests(unittest.TestCase):
             cabling_sheet="ETH Cabling",
             service=self._build_service(state_a),
             monitor_dir=mon_dir,
+            allow_online_write=True,
             log=logs_a.append,
         )
         self.assertEqual("conflict", res_a["status"])
@@ -1329,6 +1331,7 @@ class CodexR22EthBackfillSafetyTests(unittest.TestCase):
             cabling_sheet="ETH Cabling",
             service=self._build_service(state_b),
             monitor_dir=mon_dir,
+            allow_online_write=True,
         )
         self.assertEqual("synced", res_b["status"])
         self.assertEqual(1, res_b["updated"])
@@ -1369,6 +1372,7 @@ class CodexR22EthBackfillSafetyTests(unittest.TestCase):
             cabling_sheet="ETH Cabling",
             service=self._build_service(state_swap),
             monitor_dir=mon_dir,
+            allow_online_write=True,
         )
         # Row 3 is now NV30002 (Closed, MANUAL) -> MUST remain MANUAL!
         self.assertEqual("NV30002", state_swap["rows"][2][fid_idx])
@@ -1399,6 +1403,7 @@ class CodexR22EthBackfillSafetyTests(unittest.TestCase):
             cabling_sheet="ETH Cabling",
             service=self._build_service(state_edit),
             monitor_dir=mon_dir,
+            allow_online_write=True,
         )
         self.assertEqual(0, res_edit["updated"])
         self.assertEqual([], state_edit["batches"])
@@ -1516,11 +1521,315 @@ class CodexR22EthBackfillSafetyTests(unittest.TestCase):
             cabling_sheet="ETH Cabling",
             service=self._build_service(state),
             monitor_dir=mon_dir,
+            allow_online_write=True,
         )
         self.assertEqual("synced", res["status"])
         self.assertEqual(1, res["updated"])
         self.assertEqual("SU1", state["rows"][2][su_idx])
         self.assertEqual("", state["rows"][3][su_idx])
+
+    def test_codex_r23_advisory_default_readback_timeout_late_closed_new_conflict_and_input_guards(self) -> None:
+        """Codex R23 3.1 & 3.2: readonly_cron_optin_cli advisory default, read-back verification,
+        concurrent conflict isolation before fault-id-map export, bidirectional peer check & location sha256."""
+        from monitor.tools import link_id_ledger
+
+        proj, mon_dir = self._setup_project()
+        eth_tpl = copy.deepcopy(TEMPLATE["ETH Cabling"])
+        headers = list(eth_tpl["headers"])
+        su_idx = headers.index("A-SU")
+        status_idx = headers.index("Status")
+
+        # 0) CLI flag contract: --backfill-eth-asu defaults False and opts in when passed
+        parsed_default = self.sync_mod.parse_args([])
+        self.assertFalse(parsed_default.backfill_eth_asu)
+        parsed_optin = self.sync_mod.parse_args(["--backfill-eth-asu"])
+        self.assertTrue(parsed_optin.backfill_eth_asu)
+
+        # 1) Default allow_online_write=False (cron mode): 0 batchUpdate calls, status="advisory-only",
+        # writes eth-cabling-asu-suggestions.json with suggested SU1, and exports fault-id-map.json!
+        state_adv: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        res_adv = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_adv),
+            monitor_dir=mon_dir,
+        )
+        self.assertEqual("advisory-only", res_adv["status"])
+        self.assertEqual(0, res_adv["updated"])
+        self.assertEqual(1, res_adv["suggested"])
+        self.assertTrue(res_adv["fault_map_exported"])
+        self.assertEqual([], state_adv["batches"])
+        self.assertEqual("", state_adv["rows"][2][su_idx])
+        sugg_path = mon_dir / "ethernet/issue-tracker/eth-cabling-asu-suggestions.json"
+        self.assertTrue(sugg_path.is_file())
+        sugg_doc = json.loads(sugg_path.read_text(encoding="utf-8"))
+        self.assertEqual("eth-cabling-asu-suggestions-v1", sugg_doc["schema"])
+        self.assertEqual(1, sugg_doc["candidate_count"])
+        self.assertEqual("SU1", sugg_doc["candidates"][0]["suggested_a_su"])
+        fmap_adv = link_id_ledger.load_fault_id_map(mon_dir, "eth")
+        self.assertEqual("NV30001", link_id_ledger.lookup_fault_id(fmap_adv, "leaf1", "swp1", "oob-core-01", "swp49"))
+
+        # Seed prior fault-id-map.json (`NV39999` on leaf3:swp9) to verify failed/conflicted runs preserve prior generation!
+        link_id_ledger.write_fault_id_map(
+            mon_dir,
+            "eth",
+            [{
+                "fault_id": "NV39999",
+                "status": "New",
+                "local_device": "leaf3",
+                "local_port": "swp9",
+                "z_node": "oob-core-01",
+                "z_port": "swp49",
+            }],
+        )
+
+        # 2) Read-back TimeoutError (3rd full get raises TimeoutError) -> readback-unverified, verified=0, fault_map_exported=False
+        def _timeout_on_3rd_get(call_no: int, _st: dict[str, Any]) -> None:
+            if call_no == 3:
+                raise TimeoutError("simulated Google Sheets read-back timeout")
+
+        state_to: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+            "on_after_full_get": _timeout_on_3rd_get,
+        }
+        logs_to: list[str] = []
+        res_to = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_to),
+            monitor_dir=mon_dir,
+            allow_online_write=True,
+            log=logs_to.append,
+        )
+        self.assertEqual("readback-unverified", res_to["status"])
+        self.assertEqual(0, res_to["updated"])
+        self.assertEqual(1, res_to["attempted"])
+        self.assertEqual(0, res_to["verified"])
+        self.assertFalse(res_to["fault_map_exported"])
+        fmap_after_to = link_id_ledger.load_fault_id_map(mon_dir, "eth")
+        self.assertEqual("NV39999", link_id_ledger.lookup_fault_id(fmap_after_to, "leaf3", "swp9", "oob-core-01", "swp49"))
+        self.assertEqual("", link_id_ledger.lookup_fault_id(fmap_after_to, "leaf1", "swp1", "oob-core-01", "swp49"))
+
+        # 3) Concurrent Closed transition after 2nd get (right before batchUpdate) -> detected on read-back!
+        def _close_row_after_2nd_get(call_no: int, st: dict[str, Any]) -> None:
+            if call_no == 2:
+                st["rows"][2][status_idx] = "Closed"
+
+        state_late_close: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+            "on_after_full_get": _close_row_after_2nd_get,
+        }
+        res_late_close = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_late_close),
+            monitor_dir=mon_dir,
+            allow_online_write=True,
+        )
+        self.assertEqual("readback-mismatch", res_late_close["status"])
+        self.assertEqual(0, res_late_close["verified"])
+        self.assertEqual(1, res_late_close["mismatches"])
+        self.assertFalse(res_late_close["fault_map_exported"])
+
+        # 4) New NV30001 conflict appearing on 2nd get -> status="conflict", 0 writes, NV30001 NOT in fault-id-map.json!
+        def _add_conflict_after_1st_get(call_no: int, st: dict[str, Any]) -> None:
+            if call_no == 1:
+                st["rows"].append(
+                    self._cabling_row(headers, "NV30001", "", "leaf2", "swp1", "oob-core-01", "New")
+                )
+
+        state_new_cf: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+            "on_after_full_get": _add_conflict_after_1st_get,
+        }
+        res_new_cf = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_new_cf),
+            monitor_dir=mon_dir,
+            allow_online_write=True,
+        )
+        self.assertEqual("conflict", res_new_cf["status"])
+        self.assertEqual(0, res_new_cf["updated"])
+        self.assertEqual([], state_new_cf["batches"])
+        self.assertFalse(res_new_cf["fault_map_exported"])
+        fmap_after_cf = link_id_ledger.load_fault_id_map(mon_dir, "eth")
+        self.assertEqual("", link_id_ledger.lookup_fault_id(fmap_after_cf, "leaf1", "swp1", "oob-core-01", "swp49"))
+        self.assertEqual("NV39999", link_id_ledger.lookup_fault_id(fmap_after_cf, "leaf3", "swp9", "oob-core-01", "swp49"))
+
+        # 5a) Corrupted eth-lldpq.json -> status="invalid-lldp-report", 0 writes!
+        eth_status = mon_dir / "ethernet/eth-status"
+        eth_status.mkdir(parents=True, exist_ok=True)
+        lldpq_file = eth_status / "20261224-0900-prod-eth-lldpq.json"
+        lldpq_file.write_text("{corrupted-json", encoding="utf-8")
+        state_corrupt: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        res_corrupt = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_corrupt),
+            monitor_dir=mon_dir,
+            allow_online_write=True,
+        )
+        self.assertEqual("invalid-lldp-report", res_corrupt["status"])
+        self.assertEqual(0, res_corrupt["updated"])
+        self.assertFalse(res_corrupt["fault_map_exported"])
+        self.assertEqual([], state_corrupt["batches"])
+
+        # 5b) Peer z_node changed in eth-lldpq.json (`leaf3` vs sheet `oob-core-01`) -> skipped (0 writes)!
+        lldpq_file.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "domain": "lldp_results",
+                "collection_status": "complete",
+                "generated_at": 1798000000.0,
+                "row_count": 1,
+                "rows": [
+                    {
+                        "status": "FAILED",
+                        "local_device": "leaf1",
+                        "local_port": "swp1",
+                        "expected_device": "leaf3",
+                        "expected_port": "swp49",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        state_peer_diff: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        res_peer_diff = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_peer_diff),
+            monitor_dir=mon_dir,
+            allow_online_write=True,
+        )
+        self.assertEqual("unchanged", res_peer_diff["status"])
+        self.assertEqual(0, res_peer_diff["updated"])
+        self.assertEqual([], state_peer_diff["batches"])
+        self.assertEqual("", state_peer_diff["rows"][2][su_idx])
+        lldpq_file.unlink()
+
+        # 5c) Mismatched location.json source_p2p.sha256 -> status="invalid-location-json", 0 writes!
+        loc_file = proj / "99-output-p2p/site-location.json"
+        loc_tampered = json.loads(loc_file.read_text(encoding="utf-8"))
+        loc_tampered["source_p2p"]["sha256"] = "f" * 64
+        loc_file.write_text(json.dumps(loc_tampered, indent=2) + "\n", encoding="utf-8")
+        state_bad_loc: dict[str, Any] = {
+            "rows": [
+                list(eth_tpl["title"]),
+                headers,
+                self._cabling_row(headers, "NV30001", "", "leaf1", "swp1", "oob-core-01", "New"),
+            ],
+            "batches": [],
+        }
+        res_bad_loc = self.sync_mod.sync_eth_cabling_a_su(
+            project=proj,
+            spreadsheet_id="1" + "E" * 43,
+            cabling_sheet="ETH Cabling",
+            service=self._build_service(state_bad_loc),
+            monitor_dir=mon_dir,
+            allow_online_write=True,
+        )
+        self.assertEqual("invalid-location-json", res_bad_loc["status"])
+        self.assertEqual(0, res_bad_loc["updated"])
+        self.assertFalse(res_bad_loc["fault_map_exported"])
+        self.assertEqual([], state_bad_loc["batches"])
+
+    def test_codex_r23_unpacked_xdr_ibdiagnet_directory_without_aports_emits_warning(self) -> None:
+        """Codex R23 3.3: validate_ib_topology.py warns when unpacked XDR directory lacks ibdiagnet2.aports."""
+        ib_dir = self.workdir / "unpacked-xdr"
+        ib_dir.mkdir(parents=True, exist_ok=True)
+        (ib_dir / "ibdiagnet2.db_csv").write_text(
+            "START_NODES\n"
+            "NodeGUID,NodeType,NodeDesc,SystemImageGUID\n"
+            "0x0200000000001001,2,MF0;ew-leaf001:Q3400_RA/U1,0x0200000000001001\n"
+            "0x4813890300110000,1,su01-010 mlx5_0,0x4813890300110000\n"
+            "END_NODES\n",
+            encoding="utf-8",
+        )
+        (ib_dir / "ibdiagnet2.net_dump").write_text(
+            '"MF0;ew-leaf001:Q3400_RA/U1", Mellanox, 0x0200000000001001, LID 11\n'
+            "# : IB# : Sta : PhysSta : MTU : LWA : LSA : FEC mode : Retran : Neighbor Guid : N# : NLID : Neighbor Description\n"
+            'sw1p1 : 1 : ACT : LINK UP : 5 : 4x : 200 : RS : NO-RTR : 0x4813890300110000 : 1 : 101 : "su01-010 mlx5_0"\n',
+            encoding="utf-8",
+        )
+        (ib_dir / "ibdiagnet2.net_dump_ext").write_text(
+            "Ty : # : #IB : GUID : LID : Sta : PhysSta : LWA : LSA : Conn LID (#) : "
+            "FEC mode : RTR : Raw BER : Effective BER : Symbol BER : Symbol Err : Effective Err : Node Desc\n"
+            'SW : sw1p1 : 1 : 0x0200000000001001 : 11 : ACT : LINK UP : 4x : 200 : 101 : RS : NO-RTR : 1e-12 : 1e-17 : 1e-18 : 0 : 0 : "MF0;ew-leaf001:Q3400_RA/U1"\n',
+            encoding="utf-8",
+        )
+        p2p_wb = openpyxl.Workbook()
+        ws_nodes = p2p_wb.active
+        ws_nodes.title = "Nodes"
+        ws_nodes.append(["FabricId", "Rack", "Unit", "NodeName", "NodeType", "NodeModel", "ServerProfile", "Managed"])
+        ws_nodes.append(["fab1", "R01", 40, "ew-leaf001", "switch", "Q3400_RA", "", "yes"])
+        ws_nodes.append(["fab1", "R02", 10, "su01-010", "host", "GB300", "", "no"])
+        ws_links = p2p_wb.create_sheet("Links")
+        ws_links.append(["Protocol", "A-Node", "A-Port", "Z-Node", "Z-Port", "Source-Ref"])
+        ws_links.append(["ib", "ew-leaf001", "sw1p1", "su01-010", "mlx5_0", "CL!2"])
+        p2p_file = self.workdir / "legacy-xdr-p2p.xlsx"
+        p2p_wb.save(p2p_file)
+        p2p_wb.close()
+        out_xlsx = self.workdir / "xdr-unpacked-report.xlsx"
+
+        validator_py = ROOT / "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py"
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", str(validator_py),
+                "--ibdiagnet", str(ib_dir),
+                "--p2p", str(p2p_file),
+                "--output", str(out_xlsx),
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unpacked ibdiagnet directory lacks ibdiagnet2.aports; XDR multi-plane aggregation requires the original .tgz archive or ibdiagnet2.aports",
+            proc.stderr + proc.stdout,
+        )
 
 
 class CodexR22IbZEndpointCoreAndMissingLocationTests(unittest.TestCase):

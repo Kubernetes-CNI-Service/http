@@ -4955,6 +4955,7 @@ class CollectorRun:
                 pass
             target_uid = 0
             target_gid = 0
+            identity_failed = False
             try:
                 eng_path = Path(engine_py)
                 resolved_eng = Path(os.path.realpath(eng_path))
@@ -4971,8 +4972,27 @@ class CollectorRun:
                 elif link_st.st_uid > 0:
                     target_uid = link_st.st_uid
                     target_gid = link_st.st_gid
+                if engine_py != container_python and (
+                    (eng_st.st_mode & 0o022) != 0
+                    or (target_uid == 0 and eng_st.st_uid != 0)
+                ):
+                    identity_failed = True
             except OSError:
                 target_uid = 0
+                if engine_py != container_python:
+                    identity_failed = True
+            if identity_failed:
+                self.log(
+                    f"[ISSUE-TRACKER] WARNING: engine interpreter identity check failed for {engine_py}; "
+                    "falling back to python3"
+                )
+                engine_py = "python3"
+                if proj_uid > 0:
+                    target_uid = proj_uid
+                    target_gid = proj_gid
+                else:
+                    target_uid = 0
+                    target_gid = 0
             if target_uid > 0:
                 op_name = ""
                 op_home = ""
@@ -5213,6 +5233,7 @@ class CollectorRun:
         html_generator = self.http_root / "monitor/generate-monitor-html.py"
         env_scope = self.collection_env or "prod"
         eth_publish_allowed = True
+        post_report_errors: list[str] = []
 
         # Domain 10: Switch status (runs BEFORE MONITOR-HTML so fresh statuses appear on first pass)
         if env_scope == "prod":
@@ -5247,10 +5268,10 @@ class CollectorRun:
                 )
                 if post_rc == 1:
                     self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
-                    collection_failed = True
+                    post_report_errors.append("ETH validation report or monitor.html refresh failed")
             elif not post_collect.is_file():
                 self.log(f"[ETH-CLOSED-LOOP] ERROR: missing post-collection script: {post_collect}")
-                collection_failed = True
+                post_report_errors.append("ETH validation report or monitor.html refresh failed")
             else:
                 if env_scope == "prod" and self.eth_archive_full_complete:
                     eth_publish_allowed = self._check_publish_every_cycles("eth", self.eth_archive)
@@ -5301,7 +5322,7 @@ class CollectorRun:
                     post_rc = self.with_report_writer(eth_reports, _run_sync_eth)
                 if post_rc != 0:
                     self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
-                    collection_failed = True
+                    post_report_errors.append("ETH validation report or monitor.html refresh failed")
 
         elif self.info_archive or self.link_archive or self.ufm_collected:
             if self.ufm_ibdiag_archive:
@@ -5364,12 +5385,12 @@ class CollectorRun:
                     page_rc = self.run_root_step("MONITOR-HTML", html_generator, html_flag, env_scope, "--no-p2p-convert")
                     if page_rc == 1:
                         self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
-                        collection_failed = True
+                        post_report_errors.append("monitor.html refresh failed")
                     elif page_rc == 0:
                         self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
                 elif not html_generator.is_file():
                     self.log(f"[MONITOR-HTML] ERROR: missing generator: {html_generator}")
-                    collection_failed = True
+                    post_report_errors.append("monitor.html refresh failed")
                 else:
                     r_html = _run_cmd([_python_bin(), str(html_generator), html_flag, env_scope], stdin=subprocess.DEVNULL)
                     if r_html.stdout:
@@ -5378,7 +5399,7 @@ class CollectorRun:
                         sys.stderr.write(r_html.stderr)
                     if r_html.returncode != 0:
                         self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
-                        collection_failed = True
+                        post_report_errors.append("monitor.html refresh failed")
                     else:
                         self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
 
@@ -5396,6 +5417,7 @@ class CollectorRun:
                 and self.eth_archive_full_complete
                 and not self.eth_post_dispatched_async
                 and eth_publish_allowed
+                and not post_report_errors
             ):
                 self.issue_tracker_sync("eth")
             if (
@@ -5438,6 +5460,14 @@ class CollectorRun:
             sys.stdout.write(result_line)
             sys.stdout.flush()
             self.log(f"========== cron finish: every selected device failed{ufm_note} ==========")
+            return 1
+
+        if post_report_errors:
+            self.emit_failed_collection_result(
+                base_payload=payload,
+                publication_error="; ".join(post_report_errors),
+            )
+            self.log(f"========== cron finish with errors{ufm_note} ==========")
             return 1
 
         if self.context_file is not None and self.context_data is not None:

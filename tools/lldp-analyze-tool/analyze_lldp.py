@@ -3538,6 +3538,7 @@ def write_report(
     activity_cycle_binding: dict | None = None,
     payload_output: Path | None = None,
     intra_rack_sha256: str | None = None,
+    intra_rack_binding: dict[str, object] | None = None,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_base = re.sub(r"\.tar\.gz$|\.tgz$", "", archive.name, flags=re.I)
@@ -3725,13 +3726,15 @@ def write_report(
             w_rec["suggested_action"] = sa
             w_rec["miswire_pattern"] = pat
 
-    metadata = {
+    metadata: dict[str, object] = {
         "generated_local": datetime.now().astimezone().isoformat(timespec="seconds"),
         "expected_dot": str(display_dot or dot),
         "collection_archive": str(display_archive or archive),
         "output": str(output_path),
         "collected_ethernet_switches": len(snapshots),
     }
+    if intra_rack_binding is not None:
+        metadata["intra_rack_binding"] = intra_rack_binding
 
     xlsx_report_provenance = report_provenance
     if xlsx_report_provenance is not None:
@@ -4396,6 +4399,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 
             links = parse_dot(consumed_dot)
             intra_rack_sha256: str | None = None
+            intra_rack_binding: dict[str, object] | None = None
             if effective_project_dir is not None and target_env != "air":
                 try:
                     from ztp.tools import p2p_standardize as _p2p_std
@@ -4403,26 +4407,72 @@ def main(argv: Iterable[str] | None = None) -> int:
                     _p2p_std = None  # type: ignore[assignment]
                 if _p2p_std is not None:
                     raw_ir_links: list[tuple[str, str, str, str]] = []
+                    ir_report: dict[str, object] | None = None
                     ir_wb = _p2p_std.discover_latest_intra_rack_workbook(effective_project_dir)
                     if ir_wb is not None:
                         intra_rack_sha256 = _file_sha256(ir_wb)
-                        raw_ir_links = _p2p_std.load_intra_rack_links(
-                            ir_wb,
-                            project_dir=effective_project_dir,
-                            allow_plain_link_sheets=True,
-                        )
+                        if hasattr(_p2p_std, "inspect_intra_rack_binding"):
+                            ir_report = _p2p_std.inspect_intra_rack_binding(
+                                ir_wb,
+                                project_dir=effective_project_dir,
+                                allow_plain_link_sheets=True,
+                            )
+                            raw_ir_links = list(ir_report.get("links") or ())  # type: ignore[arg-type]
+                        else:
+                            raw_ir_links = _p2p_std.load_intra_rack_links(
+                                ir_wb,
+                                project_dir=effective_project_dir,
+                                allow_plain_link_sheets=True,
+                            )
                     elif (effective_project_dir / "p2p.xlsx").is_file():
                         try:
                             main_p2p = (effective_project_dir / "p2p.xlsx").resolve(strict=True)
-                            raw_ir_links = _p2p_std.load_intra_rack_links(
-                                main_p2p,
-                                project_dir=effective_project_dir,
-                                allow_plain_link_sheets=False,
-                            )
+                            if hasattr(_p2p_std, "inspect_intra_rack_binding"):
+                                ir_report = _p2p_std.inspect_intra_rack_binding(
+                                    main_p2p,
+                                    project_dir=effective_project_dir,
+                                    allow_plain_link_sheets=False,
+                                )
+                                raw_ir_links = list(ir_report.get("links") or ())  # type: ignore[arg-type]
+                            else:
+                                raw_ir_links = _p2p_std.load_intra_rack_links(
+                                    main_p2p,
+                                    project_dir=effective_project_dir,
+                                    allow_plain_link_sheets=False,
+                                )
                             if raw_ir_links:
                                 intra_rack_sha256 = _file_sha256(main_p2p)
                         except Exception:
                             raw_ir_links = []
+                            ir_report = None
+                    if ir_report is not None:
+                        racks_map = ir_report.get("racks") if isinstance(ir_report.get("racks"), Mapping) else {}
+                        diags_list = [str(d) for d in (ir_report.get("diagnostics") or ()) if str(d).strip()]  # type: ignore[union-attr]
+                        if racks_map or diags_list:
+                            total_racks = len(racks_map)
+                            complete_racks = sum(
+                                1 for r_info in racks_map.values()
+                                if isinstance(r_info, Mapping) and r_info.get("complete") is True
+                            )
+                            incomplete_racks = total_racks - complete_racks
+                            unbound_slots = sum(
+                                len(r_info.get("missing_slots") or ())
+                                for r_info in racks_map.values()
+                                if isinstance(r_info, Mapping)
+                            )
+                            print(
+                                f"[INTRA-RACK] racks={total_racks} complete={complete_racks} "
+                                f"incomplete={incomplete_racks} links={len(raw_ir_links)}"
+                            )
+                            for diag_msg in diags_list:
+                                print(f"[INTRA-RACK] WARN: {diag_msg}")
+                            intra_rack_binding = {
+                                "total_racks": total_racks,
+                                "complete_racks": complete_racks,
+                                "incomplete_racks": incomplete_racks,
+                                "unbound_slots": unbound_slots,
+                                "diagnostics": diags_list,
+                            }
                     if raw_ir_links:
                         seen_exact_eps = {
                             endpoint_key(ep) for lk in links for ep in (lk.left, lk.right)
@@ -4629,6 +4679,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 activity_cycle_binding=cycle_binding,
                 payload_output=args.payload_json,
                 intra_rack_sha256=intra_rack_sha256,
+                intra_rack_binding=intra_rack_binding,
             )
     except (OSError, ValueError, tarfile.TarError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

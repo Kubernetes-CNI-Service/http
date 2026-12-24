@@ -595,6 +595,50 @@ def _requires_cvt_provenance(p2p_path: Path) -> bool:
     return False
 
 
+_XDR_MULTIPLANE_HINT_RE = re.compile(
+    r"(?i)(?:\bQM?34\d{2}(?:[A-Z0-9_-]*)|\bXDR\b|:[^,\s\"]*/U[2-4]\b|(?:^|,)\s*Plane\s*(?:,|$)|START_APORTS)"
+)
+
+
+def _warn_if_unpacked_xdr_missing_aports(actual_input: Path, ibdir: Path, plan: PlanResult) -> None:
+    if not actual_input.is_dir():
+        return
+    db_csv = ibdir / "ibdiagnet2.db_csv"
+    if not db_csv.is_file() or (ibdir / "ibdiagnet2.aports").exists():
+        return
+    looks_multiplane = False
+    if plan.cvt_data is not None:
+        for node in plan.cvt_data.nodes.values():
+            if _XDR_MULTIPLANE_HINT_RE.search(f"{node.model} {node.node_type} {node.server_profile}"):
+                looks_multiplane = True
+                break
+        if not looks_multiplane:
+            for lk in plan.cvt_data.links:
+                if _XDR_MULTIPLANE_HINT_RE.search(lk.protocol):
+                    looks_multiplane = True
+                    break
+    if not looks_multiplane:
+        for cand_name in ("ibdiagnet2.db_csv", "ibdiagnet2.net_dump", "ibdiagnet2.net_dump_ext"):
+            cand_p = ibdir / cand_name
+            if not cand_p.is_file():
+                continue
+            try:
+                with cand_p.open("r", encoding="utf-8", errors="replace") as fh:
+                    chunk = fh.read(2 * 1024 * 1024)
+                if _XDR_MULTIPLANE_HINT_RE.search(chunk):
+                    looks_multiplane = True
+                    break
+            except OSError:
+                continue
+    if looks_multiplane:
+        print(
+            "[WARN] unpacked ibdiagnet directory lacks ibdiagnet2.aports; "
+            "XDR multi-plane aggregation requires the original .tgz archive or ibdiagnet2.aports",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     actual_input = Path(args.iblinkinfo or args.ibdiagnet).expanduser().resolve()
@@ -682,6 +726,7 @@ def main(argv: list[str] | None = None) -> None:
             print(f"Loading ibdiagnet input: {actual_input} ...")
             with open_snapshot(actual_input) as ibdir:
                 print(f"Using ibdiagnet snapshot: {ibdir}")
+                _warn_if_unpacked_xdr_missing_aports(actual_input, ibdir, plan)
                 actual = build_actual_links(ibdir)
                 if payload_output is not None:
                     payload_records = build_cvt_payload_from_ibdiagnet(

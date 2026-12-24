@@ -21,8 +21,9 @@ Covers:
      operator `.ssh/id_ed25519` and `.ssh/id_rsa` via `HTTP_ZTP_OPERATOR_SSH_HOME`.
    - `Domain 10: Switch status` executed BEFORE `MONITOR-HTML` refresh (`generate-monitor-html.py`), and
      `MONITOR-HTML` skipped when `HTTP_TOPOLOGY_REFRESH_DEFER_HTML="1"`.
-   - `ETH-CLOSED-LOOP` (`ethernet/monitor/post-collect.py`) invoked with `HTTP_TOPOLOGY_REFRESH_DEFER_HTML="1"`
-     and WITHOUT `sudo` when `euid != 0`, plus Native `systemd` root ownership reclamation on status dirs.
+   - `ETH-CLOSED-LOOP` (`ethernet/monitor/post-collect.py`) invoked after `switch-status` via single `sudo`
+     root step when `euid != 0` (no duplicate `MONITOR-HTML` `sudo`), plus Native `systemd` root ownership
+     reclamation on status dirs.
    - NVLink `post-collect.py` invoked with `--link-csv` + `HTTP_TOPOLOGY_REFRESH_DEFER_HTML="1"` and logged output.
    - `collector-cron.py` auto-scope inheritance from `current-release.json` `deployment_scope`, and
      `environment_probe.py` single-sided empty `eth0_mac` tolerance when hostname uniquely confirms environment.
@@ -620,8 +621,8 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
             self.assertIn(str(ed_key), opts)
             self.assertIn(str(rsa_key), opts)
 
-    def test_switch_status_runs_before_html_eth_nosudo_and_nvl_link_csv(self) -> None:
-        """Verify `#8, #18, #21`: `switch-status` precedes `MONITOR-HTML`, ETH non-root runs post-collect without sudo, NVL passes `--link-csv`."""
+    def test_switch_status_runs_before_html_eth_single_sudo_and_nvl_link_csv(self) -> None:
+        """Verify `#8, #18, #21` (`Codex R23 §2.3`): `switch-status` precedes `MONITOR-HTML`, non-root ETH dispatches `post-collect.py --no-p2p-convert` via single `sudo`, NVL passes `--link-csv`."""
         from test_cases.test_v3122_collector_cron import _stage_collector_sandbox
 
         with tempfile.TemporaryDirectory(prefix="v3124-order-", dir=_owned_temp_dir()) as td:
@@ -1261,6 +1262,391 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
             self.assertEqual(str(container_py), container_call["argv"][container_call["argv"].index("--engine-python") + 1])
             self.assertIsNone(container_call.get("preexec_fn"))
 
+    def test_codex_r23_34_post_report_and_html_failures_preserve_collected_counts(self) -> None:
+        """Verify Codex R23 §3.4: Stage 2 ETH report / MONITOR-HTML failures preserve collected counts & block v2 authority."""
+        from test_cases.test_v3122_collector_cron import _stage_collector_sandbox
+
+        with tempfile.TemporaryDirectory(prefix="v3124-r23-34-", dir=_owned_temp_dir()) as td:
+            base = Path(td).resolve()
+            root, bin_dir = _stage_collector_sandbox(base)
+            project = root / "DAY0-Prepare/site-r23"
+            (project / "99-output-p2p").mkdir(parents=True)
+            (project / "99-output-monitor/ethernet/eth-status").mkdir(parents=True, mode=0o750)
+            (project / "99-output-monitor/nvlink/nvsw-status").mkdir(parents=True, mode=0o750)
+            (root / "DAY0-Prepare/activate-project").symlink_to("site-r23")
+            (project / "02-devices_config.csv").write_text(
+                "hostname,type,eth0_ip,netmask,eth0_mac\n"
+                "eth-sw01,eth,192.0.2.11,24,02:00:00:00:00:11\n"
+                "eth-sw02,eth,192.0.2.12,24,02:00:00:00:00:12\n"
+                "eth-sw03,eth,192.0.2.13,24,02:00:00:00:00:13\n"
+                "nvl-sw01,nvl,192.0.2.41,24,02:00:00:00:00:41\n"
+                "nvl-sw02,nvl,192.0.2.42,24,02:00:00:00:00:42\n"
+                "nvl-sw03,nvl,192.0.2.43,24,02:00:00:00:00:43\n",
+                encoding="utf-8",
+            )
+            (root / "ethernet/monitor/eth.csv").symlink_to(project / "02-devices_config.csv")
+            (root / "ethernet/monitor/eth-status").symlink_to(project / "99-output-monitor/ethernet/eth-status")
+            (root / "ethernet/monitor/99-output-p2p").symlink_to(project / "99-output-p2p")
+            (root / "nvlink/monitor/nvsw.csv").symlink_to(project / "02-devices_config.csv")
+            (root / "nvlink/monitor/nvsw-status").symlink_to(project / "99-output-monitor/nvlink/nvsw-status")
+            (base / "empty.leases").write_text("", encoding="utf-8")
+            (base / "empty.dhcp.log").write_text("", encoding="utf-8")
+
+            env_base = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "TMPDIR": str(base),
+                "HTTP_ZTP_RUNTIME_BACKEND": "supervisor",
+                "DHCP_LEASES_FILE": str(base / "empty.leases"),
+                "DHCP_RUNTIME_LOG_FILE": str(base / "empty.dhcp.log"),
+            }
+
+            # 1) ETH-CLOSED-LOOP post-collect.py exits rc=1 after 2/3 ETH switches succeeded collection:
+            #    must emit planned=3, succeeded=2, failed_count=1 + publication_status="failed" (NOT 0 succeeded!)
+            _write_exec(
+                root / "ethernet/monitor/post-collect.py",
+                f"#!{sys.executable}\nimport sys\nprint('eth post-collect boom', file=sys.stderr)\nsys.exit(1)\n",
+            )
+            r_eth_fail = subprocess.run(
+                [sys.executable, "-B", str(root / "monitor/collector-cron.py"), "--network", "ethernet", "--scope", "prod"],
+                cwd=root,
+                env={**env_base, "FAKE_SSH_DOWN": "192.0.2.13"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(1, r_eth_fail.returncode, r_eth_fail.stdout + r_eth_fail.stderr)
+            self.assertIn("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed", r_eth_fail.stdout)
+            parsed_eth = self.worker.parse_task_result(
+                r_eth_fail.stdout,
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual(1, parsed_eth["schema_version"])
+            self.assertEqual("failed", parsed_eth["state"])
+            self.assertEqual((3, 2, 1), (parsed_eth["planned"], parsed_eth["succeeded"], parsed_eth["failed_count"]))
+            self.assertEqual(["eth-sw03"], [d["hostname"] for d in parsed_eth["failed_devices"]])
+            self.assertEqual("failed", parsed_eth["publication_status"])
+            self.assertIn("ETH validation report or monitor.html refresh failed", parsed_eth["publication_error"])
+
+            # 2) MONITOR-HTML generate-monitor-html.py exits rc=1 after 2/3 NVLink switches succeeded collection:
+            #    must emit planned=3, succeeded=2, failed_count=1 + publication_status="failed" (NOT 0 succeeded!)
+            _write_exec(
+                root / "monitor/generate-monitor-html.py",
+                f"#!{sys.executable}\nimport sys\nprint('html generator boom', file=sys.stderr)\nsys.exit(1)\n",
+            )
+            r_nvl_html_fail = subprocess.run(
+                [sys.executable, "-B", str(root / "monitor/collector-cron.py"), "--network", "nvlink"],
+                cwd=root,
+                env={**env_base, "FAKE_SSH_DOWN": "192.0.2.43"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(1, r_nvl_html_fail.returncode, r_nvl_html_fail.stdout + r_nvl_html_fail.stderr)
+            self.assertIn("[MONITOR-HTML] ERROR: monitor.html refresh failed", r_nvl_html_fail.stdout)
+            parsed_nvl_3 = self.worker.parse_task_result(
+                r_nvl_html_fail.stdout,
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual("failed", parsed_nvl_3["state"])
+            self.assertEqual((3, 2, 1), (parsed_nvl_3["planned"], parsed_nvl_3["succeeded"], parsed_nvl_3["failed_count"]))
+            self.assertEqual(["nvl-sw03"], [d["hostname"] for d in parsed_nvl_3["failed_devices"]])
+            self.assertEqual("failed", parsed_nvl_3["publication_status"])
+            self.assertEqual("monitor.html refresh failed", parsed_nvl_3["publication_error"])
+
+            # 3) All selected devices failing collection (0/3 succeeded) keeps legacy all-devices-failed path
+            #    (no publication_status) even when HTML generator is broken!
+            r_all_down = subprocess.run(
+                [sys.executable, "-B", str(root / "monitor/collector-cron.py"), "--network", "nvlink"],
+                cwd=root,
+                env={**env_base, "FAKE_SSH_DOWN": "192.0.2.41,192.0.2.42,192.0.2.43"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(1, r_all_down.returncode)
+            self.assertIn("every selected device failed", r_all_down.stdout)
+            parsed_all_down = self.worker.parse_task_result(
+                r_all_down.stdout,
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual((3, 0, 3), (parsed_all_down["planned"], parsed_all_down["succeeded"], parsed_all_down["failed_count"]))
+            self.assertNotIn("publication_status", parsed_all_down)
+
+            # 4) Full 594-device NVLink run (`304` succeeded, `290` failed) through `CollectorRun.execute()`:
+            #    - Stage 1 archive failure -> `594 / 0 / 594` (no `publication_status`)
+            #    - Stage 2 MONITOR-HTML failure -> `594 / 304 / 290` (`publication_status="failed"`)
+            #    - 3-domain worker aggregates `207 + 104 + 594 = 905` planned, `615` succeeded, `290` failed, `summary=None`!
+            planned_594 = [f"nvl-sw{i:03d}" for i in range(1, 595)]
+            failures_290 = [(f"nvl-sw{i:03d}", "collection", "ssh timeout") for i in range(305, 595)]
+            fake_nvl_tar = root / "nvlink/monitor/nvsw-info/20261224-0900-prod.tar.gz"
+            fake_nvl_tar.parent.mkdir(parents=True, exist_ok=True)
+            fake_nvl_tar.write_bytes(b"fake-archive")
+
+            def _run_594_execute(*, archive_ok: bool) -> tuple[int, str]:
+                runner_594 = self.collector.CollectorRun(
+                    self.collector.ParsedCollectorArgs(entry_path=str(root / "nvlink/monitor/cron.sh"))
+                )
+                runner_594.cron_euid = 0
+                runner_594.cron_collect_only = False
+                runner_594.read_and_close_credentials_fd = lambda: None
+                runner_594.enforce_operator_identity = lambda: None
+                runner_594.install_periodic_trace = lambda: None
+                runner_594.acquire_collection_lock = lambda: None
+                runner_594.read_worker_context_and_preflight = lambda: None
+                runner_594.prepare_static_inventory = lambda: True
+                runner_594.detect_eth_environment = lambda: True
+                runner_594.load_frozen_target_plan_if_present = lambda: True
+                runner_594.apply_device_selector = lambda: None
+                runner_594.apply_bringup_avoidance_if_standalone = lambda: False
+                runner_594.maybe_emit_target_plan_and_exit = lambda: None
+
+                def _seed_594() -> None:
+                    runner_594.planned_devices = list(planned_594)
+                    runner_594.nv_hosts = [f"{h}|192.0.2.99" for h in planned_594[:304]]
+                    runner_594.device_failures = list(failures_290)
+
+                runner_594.record_planned_devices = _seed_594
+                runner_594.deploy_ssh_keys = lambda hosts, *_a, **_kw: (True, hosts)
+                if archive_ok:
+                    def _ok_nv_info() -> bool:
+                        runner_594.nv_info_archive = str(fake_nvl_tar)
+                        runner_594.info_archive = str(fake_nvl_tar)
+                        return True
+
+                    runner_594.collect_nv_info = _ok_nv_info
+                    runner_594.collect_nv_link = lambda: True
+                else:
+                    runner_594.collect_nv_info = lambda: False
+                    runner_594.collect_nv_link = lambda: True
+                runner_594.switch_status = lambda *_a, **_kw: None
+                runner_594._reclaim_status_dirs_to_project_owner = lambda: None
+                runner_594.cleanup_data_dirs = lambda *_a: None
+                runner_594.rotate_log = lambda *_a: None
+                runner_594.cleanup_shared_reports = lambda *_a: None
+
+                buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HTTP_TOPOLOGY_REFRESH_DEFER_HTML": "0"}, clear=False),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    rc = runner_594.execute()
+                return rc, buf.getvalue()
+
+            rc_stage1, out_stage1 = _run_594_execute(archive_ok=False)
+            self.assertEqual(1, rc_stage1)
+            parsed_stage1 = self.worker.parse_task_result(
+                out_stage1,
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual((594, 0, 594), (parsed_stage1["planned"], parsed_stage1["succeeded"], parsed_stage1["failed_count"]))
+            self.assertNotIn("publication_status", parsed_stage1)
+
+            rc_stage2, out_stage2 = _run_594_execute(archive_ok=True)
+            self.assertEqual(1, rc_stage2)
+            parsed_stage2 = self.worker.parse_task_result(
+                out_stage2,
+                "switch_collection",
+                permitted_operations=self.worker.COLLECTION_CYCLE_FAILED_DEVICE_OPERATIONS,
+            )
+            self.assertEqual((594, 304, 290), (parsed_stage2["planned"], parsed_stage2["succeeded"], parsed_stage2["failed_count"]))
+            self.assertEqual("failed", parsed_stage2["publication_status"])
+            self.assertEqual("monitor.html refresh failed", parsed_stage2["publication_error"])
+
+            # 3-domain worker aggregation when ETH fails ETH-CLOSED-LOOP after 207/207 collected,
+            # IB succeeds 104/104 (v2), and NVL fails MONITOR-HTML after 304/594 collected -> 905 / 615 / 290!
+            ident = _cycle_identity(scope="prod")
+            eth_207_runner = self.collector.CollectorRun(
+                self.collector.ParsedCollectorArgs(entry_path=str(root / "ethernet/monitor/cron.sh"))
+            )
+            eth_207_base, _ = self.collector.build_collection_result_payload(
+                [f"eth-sw{i:03d}" for i in range(1, 208)], []
+            )
+            buf_eth_207 = io.StringIO()
+            with contextlib.redirect_stdout(buf_eth_207):
+                eth_207_runner.emit_failed_collection_result(
+                    eth_207_base,
+                    publication_error="ETH validation report or monitor.html refresh failed",
+                )
+            eth_slot_child = self.worker.parse_collection_slot_result(
+                buf_eth_207.getvalue(), expected_context=ident, expected_slot="ethernet/prod"
+            )
+            nvl_slot_child = self.worker.parse_collection_slot_result(
+                out_stage2, expected_context=ident, expected_slot="nvlink/prod"
+            )
+            ib_v2_child = {
+                "schema_version": 2,
+                "cycle_id": ident["cycle_id"],
+                "project_key": ident["project_key"],
+                "run_token": ident["run_token"],
+                "scope": "prod",
+                "sequence": ident["sequence"],
+                "source": "switch_collection",
+                "source_slot": "infiniband/prod",
+                "task": "switch_collection",
+                "state": "success",
+                "planned": 104,
+                "succeeded": 104,
+                "failed_count": 0,
+                "failed_devices": [],
+                "evidence": {"sha256": "a" * 64, "size_bytes": 128},
+                "envelope": {"sha256": "b" * 64, "size_bytes": 64},
+                "input_inventory_sha256": "c" * 64,
+            }
+            ev_ok = {
+                "stdout": {"sha256": hashlib.sha256(b"").hexdigest(), "size_bytes": 0},
+                "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "size_bytes": 0},
+                "returncode": 0,
+            }
+            ev_fail = {**ev_ok, "returncode": 1}
+            validated_cycle = self.worker._validate_collection_cycle_run_result(
+                {
+                    "identity": ident,
+                    "outcomes": [
+                        {"source_slot": "ethernet/prod", "outcome": "accepted", "child_result": eth_slot_child, "evidence": ev_fail},
+                        {"source_slot": "infiniband/prod", "outcome": "accepted", "child_result": ib_v2_child, "evidence": ev_ok},
+                        {"source_slot": "nvlink/prod", "outcome": "accepted", "child_result": nvl_slot_child, "evidence": ev_fail},
+                    ],
+                    "summary": None,
+                },
+                ident,
+            )
+            self.assertIsNone(validated_cycle["summary"])
+
+            recorded_statuses: list[tuple[str, dict[str, object]]] = []
+
+            class _GatePrev:
+                cooldown_seconds = 600
+                decision = SimpleNamespace(allowed=True, reason="allowed", last_success_at="2026-12-23T09:00:00+08:00")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def mark_success(self):
+                    raise AssertionError("must not mark cooldown success on post-report failure")
+
+            with (
+                mock.patch.object(self.worker, "active_project_identity", return_value="/v3124-fixture-project"),
+                mock.patch.object(self.worker, "CollectionGate", return_value=_GatePrev()),
+                mock.patch.object(self.worker, "run_collection_cycle_coordinator", return_value=validated_cycle),
+                mock.patch.object(self.worker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                mock.patch.object(self.worker, "write_status", side_effect=lambda st, **kw: recorded_statuses.append((st, kw))),
+            ):
+                self.assertFalse(self.worker.collect("prod", 60, 0))
+
+            final_st, final_kw = recorded_statuses[-1]
+            self.assertEqual("failed", final_st)
+            self.assertEqual((905, 615, 290), (final_kw["planned"], final_kw["succeeded"], final_kw["failed_count"]))
+            self.assertEqual("failed", final_kw["publication_status"])
+            self.assertIn("ETH validation report or monitor.html refresh failed", final_kw["publication_error"])
+            self.assertIn("monitor.html refresh failed", final_kw["publication_error"])
+            self.assertEqual("2026-12-23T09:00:00+08:00", final_kw.get("last_success_at"))
+
+    def test_codex_r23_51_issue_tracker_sync_stat_error_falls_back_to_python3_and_drops_uid(self) -> None:
+        """Verify Codex R23 §5.1: OSError or unsafe mode on user `engine_py` under euid==0 falls back to `python3` & `proj_uid`."""
+        with tempfile.TemporaryDirectory(prefix="v3124-r23-51-", dir=_owned_temp_dir()) as td:
+            root = Path(td).resolve()
+            (root / "ethernet/monitor").mkdir(parents=True)
+            sync_py = _write_exec(root / "monitor/issue-tracker/issue-tracker-sync.py", "#!/usr/bin/env python3\n")
+            proj = root / "DAY0-Prepare/site-op51"
+            proj.mkdir(parents=True)
+            (root / "DAY0-Prepare/activate-project").symlink_to("site-op51")
+
+            op_home = root / "home/opuser"
+            venv_py = _write_exec(op_home / ".venvs/http/cabletracker/bin/python", "#!/bin/sh\nexit 0\n")
+
+            orig_path_lstat = Path.lstat
+            fake_pw = SimpleNamespace(pw_name="opuser", pw_uid=1007, pw_gid=1008, pw_dir=str(op_home))
+            logs: list[str] = []
+            captured_runs: list[dict[str, object]] = []
+
+            def _capture_cmd(argv, **kwargs):
+                captured_runs.append({"argv": list(argv), **kwargs})
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            runner = self.collector.CollectorRun(
+                self.collector.ParsedCollectorArgs(entry_path=str(root / "ethernet/monitor/cron.sh"))
+            )
+            runner.log = logs.append
+
+            import pwd as _pwd_mod
+
+            # Case A: realpath/lstat on user `engine_py` raises OSError inside `issue_tracker_sync`
+            def _lstat_proj_ok_eng_oserror(self_p: Path) -> os.stat_result:
+                if self_p == proj:
+                    st = orig_path_lstat(self_p)
+                    vals = list(st)
+                    vals[4], vals[5] = 1007, 1008
+                    return os.stat_result(vals)
+                if self_p == venv_py or str(self_p).startswith(str(op_home)):
+                    raise OSError(2, "No such file or directory", str(self_p))
+                return orig_path_lstat(self_p)
+
+            with (
+                mock.patch.object(self.collector.os, "geteuid", return_value=0),
+                mock.patch.object(runner, "select_engine_python", return_value=str(venv_py)),
+                mock.patch.object(Path, "lstat", _lstat_proj_ok_eng_oserror),
+                mock.patch.object(_pwd_mod, "getpwuid", return_value=fake_pw),
+                mock.patch.object(self.collector, "_run_cmd", side_effect=_capture_cmd),
+            ):
+                runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
+
+            self.assertEqual(1, len(captured_runs))
+            call_oserr = captured_runs[0]
+            self.assertIn(str(sync_py), call_oserr["argv"])
+            self.assertEqual("python3", call_oserr["argv"][call_oserr["argv"].index("--engine-python") + 1])
+            self.assertTrue(
+                any("engine interpreter identity check failed" in m and "falling back to python3" in m for m in logs),
+                logs,
+            )
+            preexec_a = call_oserr.get("preexec_fn")
+            self.assertTrue(callable(preexec_a), "must still drop privileges to proj_uid rather than running as root")
+            priv_ops_a: list[tuple[str, object]] = []
+            with (
+                mock.patch.object(os, "initgroups", side_effect=lambda u, g: priv_ops_a.append(("initgroups", (u, g))), create=True),
+                mock.patch.object(os, "setgid", side_effect=lambda g: priv_ops_a.append(("setgid", g))),
+                mock.patch.object(os, "setuid", side_effect=lambda u: priv_ops_a.append(("setuid", u))),
+            ):
+                preexec_a()
+            self.assertEqual([("initgroups", ("opuser", 1008)), ("setgid", 1008), ("setuid", 1007)], priv_ops_a)
+
+            # Case B: group-writable (`0o775`) interpreter race after `select_engine_python` -> also falls back to `python3` & drops to `proj_uid`!
+            logs.clear()
+            captured_runs.clear()
+
+            def _lstat_group_writable_eng(self_p: Path) -> os.stat_result:
+                st = orig_path_lstat(self_p)
+                vals = list(st)
+                if self_p == proj or str(self_p).startswith(str(op_home)):
+                    vals[4], vals[5] = 1007, 1008
+                if self_p == venv_py:
+                    vals[0] = stat.S_IFREG | 0o775
+                return os.stat_result(vals)
+
+            with (
+                mock.patch.object(self.collector.os, "geteuid", return_value=0),
+                mock.patch.object(runner, "select_engine_python", return_value=str(venv_py)),
+                mock.patch.object(Path, "lstat", _lstat_group_writable_eng),
+                mock.patch.object(_pwd_mod, "getpwuid", return_value=fake_pw),
+                mock.patch.object(self.collector, "_run_cmd", side_effect=_capture_cmd),
+            ):
+                runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
+
+            self.assertEqual(1, len(captured_runs))
+            self.assertEqual("python3", captured_runs[0]["argv"][captured_runs[0]["argv"].index("--engine-python") + 1])
+            self.assertTrue(callable(captured_runs[0].get("preexec_fn")))
+            self.assertTrue(any("engine interpreter identity check failed" in m for m in logs), logs)
+
 
 class HelperNvVerifyGovernanceAndParityTests(unittest.TestCase):
     """Direct and consumer-workflow tests for `tools/helper-nv-verify.py` (`Codex 2.5`)."""
@@ -1607,6 +1993,92 @@ class HelperNvVerifyGovernanceAndParityTests(unittest.TestCase):
         self.assertEqual(1, consumer_doc["text"]["accepted"])
         self.assertEqual(1, consumer_doc["batch"]["accepted"])
         self.assertTrue(all(consumer_doc["batch_vs_text"].values()), consumer_doc)
+
+    def test_codex_r23_35_probe_sleep_and_rc1_excluded_from_elapsed_s_and_wall_s(self) -> None:
+        """Verify Codex R23 §3.5: 2 probes sleeping 50ms each & returning rc=1 do NOT inflate `elapsed_s` or `wall_s`."""
+        csv_file = self.base / "ib-probe-timing.csv"
+        csv_file.write_text("hostname,type,eth0_ip\nib-leaf01,ib,192.0.2.21\n", encoding="utf-8")
+        rows, skipped = self.nv_verify.inventory(csv_file, "cumulus", "admin")
+        self.assertEqual(1, len(rows))
+
+        probe_cmds = {pcmd for _lbl, pcmd, _pfmt in self.nv_verify.PROBE_BATCH_CMDS["ib"]}
+        self.assertEqual(2, len(probe_cmds))
+
+        def _slow_failing_probe_subproc(argv, **_kw):
+            if "-O" in argv and "exit" in argv:
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            rcmd = argv[-1]
+            # Note: baseline candidate uses shlex.join(q.split()) while ProbeBatch passes pcmd directly;
+            # distinguish the 2 pure-NV probes (`nv show interface -o json` and `nv show interface link-diagnostics -o json`),
+            # neither of which is in IB candidate `fixed_items` (`OPTICS` and `DETAIL`)!
+            if rcmd in probe_cmds:
+                time.sleep(0.05)
+                return subprocess.CompletedProcess(argv, 1, b"", b"Error: unsupported probe command\n")
+            return self._mock_switch_response("ib", rcmd)
+
+        # 1) Direct `measure_device` call (`run_probes=True`)
+        direct_folder = self.base / "direct-probe-timing"
+        direct_folder.mkdir()
+        direct_args = SimpleNamespace(
+            timeout=10, delay=0.0, skip_config=False, probe_batch=True, allow_non_nv_probes=False,
+        )
+        with mock.patch.object(self.nv_verify.subprocess, "run", side_effect=_slow_failing_probe_subproc):
+            rec_direct = self.nv_verify.measure_device(
+                rows[0], "candidate", 1, direct_folder, self.base / "ctrl-direct", direct_args, threading.Event()
+            )
+        self.assertEqual("ok", rec_direct["status"])
+        self.assertEqual(12, rec_direct["calls"])
+        self.assertEqual(2, rec_direct["probe_calls"])
+        self.assertEqual(0, rec_direct["probe_ok"])
+        self.assertEqual(2, rec_direct["probe_failed"])
+        self.assertEqual("failed", rec_direct["probe_status"])
+        self.assertLess(rec_direct["elapsed_s"], 0.05)
+        self.assertGreaterEqual(rec_direct["probe_elapsed_s"], 0.09)
+
+        # 2) Full `run_csv` (`measure_phase`) benchmark pass + separate probe pass
+        out_dir = self.base / "phase-probe-timing"
+        phase_args = SimpleNamespace(
+            mode="candidate", jobs=1, timeout=10, delay=0.0, rounds=1,
+            skip_config=False, probe_batch=True, allow_non_nv_probes=False,
+            input_sha256="cafebabe" * 8, out=out_dir,
+        )
+        with mock.patch.object(self.nv_verify.subprocess, "run", side_effect=_slow_failing_probe_subproc):
+            rc_bench = self.nv_verify.run_csv(rows, skipped, phase_args)
+        self.assertEqual(0, rc_bench)
+
+        run_dir = next(out_dir.glob("benchmark-*"))
+        phase_rows = self.nv_verify.read_csv(run_dir / "phases.csv")
+        self.assertEqual(1, len(phase_rows))
+        p_row = phase_rows[0]
+        self.assertLess(float(p_row["wall_s"]), 0.05)
+        self.assertGreaterEqual(float(p_row["probe_wall_s"]), 0.09)
+        self.assertEqual(0, int(p_row["probe_ok"]))
+        self.assertEqual(2, int(p_row["probe_failed"]))
+        self.assertEqual("failed", p_row["probe_status"])
+
+        dev_rows = self.nv_verify.read_csv(run_dir / "devices.csv")
+        self.assertEqual(1, len(dev_rows))
+        d_row = dev_rows[0]
+        self.assertEqual("ok", d_row["status"])
+        self.assertLess(float(d_row["elapsed_s"]), 0.05)
+        self.assertGreaterEqual(float(d_row["probe_elapsed_s"]), 0.09)
+        self.assertEqual(0, int(d_row["probe_ok"]))
+        self.assertEqual(2, int(d_row["probe_failed"]))
+        self.assertEqual("failed", d_row["probe_status"])
+
+        status_doc = json.loads((run_dir / "r01/candidate" / rows[0]["id"] / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual("ok", status_doc["status"])
+        self.assertLess(status_doc["elapsed_s"], 0.05)
+        self.assertGreaterEqual(status_doc["probe_elapsed_s"], 0.09)
+        self.assertEqual(0, status_doc["probe_ok"])
+        self.assertEqual(2, status_doc["probe_failed"])
+        self.assertEqual("failed", status_doc["probe_status"])
+
+        report_doc = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(report_doc["phases"][0]["probe_wall_s"], 0.09)
+        self.assertLess(report_doc["phases"][0]["wall_s"], 0.05)
+        self.assertEqual(0, report_doc["phases"][0]["probe_ok"])
+        self.assertEqual(2, report_doc["phases"][0]["probe_failed"])
 
 
 if __name__ == "__main__":

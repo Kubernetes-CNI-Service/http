@@ -38,7 +38,7 @@
 1. **阶段 1 — 配置、虚拟环境与 `cre.json` 权限门禁**：解析 `-p/--project`、`--only`、`--precheck-only`、`--convert-only`、`--resync`；读取 `01-global.yaml` 的 `common.mgmt.issue-tracker`（若 `status` 未启用则安全返回 `0`）；校验 `spreadsheet_id` 格式、`cre.json` `0600` 单链接普通文件属性及引擎 Python 环境。
 2. **阶段 2 — 完成点 B 与 `switch-status` 血统核验及本地投影（`--convert-only` 终点）**：核对 `latest-b.json` 与 `*-switch-status.json` 的 schema、全量采集证明及拓扑/别名 SHA-256（若 IB 输入来自 `900s` 超时但留有可用产物的 `ibdiagnet`，在本地 `issue-tracker-sync.log` 记录一行提示且绝不将该内部提示发往线上表格）；投影生成 `eth-lldpq.json`、`ib-cvt.json` 与合并后的交换机候选载荷。
 3. **阶段 3 — 远端表格格式只读预检（`--precheck-only` 终点）**：通过 `format_precheck.py` 连接 Google Sheet API 只读核验目标工作表与列头完全符合 v2/v3.0 模板规范。
-4. **阶段 4 — 五元组去重比对与 `cabletracker_runner.py` 无损增量同步**：跳过未变化且无需强制重推（`--resync`）的域，对有新采集证据的域调用锁定引擎完成增量新增、状态更新与跨日自动归档保护，成功后原子更新 `*-sync-state.json`。
+4. **阶段 4 — 五元组去重比对与 `cabletracker_runner.py` 无损增量同步**：跳过未变化且无需强制重推（`--resync`）的域，对有新采集证据的域调用锁定引擎完成增量新增、状态更新与跨日自动归档保护；默认只读生成本地 `ETH Cabling` `A-SU` 待确认建议清单 `eth-cabling-asu-suggestions.json` 并在双端资格与冲突隔离校验通过后导出 `fault-id-map.json`（仅在操作员显式传入 `--backfill-eth-asu` 时回填线上为空的 `A-SU` 并执行写后回读核验），成功后原子更新 `*-sync-state.json`。
 
 ## 5. 命令行参数、输入源与输出产物契约
 
@@ -48,9 +48,10 @@
   - `--convert-only`：仅在本地校验完成点 B 输入并生成待同步 JSON 载荷，不访问网络；
   - `--precheck-only`：仅连接远端表格执行只读工作表与表头格式校验，零数据写入；
   - `--resync`：忽略本地五元组去重缓存，强制用当前最新合格全量数据重新同步一次；
+  - `--backfill-eth-asu`：显式授权向远端 Google Sheet `ETH Cabling` 表回填为空的 `A-SU` 单元格（默认关闭，定时任务与常规同步仅生成本地 `eth-cabling-asu-suggestions.json` 建议清单并导出通过校验的 `fault-id-map.json`，不自动写共享人工列）；
   - `--engine-python <PATH>`：显式指定运行 `cabletracker` 的 Python 解释器路径（默认自动选用 `~/.venvs/http/cabletracker/bin/python` 或容器 `/opt/http-ztp/venv/bin/python`）。
 - **输入源**：`<project>/{01-global.yaml,cre.json}`、`99-output-monitor/{ethernet/eth-status,infiniband/ib-status}/latest-b.json`、`99-output-monitor/**/issue-tracker/*-switch-status.json`。
-- **输出产物**：`<project>/99-output-monitor/{ethernet,infiniband}/issue-tracker/` 下的投影 JSON、同步状态文件 `*-sync-state.json` 及轮转日志 `<project>/99-output-monitor/issue-tracker-sync.log`（退出码：`0` 成功/未启用/无变化，`1` 引擎或远端 API 失败，`2` 配置/凭据/血统/远端表头契约错误，`75` 同项目同步锁忙）。
+- **输出产物**：`<project>/99-output-monitor/{ethernet,infiniband}/issue-tracker/` 下的投影 JSON、`eth-cabling-asu-suggestions.json`、`fault-id-map.json`、同步状态文件 `*-sync-state.json` 及轮转日志 `<project>/99-output-monitor/issue-tracker-sync.log`（退出码：`0` 成功/未启用/无变化，`1` 引擎或远端 API 失败，`2` 配置/凭据/血统/远端表头契约错误，`75` 同项目同步锁忙）。
 
 ## 6. 安全边界、幂等性与排障要点
 

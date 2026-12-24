@@ -274,6 +274,10 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             "DAY0-Prepare/12-ztp-monitor.py": ("-p", "--project", "--scope", "--devices", "--connect-timeout", "--since-minutes"),
             "tools/helper-extract-snmac.py": ("-p", "--project", "--csv", "--info", "--scope", "--check", "--overwrite-conflicts", "--json"),
             "tools/helper-nv-verify.py": ("--csv", "--mode", "--cumulus", "--ib", "--nvlink", "--probe-batch", "--dry-run", "--replay"),
+            "monitor/issue-tracker/issue-tracker-sync.py": (
+                "--project-dir", "-p", "--project", "--only", "--convert-only",
+                "--resync", "--precheck-only", "--backfill-eth-asu", "--engine-python",
+            ),
         }
         for rel, flags in expected_flags.items():
             params = card_params(rel)

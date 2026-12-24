@@ -1276,7 +1276,100 @@ def close_master(control,target):
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=True)
 
 
-def measure_device(d,phase,n,folder,ctrl,args,stop):
+def _probe_summary(probe_results):
+    probe_ok = sum(1 for p in probe_results if p["status"] == "ok")
+    probe_failed = sum(1 for p in probe_results if p["status"] != "ok")
+    probe_status = "failed" if probe_failed else ("ok" if probe_ok else "none")
+    return probe_ok, probe_failed, probe_status
+
+
+def probe_device(d, phase, folder, ctrl, args, stop, rec):
+    _, _, probes = csv_phase_plan(d, phase, args)
+    if not probes:
+        return rec
+    dest = folder / d["id"]
+    if (
+        stop.is_set()
+        or not (dest / "commands.csv").is_file()
+        or not (dest / "raw.zip").is_file()
+        or any(tok in ("ConnectionError", "InterruptedError") for tok in rec["errors"].split())
+    ):
+        return rec
+    ssh = ssh_flags(ctrl)
+    base_calls = int(rec["calls"])
+    stats = Counter()
+    probe_results = []
+    probe_begin = time.monotonic()
+    try:
+        with zipfile.ZipFile(dest / "raw.zip", "a", compression=zipfile.ZIP_STORED) as raw, \
+                (dest / "commands.csv").open("a", encoding="utf-8", newline="") as f:
+            log = csv.writer(f)
+            for lbl, pcmd, pfmt in probes:
+                if stop.is_set() or ((base_calls + stats["probe_calls"]) and args.delay and stop.wait(args.delay)):
+                    raise InterruptedError()
+                stamp = utc()
+                t0 = time.monotonic()
+                try:
+                    res = subprocess.run(
+                        ssh + [d["target"], pcmd],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=args.timeout,
+                        check=False,
+                    )
+                    rc, data, err = res.returncode, res.stdout, res.stderr
+                except subprocess.TimeoutExpired as exc:
+                    rc, data, err = 124, exc.stdout or b"", exc.stderr or b""
+                ms = round((time.monotonic() - t0) * 1000, 3)
+                state = check_output(rc, data, pfmt)
+                stats["probe_calls"] += 1
+                stats["probe_ms"] += ms
+                stats["probe_bytes"] += len(data)
+                i = base_calls + stats["probe_calls"]
+                stem = f"{i:05}-probe-{lbl}"
+                name = stem + (".json" if pfmt == "json" else ".txt")
+                err_name = stem + ".stderr"
+                raw.writestr(name, data)
+                raw.writestr(err_name, err)
+                log.writerow([
+                    i, "ProbeBatch", lbl, pfmt, pcmd, stamp, ms, rc, state,
+                    len(data), len(err), digest(data), digest(err), name, err_name,
+                ])
+                f.flush()
+                probe_results.append(dict(
+                    label=lbl, command=pcmd, format=pfmt, rc=rc, status=state,
+                    wall_ms=ms, bytes=len(data), err_bytes=len(err),
+                ))
+                if rc in (124, 255):
+                    break
+    finally:
+        probe_elapsed_s = round(time.monotonic() - probe_begin, 4)
+        try:
+            close_master(ctrl, d["target"])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    probe_ok, probe_failed, probe_status = _probe_summary(probe_results)
+    rec["probe_calls"] = int(stats["probe_calls"])
+    rec["probe_ms"] = round(stats["probe_ms"], 3)
+    rec["probe_bytes"] = int(stats["probe_bytes"])
+    rec["probe_elapsed_s"] = probe_elapsed_s
+    rec["probe_ok"] = probe_ok
+    rec["probe_failed"] = probe_failed
+    rec["probe_status"] = probe_status
+    rec["probe_results"] = probe_results
+    interfaces = []
+    status_path = dest / "status.json"
+    if status_path.is_file():
+        try:
+            interfaces = json.loads(status_path.read_text(encoding="utf-8")).get("interfaces", [])
+        except (OSError, ValueError):
+            interfaces = []
+    dump(status_path, dict(rec, interfaces=interfaces))
+    return rec
+
+
+def measure_device(d,phase,n,folder,ctrl,args,stop,*,run_probes=True):
     begin=time.monotonic()
     started=utc()
     dest=folder/d["id"]
@@ -1287,6 +1380,8 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
     stats=Counter()
     probe_results=[]
     errors=[]
+    elapsed_s=None
+    conn_aborted=False
     ssh=ssh_flags(ctrl)
     fixed_items,per_port_suffixes,probes=csv_phase_plan(d,phase,args)
     try:
@@ -1296,7 +1391,7 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
             log.writerow(ORDER)
 
             def execute(group,cmd,port=""):
-                if stop.is_set() or ((stats["calls"]+stats["probe_calls"]) and args.delay and stop.wait(args.delay)):
+                if stop.is_set() or (stats["calls"] and args.delay and stop.wait(args.delay)):
                     raise InterruptedError()
                 q=cmd+(" -o json" if fmt=="json" else "")
                 stamp=utc()
@@ -1314,7 +1409,7 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
                 stats[group+"_ms"]+=ms
                 stats[group+"_calls"]+=1
                 stats["stdout_bytes"]+=len(data)
-                i=stats["calls"]+stats["probe_calls"]
+                i=stats["calls"]
                 stem=f"{i:05}"
                 name=stem+(".json" if fmt=="json" else ".txt")
                 raw.writestr(name,data)
@@ -1336,38 +1431,6 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
                                      if re.fullmatch(RX[kind],k) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}",k))
                     ports.sort(key=nat)
 
-            def execute_probe(lbl,pcmd,pfmt):
-                if stop.is_set() or ((stats["calls"]+stats["probe_calls"]) and args.delay and stop.wait(args.delay)):
-                    raise InterruptedError()
-                stamp=utc()
-                t0=time.monotonic()
-                try:
-                    res=subprocess.run(ssh+[d["target"],pcmd],stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=args.timeout,check=False)
-                    rc,data,err=res.returncode,res.stdout,res.stderr
-                except subprocess.TimeoutExpired as exc:
-                    rc,data,err=124,exc.stdout or b"",exc.stderr or b""
-                ms=round((time.monotonic()-t0)*1000,3)
-                state=check_output(rc,data,pfmt)
-                stats["probe_calls"]+=1
-                stats["probe_ms"]+=ms
-                stats["probe_bytes"]+=len(data)
-                i=stats["calls"]+stats["probe_calls"]
-                stem=f"{i:05}-probe-{lbl}"
-                name=stem+(".json" if pfmt=="json" else ".txt")
-                err_name=stem+".stderr"
-                raw.writestr(name,data)
-                raw.writestr(err_name,err)
-                log.writerow([i,"ProbeBatch",lbl,pfmt,pcmd,stamp,ms,rc,state,len(data),len(err),digest(data),digest(err),
-                              name,err_name])
-                f.flush()
-                probe_results.append(dict(
-                    label=lbl,command=pcmd,format=pfmt,rc=rc,status=state,
-                    wall_ms=ms,bytes=len(data),err_bytes=len(err),
-                ))
-                if rc in (124,255):
-                    raise ConnectionError()
-
             for group,cmd,_fmt,_rendered in fixed_items:
                 execute(group,cmd)
             if d["links"] and not ports:
@@ -1375,26 +1438,39 @@ def measure_device(d,phase,n,folder,ctrl,args,stop):
             for p in ports:
                 for suffix in per_port_suffixes:
                     execute("Link",subcommand(p,suffix),p)
-            for lbl,pcmd,pfmt in probes:
-                execute_probe(lbl,pcmd,pfmt)
+            elapsed_s=round(time.monotonic()-begin,4)
     except Exception as exc:
+        conn_aborted=True
         errors.append(type(exc).__name__)
     finally:
         try:
             close_master(ctrl,d["target"])
         except (OSError,subprocess.SubprocessError):
             errors.append("cleanup_error")
+        if elapsed_s is None:
+            elapsed_s=round(time.monotonic()-begin,4)
+    probe_ok,probe_failed,probe_status=_probe_summary(probe_results)
     rec=dict(round=n,phase=phase,id=d["id"],hostname=d["hostname"],type=d["type"],start_utc=started,
-             end_utc=utc(),elapsed_s=round(time.monotonic()-begin,4),ports=len(ports),
+             end_utc=utc(),elapsed_s=elapsed_s,ports=len(ports),
              port_sha256=digest("\n".join(ports).encode()),status="error" if errors else "review" if stats["empty"] else "ok",
              errors=" ".join(errors))
     for k in ("calls","Device_calls","Link_calls","command_ms","Device_ms","Link_ms","stdout_bytes","empty"):
         rec[k]=round(stats[k],3)
-    rec["probe_calls"]=int(stats["probe_calls"])
-    rec["probe_ms"]=round(stats["probe_ms"],3)
-    rec["probe_bytes"]=int(stats["probe_bytes"])
+    rec["probe_calls"]=0
+    rec["probe_ms"]=0.0
+    rec["probe_bytes"]=0
+    rec["probe_elapsed_s"]=0.0
+    rec["probe_ok"]=probe_ok
+    rec["probe_failed"]=probe_failed
+    rec["probe_status"]=probe_status
     rec["probe_results"]=probe_results
     dump(dest/"status.json",dict(rec,interfaces=ports))
+    if run_probes and probes and not conn_aborted:
+        probe_ctrl=ctrl.with_name(ctrl.name+"-probe")
+        try:
+            probe_device(d,phase,folder,probe_ctrl,args,stop,rec)
+        except InterruptedError:
+            pass
     return rec
 
 
@@ -1407,24 +1483,39 @@ def measure_phase(rows,phase,n,run,args):
     started=utc()
     t0=time.monotonic()
     records=[]
+    probe_wall_s=0.0
     with tempfile.TemporaryDirectory(prefix="nv-",dir="/tmp") as s,ThreadPoolExecutor(workers) as pool:
         try:
-            tasks=[pool.submit(measure_device,d,phase,n,dest,Path(s)/d["id"],args,stop) for d in rows]
+            tasks=[pool.submit(measure_device,d,phase,n,dest,Path(s)/d["id"],args,stop,run_probes=False) for d in rows]
             for i,fut in enumerate(as_completed(tasks),1):
                 r=fut.result()
                 records.append(r)
                 if i%10==0 or i==len(rows) or r["status"]=="error":
                     print(f"{phase} {i}/{len(rows)} {r['id']} {r['status']} {r['elapsed_s']}s",flush=True)
+            wall_s=round(time.monotonic()-t0,4)
+            if phase=="candidate" and getattr(args,"probe_batch",False):
+                rec_by_id={r["id"]:r for r in records}
+                t_probe0=time.monotonic()
+                ptasks=[pool.submit(probe_device,d,phase,dest,Path(s)/(d["id"]+"-probe"),args,stop,rec_by_id[d["id"]]) for d in rows]
+                for fut in as_completed(ptasks):
+                    fut.result()
+                probe_wall_s=round(time.monotonic()-t_probe0,4)
         except BaseException:
             stop.set()
             for task in locals().get("tasks",[]):
                 task.cancel()
+            for task in locals().get("ptasks",[]):
+                task.cancel()
             raise
+    total_wall_s=round(time.monotonic()-t0,4) if probe_wall_s else wall_s
     meta=dict(round=n,phase=phase,devices=len(rows),workers=workers,start_utc=started,end_utc=utc(),
-              wall_s=round(time.monotonic()-t0,4))
+              wall_s=wall_s,probe_wall_s=probe_wall_s,total_wall_s=total_wall_s)
     records.sort(key=lambda r:r["id"])
-    for k in ("calls","Device_calls","Link_calls","command_ms","Device_ms","Link_ms","stdout_bytes","empty","probe_calls","probe_ms","probe_bytes"):
+    for k in ("calls","Device_calls","Link_calls","command_ms","Device_ms","Link_ms","stdout_bytes","empty","probe_calls","probe_ms","probe_bytes","probe_ok","probe_failed"):
         meta[k]=round(sum(r[k] for r in records),3)
+    for int_k in ("calls","Device_calls","Link_calls","stdout_bytes","empty","probe_calls","probe_bytes","probe_ok","probe_failed"):
+        meta[int_k]=int(meta[int_k])
+    meta["probe_status"]="failed" if meta["probe_failed"] else ("ok" if meta["probe_ok"] else "none")
     complete=sorted(r["elapsed_s"] for r in records if r["status"]=="ok")
     meta["ok_devices"]=len(complete)
     meta["device_median_s"]=round(statistics.median(complete),4) if complete else ""
@@ -1503,6 +1594,7 @@ def run_csv(rows,skipped,args):
                 results.extend(["",f"第 {n} 轮只有 {matched}/{len(rows)} 台符合计时对照条件，整批不计算提速比例。"])
                 review=True
         (run/"summary.md").write_text("\n".join(notes+results)+"\n",encoding="utf-8")
+        dump(run/"report.json",dict(phases=batches,devices=devices,comparisons=comparisons))
     return int(review)
 
 
