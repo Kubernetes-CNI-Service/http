@@ -98,6 +98,72 @@ _ASKPASS_PATH_IDENTITY = None
 _ASKPASS_DIR_IDENTITY = None
 _AUTH_MODES = {}
 _AUTH_LOCK = Lock()
+_PLATFORM_AUTH_HALTED = {}
+_PLATFORM_PW_VERIFIED = {"eth": False, "ib": False, "nvl": False}
+_PLATFORM_AUTH_STATE_LOCK = Lock()
+_PLATFORM_FIRST_PW_LOCKS = {"eth": Lock(), "ib": Lock(), "nvl": Lock()}
+
+
+def _platform_password_slot(fmt):
+    cleaned = str(fmt or "").strip().lower()
+    if cleaned == "ib":
+        return "ib"
+    if cleaned == "nvl":
+        return "nvl"
+    return "eth"
+
+
+def reset_platform_auth_state():
+    with _PLATFORM_AUTH_STATE_LOCK:
+        _PLATFORM_AUTH_HALTED.clear()
+        for slot in ("eth", "ib", "nvl"):
+            _PLATFORM_PW_VERIFIED[slot] = False
+
+
+def get_platform_auth_halt(slot, password=None):
+    if not slot:
+        return None
+    with _PLATFORM_AUTH_STATE_LOCK:
+        entry = _PLATFORM_AUTH_HALTED.get(slot)
+        if entry is None:
+            return None
+        code, detail, halted_pw = entry
+        if password is not None and halted_pw is not None and password != halted_pw:
+            del _PLATFORM_AUTH_HALTED[slot]
+            _PLATFORM_PW_VERIFIED[slot] = False
+            return None
+        return (code, detail)
+
+
+def trip_platform_auth_halt(slot, code, detail="", password=None):
+    if not slot:
+        return None
+    with _PLATFORM_AUTH_STATE_LOCK:
+        existing = _PLATFORM_AUTH_HALTED.get(slot)
+        if existing is None or (password is not None and existing[2] != password):
+            _PLATFORM_AUTH_HALTED[slot] = (str(code), str(detail or ""), password)
+            _PLATFORM_PW_VERIFIED[slot] = False
+        code_out, detail_out, _pw = _PLATFORM_AUTH_HALTED[slot]
+        return (code_out, detail_out)
+
+
+def mark_platform_password_verified(slot, password=None):
+    if not slot:
+        return
+    with _PLATFORM_AUTH_STATE_LOCK:
+        existing = _PLATFORM_AUTH_HALTED.get(slot)
+        if existing is None or (password is not None and existing[2] != password):
+            if existing is not None:
+                del _PLATFORM_AUTH_HALTED[slot]
+            _PLATFORM_PW_VERIFIED[slot] = True
+
+
+def is_platform_password_verified(slot):
+    if not slot:
+        return True
+    with _PLATFORM_AUTH_STATE_LOCK:
+        return bool(_PLATFORM_PW_VERIFIED.get(slot, False))
+
 _SSH_BINARY = None
 _SSH_BINARY_IDENTITY = None
 _SSH_KEYSCAN_BINARY = None
@@ -1086,7 +1152,28 @@ def _write_sensitive_backup_yaml(parent_directory, filename, text):
     """Create one sensitive YAML through a held, private parent directory."""
     if Path(filename).name != filename or not filename.endswith(".yaml"):
         raise ValueError("backup YAML filename is invalid")
-    payload = text.encode("utf-8")
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(text)
+        if b"\x00" in raw_bytes:
+            raise ValueError("backup YAML contains NUL byte")
+        try:
+            decoded_text = raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("backup YAML is not valid UTF-8") from exc
+        if not decoded_text.strip():
+            raise ValueError("backup YAML is empty")
+        payload = raw_bytes
+    elif isinstance(text, str):
+        if "\x00" in text:
+            raise ValueError("backup YAML contains NUL byte")
+        if not text.strip():
+            raise ValueError("backup YAML is empty")
+        try:
+            payload = text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("backup YAML is not valid UTF-8") from exc
+    else:
+        raise ValueError("backup YAML must be UTF-8 text")
     if len(payload) > MAX_YAML_OUTPUT_BYTES:
         raise ValueError("backup YAML exceeds the bounded SSH output limit")
     required = ("O_NOFOLLOW", "O_DIRECTORY", "O_CLOEXEC")
@@ -1136,6 +1223,9 @@ def _write_sensitive_backup_yaml(parent_directory, filename, text):
                     raise OSError("short write while creating backup YAML")
                 view = view[written:]
             os.fsync(descriptor)
+            written_meta = os.fstat(descriptor)
+            if written_meta.st_size != len(payload) or written_meta.st_size <= 0:
+                raise ValueError("backup YAML written size verification failed")
         except BaseException:
             if created_identity is not None:
                 try:
@@ -1151,8 +1241,20 @@ def _write_sensitive_backup_yaml(parent_directory, filename, text):
         finally:
             os.close(descriptor)
         os.fsync(directory_fd)
+        verified_stat = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(verified_stat.st_mode)
+            or verified_stat.st_size != len(payload)
+            or verified_stat.st_size <= 0
+        ):
+            raise ValueError("backup YAML post-write receipt verification failed")
     finally:
         os.close(directory_fd)
+    return {
+        "filename": filename,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "size_bytes": len(payload),
+    }
 
 
 def _create_private_backup_tree(output_root, batch_name):
@@ -1603,6 +1705,28 @@ def _backup_category(fmt):
     """Map CSV device type to the stable backup directory contract."""
     return "eth" if fmt in {"eth", "eth_spx", "air"} else fmt
 
+def _load_committed_inventory_selection(path):
+    """Return `(effective_bytes, identity_by_hostname)` when `path` belongs to a committed project."""
+    csv_path = Path(path)
+    resolved_csv = csv_path.resolve(strict=False)
+    project_dir = resolved_csv.parent
+    committed = any(
+        os.path.lexists(project_dir / "99-output-ztp" / marker)
+        for marker in ("current-release.json", "current")
+    )
+    if not committed:
+        return None, None
+    tools_dir = os.path.join(HTTP_ROOT, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from project_contract import release_inventory_for_csv
+
+    selected = release_inventory_for_csv(csv_path)
+    if selected is None:
+        return None, None
+    return selected.effective_payload, selected.identity_by_hostname
+
+
 def load_devices_csv(path):
     """
     返回设备列表，每条含所有字段用于后续输出 CSV。
@@ -1616,10 +1740,14 @@ def load_devices_csv(path):
       eth1_ip,  eth1_pfx, eth1_gw, eth1_mac
     type 列可放在表头任意位置。
     """
+    import io as _io
+
+    effective_bytes, projected_identities = _load_committed_inventory_selection(path)
     sn_by_host = {}
     if devices_csv is not None:
         try:
-            for drow in devices_csv.read_columns(path, strict_config_method=False):
+            dcsv_source = effective_bytes if effective_bytes is not None else path
+            for drow in devices_csv.read_columns(dcsv_source, strict_config_method=False):
                 sn_by_host[drow.hostname.casefold()] = drow.sn
         except ValueError as exc:
             msg = str(exc)
@@ -1629,7 +1757,12 @@ def load_devices_csv(path):
     devices = []
     seen_hostnames = {}
     seen_sns = {}
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    stream_ctx = (
+        _io.StringIO(effective_bytes.decode("utf-8-sig", errors="strict"))
+        if effective_bytes is not None
+        else open(path, newline="", encoding="utf-8-sig")
+    )
+    with stream_ctx as f:
         reader = csv.reader(f)
         header = next(reader, [])
         h_lower = [c.strip().lower() for c in header]
@@ -1750,7 +1883,14 @@ def load_devices_csv(path):
             else:
                 fmt = _fallback_fmt(hostname)
 
+            proj_ident = (
+                projected_identities.get(hostname_key)
+                if isinstance(projected_identities, dict)
+                else None
+            )
             sn_val = sn_by_host.get(hostname_key, "")
+            if not sn_val and isinstance(proj_ident, dict) and proj_ident.get("sn"):
+                sn_val = device_identity.normalize_sn(proj_ident["sn"], allow_empty=True)
             if sn_col is not None and not sn_val and len(row) > sn_col:
                 sn_val = device_identity.normalize_sn(row[sn_col], allow_empty=True)
             if sn_val:
@@ -1761,18 +1901,25 @@ def load_devices_csv(path):
                     )
                 seen_sns[sn_val] = lineno
 
+            row_eth0_mac = _mac_col(eth0_mac_col, "eth0_mac")
+            if not row_eth0_mac and isinstance(proj_ident, dict) and proj_ident.get("eth0_mac"):
+                row_eth0_mac = device_identity.normalize_mac(proj_ident["eth0_mac"])
+            row_eth1_mac = _mac_col(eth1_mac_col, "eth1_mac") if eth1_col is not None else ""
+            if not row_eth1_mac and isinstance(proj_ident, dict) and proj_ident.get("eth1_mac"):
+                row_eth1_mac = device_identity.normalize_mac(proj_ident["eth1_mac"])
+
             devices.append({
                 "hostname": hostname,
                 "fmt":      fmt,
                 "eth0_ip":  eth0_ip,
                 "eth0_pfx": _col(eth0_pfx_col),
                 "eth0_gw":  _col(eth0_gw_col),
-                "eth0_mac": _mac_col(eth0_mac_col, "eth0_mac"),
+                "eth0_mac": row_eth0_mac,
                 "sn":       sn_val,
                 "eth1_ip":  eth1_ip,
                 "eth1_pfx": _col(eth1_pfx_col) if eth1_col is not None else "",
                 "eth1_gw":  _col(eth1_gw_col) if eth1_col is not None else "",
-                "eth1_mac": _mac_col(eth1_mac_col, "eth1_mac") if eth1_col is not None else "",
+                "eth1_mac": row_eth1_mac,
                 "has_eth1": bool(eth1_ip),
                 "alternate_ssh_ips": list(dict.fromkeys(alternate_ssh_ips)),
             })
@@ -2388,6 +2535,8 @@ def _run_ssh(user, ip, cmd, timeout, extra_opts, env=None, stdin_text=None):
 
 @contextmanager
 def _password_ssh_env(password):
+    if not isinstance(password, str) or password == "":
+        raise ValueError("credentials_required_after_restart: empty password login probe is forbidden")
     payload = password.encode("utf-8") + b"\n"
     if len(payload) > MAX_PASSWORD_BYTES + 1:
         raise ValueError("密码超过 1024 bytes")
@@ -2457,6 +2606,7 @@ def _password_ssh_env(password):
 
 _KEY_AUTH_OPTS = [
     "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+    "-o", "KbdInteractiveAuthentication=no",
     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
 ]
 _PASSWORD_AUTH_BASE_OPTS = [
@@ -2907,10 +3057,69 @@ def _is_changed_key_error(stderr):
     )
 
 
+_SSH_TRANSPORT_ERROR_MARKERS = (
+    "connection refused",
+    "connection timed out",
+    "operation timed out",
+    "no route to host",
+    "network is unreachable",
+    "could not resolve hostname",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "connection reset",
+    "kex_exchange_identification",
+    "broken pipe",
+)
+
+_SSH_AUTH_REJECTION_MARKERS = (
+    "permission denied",
+    "authentication failed",
+    "authentication failure",
+    "publickey",
+    "keyboard-interactive",
+    "too many authentication failures",
+    "access denied",
+    "invalid password",
+    "incorrect password",
+)
+
+_SUDO_AUTH_REJECTION_MARKERS = (
+    "sorry, try again",
+    "incorrect password",
+    "authentication failure",
+    "authentication failed",
+    "wrong password",
+    "bad password",
+    "pam_authenticate",
+)
+
+
+def _is_ssh_auth_rejection(stderr_text, returncode):
+    if isinstance(returncode, bool) or returncode in (0, 124, 125):
+        return False
+    lowered = (stderr_text or "").casefold()
+    if not lowered or _is_changed_key_error(lowered):
+        return False
+    if "permission denied" not in lowered and any(
+        marker in lowered for marker in _SSH_TRANSPORT_ERROR_MARKERS
+    ):
+        return False
+    return any(marker in lowered for marker in _SSH_AUTH_REJECTION_MARKERS)
+
+
+def _is_sudo_auth_rejection(yaml_rc, yaml_err):
+    if isinstance(yaml_rc, bool) or yaml_rc in (0, 124, 125, 126):
+        return False
+    lowered = (yaml_err or "").casefold()
+    return any(marker in lowered for marker in _SUDO_AUTH_REJECTION_MARKERS)
+
+
 def _password_ssh_attempt(
     user, password, target, command, timeout, project_output, scope,
     stdin_text=None,
 ):
+    if not isinstance(password, str) or password == "":
+        raise ValueError("credentials_required_after_restart: empty password login probe is forbidden")
     # Trust/capability checks intentionally precede keyscan and password setup.
     _trusted_known_hosts_command_helper()
     _require_known_hosts_command_support()
@@ -2982,6 +3191,7 @@ def _ssh(
     with _AUTH_LOCK:
         mode = _AUTH_MODES.get(key)
 
+    slot = getattr(_SSH_TLS, "platform_slot", None)
     pin = None
     if mode is None:
         probe = _run_ssh(user, ip, "true", timeout, _KEY_AUTH_OPTS)
@@ -2990,18 +3200,53 @@ def _ssh(
         elif password:
             if project_output is None:
                 raise ValueError("密码 SSH 需要 project-scoped known-host authority")
-            try:
-                probe, safe_error, pin = _password_ssh_attempt(
-                    user, password, ip, "true", timeout,
-                    project_output, selected_scope,
+            halt = get_platform_auth_halt(slot, password) if slot else None
+            if halt is not None:
+                return (
+                    "",
+                    f"auth_halted ({slot}): cancelled password login after {halt[0]}",
+                    255,
                 )
-            except _FirstUseHostKeyUnavailable as exc:
-                diagnostic = _safe_ssh_diagnostic(probe.stderr, password)
-                if diagnostic:
-                    raise _FirstUseHostKeyUnavailable(
-                        f"{exc}; prior key-auth probe: {diagnostic}"
-                    ) from exc
-                raise
+
+            def _do_pw_probe():
+                try:
+                    return _password_ssh_attempt(
+                        user, password, ip, "true", timeout,
+                        project_output, selected_scope,
+                    )
+                except _FirstUseHostKeyUnavailable as exc:
+                    diagnostic = _safe_ssh_diagnostic(probe.stderr, password)
+                    if diagnostic:
+                        raise _FirstUseHostKeyUnavailable(
+                            f"{exc}; prior key-auth probe: {diagnostic}"
+                        ) from exc
+                    raise
+
+            if slot in _PLATFORM_FIRST_PW_LOCKS and not is_platform_password_verified(slot):
+                with _PLATFORM_FIRST_PW_LOCKS[slot]:
+                    halt = get_platform_auth_halt(slot, password)
+                    if halt is not None:
+                        return (
+                            "",
+                            f"auth_halted ({slot}): cancelled password login after {halt[0]}",
+                            255,
+                        )
+                    probe, safe_error, pin = _do_pw_probe()
+                    if probe.returncode == 0:
+                        mark_platform_password_verified(slot, password=password)
+                    elif safe_error is None and _is_ssh_auth_rejection(probe.stderr, probe.returncode):
+                        diag = _safe_ssh_diagnostic(probe.stderr, password) or "Permission denied"
+                        trip_platform_auth_halt(slot, "auth_failed", diag, password=password)
+                        return probe.stdout, f"auth_failed ({slot}): {diag}", probe.returncode
+            else:
+                probe, safe_error, pin = _do_pw_probe()
+                if probe.returncode == 0:
+                    mark_platform_password_verified(slot, password=password)
+                elif safe_error is None and _is_ssh_auth_rejection(probe.stderr, probe.returncode):
+                    diag = _safe_ssh_diagnostic(probe.stderr, password) or "Permission denied"
+                    if slot:
+                        trip_platform_auth_halt(slot, "auth_failed", diag, password=password)
+                        return probe.stdout, f"auth_failed ({slot}): {diag}", probe.returncode
             if probe.returncode == 0:
                 mode = "password"
             else:
@@ -3009,6 +3254,13 @@ def _ssh(
                     return probe.stdout, safe_error, probe.returncode
                 return probe.stdout, probe.stderr.strip(), probe.returncode
         else:
+            if _is_ssh_auth_rejection(probe.stderr, probe.returncode):
+                slot_tag = slot or "ssh"
+                return (
+                    probe.stdout,
+                    f"credentials_required_after_restart ({slot_tag}): SSH publickey authentication rejected and no RAM password configured",
+                    probe.returncode,
+                )
             return probe.stdout, probe.stderr.strip(), probe.returncode
 
         with _AUTH_LOCK:
@@ -3027,12 +3279,25 @@ def _ssh(
                 user, ip, cmd, timeout, _KEY_AUTH_OPTS, **input_options,
             )
         else:
+            if slot:
+                halt = get_platform_auth_halt(slot, password)
+                if halt is not None:
+                    return (
+                        "",
+                        f"auth_halted ({slot}): cancelled password command after {halt[0]}",
+                        255,
+                    )
             result, safe_error, pin = _password_ssh_attempt(
                 user, password, ip, cmd, timeout,
                 project_output, selected_scope, stdin_text=stdin_text,
             )
             if safe_error is not None:
                 return result.stdout, safe_error, result.returncode
+            if result.returncode != 0 and _is_ssh_auth_rejection(result.stderr, result.returncode):
+                diag = _safe_ssh_diagnostic(result.stderr, password) or "Permission denied"
+                if slot:
+                    trip_platform_auth_halt(slot, "auth_failed", diag, password=password)
+                    return result.stdout, f"auth_failed ({slot}): {diag}", result.returncode
     finally:
         _SSH_TLS.max_output_bytes = prev_limit
     if strict_utf8 and result.returncode == 0 and getattr(result, "stdout_utf8_valid", True) is False:
@@ -3218,6 +3483,16 @@ def _parse_batched_net_meta(text: str):
 # ── 单台设备收集 ──────────────────────────────────────────────────────────────
 
 def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
+    slot = _platform_password_slot(dev.get("fmt", "eth"))
+    prev_slot = getattr(_SSH_TLS, "platform_slot", None)
+    _SSH_TLS.platform_slot = slot
+    try:
+        return _collect_device_impl(dev, out_dir, eth_pass, ib_pass, nvl_pass, slot)
+    finally:
+        _SSH_TLS.platform_slot = prev_slot
+
+
+def _collect_device_impl(dev, out_dir, eth_pass, ib_pass, nvl_pass, slot):
     hostname = dev["hostname"]
     fmt      = dev["fmt"]
     if fmt == "ib":
@@ -3232,6 +3507,15 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
 
     log    = [f"######## Collect info of {hostname}"]
     result = None
+
+    if password:
+        pre_halt = get_platform_auth_halt(slot, password)
+        if pre_halt is not None:
+            log.append(
+                f"[ERROR] auth_halted ({slot}): cancelled authentication attempt after {pre_halt[0]}"
+            )
+            log.append(f"######## End of info collection for {hostname}")
+            return log, result
 
     # IP is transport only.  Prefer inventory IPs; hostname DNS may resolve to
     # the wrong environment when Production and AIR reuse addressing.
@@ -3316,6 +3600,29 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                 changed_lines = actual_err.splitlines()
                 log.append("[ERROR] " + " ".join(changed_lines[:2]))
                 log.extend(changed_lines[2:])
+                return log, result
+            if (actual_err or "").startswith((
+                "auth_failed (",
+                "auth_halted (",
+                "credentials_required_after_restart (",
+            )):
+                log.append(f"[ERROR] {detail}")
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
+            if _is_ssh_auth_rejection(actual_err, actual_rc):
+                if not password:
+                    req_msg = (
+                        f"credentials_required_after_restart ({slot}): "
+                        f"{detail or 'SSH publickey rejected and no RAM password configured'}"
+                    )
+                    log.append(f"[ERROR] {req_msg}")
+                    log.append(f"######## End of info collection for {hostname}")
+                    return log, result
+                diag = _safe_ssh_diagnostic(actual_err, password) or "Permission denied"
+                trip_platform_auth_halt(slot, "auth_failed", diag, password=password)
+                fail_msg = f"auth_failed ({slot}): {diag}"
+                log.append(f"[ERROR] {fail_msg}")
+                log.append(f"######## End of info collection for {hostname}")
                 return log, result
             log.append(f"Not able to use {target} ({label}): {detail}")
             continue
@@ -3460,9 +3767,34 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                 log.append(f"######## End of info collection for {hostname}")
                 return log, result
 
+        raw_static_eth1_mac = str(dev.get("eth1_mac") or "").strip()
+        if (
+            dev.get("eth1_ip")
+            and connect_target == dev.get("eth1_ip")
+            and raw_static_eth1_mac.casefold() not in device_identity.MAC_NA_WORDS
+        ):
+            expected_static_eth1_mac = normalize_mac(raw_static_eth1_mac)
+            if not expected_static_eth1_mac:
+                log.append(
+                    f"[ERROR] 设备身份无法确认或不匹配：{hostname} 配置的 eth1 MAC {raw_static_eth1_mac!r} 格式无效；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
+            obs_eth1_raw, obs_eth1_err, obs_eth1_rc = _read_checked("cat /sys/class/net/eth1/address 2>/dev/null")
+            obs_eth1_mac = normalize_mac(obs_eth1_raw)
+            if obs_eth1_rc != 0 or not obs_eth1_mac or obs_eth1_mac != expected_static_eth1_mac:
+                detail = _compact_error(obs_eth1_err) or obs_eth1_raw or "eth1 MAC 读取失败或为空"
+                log.append(
+                    f"[ERROR] 设备身份无法确认或不匹配：通过 {connect_target} 期望 eth1 MAC "
+                    f"{dev['eth1_mac']}，实际 {detail}；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
+
     # ── startup.yaml（始终优先尝试免密 sudo -n；仅在明确可恢复的密码提示且提供密码时回退 sudo -S）──
     yaml_ok = False
     yaml_error = ""
+    yaml_receipt = None
     yaml_cmd_nopass = f"sudo -n cat {shlex.quote(yaml_remote)}"
     yaml_out, yaml_err, yaml_rc = _ssh(
         user, password, connect_target, yaml_cmd_nopass, stdin_text=None,
@@ -3470,21 +3802,80 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         max_output_bytes=MAX_YAML_OUTPUT_BYTES, strict_utf8=True,
     )
     nopass_needs_pw = _sudo_nopass_can_retry_with_password(yaml_rc, yaml_err)
+    sudo_halted_or_failed_reason = ""
     if nopass_needs_pw and password:
-        yaml_cmd_pass = f"sudo -S -p '' -- cat {shlex.quote(yaml_remote)}"
-        yaml_out, yaml_err, yaml_rc = _ssh(
-            user, password, connect_target, yaml_cmd_pass,
-            stdin_text=password + "\n",
-            project_output=project_output, scope=_ENVIRONMENT,
-            max_output_bytes=MAX_YAML_OUTPUT_BYTES, strict_utf8=True,
-        )
-    if yaml_rc != 0 or not yaml_out.strip():
+        halt = get_platform_auth_halt(slot, password)
+        if halt is not None:
+            yaml_rc = 1
+            yaml_out = ""
+            sudo_halted_or_failed_reason = (
+                f"auth_halted ({slot}): cancelled sudo password attempt after {halt[0]}"
+            )
+        else:
+            yaml_cmd_pass = f"sudo -S -p '' -- cat {shlex.quote(yaml_remote)}"
+
+            def _run_sudo_pass():
+                return _ssh(
+                    user, password, connect_target, yaml_cmd_pass,
+                    stdin_text=password + "\n",
+                    project_output=project_output, scope=_ENVIRONMENT,
+                    max_output_bytes=MAX_YAML_OUTPUT_BYTES, strict_utf8=True,
+                )
+
+            if slot in _PLATFORM_FIRST_PW_LOCKS and not is_platform_password_verified(slot):
+                with _PLATFORM_FIRST_PW_LOCKS[slot]:
+                    halt = get_platform_auth_halt(slot, password)
+                    if halt is not None:
+                        yaml_rc = 1
+                        yaml_out = ""
+                        sudo_halted_or_failed_reason = (
+                            f"auth_halted ({slot}): cancelled sudo password attempt after {halt[0]}"
+                        )
+                    else:
+                        yaml_out, yaml_err, yaml_rc = _run_sudo_pass()
+                        if yaml_rc == 0:
+                            mark_platform_password_verified(slot, password=password)
+                        elif _is_sudo_auth_rejection(yaml_rc, yaml_err):
+                            diag = _safe_ssh_diagnostic(yaml_err, password) or "sudo password rejected"
+                            trip_platform_auth_halt(slot, "sudo_authentication_failed", diag, password=password)
+                            sudo_halted_or_failed_reason = f"sudo_authentication_failed ({slot}): {diag}"
+            else:
+                yaml_out, yaml_err, yaml_rc = _run_sudo_pass()
+                if yaml_rc == 0:
+                    mark_platform_password_verified(slot, password=password)
+                elif _is_sudo_auth_rejection(yaml_rc, yaml_err):
+                    diag = _safe_ssh_diagnostic(yaml_err, password) or "sudo password rejected"
+                    trip_platform_auth_halt(slot, "sudo_authentication_failed", diag, password=password)
+                    sudo_halted_or_failed_reason = f"sudo_authentication_failed ({slot}): {diag}"
+
+    yaml_text_valid_utf8 = True
+    if yaml_rc == 0 and isinstance(yaml_out, str):
+        if "\x00" in yaml_out:
+            yaml_text_valid_utf8 = False
+        else:
+            try:
+                yaml_out.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                yaml_text_valid_utf8 = False
+    elif yaml_rc == 0 and not isinstance(yaml_out, str):
+        yaml_text_valid_utf8 = False
+
+    if sudo_halted_or_failed_reason:
+        yaml_error = sudo_halted_or_failed_reason
+        log.append(f"[WARN] 无法获取 startup.yaml：{yaml_error}")
+    elif yaml_rc == 0 and not yaml_text_valid_utf8:
+        yaml_error = "远端返回非法 UTF-8 或 NUL 字节，拒绝写入损坏备份"
+        log.append(f"[WARN] 无法获取 startup.yaml：{yaml_error}")
+    elif yaml_rc != 0 or not yaml_out.strip():
         yaml_error = yaml_err or f"远端命令退出码 {yaml_rc}，且没有返回 YAML 内容"
         if not password and nopass_needs_pw:
-            yaml_error += "；SSH 公钥可用，但 sudo 需要密码，请重新运行并输入 SSH/sudo 共用密码"
+            yaml_error = (
+                f"credentials_required_after_restart ({slot}): "
+                f"{yaml_error}；SSH 公钥可用，但 sudo 需要密码，请重新运行并输入 SSH/sudo 共用密码"
+            )
         log.append(f"[WARN] 无法获取 startup.yaml：{yaml_error}")
     else:
-        _write_sensitive_backup_yaml(
+        yaml_receipt = _write_sensitive_backup_yaml(
             sub_dir, f"{hostname}.yaml", yaml_out,
         )
         log.append(f"Backup startup.yaml of {hostname}")
@@ -3566,6 +3957,7 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         "has_eth1": bool(eth1_ip or eth1_mac),
         "yaml_ok":  yaml_ok,
         "yaml_error": yaml_error,
+        "yaml_receipt": yaml_receipt,
     }
     return log, result
 
@@ -4090,6 +4482,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
         }, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
 
+    reset_platform_auth_state()
     log_lock  = Lock()
     all_log   = ["##### Start backup #######"]
     info_rows = []

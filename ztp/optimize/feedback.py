@@ -67,6 +67,7 @@ from tools.project_contract import (
     detect_global_schema_version,
     normalize_v2_mlag_policy,
     parse_device_csv_layout,
+    MacStringSafeLoader,
     safe_load_yaml_preserving_mac,
 )
 from tools.deployment_lock import DeploymentLockError, deployment_lock
@@ -252,18 +253,75 @@ def _read_backup_yaml_bytes(path):
         raise _backup_identity_mismatch() from None
 
 
+_NVUE_COLON_KEY_RE = re.compile(r"^[+-]?[0-9][0-9.]*(?::[0-9]+)+$")
+
+
+class _NvueConfigSafeLoader(MacStringSafeLoader):
+    """SafeLoader keeping MACs and colon-separated route-targets (e.g. 65000:3) as str."""
+
+
+_NvueConfigSafeLoader.yaml_implicit_resolvers = copy.deepcopy(
+    MacStringSafeLoader.yaml_implicit_resolvers
+)
+for _first_colon_char in "0123456789+-":
+    _NvueConfigSafeLoader.yaml_implicit_resolvers.setdefault(
+        _first_colon_char, [],
+    ).insert(
+        0,
+        (yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG, _NVUE_COLON_KEY_RE),
+    )
+
+
+def safe_load_nvue_config_yaml(stream):
+    """Load NVUE YAML/JSON preserving MACs and colon-separated route-target keys as str."""
+    return yaml.load(stream, Loader=_NvueConfigSafeLoader)
+
+
+def normalize_nvue_config_types(value, *, _parent_key=""):
+    """Align YAML vs JSON NVUE config types (`route-target` '65000:3' str & `fec` 'off' str)."""
+    if isinstance(value, list):
+        return [normalize_nvue_config_types(item, _parent_key=_parent_key) for item in value]
+    if not isinstance(value, dict):
+        if _parent_key == "fec" and value is not None:
+            if value is False:
+                return "off"
+            if value is True:
+                return "on"
+            s = str(value).strip()
+            return s.lower() if s.casefold() in {"off", "on", "auto", "rs", "baser", "none"} else s
+        return value
+    normalized = {}
+    for raw_key, child in value.items():
+        if _parent_key == "route-target" and isinstance(raw_key, int) and not isinstance(raw_key, bool):
+            key = f"{raw_key // 60}:{raw_key % 60}"
+        elif _parent_key == "route-target":
+            key = str(raw_key)
+        else:
+            key = raw_key
+        key_str = str(key)
+        normalized[key] = normalize_nvue_config_types(child, _parent_key=key_str)
+    return normalized
+
+
+def _extract_nvue_set_items(document):
+    if isinstance(document, list):
+        return [item for item in document if isinstance(item, dict) and isinstance(item.get("set"), dict)]
+    if isinstance(document, dict) and isinstance(document.get("set"), dict):
+        return [document]
+    return []
+
+
 def load_yaml(path):
-    """加载 NVUE startup.yaml，返回 set 段的 dict。"""
+    """加载 NVUE startup.yaml 或 JSON 配置，返回类型对齐后的 set 段 dict。"""
     try:
-        with open(path) as f:
-            doc = safe_load_yaml_preserving_mac(f)   # 文件是 YAML list，不是多文档
+        with open(path, encoding="utf-8") as f:
+            doc = safe_load_nvue_config_yaml(f)   # 文件是 YAML list 或 JSON object，不是多文档
     except PermissionError:
         raise _backup_identity_mismatch() from None
-    if isinstance(doc, list):
-        for item in doc:
-            if isinstance(item, dict) and "set" in item:
-                return normalize_nvue_selectors(item["set"])
-    return {}
+    merged = {}
+    for item in _extract_nvue_set_items(doc):
+        _deep_merge(merged, normalize_nvue_config_types(normalize_nvue_selectors(item["set"])))
+    return merged
 
 
 def _has_vrf_route_leaking(cfg):
@@ -403,19 +461,18 @@ def extract_info_command(path, command):
 
 
 def extract_yaml_from_info(path):
-    """从 sw-info.sh 的 ``.info`` 中提取 ``nv config show`` YAML。"""
+    """从 sw-info.sh 的 ``.info`` 中提取 ``nv config show`` YAML/JSON。"""
     text = extract_info_command(path, "nv config show")
+    if text is None:
+        text = extract_info_command(path, "nv config show -o json")
     if text is None:
         return None
     payload = text.encode("utf-8")
     try:
-        document = safe_load_yaml_preserving_mac(payload)
+        document = safe_load_nvue_config_yaml(payload)
     except yaml.YAMLError as exc:
         raise ValueError(f"{path}: nv config show YAML 无效: {exc}") from exc
-    if not isinstance(document, list) or not any(
-        isinstance(item, dict) and isinstance(item.get("set"), dict)
-        for item in document
-    ):
+    if not _extract_nvue_set_items(document):
         raise ValueError(f"{path}: nv config show 中没有有效 set 段")
     return payload
 
@@ -916,6 +973,7 @@ def parse_device(cfg, hostname, type_, eth_info):
     eth_info: {template, eth0_ip, netmask, eth0_gw, eth0_mac,
                eth1_ip, eth1_nm, eth1_gw, eth1_mac}
     """
+    cfg = normalize_nvue_config_types(cfg) if isinstance(cfg, dict) else {}
     configured_hostname = str(
         (cfg.get("system") or {}).get("hostname") or hostname
     ).strip()
@@ -3991,15 +4049,12 @@ def _decode_source_config(value):
             payload = gzip.decompress(payload)
         else:
             payload = base64.b64decode(value)
-        document = safe_load_yaml_preserving_mac(payload.decode("utf-8"))
+        document = safe_load_nvue_config_yaml(payload.decode("utf-8"))
     except (ValueError, OSError, UnicodeDecodeError, yaml.YAMLError):
         return {}
-    items = document if isinstance(document, list) else [document]
     merged = {}
-    for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("set"), dict):
-            continue
-        _deep_merge(merged, normalize_nvue_selectors(item["set"]))
+    for item in _extract_nvue_set_items(document):
+        _deep_merge(merged, normalize_nvue_config_types(normalize_nvue_selectors(item["set"])))
     return merged
 
 

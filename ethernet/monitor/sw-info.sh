@@ -2,6 +2,53 @@
 # Unified switch info collector — auto-detects ETH (SN*) vs IB (Q*) via nv show platform.
 # Output: ./monitor/<hostname>.info
 
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CATEGORY="all"
+CATEGORY_EXPLICIT=0
+JSON_FAST=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            echo "Usage: bash sw-info.sh [--category all|device] [--json-fast]"
+            exit 0
+            ;;
+        --category)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "sw-info.sh: --category requires a value (all or device)" >&2
+                exit 2
+            fi
+            case "$2" in
+                all|device) CATEGORY="$2"; CATEGORY_EXPLICIT=1 ;;
+                *)
+                    echo "sw-info.sh: unsupported --category '${2}' (expected all or device)" >&2
+                    exit 2
+                    ;;
+            esac
+            shift 2
+            ;;
+        --category=*)
+            val="${1#*=}"
+            case "$val" in
+                all|device) CATEGORY="$val"; CATEGORY_EXPLICIT=1 ;;
+                *)
+                    echo "sw-info.sh: unsupported --category '${val}' (expected all or device)" >&2
+                    exit 2
+                    ;;
+            esac
+            shift
+            ;;
+        --json-fast)
+            JSON_FAST=1
+            shift
+            ;;
+        *)
+            echo "sw-info.sh: unknown argument '${1}'" >&2
+            exit 2
+            ;;
+    esac
+done
+
 BASEDIR=./monitor
 HOSTNAME=$(hostname)
 if [[ ! "$HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]]; then
@@ -94,6 +141,8 @@ ETH_CMDS=(
     "ip -j neigh show"
     "ip vrf list"
     "lldpcli -f json show neighbors details"
+    "nv show lldp -o json 2>/dev/null || true"
+    "nv show bridge domain br_default mac-table -o json 2>/dev/null || true"
 )
 
 # IB-only commands (NVOS / Q*)
@@ -114,6 +163,33 @@ NV_CMDS=(
     "ip addr show eth1 2>/dev/null || true"
 )
 
+# Structured NVUE JSON supplemental device sections (never alters `# Execute Command: nv config show`)
+JSON_COMMON_CMDS=(
+    "nv show platform -o json 2>/dev/null || true"
+    "nv show platform inventory -o json 2>/dev/null || true"
+    "nv show platform firmware -o json 2>/dev/null || true"
+    "nv show platform environment temperature -o json 2>/dev/null || true"
+    "nv show system image -o json 2>/dev/null || true"
+    "nv show system version -o json 2>/dev/null || true"
+    "nv show system health -o json 2>/dev/null || true"
+    "nv show interface -o json 2>/dev/null || true"
+)
+
+JSON_ETH_CMDS=(
+    "nv show evpn multihoming esi -o json 2>/dev/null || true"
+    "nv show vrf default router bgp neighbor -o json 2>/dev/null || true"
+)
+
+JSON_IB_CMDS=(
+    "nv show ib device -o json 2>/dev/null || true"
+)
+
+JSON_NV_CMDS=(
+    "nv show ib device -o json 2>/dev/null || true"
+    "nv show platform environment leakage -o json 2>/dev/null || true"
+    "nv show cluster apps running -o json 2>/dev/null || true"
+)
+
 # ── Build final command list ──────────────────────────────────────────────────
 CMD_LIST=("${COMMON_CMDS[@]}")
 if [[ "$SW_TYPE" == "ETH" ]]; then
@@ -122,6 +198,17 @@ elif [[ "$SW_TYPE" == "IB" ]]; then
     CMD_LIST+=("${IB_CMDS[@]}")
 elif [[ "$SW_TYPE" == "NVLINK" ]]; then
     CMD_LIST+=("${NV_CMDS[@]}")
+fi
+
+if [[ "$JSON_FAST" -eq 1 || "$CATEGORY_EXPLICIT" -eq 1 ]]; then
+    CMD_LIST+=("${JSON_COMMON_CMDS[@]}")
+    if [[ "$SW_TYPE" == "ETH" ]]; then
+        CMD_LIST+=("${JSON_ETH_CMDS[@]}")
+    elif [[ "$SW_TYPE" == "IB" ]]; then
+        CMD_LIST+=("${JSON_IB_CMDS[@]}")
+    elif [[ "$SW_TYPE" == "NVLINK" ]]; then
+        CMD_LIST+=("${JSON_NV_CMDS[@]}")
+    fi
 fi
 
 # ── Write header ──────────────────────────────────────────────────────────────

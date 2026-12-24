@@ -808,6 +808,8 @@ def write_pending_round(status_dir: Path, payload: dict, *, require_pin: bool = 
         ex_rkey = str((existing or {}).get("round_key") or "")
         inf_rkey = str((inflight or {}).get("round_key") or "")
         if existing is not None:
+            if not existing.get("topology_only", False) and candidate.get("topology_only"):
+                candidate["topology_only"] = False
             if "sequence" not in payload and cand_rkey >= max(ex_rkey, inf_rkey):
                 candidate["sequence"] = max_prev_seq + 1
             if _round_order_key(existing) > _round_order_key(candidate):
@@ -1070,6 +1072,7 @@ def drain_pending_rounds(
     *,
     blocking_initial: bool = False,
     now_epoch: Optional[float] = None,
+    skip_log_rotation: bool = False,
     _before_unlock_hook: Optional[Callable[[], None]] = None,
 ) -> int:
     """Single-instance per-network consumer with `FB10-K3` retry retention and post-unlock re-check."""
@@ -1085,7 +1088,8 @@ def drain_pending_rounds(
             return 0
 
         while True:
-            _rotate_post_log(status_dir)
+            if not skip_log_rotation:
+                _rotate_post_log(status_dir)
             while True:
                 pending = pop_pending_round(status_dir, now_epoch=now_epoch)
                 if pending is None:
@@ -1417,6 +1421,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="单实例后台消费者模式：持续排空待处理轮次。取值格式：布尔开关。默认关闭。约束：内部后台 worker 专用。",
     )
+    parser.add_argument(
+        "--topology-only",
+        action="store_true",
+        help="拓扑热刷新快速模式：仅执行 IB 拓扑核线报表与 latest-b.json 重算，跳过每日日志归档打包。取值格式：布尔开关。默认关闭。约束：供 topology_refresh.py 使用。",
+    )
     return parser.parse_args(effective_argv)
 
 
@@ -1492,6 +1501,7 @@ def publish_ib_point_b(
     staged_payload: Optional[Path],
     aliases_info: dict,
     location_verified: Optional[bool] = None,
+    topology_only: bool = False,
 ) -> Path:
     """Validate staged artifacts and atomically publish `.12 §1.3` `ib-post-collect-b-v1`."""
     ensure_status_dir(status_dir)
@@ -1511,11 +1521,16 @@ def publish_ib_point_b(
         with staged_payload.open("rb") as pf:
             os.fsync(pf.fileno())
         os.replace(staged_payload, final_payload)
+        if final_payload.is_symlink() or not final_payload.is_file() or final_payload.stat().st_size <= 0:
+            raise ValueError(f"committed CVT payload JSON missing or empty after replace: {final_payload}")
+        resolved_final_payload = final_payload.resolve()
+        final_payload_sha256 = sha256(resolved_final_payload)
         payload_entry = {
-            "path": str(final_payload.resolve()),
+            "path": str(resolved_final_payload),
             "name": final_payload.name,
-            "sha256": sha256(final_payload),
+            "sha256": final_payload_sha256,
         }
+        log(f"CVT payload JSON committed: {resolved_final_payload}")
 
     b_record = {
         "schema": POINT_B_SCHEMA,
@@ -1556,7 +1571,8 @@ def publish_ib_point_b(
     latest_b = status_dir / "latest-b.json"
     _atomic_write_json(per_run_b, b_record, mode=0o640)
     _atomic_write_json(latest_b, b_record, mode=0o640)
-    _rotate_status_archive(status_dir)
+    if not topology_only:
+        _rotate_status_archive(status_dir)
     return latest_b
 
 
@@ -1568,6 +1584,7 @@ def _execute_ib_round(
     output_dir: Path,
     project: Optional[Path],
     status_dir: Optional[Path],
+    topology_only: bool = False,
 ) -> int:
     global _ACTIVE_LOG_FILE
     prev_log = _ACTIVE_LOG_FILE
@@ -1734,6 +1751,7 @@ def _execute_ib_round(
                         staged_payload=staged_payload,
                         aliases_info=aliases_info,
                         location_verified=(False if _loc_status == "unverified_missing" else None),
+                        topology_only=topology_only,
                     )
                     staged_payload = None
                 receipt = write_receipt(report, named, archive, resolved_cvt, sidecar)
@@ -1797,9 +1815,14 @@ def main(argv: Iterable[str] | None = None) -> int:
                 output_dir=eff_output_dir,
                 project=project,
                 status_dir=status_dir,
+                topology_only=bool(item.get("topology_only")),
             )
 
-        return drain_pending_rounds(status_dir, _drain_one)
+        return drain_pending_rounds(
+            status_dir,
+            _drain_one,
+            skip_log_rotation=bool(args.topology_only),
+        )
 
     if args.archive is None:
         try:
@@ -1843,6 +1866,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     round_payload = {
         "round_key": named.group("run_id")[:13],
         "archive": str(archive),
+        "topology_only": bool(args.topology_only),
     }
 
     if args.enqueue:
@@ -1888,9 +1912,15 @@ def main(argv: Iterable[str] | None = None) -> int:
                 output_dir=eff_output_dir,
                 project=project,
                 status_dir=status_dir,
+                topology_only=bool(item.get("topology_only")),
             )
 
-        return drain_pending_rounds(status_dir, _fg_runner, blocking_initial=True)
+        return drain_pending_rounds(
+            status_dir,
+            _fg_runner,
+            blocking_initial=True,
+            skip_log_rotation=bool(args.topology_only),
+        )
 
     return _execute_ib_round(
         archive=archive,
@@ -1899,6 +1929,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         output_dir=eff_output_dir,
         project=project,
         status_dir=status_dir,
+        topology_only=bool(args.topology_only),
     )
 
 

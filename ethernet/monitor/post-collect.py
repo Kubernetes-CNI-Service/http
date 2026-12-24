@@ -812,6 +812,8 @@ def write_pending_round(
         ex_rkey = str((existing or {}).get("round_key") or "")
         inf_rkey = str((inflight or {}).get("round_key") or "")
         if existing is not None:
+            if not existing.get("topology_only", False) and candidate.get("topology_only"):
+                candidate["topology_only"] = False
             if "sequence" not in payload and cand_rkey >= max(ex_rkey, inf_rkey):
                 candidate["sequence"] = max_prev_seq + 1
             if _round_order_key(existing) > _round_order_key(candidate):
@@ -1152,6 +1154,7 @@ def drain_pending_rounds(
     blocking_initial: bool = False,
     ack_fd: Optional[int] = None,
     now_epoch: Optional[float] = None,
+    skip_log_rotation: bool = False,
     _before_unlock_hook: Optional[Callable[[], None]] = None,
 ) -> int:
     """Single-instance per-network consumer with `FB10-K3` retry retention and post-unlock re-check."""
@@ -1184,7 +1187,8 @@ def drain_pending_rounds(
             return 0
 
         while True:
-            _rotate_post_log(status_dir)
+            if not skip_log_rotation:
+                _rotate_post_log(status_dir)
             while True:
                 pending = pop_pending_round(status_dir, now_epoch=now_epoch)
                 _send_ack()
@@ -1851,13 +1855,21 @@ def _run_optional_switch_status(
     environment: str,
     planned_devices: Optional[list[str]] = None,
     planned_file: Optional[Path] = None,
+    *,
+    topology_only: bool = False,
 ) -> Optional[dict]:
-    if (
-        project is None
-        or environment != "prod"
-        or not SWITCH_STATUS.is_file()
-        or not (project / "99-output-monitor").is_dir()
-    ):
+    if project is None or environment != "prod":
+        return None
+    if topology_only:
+        sw_existing = project / "99-output-monitor/ethernet/issue-tracker/eth-switch-status.json"
+        if sw_existing.is_file() and not sw_existing.is_symlink():
+            return {
+                "path": str(sw_existing.resolve()),
+                "name": sw_existing.name,
+                "sha256": sha256_file(sw_existing),
+            }
+        return None
+    if not SWITCH_STATUS.is_file() or not (project / "99-output-monitor").is_dir():
         return None
     sw_type_flag = "--device-type" if _script_mentions(SWITCH_STATUS, "--device-type") else "--type"
     cmd = [
@@ -1953,6 +1965,7 @@ def _publish_eth_point_b(
     switch_status_info: Optional[dict],
     plan_meta: Optional[dict] = None,
     eth_provenance: Optional[dict] = None,
+    topology_only: bool = False,
 ) -> Path:
     ensure_status_dir(status_dir)
     identity_archive = canonical_archive if canonical_archive is not None else archive
@@ -2096,7 +2109,8 @@ def _publish_eth_point_b(
         latest_diag_b = status_dir / "latest-diag-b.json"
         _atomic_write_json(diag_receipt, record, mode=0o640)
         _atomic_write_json(latest_diag_b, record, mode=0o640)
-        _rotate_status_archive(status_dir)
+        if not topology_only:
+            _rotate_status_archive(status_dir)
         return latest_diag_b
 
     per_run_receipt = status_dir / f"{dated_prefix}.b-receipt.json"
@@ -2120,7 +2134,8 @@ def _publish_eth_point_b(
 
     if allow_latest_update:
         _atomic_write_json(latest_b, record, mode=0o640)
-    _rotate_status_archive(status_dir)
+    if not topology_only:
+        _rotate_status_archive(status_dir)
     return latest_b
 
 
@@ -2278,9 +2293,9 @@ def _maybe_trigger_eth_issue_tracker_sync(project: Optional[Path]) -> None:
         log(f"[ISSUE-TRACKER-SYNC] WARN: issue-tracker-sync failed to launch: {exc}")
 
 
-def _maybe_sync_bcm_host_interfaces(project: Optional[Path]) -> None:
+def _maybe_sync_bcm_host_interfaces(project: Optional[Path], *, topology_only: bool = False) -> None:
     """Auto-sync `04-host-interfaces.csv` from BCM when `common.mgmt.bcm` is enabled (`#27`)."""
-    if project is None or os.environ.get("HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY") == "1":
+    if topology_only or project is None or os.environ.get("HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY") == "1":
         return
     global_yaml = project / "01-global.yaml"
     bcm_sync_script = HTTP_ROOT / "tools/bcm-device-sync.py"
@@ -2325,8 +2340,8 @@ def _maybe_sync_bcm_host_interfaces(project: Optional[Path]) -> None:
         )
 
 
-def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
-    if os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
+def _refresh_html(environment: str, *, no_p2p_convert: bool, topology_only: bool = False) -> int:
+    if topology_only or os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
         return 0
     scope_flag = "--scope" if _script_mentions(HTML_GENERATOR, "--scope") else "--type"
     html_command = [
@@ -2367,6 +2382,7 @@ def _execute_eth_round(
     expected_plan_record_sha256: Optional[str] = None,
     expect_plan: bool = False,
     is_background_drain: bool = False,
+    topology_only: bool = False,
 ) -> int:
     global _ACTIVE_LOG_FILE
     prev_log = _ACTIVE_LOG_FILE
@@ -2425,7 +2441,8 @@ def _execute_eth_round(
             except ValueError as exc:
                 if qualified_archive and "source_slot" not in str(exc):
                     _run_optional_switch_status(
-                        project, archive, environment, verified_planned_list, planned_file
+                        project, archive, environment, verified_planned_list, planned_file,
+                        topology_only=topology_only,
                     )
                 log(f"ERROR: {exc}")
                 return 2
@@ -2501,8 +2518,8 @@ def _execute_eth_round(
                     pass
                 except Exception as exc:
                     log(f"[AUTOALIAS] WARN: {exc}")
-                if not is_partial_or_subset:
-                    _maybe_sync_bcm_host_interfaces(project)
+                if not is_partial_or_subset and not topology_only:
+                    _maybe_sync_bcm_host_interfaces(project, topology_only=topology_only)
             elif aliases_file is not None and aliases_file.is_file():
                 try:
                     from tools.device_identity import read_device_aliases
@@ -2525,7 +2542,8 @@ def _execute_eth_round(
                 log(f"ERROR: {dot_missing_reason or archive_reason}")
                 return 2
             sw_info = _run_optional_switch_status(
-                project, archive, environment, verified_planned_list, planned_file
+                project, archive, environment, verified_planned_list, planned_file,
+                topology_only=topology_only,
             )
             if worker_context_fd is not None:
                 log(f"ERROR: {dot_missing_reason or archive_reason}")
@@ -2550,8 +2568,9 @@ def _execute_eth_round(
                     wire_payload_doc=None,
                     switch_status_info=sw_info,
                     plan_meta=plan_meta,
+                    topology_only=topology_only,
                 )
-            rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
+            rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert, topology_only=topology_only)
             if rc != 0:
                 return rc
             log("closed loop complete (unverified device facts published; no expected DOT)")
@@ -2692,7 +2711,8 @@ def _execute_eth_round(
             if not qualified_archive:
                 return 2
             sw_info = _run_optional_switch_status(
-                project, archive, environment, verified_planned_list, planned_file
+                project, archive, environment, verified_planned_list, planned_file,
+                topology_only=topology_only,
             )
             if worker_context_fd is not None:
                 return 2
@@ -2720,15 +2740,17 @@ def _execute_eth_round(
                     switch_status_info=sw_info,
                     plan_meta=plan_meta,
                     eth_provenance=live_eth_prov,
+                    topology_only=topology_only,
                 )
-            rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
+            rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert, topology_only=topology_only)
             if rc != 0:
                 return rc
             log("closed loop complete (unverified device facts published after analyzer error)")
             return 0
 
         sw_info = _run_optional_switch_status(
-            project, archive, environment, verified_planned_list, planned_file
+            project, archive, environment, verified_planned_list, planned_file,
+            topology_only=topology_only,
         )
         if status_dir is not None and project is not None:
             _publish_eth_point_b(
@@ -2750,13 +2772,15 @@ def _execute_eth_round(
                 switch_status_info=sw_info,
                 plan_meta=plan_meta,
                 eth_provenance=live_eth_prov,
+                topology_only=topology_only,
             )
 
-        rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
+        rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert, topology_only=topology_only)
         if rc != 0:
             return rc
         if (
             is_background_drain
+            and not topology_only
             and environment == "prod"
             and bool(plan_meta.get("full_network_complete", True))
         ):
@@ -2839,6 +2863,14 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="单实例后台消费者模式：持续排空待处理归档队列。取值格式：布尔开关。默认关闭。约束：内部后台 worker 专用。",
     )
+    parser.add_argument(
+        "--topology-only",
+        action="store_true",
+        help=(
+            "拓扑热刷新快速模式：仅执行拓扑核线报表与 latest-b.json 重算，跳过 switch-status 重跑、"
+            "bcm-device-sync 及每日日志归档打包。取值格式：布尔开关。默认关闭。约束：供 topology_refresh.py 使用。"
+        ),
+    )
     parser.add_argument("--ack-fd", type=int, help=argparse.SUPPRESS)
     return parser.parse_args(effective_argv)
 
@@ -2919,10 +2951,16 @@ def main(argv: Iterable[str] | None = None) -> int:
                     expected_plan_record_sha256=item.get("plan_record_sha256"),
                     expect_plan=bool(item.get("expect_plan")),
                     is_background_drain=True,
+                    topology_only=bool(item.get("topology_only")),
                 ),
             )
 
-        return drain_pending_rounds(status_dir, _drain_one, ack_fd=args.ack_fd)
+        return drain_pending_rounds(
+            status_dir,
+            _drain_one,
+            ack_fd=args.ack_fd,
+            skip_log_rotation=bool(args.topology_only),
+        )
 
     environment = args.environment
     if args.archive is None:
@@ -2945,7 +2983,10 @@ def main(argv: Iterable[str] | None = None) -> int:
     if not re.search(r"\.(?:tar\.gz|tgz)$", archive.name, re.IGNORECASE):
         log(f"ERROR: collection archive must be .tar.gz or .tgz: {archive}")
         return 2
-    for label, path in (("LLDP analyzer", analyzer), ("HTML generator", HTML_GENERATOR)):
+    required_tools: list[tuple[str, Path]] = [("LLDP analyzer", analyzer)]
+    if not args.topology_only:
+        required_tools.append(("HTML generator", HTML_GENERATOR))
+    for label, path in required_tools:
         if not path.is_file():
             log(f"ERROR: {label} does not exist: {path}")
             return 2
@@ -2998,6 +3039,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             and status_dir is not None
             and args.worker_context_fd is None
             and not args.no_p2p_convert
+            and not args.topology_only
         )
     )
 
@@ -3031,6 +3073,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         "archive": str(archive),
         "environment": environment,
         "no_p2p_convert": bool(args.no_p2p_convert),
+        "topology_only": bool(args.topology_only),
         "planned": str(planned_path) if planned_path else None,
         "planned_sha256": planned_sha,
         "plan_record": str(plan_rec_path) if plan_rec_path else None,
@@ -3086,9 +3129,15 @@ def main(argv: Iterable[str] | None = None) -> int:
                 plan_record_file=plan_rec,
                 expected_plan_record_sha256=item.get("plan_record_sha256"),
                 expect_plan=bool(item.get("expect_plan")),
+                topology_only=bool(item.get("topology_only")),
             )
 
-        return drain_pending_rounds(status_dir, _fg_runner, blocking_initial=True)
+        return drain_pending_rounds(
+            status_dir,
+            _fg_runner,
+            blocking_initial=True,
+            skip_log_rotation=bool(args.topology_only),
+        )
 
     return _execute_eth_round(
         archive=archive,
@@ -3104,6 +3153,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         plan_record_file=plan_rec_path,
         expected_plan_record_sha256=plan_rec_sha,
         expect_plan=bool(planned_path is not None or plan_rec_path is not None),
+        topology_only=bool(args.topology_only),
     )
 
 

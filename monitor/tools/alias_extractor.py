@@ -816,6 +816,129 @@ def _format_csv_two_col_row(left: str, right: str, newline: str) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+def _format_csv_source_auto_row(
+    raw_p2p: str,
+    raw_alias: str,
+    *,
+    header_columns: int,
+    newline: str,
+) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator=newline)
+    if header_columns == 4:
+        writer.writerow(["auto", raw_p2p, raw_alias, ""])
+    else:
+        writer.writerow(["auto", raw_p2p, raw_alias])
+    return buf.getvalue().encode("utf-8")
+
+
+def _read_single_csv_record_local(lines: list[str], start_idx: int) -> tuple[list[str], int]:
+    consumed = 0
+
+    def _iter_lines():
+        nonlocal consumed
+        for i in range(start_idx, len(lines)):
+            consumed += 1
+            yield lines[i]
+
+    rec = next(csv.reader(_iter_lines()))
+    return rec, max(consumed, 1)
+
+
+def _partition_source_mode_bytes(
+    raw_bytes: bytes,
+) -> tuple[bytes, list[bytes], Optional[int], int, bool, str]:
+    """Partition multi-Source `04-device-aliases.csv` bytes for `R25-34` in-place `auto` replacement.
+
+    Returns `(trusted_only_bytes, non_auto_source_segments, first_auto_slot,
+    raw_auto_record_count, had_legacy_marker, newline)`.
+    """
+    raw_byte_lines = _PHYSICAL_LINE_RE.findall(raw_bytes)
+    newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
+    text_lines = [
+        (
+            raw_line[len(_UTF8_BOM):].decode("utf-8")
+            if idx == 0 and raw_line.startswith(_UTF8_BOM)
+            else raw_line.decode("utf-8")
+        )
+        for idx, raw_line in enumerate(raw_byte_lines)
+    ]
+
+    trusted_segments: list[bytes] = []
+    non_auto_source_segments: list[bytes] = []
+    first_auto_slot: Optional[int] = None
+    raw_auto_record_count = 0
+    had_legacy_marker = False
+
+    saw_header = False
+    in_legacy_auto = False
+    legacy_auto_first_row = False
+    legacy_auto_has_source = True
+
+    idx = 0
+    total = len(text_lines)
+    while idx < total:
+        stripped = text_lines[idx].strip()
+        if not stripped:
+            trusted_segments.append(raw_byte_lines[idx])
+            non_auto_source_segments.append(raw_byte_lines[idx])
+            idx += 1
+            continue
+        if stripped == AUTO_ALIAS_SECTION_MARKER:
+            had_legacy_marker = True
+            if not in_legacy_auto:
+                in_legacy_auto = True
+                legacy_auto_first_row = True
+            idx += 1
+            continue
+        if stripped.startswith("#"):
+            trusted_segments.append(raw_byte_lines[idx])
+            non_auto_source_segments.append(raw_byte_lines[idx])
+            idx += 1
+            continue
+
+        row, consumed = _read_single_csv_record_local(text_lines, idx)
+        rec_bytes = b"".join(raw_byte_lines[idx:idx + consumed])
+        idx += consumed
+
+        if not saw_header:
+            saw_header = True
+            trusted_segments.append(rec_bytes)
+            non_auto_source_segments.append(rec_bytes)
+            continue
+
+        if in_legacy_auto and legacy_auto_first_row:
+            legacy_auto_first_row = False
+            folded = tuple(c.strip().casefold() for c in row)
+            if folded in device_identity.SUPPORTED_ALIAS_HEADERS:
+                legacy_auto_has_source = bool(folded and folded[0] == "source")
+                continue
+
+        if in_legacy_auto and not legacy_auto_has_source:
+            norm_source = "auto"
+        else:
+            norm_source = row[0].strip().casefold() if row else ""
+
+        if norm_source == "auto":
+            raw_auto_record_count += 1
+            if first_auto_slot is None:
+                first_auto_slot = len(non_auto_source_segments)
+            continue
+
+        non_auto_source_segments.append(rec_bytes)
+        if not device_identity.is_auto_alias_source(norm_source):
+            trusted_segments.append(rec_bytes)
+
+    return (
+        b"".join(trusted_segments),
+        non_auto_source_segments,
+        first_auto_slot,
+        raw_auto_record_count,
+        had_legacy_marker,
+        newline,
+    )
+
+
 def _atomic_write_aliases(target_path: Path, payload: bytes) -> None:
     parent = target_path.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -941,14 +1064,37 @@ def extract_auto_aliases(
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         raw_existing = _read_regular_bytes_optional(target_path)
+        source_mode = False
+        non_auto_source_segments: list[bytes] = []
+        first_auto_slot: Optional[int] = None
+        raw_auto_record_count = 0
+        had_legacy_marker = False
+        trusted_only_bytes = b""
+
         if raw_existing is not None:
-            manual_prefix_bytes, marker_offset, newline = _split_manual_prefix_bytes(raw_existing)
-            manual_only_snap = device_identity.parse_device_aliases_bytes(
-                manual_prefix_bytes, source_path=target_path
-            )
             full_existing_snap = device_identity.parse_device_aliases_bytes(
                 raw_existing, source_path=target_path
             )
+            source_mode = bool(full_existing_snap.has_source_column)
+            if source_mode:
+                (
+                    trusted_only_bytes,
+                    non_auto_source_segments,
+                    first_auto_slot,
+                    raw_auto_record_count,
+                    had_legacy_marker,
+                    newline,
+                ) = _partition_source_mode_bytes(raw_existing)
+                manual_prefix_bytes = trusted_only_bytes
+                marker_offset = None
+                manual_only_snap = device_identity.parse_device_aliases_bytes(
+                    trusted_only_bytes, source_path=target_path
+                )
+            else:
+                manual_prefix_bytes, marker_offset, newline = _split_manual_prefix_bytes(raw_existing)
+                manual_only_snap = device_identity.parse_device_aliases_bytes(
+                    manual_prefix_bytes, source_path=target_path
+                )
         else:
             manual_prefix_bytes = b""
             marker_offset = None
@@ -988,9 +1134,13 @@ def extract_auto_aliases(
             )
 
         manual_owned_canonicals = set(manual_only_snap.canonical_to_aliases.keys())
-        manual_owned_aliases = set(manual_only_snap.alias_to_canonical.keys())
+        manual_owned_aliases = (
+            set(manual_only_snap.alias_to_canonical.keys())
+            | set(manual_only_snap.generator_to_canonical.keys())
+        )
         for diag in manual_only_snap.diagnostics:
-            for cell in diag.raw_row[:2]:
+            cells_to_guard = diag.raw_row[1:3] if source_mode else diag.raw_row[:2]
+            for cell in cells_to_guard:
                 tok = device_identity.normalize_alias_token(cell)
                 if tok:
                     manual_owned_canonicals.add(tok)
@@ -1064,47 +1214,97 @@ def extract_auto_aliases(
         merged_auto: dict[tuple[str, str], tuple[str, str]] = {}
         used_auto_aliases: set[str] = {item[2] for item in verified_new_by_canon.values()}
 
-        for exist_norm_canon, exist_alias_set in full_existing_snap.auto_entries.items():
-            if (
-                exist_norm_canon in manual_owned_canonicals
-                or exist_norm_canon in manual_owned_aliases
-            ):
-                continue
-            if exist_norm_canon in verified_new_by_canon:
-                # Current complete snapshot has a fresh verified observation for this canonical
-                continue
-            raw_canon = full_existing_snap.display_canonical.get(exist_norm_canon, exist_norm_canon)
-            raw_aliases = full_existing_snap.display_aliases.get(exist_norm_canon, ())
-            raw_by_norm = {
-                device_identity.normalize_alias_token(a): a for a in raw_aliases
-            }
-            for exist_norm_alias in sorted(exist_alias_set):
+        if source_mode:
+            for src_key, src_rows in full_existing_snap.by_source.items():
+                if src_key != "auto" and device_identity.is_auto_alias_source(src_key):
+                    for _rp, ra, _rg in src_rows:
+                        na = device_identity.normalize_alias_token(ra)
+                        if na:
+                            used_auto_aliases.add(na)
+            used_auto_canonicals: set[str] = set(verified_new_by_canon.keys())
+            for exist_raw_canon, exist_raw_alias, _exist_gen in full_existing_snap.by_source.get("auto", ()):
+                exist_norm_canon = device_identity.normalize_alias_token(exist_raw_canon)
+                exist_norm_alias = device_identity.normalize_alias_token(exist_raw_alias)
+                if not exist_norm_canon or not exist_norm_alias:
+                    continue
                 if (
-                    exist_norm_alias in manual_owned_aliases
+                    exist_norm_canon in manual_owned_canonicals
+                    or exist_norm_canon in manual_owned_aliases
+                    or exist_norm_canon in used_auto_canonicals
+                    or exist_norm_alias in manual_owned_aliases
                     or exist_norm_alias in manual_owned_canonicals
                     or exist_norm_alias in known_canon_tokens
                     or exist_norm_alias in used_auto_aliases
                 ):
                     continue
-                if exist_norm_canon in current_net_canon_tokens:
-                    # Keep prior verified auto alias on this network if device was simply offline
-                    pass
-                merged_auto[(exist_norm_canon, exist_norm_alias)] = (
-                    raw_canon,
-                    raw_by_norm.get(exist_norm_alias, exist_norm_alias),
-                )
+                merged_auto[(exist_norm_canon, exist_norm_alias)] = (exist_raw_canon, exist_raw_alias)
+                used_auto_canonicals.add(exist_norm_canon)
                 used_auto_aliases.add(exist_norm_alias)
+        else:
+            for exist_norm_canon, exist_alias_set in full_existing_snap.auto_entries.items():
+                if (
+                    exist_norm_canon in manual_owned_canonicals
+                    or exist_norm_canon in manual_owned_aliases
+                ):
+                    continue
+                if exist_norm_canon in verified_new_by_canon:
+                    # Current complete snapshot has a fresh verified observation for this canonical
+                    continue
+                raw_canon = full_existing_snap.display_canonical.get(exist_norm_canon, exist_norm_canon)
+                raw_aliases = full_existing_snap.display_aliases.get(exist_norm_canon, ())
+                raw_by_norm = {
+                    device_identity.normalize_alias_token(a): a for a in raw_aliases
+                }
+                for exist_norm_alias in sorted(exist_alias_set):
+                    if (
+                        exist_norm_alias in manual_owned_aliases
+                        or exist_norm_alias in manual_owned_canonicals
+                        or exist_norm_alias in known_canon_tokens
+                        or exist_norm_alias in used_auto_aliases
+                    ):
+                        continue
+                    if exist_norm_canon in current_net_canon_tokens:
+                        # Keep prior verified auto alias on this network if device was simply offline
+                        pass
+                    merged_auto[(exist_norm_canon, exist_norm_alias)] = (
+                        raw_canon,
+                        raw_by_norm.get(exist_norm_alias, exist_norm_alias),
+                    )
+                    used_auto_aliases.add(exist_norm_alias)
 
         for norm_canon, (raw_canon, raw_obs, norm_obs) in sorted(verified_new_by_canon.items()):
+            if source_mode and any( owner_a == norm_obs for (_c, owner_a) in merged_auto ):
+                continue
             merged_auto[(norm_canon, norm_obs)] = (raw_canon, raw_obs)
 
-        existing_auto_pairs_set = {
-            (canon, alias_tok)
-            for canon, aset in full_existing_snap.auto_entries.items()
-            for alias_tok in aset
-        }
+        if source_mode:
+            existing_auto_pairs_set = {
+                (
+                    device_identity.normalize_alias_token(rp),
+                    device_identity.normalize_alias_token(ra),
+                )
+                for rp, ra, _rg in full_existing_snap.by_source.get("auto", ())
+            }
+            non_auto_snap = device_identity.parse_device_aliases_bytes(
+                b"".join(non_auto_source_segments),
+                source_path=target_path,
+                known_canonicals=known_canon_tokens or None,
+            )
+            auto_diag_present = (
+                len(full_existing_snap.diagnostics) > len(non_auto_snap.diagnostics)
+                or raw_auto_record_count != len(existing_auto_pairs_set)
+                or had_legacy_marker
+            )
+        else:
+            non_auto_snap = manual_only_snap
+            existing_auto_pairs_set = {
+                (canon, alias_tok)
+                for canon, aset in full_existing_snap.auto_entries.items()
+                for alias_tok in aset
+            }
+            auto_diag_present = len(full_existing_snap.diagnostics) > len(manual_only_snap.diagnostics)
+
         desired_auto_pairs_set = set(merged_auto.keys())
-        auto_diag_present = len(full_existing_snap.diagnostics) > len(manual_only_snap.diagnostics)
 
         sorted_raw_pairs = tuple(
             merged_auto[key] for key in sorted(merged_auto.keys())
@@ -1136,28 +1336,60 @@ def extract_auto_aliases(
                 snapshot=full_existing_snap,
             )
 
-        # Construct updated file bytes preserving `manual_prefix_bytes` 100% byte-for-byte!
-        chunks: list[bytes] = []
-        if raw_existing is None:
-            chunks.append(f"P2P Device Name,Alias{newline}".encode("utf-8"))
+        if source_mode:
+            insert_at = first_auto_slot if first_auto_slot is not None else len(non_auto_source_segments)
+            before_chunks = list(non_auto_source_segments[:insert_at])
+            after_chunks = list(non_auto_source_segments[insert_at:])
+            auto_chunks = [
+                _format_csv_source_auto_row(
+                    raw_p2p,
+                    raw_alias,
+                    header_columns=full_existing_snap.header_columns,
+                    newline=newline,
+                )
+                for raw_p2p, raw_alias in sorted_raw_pairs
+            ]
+            if auto_chunks and before_chunks and not before_chunks[-1].endswith((b"\n", b"\r")):
+                before_chunks.append(newline.encode("utf-8"))
+            candidate_bytes = b"".join([*before_chunks, *auto_chunks, *after_chunks])
+            if candidate_bytes == raw_existing:
+                all_ok = len(full_existing_snap.diagnostics) == 0 and len(diagnostics) == 0
+                return AliasExtractionResult(
+                    aliases_path=target_path,
+                    updated=False,
+                    skipped_partial=False,
+                    all_verified=all_ok,
+                    auto_pairs=sorted_raw_pairs,
+                    observed_devices=observed,
+                    diagnostics=tuple(diagnostics),
+                    snapshot=full_existing_snap,
+                )
+            baseline_diag_count = len(non_auto_snap.diagnostics)
         else:
-            chunks.append(manual_prefix_bytes)
-            if manual_prefix_bytes and not manual_prefix_bytes.endswith((b"\n", b"\r")):
-                chunks.append(newline.encode("utf-8"))
+            # Construct updated file bytes preserving `manual_prefix_bytes` 100% byte-for-byte!
+            chunks: list[bytes] = []
+            if raw_existing is None:
+                chunks.append(f"P2P Device Name,Alias{newline}".encode("utf-8"))
+            else:
+                chunks.append(manual_prefix_bytes)
+                if manual_prefix_bytes and not manual_prefix_bytes.endswith((b"\n", b"\r")):
+                    chunks.append(newline.encode("utf-8"))
 
-        if sorted_raw_pairs or marker_offset is not None:
-            chunks.append(f"{AUTO_ALIAS_SECTION_MARKER}{newline}".encode("utf-8"))
-            chunks.append(f"P2P Device Name,Alias{newline}".encode("utf-8"))
-            for raw_p2p, raw_alias in sorted_raw_pairs:
-                chunks.append(_format_csv_two_col_row(raw_p2p, raw_alias, newline))
+            if sorted_raw_pairs or marker_offset is not None:
+                chunks.append(f"{AUTO_ALIAS_SECTION_MARKER}{newline}".encode("utf-8"))
+                chunks.append(f"P2P Device Name,Alias{newline}".encode("utf-8"))
+                for raw_p2p, raw_alias in sorted_raw_pairs:
+                    chunks.append(_format_csv_two_col_row(raw_p2p, raw_alias, newline))
 
-        candidate_bytes = b"".join(chunks)
+            candidate_bytes = b"".join(chunks)
+            baseline_diag_count = len(manual_only_snap.diagnostics)
+
         verified_snap = device_identity.parse_device_aliases_bytes(
             candidate_bytes,
             source_path=target_path,
             known_canonicals=known_canon_tokens or None,
         )
-        if len(verified_snap.diagnostics) > len(manual_only_snap.diagnostics):
+        if len(verified_snap.diagnostics) > baseline_diag_count:
             raise ValueError(
                 f"refusing to write auto aliases that introduce diagnostics: {verified_snap.diagnostics!r}"
             )

@@ -9,6 +9,7 @@ one directory rename. No legacy marker is upgraded by the worker.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import argparse
 import csv
 import fcntl
@@ -21,6 +22,7 @@ import re
 import secrets
 import stat
 import sys
+import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -32,13 +34,22 @@ from project_contract import (  # noqa: E402
     validate_collection_cycle_result,
 )
 
+try:
+    from monitor.tools import auto_schedule_contract as _auto_schedule_contract  # noqa: E402
+except ModuleNotFoundError as _asc_exc:
+    if _asc_exc.name not in {"monitor", "monitor.tools", "monitor.tools.auto_schedule_contract"}:
+        raise
+    _auto_schedule_contract = None  # type: ignore[assignment]
+
 PREFIX = "[HTTP_ZTP_TASK_RESULT] "
 ROLE_NAMES = ("info_archive", "link_archive", "link_csv")
+VALID_CATEGORIES = ("all", "device", "link")
 SOURCE = {
     "ethernet": ("eth-info", "spx-link", "spx-link"),
     "infiniband": ("ib-info", "ib-link", "ib-link"),
     "nvlink": ("nvsw-info", "nvsw-link", "nvsw-link"),
 }
+_PENDING_CONTEXT_BYTES: dict[tuple[str, str], bytes] = {}
 
 
 def canonical(value: object) -> bytes:
@@ -69,7 +80,12 @@ def regular_member(path: Path, area: str, stem: str, suffix: str) -> tuple[str, 
     return relative, current.read_bytes()
 
 
-def inventory_selection(content: bytes, slot: str) -> tuple[tuple[str, ...], bool]:
+def inventory_selection(
+    content: bytes, slot: str, *, category: str = "all",
+) -> tuple[tuple[str, ...], bool]:
+    cat = str(category or "all").strip().casefold()
+    if cat not in VALID_CATEGORIES:
+        raise ValueError(f"invalid collection category: {category!r}")
     rows = list(csv.DictReader(io.StringIO(content.decode("utf-8"))))
     if not rows or not {"hostname", "type", "eth0_ip"}.issubset(rows[0]):
         raise ValueError("frozen inventory schema is invalid")
@@ -84,10 +100,147 @@ def inventory_selection(content: bytes, slot: str) -> tuple[tuple[str, ...], boo
                          for name, row in zip(names, selected))
             or len({name.casefold() for name in names}) != len(names)):
         raise ValueError("frozen inventory selected zero or invalid targets")
-    link_selected = area != "ethernet" or any(
-        row["type"].strip().lower() in {"eth_spx", "spx"} for row in selected
+    spx_names = tuple(
+        row["hostname"].strip()
+        for row in selected
+        if row["type"].strip().lower() in {"eth_spx", "spx"}
     )
+    link_selected = False if scope == "air" else (area != "ethernet" or bool(spx_names))
+    if cat == "link":
+        if scope == "air":
+            return (), False
+        if area == "ethernet":
+            return spx_names, bool(spx_names)
+        return names, True
     return names, link_selected
+
+
+def build_category_target_plan(
+    category: str,
+    slot: str,
+    planned_devices: Sequence[str],
+    *,
+    has_link_targets: bool,
+    ufm_targets: Sequence[str] = (),
+) -> dict[str, object]:
+    cat = str(category or "all").strip().casefold()
+    if cat not in VALID_CATEGORIES:
+        raise ValueError(f"invalid collection category: {category!r}")
+    eff_link = False if slot == "ethernet/air" else bool(has_link_targets)
+    devices = list(planned_devices)
+    applicable = bool(devices) and (cat != "link" or eff_link)
+    doc: dict[str, object] = {
+        "category": cat,
+        "slot": slot,
+        "state": "present" if applicable else "not_applicable",
+        "planned_devices": devices if applicable else [],
+        "planned_count": len(devices) if applicable else 0,
+        "has_link_targets": eff_link,
+    }
+    if slot == "infiniband/prod" and ufm_targets:
+        doc["ufm_targets"] = [u.split("|", 1)[0] for u in ufm_targets]
+    return doc
+
+
+def write_v2_context_file(
+    path: Path,
+    context: Mapping[str, object],
+    *,
+    category: str = "all",
+    category_target_plan: Mapping[str, object] | None = None,
+) -> bytes:
+    cat = str(category or context.get("category") or "all").strip().casefold()
+    if cat not in VALID_CATEGORIES:
+        raise ValueError(f"invalid collection category: {category!r}")
+    slot = str(context.get("source_slot") or "")
+    plan_doc = (
+        dict(category_target_plan)
+        if isinstance(category_target_plan, Mapping)
+        else (
+            dict(context["category_target_plan"])
+            if isinstance(context.get("category_target_plan"), Mapping)
+            else build_category_target_plan(cat, slot, (), has_link_targets=False)
+        )
+    )
+    payload = canonical({
+        **dict(context),
+        "category": cat,
+        "category_target_plan": plan_doc,
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    return payload
+
+
+def _fallback_validate_v2_category_roles(
+    roles: Sequence[Mapping[str, object]],
+    *,
+    category: str = "all",
+    slot: str = "ethernet/prod",
+    has_link_targets: bool = True,
+    http_root: Path | None = None,
+    run_window_epoch: tuple[float, float] | None = None,
+    previous_artifact_hashes: set[str] | frozenset[str] | None = None,
+) -> tuple[dict[str, object], ...]:
+    if _auto_schedule_contract is not None:
+        return _auto_schedule_contract.validate_v2_category_roles(
+            roles,
+            category=category,
+            slot=slot,
+            has_link_targets=has_link_targets,
+            http_root=http_root,
+            run_window_epoch=run_window_epoch,
+            previous_artifact_hashes=previous_artifact_hashes,
+        )
+    cat = str(category or "all").strip().casefold()
+    if cat not in VALID_CATEGORIES:
+        raise ValueError(f"invalid v2 category {category!r}")
+    eff_link = False if slot == "ethernet/air" else bool(has_link_targets)
+    if cat == "device":
+        exp_states = ("present", "not_applicable", "not_applicable")
+    elif cat == "link":
+        exp_states = ("not_applicable", "present", "present") if eff_link else ("not_applicable",) * 3
+    else:
+        exp_states = ("present", "present", "present") if eff_link else ("present", "not_applicable", "not_applicable")
+    if len(roles) != 3:
+        raise ValueError("v2 roles must have exact length 3")
+    out: list[dict[str, object]] = []
+    for idx, rname in enumerate(ROLE_NAMES):
+        r = roles[idx]
+        if r.get("role") != rname or r.get("state") != exp_states[idx]:
+            raise ValueError(f"role {rname!r} state mismatch")
+        if exp_states[idx] == "not_applicable":
+            if any(r.get(k) is not None for k in ("relative_path", "sha256", "size_bytes")):
+                raise ValueError("not_applicable role must have null fields")
+            out.append({"role": rname, "state": "not_applicable", "relative_path": None, "sha256": None, "size_bytes": None})
+            continue
+        rel = str(r["relative_path"])
+        sha = str(r["sha256"])
+        sz = int(r["size_bytes"])  # type: ignore[arg-type]
+        if sz <= 0:
+            raise ValueError("0-byte artifact rejected")
+        if previous_artifact_hashes and sha in previous_artifact_hashes:
+            raise ValueError("cross-round borrowed artifact digest rejected")
+        if http_root is not None:
+            fp = Path(http_root) / rel
+            if fp.is_symlink() or not fp.is_file() or fp.stat().st_size != sz:
+                raise ValueError("artifact missing or size mismatch")
+            if run_window_epoch is not None:
+                mt = fp.stat().st_mtime
+                if mt < run_window_epoch[0] - 1.0 or mt > run_window_epoch[1] + 5.0:
+                    raise ValueError("artifact mtime outside run window")
+            if rname in ("info_archive", "link_archive"):
+                try:
+                    with tarfile.open(fp, "r:gz") as tf:
+                        if not any(m.isfile() and m.size > 0 for m in tf.getmembers()):
+                            raise ValueError("empty tar archive")
+                except tarfile.TarError as exc:
+                    raise ValueError("invalid tar.gz archive") from exc
+        out.append({"role": rname, "state": "present", "relative_path": rel, "sha256": sha, "size_bytes": sz})
+    if out[1]["state"] == "present" and out[2]["state"] == "present":
+        if Path(str(out[1]["relative_path"])).name.removesuffix(".tar.gz") != Path(str(out[2]["relative_path"])).name.removesuffix(".csv"):
+            raise ValueError("link archive and CSV timestamps disagree")
+    return tuple(out)
 
 
 def verify_runtime_snapshots(context: dict, inventory_path: Path) -> None:
@@ -122,8 +275,19 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         "prod_runtime_rows", "runtime_input_hashes"
     })
     optional_shapes = (*shapes, *(shape | {"activity"} for shape in shapes))
-    if not isinstance(context, dict) or set(context) not in optional_shapes:
+    v25_extra_keys = {"category", "category_target_plan", "run_window_epoch", "previous_artifact_hashes"}
+    if not isinstance(context, dict) or (set(context) - v25_extra_keys) not in optional_shapes:
         raise ValueError("worker context shape is invalid")
+    arg_category = getattr(args, "category", None)
+    ctx_category = context.get("category")
+    if arg_category is not None and ctx_category is not None:
+        if str(arg_category).strip().casefold() != str(ctx_category).strip().casefold():
+            raise ValueError("collection category disagrees with worker context")
+    eff_category = str(
+        ctx_category if ctx_category is not None else (arg_category if arg_category is not None else "all")
+    ).strip().casefold()
+    if eff_category not in VALID_CATEGORIES:
+        raise ValueError("collection category is invalid")
     identity = validate_collection_cycle_identity(context["identity"])
     slot = context["source_slot"]
     if slot not in {"ethernet/air", "ethernet/prod", "infiniband/prod", "nvlink/prod"}:
@@ -152,7 +316,9 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         raise ValueError("frozen inventory changed after worker allocation")
     if "runtime_input_hashes" in context:
         verify_runtime_snapshots(context, Path(paths["input_inventory"]))
-    static_selected, static_link_selected = inventory_selection(frozen, slot)
+    static_all_selected, static_all_link = inventory_selection(frozen, slot, category="all")
+    static_cat_selected, static_cat_link = inventory_selection(frozen, slot, category=eff_category)
+    ufm_targets: tuple[str, ...] = ()
     if "target_plan" in context:
         plan = context["target_plan"]
         if not isinstance(plan, dict) or set(plan) != {
@@ -167,15 +333,36 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         if not isinstance(entries, list) or any(not isinstance(row, str) or "|" not in row
                                                  for row in entries):
             raise ValueError("frozen target plan entries are invalid")
-        selected = tuple(row.split("|", 1)[0] for row in entries)
-        if (not selected or len(set(name.casefold() for name in selected)) != len(selected)
-                or not set(static_selected).issubset(set(selected))):
+        all_plan_selected = tuple(row.split("|", 1)[0] for row in entries)
+        if (not all_plan_selected
+                or len(set(name.casefold() for name in all_plan_selected)) != len(all_plan_selected)
+                or not set(static_all_selected).issubset(set(all_plan_selected))):
             raise ValueError("frozen target plan disagrees with static inventory")
-        link_selected = area != "ethernet" or bool(plan["spx"])
-        if area == "ethernet" and static_link_selected != link_selected:
+        plan_link_selected = False if scope == "air" else (area != "ethernet" or bool(plan["spx"]))
+        if area == "ethernet" and static_all_link != plan_link_selected:
             raise ValueError("frozen target plan link applicability changed")
+        if eff_category == "link":
+            if scope == "air":
+                selected, link_selected = (), False
+            elif area == "ethernet":
+                spx_entries = plan["spx"]
+                if not isinstance(spx_entries, list) or any(
+                    not isinstance(row, str) or "|" not in row for row in spx_entries
+                ):
+                    raise ValueError("frozen target plan SPX entries are invalid")
+                selected = tuple(row.split("|", 1)[0] for row in spx_entries)
+                if (len(set(name.casefold() for name in selected)) != len(selected)
+                        or not set(selected).issubset(set(all_plan_selected))):
+                    raise ValueError("frozen target plan SPX entries disagree with inventory")
+                link_selected = bool(selected)
+            else:
+                selected, link_selected = all_plan_selected, True
+            ufm_targets = tuple(plan["ufm"]) if area == "infiniband" else ()
+        else:
+            selected, link_selected = all_plan_selected, plan_link_selected
+            ufm_targets = tuple(plan["ufm"]) if (area == "infiniband" and eff_category == "all") else ()
     else:
-        selected, link_selected = static_selected, static_link_selected
+        selected, link_selected = static_cat_selected, static_cat_link
     planned = tuple(line.strip() for line in args.planned_file.read_text(
         encoding="utf-8").splitlines() if line.strip())
     if planned != selected:
@@ -189,14 +376,18 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         raise ValueError("failed or inconsistent collector cannot publish v2")
 
     supplied = (args.info, args.link, args.csv)
-    roles: list[dict[str, object]] = []
+    base_roles: list[dict[str, object]] = []
+    raw_role_contents: dict[int, bytes] = {}
     for index, role in enumerate(ROLE_NAMES):
-        applicable = index == 0 or link_selected
+        if index == 0:
+            applicable = eff_category in {"all", "device"}
+        else:
+            applicable = eff_category in {"all", "link"} and scope != "air" and bool(link_selected)
         if not applicable:
             if supplied[index] is not None:
                 raise ValueError("unexpected inapplicable artifact")
-            roles.append({"role": role, "state": "not_applicable",
-                          "relative_path": None, "sha256": None, "size_bytes": None})
+            base_roles.append({"role": role, "state": "not_applicable",
+                               "relative_path": None, "sha256": None, "size_bytes": None})
             continue
         if supplied[index] is None:
             raise ValueError("required archive or CSV is missing")
@@ -204,12 +395,58 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         relative, content = regular_member(
             supplied[index], area, SOURCE[area][index], suffix,
         )
-        roles.append({"role": role, "state": "present", "relative_path": relative,
-                      **digest(content)})
-    if roles[1]["state"] == "present":
-        if (Path(roles[1]["relative_path"]).name.removesuffix(".tar.gz") !=
-                Path(roles[2]["relative_path"]).name.removesuffix(".csv")):
-            raise ValueError("link archive and CSV timestamps disagree")
+        raw_role_contents[index] = content
+        base_roles.append({"role": role, "state": "present", "relative_path": relative,
+                           **digest(content)})
+
+    run_win: tuple[float, float] | None = getattr(args, "run_window_epoch", None)
+    if run_win is None and "run_window_epoch" in context:
+        raw_win = context["run_window_epoch"]
+        if (
+            not isinstance(raw_win, list)
+            or len(raw_win) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in raw_win)
+        ):
+            raise ValueError("worker context run_window_epoch is invalid")
+        run_win = (float(raw_win[0]), float(raw_win[1]))
+    prev_hashes: frozenset[str] | None = getattr(args, "previous_artifact_hashes", None)
+    if prev_hashes is None and "previous_artifact_hashes" in context:
+        raw_prev = context["previous_artifact_hashes"]
+        if not isinstance(raw_prev, list) or any(not isinstance(h, str) for h in raw_prev):
+            raise ValueError("worker context previous_artifact_hashes is invalid")
+        prev_hashes = frozenset(raw_prev)
+
+    explicit_v25_mode = bool(
+        arg_category is not None
+        or "category" in context
+        or "category_target_plan" in context
+        or run_win is not None
+        or prev_hashes is not None
+    )
+    is_legacy_synthetic_bytes = (
+        not explicit_v25_mode
+        and all(
+            len(raw_role_contents[idx]) > 0 and not raw_role_contents[idx].startswith(b"\x1f\x8b")
+            for idx in raw_role_contents
+            if idx in (0, 1)
+        )
+        and any(idx in raw_role_contents for idx in (0, 1))
+    )
+    try:
+        validated_base = _fallback_validate_v2_category_roles(
+            base_roles,
+            category=eff_category,
+            slot=slot,
+            has_link_targets=link_selected,
+            http_root=None if is_legacy_synthetic_bytes else ROOT,
+            run_window_epoch=run_win,
+            previous_artifact_hashes=prev_hashes,
+        )
+    except ValueError as exc:
+        if getattr(exc, "code", "") == "link_timestamp_mismatch":
+            raise ValueError("link archive and CSV timestamps disagree") from exc
+        raise
+    roles: list[dict[str, object]] = [dict(item) for item in validated_base]
     activity_binding = None
     activity_path = getattr(args, "activity", None)
     if "activity" in context:
@@ -275,7 +512,36 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
                     print(f"UFM IB analysis not bound to this cycle: {exc}", file=sys.stderr)
                 else:
                     roles.extend(ufm_roles)
-    evidence = canonical({"roles": roles})
+    computed_cat_plan = build_category_target_plan(
+        eff_category,
+        slot,
+        selected,
+        has_link_targets=link_selected,
+        ufm_targets=ufm_targets,
+    )
+    if "category_target_plan" in context:
+        raw_cat_plan = context["category_target_plan"]
+        if not isinstance(raw_cat_plan, dict):
+            raise ValueError("worker context category_target_plan must be a mapping")
+        for chk_key in ("category", "slot", "state", "planned_count", "planned_devices"):
+            if chk_key in raw_cat_plan and raw_cat_plan[chk_key] != computed_cat_plan[chk_key]:
+                raise ValueError(f"worker context category_target_plan.{chk_key} disagrees with selection")
+        category_target_plan: dict[str, object] = {**computed_cat_plan, **raw_cat_plan}
+    else:
+        category_target_plan = computed_cat_plan
+
+    evidence = canonical({
+        "category": eff_category,
+        "category_target_plan": category_target_plan,
+        "roles": roles,
+    })
+    context_out = canonical({
+        **context,
+        "category": eff_category,
+        "category_target_plan": category_target_plan,
+    })
+    _PENDING_CONTEXT_BYTES[(str(slot_dir), digest(evidence)["sha256"])] = context_out
+
     envelope_body = {
         "identity": identity, "source_slot": slot, "state": legacy["state"],
         "planned": legacy["planned"], "succeeded": legacy["succeeded"],
@@ -386,13 +652,43 @@ def _activity_bytes(parent_fd: int, leaf: str) -> bytes:
         os.close(inputs_fd)
 
 
-def publish(sidecar_dir: Path, evidence: bytes, envelope: bytes) -> None:
+def publish(
+    sidecar_dir: Path,
+    evidence: bytes,
+    envelope: bytes,
+    *,
+    context_bytes: bytes | None = None,
+) -> None:
     parent_fd, leaf = _publication_parent(sidecar_dir)
     stage_name: str | None = None
     stage_fd: int | None = None
     published = False
     renamed = False
-    members = [("evidence-manifest.json", evidence),
+    evidence_doc = json.loads(evidence)
+    envelope_doc = json.loads(envelope)
+    resolved_context = context_bytes
+    if resolved_context is None:
+        resolved_context = _PENDING_CONTEXT_BYTES.pop(
+            (str(sidecar_dir), digest(evidence)["sha256"]),
+            None,
+        )
+    if resolved_context is None:
+        cat_val = str(evidence_doc.get("category") or "all")
+        slot_val = str(envelope_doc.get("source_slot") or "")
+        cat_plan_val = evidence_doc.get("category_target_plan")
+        if not isinstance(cat_plan_val, dict):
+            cat_plan_val = build_category_target_plan(
+                cat_val, slot_val, (), has_link_targets=False,
+            )
+        resolved_context = canonical({
+            "identity": envelope_doc.get("identity"),
+            "source_slot": slot_val,
+            "input_inventory_sha256": envelope_doc.get("input_inventory_sha256"),
+            "category": cat_val,
+            "category_target_plan": cat_plan_val,
+        })
+    members = [("context.json", resolved_context),
+               ("evidence-manifest.json", evidence),
                ("identity-envelope.json", envelope)]
     try:
         _assert_publication_parent_bound(sidecar_dir, parent_fd)
@@ -509,6 +805,8 @@ def main() -> int:
                         help="Collector link archive path when applicable.")
     parser.add_argument("--csv", type=Path,
                         help="Collector link CSV path when applicable.")
+    parser.add_argument("--category", choices=VALID_CATEGORIES, default=None,
+                        help="Collection category role contract (all, device, or link).")
     parser.add_argument("--activity", type=Path,
                         help="Worker-bound Ethernet activity sidecar when applicable.")
     parser.add_argument("--ufm-run-record", type=Path,

@@ -4185,25 +4185,28 @@ print('{{"factory_records_active":true,"valid":true}}')
     def _post_switch_action(
         self, body, *, switch_state="idle", backup_state="idle",
         continuous_collection=False, continuous_backup=False,
+        auto_schedule_doc=None, remote_user="nvis",
+        xrw="SwitchCollectionControl", origin="http://192.0.2.40",
     ):
         response = mock.Mock()
         environment = {
             "REQUEST_METHOD": "POST",
             "CONTROL_REQUIRE_AUTH": "1",
             "AUTH_TYPE": "Basic",
-            "REMOTE_USER": "nvis",
+            "REMOTE_USER": remote_user,
             "PATH_INFO": "",
             "SCRIPT_NAME": "/monitor/control/switch-collection",
-            "HTTP_X_REQUESTED_WITH": "SwitchCollectionControl",
             "SERVER_ADDR": "192.0.2.40",
             "SERVER_PORT": "80",
             "REQUEST_SCHEME": "http",
             "HTTPS": "off",
             "HTTP_HOST": "192.0.2.40",
-            "HTTP_ORIGIN": "http://192.0.2.40",
+            "HTTP_ORIGIN": origin,
             "HTTP_SEC_FETCH_SITE": "same-origin",
             "CONTENT_LENGTH": str(len(body)),
         }
+        if xrw is not None:
+            environment["HTTP_X_REQUESTED_WITH"] = xrw
         collection_schedule = {
             "state": "scheduled" if continuous_collection else "stopped",
             "enabled": continuous_collection,
@@ -4212,27 +4215,33 @@ print('{{"factory_records_active":true,"valid":true}}')
             "state": "scheduled" if continuous_backup else "stopped",
             "enabled": continuous_backup,
         }
-        with mock.patch.dict(os.environ, environment, clear=True), \
-                mock.patch.object(sys, "stdin", io.StringIO(body)), \
-                mock.patch.object(
-                    self.switch_cgi, "process_state", return_value=(True, 321),
-                ), mock.patch.object(
-                    self.switch_cgi, "collection_status",
-                    return_value={"state": switch_state},
-                ), mock.patch.object(
-                    self.switch_cgi, "yaml_backup_status",
-                    return_value={"state": backup_state},
-                ), mock.patch.object(
-                    self.switch_cgi, "continuous_status",
-                    return_value=collection_schedule,
-                ), mock.patch.object(
-                    self.switch_cgi, "continuous_collection_status",
-                    return_value=collection_schedule, create=True,
-                ), mock.patch.object(
-                    self.switch_cgi, "continuous_backup_status",
-                    return_value=backup_schedule, create=True,
-                ), mock.patch.object(self.switch_cgi, "respond", response):
-            self.switch_cgi.main()
+        with tempfile.TemporaryDirectory() as tmp_status_dir:
+            sched_path = Path(tmp_status_dir) / "auto-schedule.status.json"
+            if auto_schedule_doc is not None:
+                sched_path.write_text(json.dumps(auto_schedule_doc), encoding="utf-8")
+            with mock.patch.dict(os.environ, environment, clear=True), \
+                    mock.patch.object(sys, "stdin", io.StringIO(body)), \
+                    mock.patch.object(
+                        self.switch_cgi, "AUTO_SCHEDULE_STATUS_FILE", sched_path,
+                    ), mock.patch.object(
+                        self.switch_cgi, "process_state", return_value=(True, 321),
+                    ), mock.patch.object(
+                        self.switch_cgi, "collection_status",
+                        return_value={"state": switch_state},
+                    ), mock.patch.object(
+                        self.switch_cgi, "yaml_backup_status",
+                        return_value={"state": backup_state},
+                    ), mock.patch.object(
+                        self.switch_cgi, "continuous_status",
+                        return_value=collection_schedule,
+                    ), mock.patch.object(
+                        self.switch_cgi, "continuous_collection_status",
+                        return_value=collection_schedule, create=True,
+                    ), mock.patch.object(
+                        self.switch_cgi, "continuous_backup_status",
+                        return_value=backup_schedule, create=True,
+                    ), mock.patch.object(self.switch_cgi, "respond", response):
+                self.switch_cgi.main()
         return response
 
     def test_manual_collection_and_backup_do_not_block_each_other(self):
@@ -4258,35 +4267,98 @@ print('{{"factory_records_active":true,"valid":true}}')
             self.assertEqual("queued", backup_response.call_args.args[0]["state"])
 
     def test_each_continuous_mode_disables_only_its_manual_peer(self):
+        import copy
+        from monitor.tools import auto_schedule_contract as asc
+
+        # Preserve full security boundaries (`admin` read-only 403, missing XRW 403, cross-origin 403):
+        for bad_kw in (
+            {"remote_user": "admin"},
+            {"xrw": None},
+            {"origin": "http://evil.example.invalid"},
+        ):
+            with mock.patch.object(self.switch_cgi, "write_request") as write_request, \
+                    mock.patch.object(self.switch_cgi, "send_memory_request") as send_mem:
+                denied = self._post_switch_action("action=collect", **bad_kw)
+                self.assertEqual("403 Forbidden", denied.call_args.args[1])
+                write_request.assert_not_called()
+                send_mem.assert_not_called()
+
+        # v3.1.25 R25-21: `Scheduled` allows manual `collect` and manual `yaml_backup`:
+        scheduled_doc = asc.create_initial_schedule_state(project="site", scope="prod", activation_epoch=1)
+        for cat in ("device", "link", "config"):
+            scheduled_doc["categories"][cat]["enabled"] = True
+            scheduled_doc["categories"][cat]["status"] = "Scheduled"
+
         with mock.patch.object(self.switch_cgi, "write_request") as write_request, \
                 mock.patch.object(self.switch_cgi, "send_memory_request"):
-            blocked_collection = self._post_switch_action(
-                "action=collect", continuous_collection=True,
+            allowed_col_1 = self._post_switch_action(
+                "action=collect", continuous_collection=True, auto_schedule_doc=scheduled_doc,
             )
-            self.assertEqual("409 Conflict", blocked_collection.call_args.args[1])
-            write_request.assert_not_called()
-
-            allowed_collection = self._post_switch_action(
-                "action=collect", continuous_backup=True,
+            self.assertEqual("queued", allowed_col_1.call_args.args[0]["state"])
+            allowed_col_2 = self._post_switch_action(
+                "action=collect", continuous_backup=True, auto_schedule_doc=scheduled_doc,
             )
-            self.assertEqual("queued", allowed_collection.call_args.args[0]["state"])
+            self.assertEqual("queued", allowed_col_2.call_args.args[0]["state"])
+            self.assertEqual(2, write_request.call_count)
 
         with mock.patch.object(self.switch_cgi, "write_request"), \
                 mock.patch.object(
                     self.switch_cgi, "send_memory_request",
                 ) as send_memory_request:
-            blocked_backup = self._post_switch_action(
-                "action=yaml_backup&password=sentinel", continuous_backup=True,
+            allowed_bak_1 = self._post_switch_action(
+                "action=yaml_backup&password=sentinel",
+                continuous_backup=True,
+                auto_schedule_doc=scheduled_doc,
             )
-            self.assertEqual("409 Conflict", blocked_backup.call_args.args[1])
+            self.assertEqual("queued", allowed_bak_1.call_args.args[0]["state"])
+            allowed_bak_2 = self._post_switch_action(
+                "action=yaml_backup&password=sentinel",
+                continuous_collection=True,
+                auto_schedule_doc=scheduled_doc,
+            )
+            self.assertEqual("queued", allowed_bak_2.call_args.args[0]["state"])
+            self.assertEqual(2, send_memory_request.call_count)
 
-            allowed_backup = self._post_switch_action(
-                "action=yaml_backup&password=sentinel", continuous_collection=True,
+        # Full in-flight (`Device + Link` Running, or `Config` Running) -> `attached_in_progress`:
+        both_running_doc = copy.deepcopy(scheduled_doc)
+        both_running_doc["categories"]["device"]["status"] = "Running"
+        both_running_doc["categories"]["device"]["in_flight_run_id"] = "run-dev-1"
+        both_running_doc["categories"]["link"]["status"] = "Running"
+        both_running_doc["categories"]["link"]["in_flight_run_id"] = "run-link-1"
+        both_running_doc["categories"]["config"]["status"] = "Running"
+        both_running_doc["categories"]["config"]["in_flight_run_id"] = "run-cfg-1"
+        with mock.patch.object(self.switch_cgi, "write_request") as write_request, \
+                mock.patch.object(self.switch_cgi, "send_memory_request") as send_mem:
+            attached_col = self._post_switch_action(
+                "action=collect", auto_schedule_doc=both_running_doc,
             )
-            self.assertEqual("queued", allowed_backup.call_args.args[0]["state"])
-            send_memory_request.assert_called_once_with({
-                "action": "yaml_backup", "password": "sentinel",
-            })
+            self.assertEqual("200 OK", attached_col.call_args.args[1] if len(attached_col.call_args.args) > 1 else "200 OK")
+            self.assertEqual("attached_in_progress", attached_col.call_args.args[0]["state"])
+            self.assertEqual(["device", "link"], attached_col.call_args.args[0]["reused_categories"])
+            self.assertEqual([], attached_col.call_args.args[0]["queued_categories"])
+            write_request.assert_not_called()
+
+            attached_bak = self._post_switch_action(
+                "action=yaml_backup&password=sentinel", auto_schedule_doc=both_running_doc,
+            )
+            self.assertEqual("attached_in_progress", attached_bak.call_args.args[0]["state"])
+            self.assertEqual(["config"], attached_bak.call_args.args[0]["reused_categories"])
+            send_mem.assert_not_called()
+
+        # Partial in-flight (`Link` Running, `Device` Scheduled) -> `partial_attached_queued_missing`:
+        link_only_running_doc = copy.deepcopy(scheduled_doc)
+        link_only_running_doc["categories"]["link"]["status"] = "Running"
+        link_only_running_doc["categories"]["link"]["in_flight_run_id"] = "run-link-2"
+        with mock.patch.object(self.switch_cgi, "write_request") as write_request, \
+                mock.patch.object(self.switch_cgi, "send_memory_request") as send_mem:
+            partial_col = self._post_switch_action(
+                "action=collect", auto_schedule_doc=link_only_running_doc,
+            )
+            self.assertEqual("partial_attached_queued_missing", partial_col.call_args.args[0]["state"])
+            self.assertEqual(["link"], partial_col.call_args.args[0]["reused_categories"])
+            self.assertEqual(["device"], partial_col.call_args.args[0]["queued_categories"])
+            write_request.assert_not_called()
+            send_mem.assert_called_once()
 
     def test_continuous_collection_and_backup_start_independently(self):
         with mock.patch.object(
@@ -4541,21 +4613,67 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertFalse(self.switch_worker.continuous_backup_enabled())
 
     def test_worker_rejects_manual_yaml_backup_only_during_continuous_backup(self):
-        previous = self.switch_worker._CONTINUOUS_BACKUP_PASSWORD
-        self.switch_worker._CONTINUOUS_BACKUP_PASSWORD = "sentinel"
-        try:
-            with mock.patch.object(
-                self.switch_worker, "run_yaml_backup_safely",
-            ) as backup, self.assertRaisesRegex(
-                ValueError, "disabled during continuous backup",
-            ):
-                self.switch_worker.handle_memory_request(
-                    {"action": "yaml_backup", "password": "sentinel"},
-                    "prod", 60, 7,
-                )
-            backup.assert_not_called()
-        finally:
-            self.switch_worker._CONTINUOUS_BACKUP_PASSWORD = previous
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sdir = Path(tmp_dir)
+            (sdir / "active-identity.json").write_text(
+                json.dumps({"schema_version": 1, "state": "active", "project": "site", "scope": "prod", "activation_epoch": 1}),
+                encoding="utf-8",
+            )
+            previous_pw = self.switch_worker._CONTINUOUS_BACKUP_PASSWORD
+            prev_sched = self.switch_worker._AUTO_SCHEDULE_STATE
+            self.switch_worker._CONTINUOUS_BACKUP_PASSWORD = "sentinel"
+            self.switch_worker._AUTO_SCHEDULE_STATE = None
+            try:
+                with (
+                    mock.patch.object(self.switch_worker, "STATUS_DIR", sdir),
+                    mock.patch.object(self.switch_worker, "write_yaml_backup_status"),
+                    mock.patch.object(self.switch_worker, "start_lane_task", return_value=True) as start_task,
+                ):
+                    # 1) Scheduled (idle) config backup allows manual YAML backup:
+                    self.switch_worker.handle_auto_schedule_request(
+                        {
+                            "action": "auto_schedule_apply",
+                            "request_id": "req-sched-cfg",
+                            "selected_categories": ["config"],
+                            "intervals": {"config": 12},
+                        },
+                        "prod",
+                        dispatch_async=False,
+                    )
+                    self.switch_worker.handle_memory_request(
+                        {"action": "yaml_backup", "password": "sentinel"},
+                        "prod", 60, 7,
+                    )
+                    start_task.assert_called_once()
+
+                    # 2) In-flight config backup returns `attached_in_progress` without duplicate task:
+                    self.switch_worker._AUTO_SCHEDULE_STATE["categories"]["config"]["status"] = "Running"
+                    self.switch_worker._AUTO_SCHEDULE_STATE["categories"]["config"]["in_flight_run_id"] = "cfg-1"
+                    resp_bak, code_bak = self.switch_worker.handle_auto_schedule_request(
+                        {"action": "manual_yaml_backup", "request_id": "req-man-bak-attach"},
+                        "prod",
+                        dispatch_async=False,
+                    )
+                    self.assertEqual("200 OK", code_bak)
+                    self.assertEqual("attached_in_progress", resp_bak["state"])
+                    self.assertEqual(1, start_task.call_count)
+
+                    # 3) Partial in-flight (`Link` Running, `Device` Paused) returns `partial_attached_queued_missing`:
+                    self.switch_worker._AUTO_SCHEDULE_STATE["categories"]["link"]["status"] = "Running"
+                    self.switch_worker._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"] = "lnk-1"
+                    resp_col, code_col = self.switch_worker.handle_auto_schedule_request(
+                        {"action": "manual_collect", "request_id": "req-man-col-part"},
+                        "prod",
+                        dispatch_async=False,
+                    )
+                    self.assertEqual("200 OK", code_col)
+                    self.assertEqual("partial_attached_queued_missing", resp_col["state"])
+                    self.assertEqual(["link"], resp_col["reused_categories"])
+                    self.assertEqual(["device"], resp_col["queued_categories"])
+            finally:
+                self.switch_worker._CONTINUOUS_BACKUP_PASSWORD = previous_pw
+                self.switch_worker._AUTO_SCHEDULE_STATE = prev_sched
+                self.switch_worker._clear_all_ram_passwords()
 
     def test_continuous_cycles_use_independent_failure_boundaries(self):
         self.switch_worker._CONTINUOUS_COLLECTION_INTERVAL_SECONDS = 600

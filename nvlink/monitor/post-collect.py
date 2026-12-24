@@ -642,6 +642,8 @@ def write_pending_round(status_dir: Path, payload: dict, *, require_pin: bool = 
         ex_rkey = str((existing or {}).get("round_key") or "")
         inf_rkey = str((inflight or {}).get("round_key") or "")
         if existing is not None:
+            if not existing.get("topology_only", False) and candidate.get("topology_only"):
+                candidate["topology_only"] = False
             if "sequence" not in payload and cand_rkey >= max(ex_rkey, inf_rkey):
                 candidate["sequence"] = max_prev_seq + 1
             if _round_order_key(existing) > _round_order_key(candidate):
@@ -904,6 +906,7 @@ def drain_pending_rounds(
     *,
     blocking_initial: bool = False,
     now_epoch: Optional[float] = None,
+    skip_log_rotation: bool = False,
     _before_unlock_hook: Optional[Callable[[], None]] = None,
 ) -> int:
     """Single-instance per-network consumer with `FB10-K3` retry retention and post-unlock re-check."""
@@ -919,7 +922,8 @@ def drain_pending_rounds(
             return 0
 
         while True:
-            _rotate_post_log(status_dir)
+            if not skip_log_rotation:
+                _rotate_post_log(status_dir)
             while True:
                 pending = pop_pending_round(status_dir, now_epoch=now_epoch)
                 if pending is None:
@@ -1223,13 +1227,21 @@ def _run_optional_switch_status(
     archive: Path,
     environment: str,
     planned_file: Optional[Path] = None,
+    *,
+    topology_only: bool = False,
 ) -> Optional[dict]:
-    if (
-        project is None
-        or environment != "prod"
-        or not SWITCH_STATUS.is_file()
-        or not (project / "99-output-monitor").is_dir()
-    ):
+    if project is None or environment != "prod":
+        return None
+    if topology_only:
+        sw_existing = project / "99-output-monitor/nvlink/issue-tracker/nvl-switch-status.json"
+        if sw_existing.is_file() and not sw_existing.is_symlink():
+            return {
+                "path": str(sw_existing.resolve()),
+                "name": sw_existing.name,
+                "sha256": sha256_file(sw_existing),
+            }
+        return None
+    if not SWITCH_STATUS.is_file() or not (project / "99-output-monitor").is_dir():
         return None
     sw_flag = "--device-type" if "--device-type" in SWITCH_STATUS.read_text(encoding="utf-8", errors="replace") else "--type"
     cmd = [
@@ -1280,6 +1292,7 @@ def _publish_nvl_point_b(
     collected_epoch: float,
     devices: list[str],
     switch_status_info: Optional[dict],
+    topology_only: bool = False,
 ) -> Path:
     ensure_status_dir(status_dir)
     identity_archive = canonical_archive if canonical_archive is not None else archive
@@ -1318,19 +1331,21 @@ def _publish_nvl_point_b(
     latest_b = status_dir / "latest-b.json"
     _atomic_write_json(per_run_receipt, record, mode=0o640)
     _atomic_write_json(latest_b, record, mode=0o640)
-    _rotate_status_archive(status_dir)
+    if not topology_only:
+        _rotate_status_archive(status_dir)
     if status_dir.name == "nvsw-status":
         legacy_dir = status_dir.parent / "nvl-status"
         if legacy_dir.is_dir() and not legacy_dir.is_symlink():
             ensure_status_dir(legacy_dir)
             _atomic_write_json(legacy_dir / per_run_receipt.name, record, mode=0o640)
             _atomic_write_json(legacy_dir / "latest-b.json", record, mode=0o640)
-            _rotate_status_archive(legacy_dir)
+            if not topology_only:
+                _rotate_status_archive(legacy_dir)
     return latest_b
 
 
-def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
-    if os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
+def _refresh_html(environment: str, *, no_p2p_convert: bool, topology_only: bool = False) -> int:
+    if topology_only or os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
         return 0
     html_text = HTML_GENERATOR.read_text(encoding="utf-8", errors="replace") if HTML_GENERATOR.is_file() else ""
     scope_flag = "--scope" if "--scope" in html_text else "--type"
@@ -1365,6 +1380,7 @@ def _execute_nvl_round(
     status_dir: Optional[Path],
     no_p2p_convert: bool,
     planned_file: Optional[Path] = None,
+    topology_only: bool = False,
 ) -> int:
     global _ACTIVE_LOG_FILE
     prev_log = _ACTIVE_LOG_FILE
@@ -1388,7 +1404,9 @@ def _execute_nvl_round(
             archive_epoch if archive_epoch is not None else float(int(archive.stat().st_mtime))
         )
 
-        sw_info = _run_optional_switch_status(project, archive, environment, planned_file)
+        sw_info = _run_optional_switch_status(
+            project, archive, environment, planned_file, topology_only=topology_only
+        )
         if status_dir is not None and project is not None:
             _publish_nvl_point_b(
                 status_dir,
@@ -1400,9 +1418,10 @@ def _execute_nvl_round(
                 collected_epoch=effective_epoch,
                 devices=devices,
                 switch_status_info=sw_info,
+                topology_only=topology_only,
             )
 
-        rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
+        rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert, topology_only=topology_only)
         if rc != 0:
             return rc
         log(f"closed loop complete: {canonical_archive.name}")
@@ -1477,6 +1496,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="单实例后台消费者模式：持续排空待处理轮次。取值格式：布尔开关。默认关闭。约束：内部后台 worker 专用。",
     )
+    parser.add_argument(
+        "--topology-only",
+        action="store_true",
+        help="拓扑热刷新快速模式：仅执行 latest-b.json 重算，跳过 switch-status 重跑及每日日志归档打包。取值格式：布尔开关。默认关闭。约束：供 topology_refresh.py 使用。",
+    )
     return parser.parse_args(effective_argv)
 
 
@@ -1516,9 +1540,14 @@ def main(argv: Iterable[str] | None = None) -> int:
                 status_dir=status_dir,
                 no_p2p_convert=bool(item.get("no_p2p_convert")),
                 planned_file=planned,
+                topology_only=bool(item.get("topology_only")),
             )
 
-        return drain_pending_rounds(status_dir, _drain_one)
+        return drain_pending_rounds(
+            status_dir,
+            _drain_one,
+            skip_log_rotation=bool(args.topology_only),
+        )
 
     environment = args.environment
     if args.archive is None:
@@ -1544,7 +1573,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     if args.link_csv is not None and not args.link_csv.expanduser().resolve().is_file():
         log(f"ERROR: NVLink link CSV does not exist: {args.link_csv}")
         return 2
-    if not HTML_GENERATOR.is_file():
+    if not args.topology_only and not HTML_GENERATOR.is_file():
         log(f"ERROR: HTML generator does not exist: {HTML_GENERATOR}")
         return 2
 
@@ -1569,6 +1598,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         "link_csv": str(args.link_csv.expanduser().resolve()) if args.link_csv else None,
         "environment": environment,
         "no_p2p_convert": bool(args.no_p2p_convert),
+        "topology_only": bool(args.topology_only),
         "planned": str(args.planned.resolve()) if args.planned else None,
     }
 
@@ -1617,9 +1647,15 @@ def main(argv: Iterable[str] | None = None) -> int:
                 status_dir=status_dir,
                 no_p2p_convert=bool(item.get("no_p2p_convert")),
                 planned_file=planned,
+                topology_only=bool(item.get("topology_only")),
             )
 
-        return drain_pending_rounds(status_dir, _fg_runner, blocking_initial=True)
+        return drain_pending_rounds(
+            status_dir,
+            _fg_runner,
+            blocking_initial=True,
+            skip_log_rotation=bool(args.topology_only),
+        )
 
     return _execute_nvl_round(
         archive=archive,
@@ -1629,6 +1665,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         status_dir=status_dir,
         no_p2p_convert=bool(args.no_p2p_convert),
         planned_file=args.planned,
+        topology_only=bool(args.topology_only),
     )
 
 

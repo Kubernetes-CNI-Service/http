@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import csv
 from contextlib import ExitStack
 import ctypes
@@ -12,12 +15,14 @@ from datetime import datetime
 import fcntl
 import grp
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import secrets
 import signal
 import socket
 import stat
@@ -44,9 +49,16 @@ from monitor.tools.switch_collection_gate import (
     CollectionGateError,
     NoActiveProjectError,
     active_project_identity,
+    capture_dispatched_device_identities,
     collection_keys_for_scope,
+    filter_unchanged_dispatched_devices,
     project_inventory_targets,
 )
+
+try:
+    from monitor.tools import auto_schedule_contract
+except ImportError:
+    auto_schedule_contract = None  # type: ignore[assignment]
 
 TOOLS_ROOT = HTTP_ROOT / "tools"
 if str(TOOLS_ROOT) not in sys.path:
@@ -90,12 +102,26 @@ PID_FILE = STATUS_DIR / "switch-collection.pid"
 YAML_BACKUP_STATUS_FILE = STATUS_DIR / "yaml-backup.status.json"
 CONTINUOUS_STATUS_FILE = STATUS_DIR / "continuous-collection.status.json"
 CONTINUOUS_BACKUP_STATUS_FILE = STATUS_DIR / "continuous-backup.status.json"
+AUTO_SCHEDULE_STATUS_FILE = STATUS_DIR / "auto-schedule.status.json"
+AUTO_SCHEDULE_ACKS_FILE = STATUS_DIR / "auto-schedule.acks.json"
+ACTIVE_IDENTITY_FILE = STATUS_DIR / "active-identity.json"
 YAML_BACKUP_SOCKET = STATUS_DIR / ".yaml-backup.sock"
 YAML_BACKUP_SCRIPT = HTTP_ROOT / "ztp/backup/yaml-collect.py"
 YAML_BACKUP_COOLDOWN_SECONDS = 10 * 60
-MAX_PASSWORD_BYTES = 1024
-MAX_MEMORY_REQUEST_BYTES = 4096
+MAX_PASSWORD_UTF8_BYTES = 256
+MAX_PASSWORD_BYTES = MAX_PASSWORD_UTF8_BYTES
+MAX_MEMORY_IPC_BYTES = 16_384
+MAX_MEMORY_REQUEST_BYTES = MAX_MEMORY_IPC_BYTES
 PLATFORM_PASSWORD_KEYS = ("eth", "ib", "nvl")
+MAX_REQUEST_ACK_CACHE_ENTRIES = 256
+MAX_ATTEMPT_OUTCOME_ENTRIES = 128
+NEW_AUTO_ACTIONS = frozenset((
+    "auto_schedule_apply",
+    "auto_schedule_stop",
+    "auto_schedule_clear_passwords",
+    "manual_collect",
+    "manual_yaml_backup",
+))
 TASK_RESULT_PREFIX = "[HTTP_ZTP_TASK_RESULT] "
 MAX_TASK_RESULT_DEVICES = COLLECTION_CYCLE_MAX_FAILED_DEVICES
 MAX_TASK_RESULT_TEXT_BYTES = COLLECTION_CYCLE_MAX_FAILED_DEVICE_TEXT_BYTES
@@ -163,6 +189,16 @@ _CONTINUOUS_BACKUP_PASSWORDS: dict[str, str] | None = None
 _CONTINUOUS_BACKUP_INTERVAL_SECONDS = 0
 _CONTINUOUS_BACKUP_NEXT_RUN = 0.0
 _CONTINUOUS_BACKUP_STOP_REQUESTED = False
+
+_AUTO_SCHEDULE_LOCK = threading.RLock()
+_AUTO_SCHEDULE_STATE: dict[str, object] | None = None
+_RAM_PASSWORDS: dict[str, str | None] = {k: None for k in PLATFORM_PASSWORD_KEYS}
+_REQUEST_ACK_CACHE: OrderedDict[tuple[str, str, int, str], dict[str, object]] = OrderedDict()
+_ATTEMPT_OUTCOMES: OrderedDict[str, dict[str, object]] = OrderedDict()
+_IPC_HMAC_KEY: bytes = secrets.token_bytes(32)
+_LINK_RUN_SEQ: int = 0
+_SAFE_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 _COOLDOWN_STATUS_FIELDS = (
     "cooldown_seconds", "last_success_at", "next_allowed_epoch",
@@ -1119,12 +1155,20 @@ def write_continuous_backup_status(state: str, **extra) -> None:
     )
 
 
+def _require_auto_schedule_contract():
+    global auto_schedule_contract
+    if auto_schedule_contract is None:
+        from monitor.tools import auto_schedule_contract as _loaded_asc
+        auto_schedule_contract = _loaded_asc
+    return auto_schedule_contract
+
+
 def _validated_password(value) -> str:
     if not isinstance(value, str):
         raise ValueError("password must be text")
-    payload = value.encode("utf-8")
-    if len(payload) > MAX_PASSWORD_BYTES:
-        raise ValueError("password exceeds 1024 bytes")
+    payload = value.encode("utf-8", errors="strict")
+    if len(payload) > MAX_PASSWORD_UTF8_BYTES:
+        raise ValueError(f"password exceeds {MAX_PASSWORD_UTF8_BYTES} bytes")
     if any(marker in value for marker in ("\x00", "\r", "\n")):
         raise ValueError("password contains a forbidden control character")
     return value
@@ -1140,6 +1184,115 @@ def _validated_passwords_map(value) -> dict[str, str]:
     }
 
 
+def _decode_new_auto_schedule_ipc(message: dict, payload_len: int) -> dict:
+    asc = _require_auto_schedule_contract()
+    action = message["action"]
+    allowed_keys = {
+        "action",
+        "request_id",
+        "attempt_nonce",
+        "params_sha256",
+        "expected_project",
+        "expected_scope",
+        "expected_activation_epoch",
+        "expected_schedule_version",
+        "selected_categories",
+        "intervals",
+        "platforms",
+        "passwords",
+    }
+    if not set(message).issubset(allowed_keys):
+        raise ValueError(f"unsupported keys in {action} request")
+
+    req_id = message.get("request_id")
+    if req_id is None:
+        req_id = uuid.uuid4().hex
+    elif not isinstance(req_id, str) or not _SAFE_REQUEST_ID_RE.fullmatch(req_id):
+        raise ValueError("invalid request_id in IPC request")
+
+    attempt_nonce = message.get("attempt_nonce")
+    if attempt_nonce is not None and (
+        not isinstance(attempt_nonce, str) or len(attempt_nonce) > 128
+    ):
+        raise ValueError("invalid attempt_nonce in IPC request")
+
+    params_sha = message.get("params_sha256")
+    if params_sha is not None and (
+        not isinstance(params_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", params_sha)
+    ):
+        raise ValueError("invalid params_sha256 in IPC request")
+
+    exp_proj = message.get("expected_project")
+    if exp_proj is not None and (not isinstance(exp_proj, str) or not exp_proj.strip()):
+        raise ValueError("invalid expected_project in IPC request")
+
+    exp_scope = message.get("expected_scope")
+    if exp_scope is not None and (not isinstance(exp_scope, str) or not exp_scope.strip()):
+        raise ValueError("invalid expected_scope in IPC request")
+
+    exp_epoch = message.get("expected_activation_epoch")
+    if exp_epoch is not None and (isinstance(exp_epoch, bool) or not isinstance(exp_epoch, int) or exp_epoch < 1):
+        raise ValueError("invalid expected_activation_epoch in IPC request")
+
+    exp_ver = message.get("expected_schedule_version")
+    if exp_ver is not None and (isinstance(exp_ver, bool) or not isinstance(exp_ver, int) or exp_ver < 0):
+        raise ValueError("invalid expected_schedule_version in IPC request")
+
+    raw_pw = message.get("passwords")
+    if raw_pw is not None and action not in {"auto_schedule_apply", "manual_yaml_backup"}:
+        raise ValueError(f"{action} does not accept passwords")
+    validated_pws = asc.validate_password_batch(
+        raw_pw if isinstance(raw_pw, dict) else (None if raw_pw is None else {"_invalid": raw_pw}),
+        ipc_bytes_len=payload_len,
+    )
+
+    selected_categories: list[str] = []
+    intervals: dict[str, int] = {}
+    platforms: list[str] = []
+
+    if action == "auto_schedule_apply":
+        raw_sel = message.get("selected_categories")
+        raw_iv = message.get("intervals")
+        if not isinstance(raw_sel, list) or not isinstance(raw_iv, dict):
+            raise ValueError("auto_schedule_apply requires selected_categories list and intervals object")
+        validated_iv = asc.validate_apply_selection(raw_sel, raw_iv)
+        selected_categories = list(validated_iv.keys())
+        intervals = validated_iv
+    elif action == "auto_schedule_stop":
+        raw_sel = message.get("selected_categories")
+        if not isinstance(raw_sel, list):
+            raise ValueError("auto_schedule_stop requires selected_categories list")
+        selected_categories = list(asc.validate_stop_selection(raw_sel))
+    elif action == "auto_schedule_clear_passwords":
+        raw_plats = message.get("platforms")
+        if raw_plats is None:
+            platforms = list(PLATFORM_PASSWORD_KEYS)
+        else:
+            if not isinstance(raw_plats, list) or not raw_plats:
+                raise ValueError("platforms must be a non-empty list")
+            for rp in raw_plats:
+                if not isinstance(rp, str) or rp.strip().casefold() not in PLATFORM_PASSWORD_KEYS:
+                    raise ValueError(f"unsupported password platform: {rp!r}")
+                p = rp.strip().casefold()
+                if p not in platforms:
+                    platforms.append(p)
+
+    return {
+        "action": action,
+        "request_id": req_id,
+        "attempt_nonce": attempt_nonce,
+        "params_sha256": params_sha,
+        "expected_project": exp_proj,
+        "expected_scope": exp_scope,
+        "expected_activation_epoch": exp_epoch,
+        "expected_schedule_version": exp_ver,
+        "selected_categories": selected_categories,
+        "intervals": intervals,
+        "platforms": platforms,
+        "passwords": validated_pws,
+    }
+
+
 def decode_yaml_backup_request(payload: bytes) -> dict:
     """Decode one strict in-memory CGI request without logging its secret."""
     if not isinstance(payload, bytes) or len(payload) > MAX_MEMORY_REQUEST_BYTES:
@@ -1151,6 +1304,8 @@ def decode_yaml_backup_request(payload: bytes) -> dict:
     if not isinstance(message, dict) or not isinstance(message.get("action"), str):
         raise ValueError("invalid YAML backup request schema")
     action = message["action"]
+    if action in NEW_AUTO_ACTIONS:
+        return _decode_new_auto_schedule_ipc(message, len(payload))
     if action == "yaml_backup":
         if set(message) == {"action", "password"}:
             return {"action": action, "password": _validated_password(message["password"])}
@@ -2496,11 +2651,40 @@ def _collection_frozen_plan_sources_match(
         return False
 
 
+def validate_consumed_v2_roles(
+    roles: object,
+    *,
+    category: str = "all",
+    slot: str = "ethernet/prod",
+    has_link_targets: bool = True,
+    http_root: Path | None = None,
+    run_window_epoch: tuple[float, float] | None = None,
+    previous_artifact_hashes: set[str] | frozenset[str] | None = None,
+) -> tuple[dict[str, object], ...]:
+    """Consumer-side `v2` role integrity gate delegating to `auto_schedule_contract.validate_v2_category_roles`."""
+    asc = _require_auto_schedule_contract()
+    if not isinstance(roles, (list, tuple)):
+        raise asc.ScheduleValidationError("v2 roles must have exact length 3", code="invalid_roles_shape")
+    return asc.validate_v2_category_roles(
+        roles,
+        category=category,
+        slot=slot,
+        has_link_targets=has_link_targets,
+        http_root=http_root,
+        run_window_epoch=run_window_epoch,
+        previous_artifact_hashes=previous_artifact_hashes,
+    )
+
+
 def _collection_validate_artifact_roles(
     evidence: dict, *, root: Path, child: dict, inventory: bytes,
     context: dict | None = None, ufm_run_binding: dict | None = None,
 ) -> bool:
-    if set(evidence) != {"roles"} or not isinstance(evidence["roles"], list):
+    if (
+        set(evidence) - {"roles", "category", "category_target_plan"}
+        or "roles" not in evidence
+        or not isinstance(evidence["roles"], list)
+    ):
         return False
     roles = evidence["roles"]
     activity = context is not None and "activity" in context
@@ -2521,6 +2705,12 @@ def _collection_validate_artifact_roles(
     prefix = {"ethernet": ("eth-info", "spx-link", "spx-link"),
               "infiniband": ("ib-info", "ib-link", "ib-link"),
               "nvlink": ("nvsw-info", "nvsw-link", "nvsw-link")}[area]
+    eff_category = str(
+        (context or {}).get("category")
+        or child.get("category")
+        or evidence.get("category")
+        or "all"
+    )
     count, link_selected = _collection_inventory_count(inventory, slot)
     if context is not None:
         plan = context["target_plan"]
@@ -2531,22 +2721,72 @@ def _collection_validate_artifact_roles(
         names = [entry.split("|", 1)[0] for entry in entries]
         if len({name.casefold() for name in names}) != len(names):
             return False
-        count = len(names)
-        link_selected = area != "ethernet" or bool(plan["spx"])
-    if count != child["planned"] or count == 0:
+        link_selected = False if _scope == "air" else (area != "ethernet" or bool(plan["spx"]))
+        if eff_category == "link":
+            if _scope == "air":
+                count = 0
+            elif area == "ethernet":
+                count = len(plan["spx"])
+            else:
+                count = len(names)
+        else:
+            count = len(names)
+    elif eff_category == "link":
+        if _scope == "air":
+            count, link_selected = 0, False
+        elif area == "ethernet":
+            text = inventory.decode("utf-8")
+            rows = list(csv.DictReader(io.StringIO(text)))
+            spx_rows = [r for r in rows if r.get("type", "").lower() in {"eth_spx", "spx"}]
+            count = len(spx_rows)
+            link_selected = bool(spx_rows)
+    if count != child["planned"] or (eff_category != "link" and count == 0):
         return False
+    if "category_target_plan" in evidence:
+        ctp = evidence["category_target_plan"]
+        if (
+            not isinstance(ctp, dict)
+            or ctp.get("category") != eff_category
+            or ctp.get("slot") != slot
+            or ctp.get("planned_count") != count
+        ):
+            return False
+    prev_hashes = (context or {}).get("previous_artifact_hashes")
+    run_window = (context or {}).get("run_window_epoch")
+    if auto_schedule_contract is not None:
+        try:
+            auto_schedule_contract.validate_v2_category_roles(
+                roles[:3],
+                category=eff_category,
+                slot=slot,
+                has_link_targets=(area != "ethernet" or link_selected),
+                http_root=None,
+                previous_artifact_hashes=prev_hashes if isinstance(prev_hashes, (set, frozenset)) else None,
+            )
+        except auto_schedule_contract.ScheduleValidationError:
+            return False
+
+    strict_payload_check = eff_category in {"device", "link"} or (
+        context is not None and ("category" in context or "run_window_epoch" in context)
+    )
     for index, role in enumerate(roles[:3]):
         if not isinstance(role, dict) or set(role) != {
             "role", "state", "relative_path", "sha256", "size_bytes"
         }:
             return False
-        applicable = index == 0 or area != "ethernet" or link_selected
-        if not applicable:
-            if any(role[key] is not None for key in
-                   ("relative_path", "sha256", "size_bytes")) or role["state"] != "not_applicable":
+        if role["state"] == "not_applicable":
+            if eff_category == "all":
+                applicable = index == 0 or (slot != "ethernet/air" and (area != "ethernet" or link_selected))
+                if applicable:
+                    return False
+            if any(role[key] is not None for key in ("relative_path", "sha256", "size_bytes")):
                 return False
             continue
         if role["state"] != "present":
+            return False
+        if eff_category == "all" and slot == "ethernet/air" and index in (1, 2):
+            return False
+        if eff_category == "all" and area == "ethernet" and not link_selected and index in (1, 2):
             return False
         relative = role["relative_path"]
         expected_prefix = f"{area}/monitor/{prefix[index]}/"
@@ -2560,6 +2800,18 @@ def _collection_validate_artifact_roles(
             "sha256": role["sha256"], "size_bytes": role["size_bytes"]
         }:
             return False
+        if strict_payload_check and auto_schedule_contract is not None:
+            try:
+                if isinstance(run_window, tuple) and len(run_window) == 2:
+                    st = path.stat()
+                    if st.st_mtime < (float(run_window[0]) - 1.0) or st.st_mtime > (float(run_window[1]) + 5.0):
+                        return False
+                if index in (0, 1):
+                    auto_schedule_contract._verify_non_empty_tar_gz(path)
+                else:
+                    auto_schedule_contract._verify_non_empty_csv_header(path)
+            except auto_schedule_contract.ScheduleValidationError:
+                return False
     if roles[1]["state"] == "present" and roles[2]["state"] == "present":
         link_name = Path(roles[1]["relative_path"]).name.removesuffix(".tar.gz")
         csv_name = Path(roles[2]["relative_path"]).name.removesuffix(".csv")
@@ -3489,12 +3741,21 @@ def resolve_bringup_ib_slot_devices(
     return False, allowed
 
 
+def _collector_supports_category_flag() -> bool:
+    cron_py = HTTP_ROOT / "monitor/collector-cron.py"
+    try:
+        return cron_py.is_file() and '"--category"' in cron_py.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
 def run_collection_slots(
     identity: object,
     *,
     artifact_bindings: object,
     timeout: int,
     lock_wait: int,
+    category: str = "all",
 ) -> dict[str, object]:
     """Run each declared slot once and return total terminal coverage.
 
@@ -3507,6 +3768,9 @@ def run_collection_slots(
     ``legacy`` reason for such results.
     """
     validated_identity = validate_collection_cycle_identity(identity)
+    eff_category = str(category or "all").strip().casefold()
+    if eff_category not in {"all", "device", "link"}:
+        raise ValueError(f"invalid collection category: {category!r}")
     slots = collection_cycle_source_slots(validated_identity["scope"])
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise ValueError("collection slot timeout must be a positive integer")
@@ -3516,6 +3780,8 @@ def run_collection_slots(
         raise ValueError("collection slot artifact bindings must be a mapping")
 
     commands = commands_for_scope(validated_identity["scope"], lock_wait)
+    if eff_category in {"device", "link"} and _collector_supports_category_flag():
+        commands = [[*cmd, "--category", eff_category] for cmd in commands]
     if len(commands) != len(slots):
         raise RuntimeError("collection command count does not match declared slots")
 
@@ -3525,6 +3791,7 @@ def run_collection_slots(
         if os.geteuid() == 0
         else dict(os.environ)
     )
+    collector_env["HTTP_COLLECTION_CATEGORY"] = eff_category
     if len(slots) > 1:
         collector_env["HTTP_TOPOLOGY_REFRESH_DEFER_HTML"] = "1"
     op_ctx = _native_project_operator()
@@ -3611,6 +3878,8 @@ def run_collection_slots(
                     "input_inventory_sha256": hashlib.sha256(frozen).hexdigest(),
                     **_collection_snapshot_runtime(slot, bindings),
                 }
+                if eff_category in {"device", "link"}:
+                    context["category"] = eff_category
                 # I-052: a Production slot is not run when the frozen bytes cron.sh would read show
                 # rows (cron.sh's rule: hostname not empty, not starting with '#') and none of this
                 # lane's types.  Unreadable bytes, no hostname/type header, no row, or an unavailable
@@ -3959,9 +4228,8 @@ def _wait_for_collection_cycle_go(descriptor: int, timeout: float = 5.0) -> None
 
 def _run_internal_collection_cycle(context_fd: int, result_fd: int) -> int:
     context = _read_collection_cycle_fd_json(context_fd)
-    if not isinstance(context, dict) or set(context) != {
-        "identity", "artifact_bindings", "timeout", "lock_wait"
-    }:
+    base_keys = {"identity", "artifact_bindings", "timeout", "lock_wait"}
+    if not isinstance(context, dict) or set(context) not in (base_keys, base_keys | {"category"}):
         raise ValueError("internal collection cycle context has invalid keys")
     _write_collection_cycle_fd_json(
         result_fd,
@@ -3973,11 +4241,16 @@ def _run_internal_collection_cycle(context_fd: int, result_fd: int) -> int:
         },
     )
     _wait_for_collection_cycle_go(context_fd)
+    slot_kwargs: dict[str, object] = {
+        "artifact_bindings": context["artifact_bindings"],
+        "timeout": context["timeout"],
+        "lock_wait": context["lock_wait"],
+    }
+    if "category" in context and context["category"] != "all":
+        slot_kwargs["category"] = context["category"]
     result = run_collection_slots(
         context["identity"],
-        artifact_bindings=context["artifact_bindings"],
-        timeout=context["timeout"],
-        lock_wait=context["lock_wait"],
+        **slot_kwargs,
     )
     _write_collection_cycle_fd_json(result_fd, result)
     return 0
@@ -4028,16 +4301,19 @@ def run_collection_cycle_coordinator(
     artifact_bindings: object,
     timeout: int,
     lock_wait: int,
+    category: str = "all",
 ) -> dict[str, object]:
     """Run one gate-bound cycle in a dedicated subprocess and persist it."""
     store = CollectionCycleStore(gate=gate, source="switch_collection")
     start = store.allocate_start()
-    context = {
+    context: dict[str, object] = {
         "identity": start,
         "artifact_bindings": artifact_bindings,
         "timeout": timeout,
         "lock_wait": lock_wait,
     }
+    if category != "all":
+        context["category"] = category
     with tempfile.TemporaryFile(mode="w+b") as context_file, \
             tempfile.TemporaryFile(mode="w+b") as result_file:
         context_file.write(_canonical_json_line(context))
@@ -4142,6 +4418,169 @@ def _task_result_status_fields(result: dict) -> dict:
     return fields
 
 
+_AUTH_FAILURE_REASON_RE = re.compile(
+    r"\b(?P<code>auth_failed|sudo_authentication_failed)(?:\s*\((?P<slot>eth|ib|nvl)\))?",
+    re.IGNORECASE,
+)
+_MISSING_CRED_REASON_RE = re.compile(
+    r"\bcredentials_required_after_restart(?:\s*\((?P<slot>eth|ib|nvl|ssh)\))?",
+    re.IGNORECASE,
+)
+
+
+def capture_worker_dispatch_identities(
+    project: str | Path,
+    hostnames: object = None,
+):
+    """Capture `R25-28` per-device identity snapshot before dispatching collection/backup."""
+    proj_path = Path(project)
+    csv_file = proj_path / "02-devices_config.csv"
+    if not os.path.lexists(csv_file):
+        return None
+    target_list = list(hostnames) if isinstance(hostnames, (list, tuple, set, frozenset)) else None
+    if target_list == []:
+        return None
+    has_real_release = os.path.lexists(proj_path / "99-output-ztp/current")
+    if not has_real_release and os.path.lexists(proj_path / "99-output-ztp/current-release.json"):
+        try:
+            rel_doc = json.loads((proj_path / "99-output-ztp/current-release.json").read_text(encoding="utf-8"))
+            has_real_release = isinstance(rel_doc, dict) and "inputs" in rel_doc
+        except Exception:
+            has_real_release = True
+    if has_real_release:
+        return capture_dispatched_device_identities(proj_path, target_list)
+    try:
+        return capture_dispatched_device_identities(proj_path, target_list)
+    except (ImportError, ValueError):
+        return None
+
+
+def isolate_midflight_identity_changes(
+    dispatch_snapshot: object,
+    project: str | Path,
+    *,
+    failed_devices: list[dict],
+    planned: int,
+    succeeded: int,
+) -> dict[str, object]:
+    """Reconcile finished run against `filter_unchanged_dispatched_devices` (`R25-28`).
+
+    Devices whose `(type, sn, eth0_mac, eth1_mac)` changed mid-flight in pure-monitor
+    mode are isolated to `isolated_history_devices` so stale pre-swap results never
+    overwrite the replacement switch's current status or backup receipt, while all
+    unchanged devices publish normally.
+    """
+    if dispatch_snapshot is None:
+        return {
+            "failed_devices": failed_devices,
+            "planned": planned,
+            "succeeded": succeeded,
+            "unchanged_hostnames": None,
+            "current_device_backups": None,
+            "isolated_history_devices": [],
+        }
+
+    filter_res = filter_unchanged_dispatched_devices(dispatch_snapshot, Path(project))
+    unchanged_list = list(filter_res.unchanged)
+    changed_list = list(filter_res.changed)
+    if not changed_list:
+        failed_folded = {str(item.get("hostname") or "").casefold() for item in failed_devices}
+        cur_backups = [hn for hn in unchanged_list if hn.casefold() not in failed_folded]
+        return {
+            "failed_devices": failed_devices,
+            "planned": planned,
+            "succeeded": succeeded,
+            "unchanged_hostnames": unchanged_list,
+            "current_device_backups": cur_backups,
+            "isolated_history_devices": [],
+        }
+
+    changed_folded = {hn.casefold() for hn in changed_list}
+    kept_failures = [
+        item for item in failed_devices
+        if str(item.get("hostname") or "").casefold() not in changed_folded
+    ]
+    isolated_failures_by_host = {
+        str(item.get("hostname") or "").casefold(): item
+        for item in failed_devices
+        if str(item.get("hostname") or "").casefold() in changed_folded
+    }
+    isolated_records: list[dict[str, object]] = []
+    for hn in changed_list:
+        reason_code = str(filter_res.changed_reasons.get(hn, "identity_changed"))
+        late_fail = isolated_failures_by_host.get(hn.casefold())
+        rec: dict[str, object] = {
+            "hostname": hn,
+            "change_reason": reason_code,
+            "historical_only": True,
+            "note": f"mid-flight hardware identity change ({reason_code}); late pre-swap result isolated to history",
+        }
+        if late_fail is not None:
+            rec["late_failure"] = late_fail
+        isolated_records.append(rec)
+        print(
+            f"[{timestamp()}] [ISOLATED-RMA] {hn}: {rec['note']}",
+            flush=True,
+        )
+
+    kept_failed_folded = {str(item.get("hostname") or "").casefold() for item in kept_failures}
+    cur_backups = [hn for hn in unchanged_list if hn.casefold() not in kept_failed_folded]
+    # Recompute counts over the unchanged fleet only so pre-swap hardware never skews current status:
+    swapped_succeeded = max(0, len(changed_list) - len(isolated_failures_by_host))
+    eff_planned = max(0, planned - len(changed_list))
+    eff_succeeded = max(0, succeeded - swapped_succeeded)
+    return {
+        "failed_devices": kept_failures,
+        "planned": eff_planned,
+        "succeeded": eff_succeeded,
+        "unchanged_hostnames": unchanged_list,
+        "current_device_backups": cur_backups,
+        "isolated_history_devices": isolated_records,
+    }
+
+
+def extract_platform_auth_outcomes(
+    failed_devices: list[dict],
+    dispatch_snapshot: object = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract `(platform_auth_failures, platform_missing_passwords)` from post-RMA-filtered failures."""
+    asc = auto_schedule_contract
+    auth_failures: dict[str, str] = {}
+    missing_pw: dict[str, str] = {}
+
+    def _slot_from_snapshot(hostname: str) -> str | None:
+        if not isinstance(dispatch_snapshot, dict):
+            return None
+        rec = dispatch_snapshot.get(hostname.casefold())
+        if not isinstance(rec, dict) or not rec.get("type"):
+            return None
+        if asc is not None:
+            try:
+                return asc.resolve_platform_password_slot(str(rec["type"]))
+            except Exception:
+                return None
+        t = str(rec["type"]).strip().casefold()
+        return "ib" if t == "ib" else ("nvl" if t == "nvl" else "eth")
+
+    for item in failed_devices:
+        hn = str(item.get("hostname") or "")
+        reason = str(item.get("reason") or "")
+        m_auth = _AUTH_FAILURE_REASON_RE.search(reason)
+        if m_auth is not None:
+            code = m_auth.group("code").lower()
+            slot = (m_auth.group("slot") or "").lower() or _slot_from_snapshot(hn)
+            if slot in PLATFORM_PASSWORD_KEYS and slot not in auth_failures:
+                auth_failures[slot] = f"{code}: {reason}"
+            continue
+        m_miss = _MISSING_CRED_REASON_RE.search(reason)
+        if m_miss is not None:
+            raw_slot = (m_miss.group("slot") or "").lower()
+            slot = raw_slot if raw_slot in PLATFORM_PASSWORD_KEYS else _slot_from_snapshot(hn)
+            if slot in PLATFORM_PASSWORD_KEYS and slot not in missing_pw:
+                missing_pw[slot] = "credentials_required_after_restart"
+    return auth_failures, missing_pw
+
+
 def run_yaml_backup(
     password: str,
     scope: str,
@@ -4149,6 +4588,8 @@ def run_yaml_backup(
     lock_wait: int,
     *,
     passwords: dict[str, str] | None = None,
+    enforce_cooldown: bool = True,
+    credential_dispatch_ctx: dict[str, object] | None = None,
 ) -> bool:
     """Run the existing YAML collector with a shared or per-platform password on an anonymous FD."""
     started_at = timestamp()
@@ -4168,6 +4609,7 @@ def run_yaml_backup(
             return True
         with CollectionGate(
             project, scope, collection_keys=("yaml-backup",),
+            enforce_cooldown=enforce_cooldown,
             status_dir=STATUS_DIR,
             cooldown_seconds=YAML_BACKUP_COOLDOWN_SECONDS,
             lock_wait_seconds=lock_wait,
@@ -4198,6 +4640,7 @@ def run_yaml_backup(
                     finished_at=timestamp(), reason="yaml-collect.py is missing",
                 )
                 return False
+            dispatch_snapshot = capture_worker_dispatch_identities(project, targets)
             password = _validated_password(password)
             validated_map = _validated_passwords_map(passwords) if passwords else {}
             eff_scope = _yaml_backup_scope(scope, project)
@@ -4264,25 +4707,83 @@ def run_yaml_backup(
                 result["stdout"], "yaml_backup",
                 permitted_operations=YAML_BACKUP_FAILED_DEVICE_OPERATIONS,
             )
-            if task_result["state"] == "failed":
+            reconciled = isolate_midflight_identity_changes(
+                dispatch_snapshot,
+                project,
+                failed_devices=list(task_result["failed_devices"]),
+                planned=int(task_result["planned"]),
+                succeeded=int(task_result["succeeded"]),
+            )
+            eff_failures: list[dict] = reconciled["failed_devices"]  # type: ignore[assignment]
+            eff_planned = int(reconciled["planned"])  # type: ignore[arg-type]
+            eff_succeeded = int(reconciled["succeeded"])  # type: ignore[arg-type]
+            isolated_history: list[dict] = reconciled["isolated_history_devices"]  # type: ignore[assignment]
+            cur_device_backups = reconciled["current_device_backups"]
+
+            auth_failures, missing_pw = extract_platform_auth_outcomes(
+                eff_failures, dispatch_snapshot,
+            )
+            if credential_dispatch_ctx is not None:
+                record_backup_credential_outcomes(
+                    credential_dispatch_ctx,
+                    auth_failures=auth_failures,
+                    missing_passwords=missing_pw,
+                )
+
+            extra_rma_fields: dict[str, object] = {}
+            if isolated_history:
+                extra_rma_fields["isolated_history_devices"] = isolated_history
+            if cur_device_backups is not None:
+                extra_rma_fields["current_device_backups"] = cur_device_backups
+
+            if eff_planned == 0 and isolated_history:
+                write_yaml_backup_status(
+                    "skipped",
+                    scope=scope,
+                    started_at=started_at,
+                    finished_at=timestamp(),
+                    planned=0,
+                    succeeded=0,
+                    failed_count=0,
+                    failed_devices=[],
+                    reason="all dispatched devices changed hardware identity mid-flight; isolated to history",
+                    **extra_rma_fields,
+                )
+                return False
+
+            eff_state = (
+                "failed" if eff_succeeded == 0
+                else ("partial" if eff_failures else "success")
+            )
+            eff_task_result = {
+                **task_result,
+                "state": eff_state,
+                "planned": eff_planned,
+                "succeeded": eff_succeeded,
+                "failed_count": len(eff_failures),
+                "failed_devices": eff_failures,
+            }
+            if eff_state == "failed":
                 write_yaml_backup_status(
                     "failed", scope=scope, started_at=started_at,
                     finished_at=timestamp(),
                     reason="all selected devices failed",
-                    **_task_result_status_fields(task_result),
+                    **_task_result_status_fields(eff_task_result),
+                    **extra_rma_fields,
                 )
                 return False
-            if result["returncode"]:
+            if result["returncode"] and not isolated_history:
                 write_yaml_backup_status(
                     "failed", scope=scope, started_at=started_at,
                     finished_at=timestamp(),
                     reason=f"yaml-collect.py exit={result['returncode']}",
+                    **extra_rma_fields,
                 )
                 return False
             successful_at = gate.mark_success()
             next_epoch = time.time() + gate.cooldown_seconds
             write_yaml_backup_status(
-                task_result["state"], scope=scope, started_at=started_at,
+                eff_state, scope=scope, started_at=started_at,
                 finished_at=timestamp(), cooldown_seconds=gate.cooldown_seconds,
                 last_success_at=successful_at, next_allowed_epoch=next_epoch,
                 next_allowed_at=(
@@ -4290,9 +4791,10 @@ def run_yaml_backup(
                     .isoformat(timespec="seconds")
                 ),
                 **(
-                    _task_result_status_fields(task_result)
-                    if task_result["state"] == "partial" else {}
+                    _task_result_status_fields(eff_task_result)
+                    if eff_state == "partial" else {}
                 ),
+                **extra_rma_fields,
             )
             return True
     except CollectionGateCancelled:
@@ -4308,7 +4810,7 @@ def run_yaml_backup(
     except (CollectionGateError, OSError, ValueError) as exc:
         write_yaml_backup_status(
             "failed", scope=scope, started_at=started_at,
-            finished_at=timestamp(), reason=f"YAML backup failed: {type(exc).__name__}",
+            finished_at=timestamp(), reason=f"YAML backup failed: {type(exc).__name__}: {exc}",
         )
         return False
 
@@ -4319,12 +4821,22 @@ def run_yaml_backup_safely(
     timeout: int,
     lock_wait: int,
     passwords: dict[str, str] | None = None,
+    *,
+    enforce_cooldown: bool = True,
+    credential_dispatch_ctx: dict[str, object] | None = None,
 ) -> bool:
     """Keep the persistent scheduler alive after an unexpected backup failure."""
     try:
+        extra_kw: dict[str, object] = {}
+        if not enforce_cooldown:
+            extra_kw["enforce_cooldown"] = False
+        if credential_dispatch_ctx is not None:
+            extra_kw["credential_dispatch_ctx"] = credential_dispatch_ctx
         if passwords:
-            return run_yaml_backup(password, scope, timeout, lock_wait, passwords=passwords)
-        return run_yaml_backup(password, scope, timeout, lock_wait)
+            return run_yaml_backup(
+                password, scope, timeout, lock_wait, passwords=passwords, **extra_kw,
+            )
+        return run_yaml_backup(password, scope, timeout, lock_wait, **extra_kw)
     except Exception as exc:  # defensive boundary for the long-running worker
         finished_at = timestamp()
         detail = f"{type(exc).__name__}: {exc}"
@@ -4690,13 +5202,22 @@ def run_continuous_backup_cycle(
     return result
 
 
-def collect(scope: str, timeout: int, lock_wait: int) -> bool:
+def collect(
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    *,
+    category: str = "all",
+    enforce_cooldown: bool = True,
+) -> bool:
     started_at = timestamp()
     write_status("collecting", scope=scope, started_at=started_at)
     try:
         project = active_project_identity(HTTP_ROOT)
+        targets = project_inventory_targets(project, scope)
         with CollectionGate(
             project, scope, collection_keys=collection_keys_for_scope(scope),
+            enforce_cooldown=enforce_cooldown,
             status_dir=STATUS_DIR, lock_wait_seconds=lock_wait,
             cancel_check=lambda: lane_cancelled(COLLECTION_LANE),
             lane=COLLECTION_LANE,
@@ -4730,11 +5251,17 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     "idle", scope=scope, stopped_at=timestamp(), stopped_pids=[]
                 )
                 return False
+            dispatch_snapshot = capture_worker_dispatch_identities(project, targets)
+            coord_kwargs: dict[str, object] = {
+                "artifact_bindings": {},
+                "timeout": timeout,
+                "lock_wait": lock_wait,
+            }
+            if category != "all":
+                coord_kwargs["category"] = category
             run_result = run_collection_cycle_coordinator(
                 gate,
-                artifact_bindings={},
-                timeout=timeout,
-                lock_wait=lock_wait,
+                **coord_kwargs,
             )
             errors = []
             publication_failures = []
@@ -4768,6 +5295,24 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
             failed_devices.sort(key=lambda item: item["hostname"].casefold())
             planned = sum(task_result["planned"] for task_result in task_results)
             succeeded = sum(task_result["succeeded"] for task_result in task_results)
+
+            reconciled = isolate_midflight_identity_changes(
+                dispatch_snapshot,
+                project,
+                failed_devices=failed_devices,
+                planned=planned,
+                succeeded=succeeded,
+            )
+            failed_devices = list(reconciled["failed_devices"])  # type: ignore[arg-type]
+            planned = int(reconciled["planned"])  # type: ignore[arg-type]
+            succeeded = int(reconciled["succeeded"])  # type: ignore[arg-type]
+            isolated_history: list[dict] = reconciled["isolated_history_devices"]  # type: ignore[assignment]
+            rma_status_kw = (
+                {"isolated_history_devices": isolated_history}
+                if isolated_history
+                else {}
+            )
+
             failed_count = len(failed_devices)
             prev_last_success = getattr(decision, "last_success_at", None)
             prev_success_kw = (
@@ -4776,6 +5321,20 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                 else {}
             )
             finished_at = timestamp()
+            if not errors and not publication_failures and planned == 0 and isolated_history:
+                write_status(
+                    "skipped",
+                    scope=scope,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    planned=0,
+                    succeeded=0,
+                    failed_count=0,
+                    failed_devices=[],
+                    reason="all dispatched devices changed hardware identity mid-flight; isolated to history",
+                    **rma_status_kw,
+                )
+                return False
             if not errors and not publication_failures and planned == 0:
                 write_status(
                     "failed", scope=scope, started_at=started_at,
@@ -4794,6 +5353,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     publication_status="ok",
                     summary=f"all {failed_count} selected device(s) failed",
                     **prev_success_kw,
+                    **rma_status_kw,
                 )
                 return False
 
@@ -4855,6 +5415,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     publication_error=pub_error_text,
                     summary=pub_summary,
                     **prev_success_kw,
+                    **rma_status_kw,
                 )
                 return False
             if errors:
@@ -4873,6 +5434,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     finished_at=finished_at, reason=" | ".join(errors),
                     **err_counts,
                     **prev_success_kw,
+                    **rma_status_kw,
                 )
                 return False
             successful_at = gate.mark_success()
@@ -4900,6 +5462,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
                     }
                     if final_state == "partial" else {}
                 ),
+                **rma_status_kw,
             )
             return True
     except CollectionGateCancelled:
@@ -4914,7 +5477,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
             finished_at=timestamp(), reason=str(exc),
         )
         return False
-    except (CollectionGateError, CollectionCycleHoldError) as exc:
+    except (CollectionGateError, CollectionCycleHoldError, ValueError) as exc:
         finished_at = timestamp()
         write_status(
             "failed", scope=scope, started_at=started_at,
@@ -4923,10 +5486,21 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
         return False
 
 
-def collect_safely(scope: str, timeout: int, lock_wait: int) -> bool:
+def collect_safely(
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    *,
+    category: str = "all",
+    enforce_cooldown: bool = True,
+) -> bool:
     """Keep the persistent worker alive if one collection has an internal error."""
     try:
-        return collect(scope, timeout, lock_wait)
+        if category == "all" and enforce_cooldown:
+            return collect(scope, timeout, lock_wait)
+        return collect(
+            scope, timeout, lock_wait, category=category, enforce_cooldown=enforce_cooldown,
+        )
     except Exception as exc:  # defensive boundary for the long-running worker
         finished_at = timestamp()
         detail = f"{type(exc).__name__}: {exc}"
@@ -4937,11 +5511,997 @@ def collect_safely(scope: str, timeout: int, lock_wait: int) -> bool:
         return False
 
 
+# ── Unified v3.1.25 `Auto` 3-Category Scheduler & RAM Credential Manager ─────
+
+_DEFAULT_STATUS_DIR_CONST = HTTP_ROOT / "monitor/status"
+_DEFAULT_AUTO_SCHEDULE_STATUS_CONST = _DEFAULT_STATUS_DIR_CONST / "auto-schedule.status.json"
+_DEFAULT_AUTO_SCHEDULE_ACKS_CONST = _DEFAULT_STATUS_DIR_CONST / "auto-schedule.acks.json"
+_DEFAULT_ACTIVE_IDENTITY_CONST = _DEFAULT_STATUS_DIR_CONST / "active-identity.json"
+_DEFAULT_CONTINUOUS_STATUS_CONST = _DEFAULT_STATUS_DIR_CONST / "continuous-collection.status.json"
+_DEFAULT_CONTINUOUS_BACKUP_CONST = _DEFAULT_STATUS_DIR_CONST / "continuous-backup.status.json"
+
+
+def _worker_status_file_path(current_path: Path, default_path: Path, leaf_name: str) -> Path:
+    if current_path != default_path:
+        return current_path
+    if STATUS_DIR != _DEFAULT_STATUS_DIR_CONST:
+        return STATUS_DIR / leaf_name
+    return HTTP_ROOT / "monitor/status" / leaf_name
+
+
+def _read_regular_json_safe(path: Path) -> tuple[bool, bool, object]:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False, True, None
+    except OSError:
+        return True, False, None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+        return True, False, None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True, False, None
+    return True, True, doc
+
+
+def _write_json_status_atomic(path: Path, prefix: str, payload: Mapping[str, object]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=prefix, dir=target.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, target)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def resolve_worker_active_identity(
+    default_scope: str = "prod",
+) -> tuple[bool, str | None, str | None, int]:
+    """Resolve `(ok, project_name, scope, activation_epoch)` verifying pointer vs `active-identity.json`."""
+    id_path = _worker_status_file_path(
+        ACTIVE_IDENTITY_FILE, _DEFAULT_ACTIVE_IDENTITY_CONST, "active-identity.json",
+    )
+    id_exists, id_valid, id_doc = _read_regular_json_safe(id_path)
+    if id_exists and (not id_valid or not isinstance(id_doc, dict) or id_doc.get("schema_version") != 1):
+        return False, None, None, 1
+
+    day0_dir = HTTP_ROOT / "DAY0-Prepare"
+    day0_exists = day0_dir.is_dir()
+    ptr_project: str | None = None
+    try:
+        proj_dir = active_project_dir(HTTP_ROOT)
+        if proj_dir is not None:
+            ptr_project = proj_dir.name
+    except ValueError:
+        return False, None, None, 1
+
+    if id_exists and isinstance(id_doc, dict):
+        epoch = id_doc.get("activation_epoch")
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+            return False, None, None, 1
+        id_state = str(id_doc.get("state") or ("unbound" if id_doc.get("project") is None else "active"))
+        id_proj = id_doc.get("project")
+        id_scope = id_doc.get("scope")
+        if id_state != "active" or not isinstance(id_proj, str) or not _SAFE_PROJECT_NAME_RE.fullmatch(id_proj):
+            return False, None, None, epoch
+        if id_scope not in {"prod", "air", "all"}:
+            return False, None, None, epoch
+        if ptr_project is not None and ptr_project != id_proj:
+            return False, None, None, epoch
+        if day0_exists and ptr_project is None and os.path.lexists(day0_dir / id_proj):
+            return False, None, None, epoch
+        return True, id_proj, str(id_scope), epoch
+
+    eff_scope = default_scope if default_scope in {"prod", "air", "all"} else "prod"
+    sched_path = _worker_status_file_path(
+        AUTO_SCHEDULE_STATUS_FILE, _DEFAULT_AUTO_SCHEDULE_STATUS_CONST, "auto-schedule.status.json",
+    )
+    _s_ex, s_ok, s_doc = _read_regular_json_safe(sched_path)
+    sched_epoch = (
+        int(s_doc["activation_epoch"])
+        if (
+            s_ok and isinstance(s_doc, dict)
+            and isinstance(s_doc.get("activation_epoch"), int)
+            and not isinstance(s_doc.get("activation_epoch"), bool)
+            and s_doc["activation_epoch"] >= 1
+        )
+        else 1
+    )
+    if ptr_project is not None:
+        return True, ptr_project, eff_scope, sched_epoch
+    if day0_exists:
+        return False, None, None, sched_epoch
+    fallback_proj = (
+        str(s_doc["project"])
+        if (s_ok and isinstance(s_doc, dict) and isinstance(s_doc.get("project"), str) and s_doc["project"])
+        else "default"
+    )
+    return True, fallback_proj, eff_scope, sched_epoch
+
+
+def _clear_all_ram_passwords() -> None:
+    with _AUTO_SCHEDULE_LOCK:
+        for slot in PLATFORM_PASSWORD_KEYS:
+            _RAM_PASSWORDS[slot] = None
+        if isinstance(_AUTO_SCHEDULE_STATE, dict):
+            cats = _AUTO_SCHEDULE_STATE.get("categories")
+            if isinstance(cats, dict) and isinstance(cats.get("config"), dict):
+                creds = cats["config"].get("credentials")
+                if isinstance(creds, dict):
+                    for slot in PLATFORM_PASSWORD_KEYS:
+                        if isinstance(creds.get(slot), dict):
+                            creds[slot]["has_password"] = False
+
+
+def _sync_credentials_metadata_to_state(state: dict[str, object], *, live: bool = True) -> None:
+    cats = state.get("categories")
+    if not isinstance(cats, dict) or not isinstance(cats.get("config"), dict):
+        return
+    creds = cats["config"].get("credentials")
+    if not isinstance(creds, dict):
+        return
+    for slot in PLATFORM_PASSWORD_KEYS:
+        p_doc = creds.get(slot)
+        if isinstance(p_doc, dict):
+            p_doc.pop("password", None)
+            p_doc["has_password"] = bool(live and _RAM_PASSWORDS.get(slot))
+
+
+def write_auto_schedule_status(
+    state: Mapping[str, object] | None = None,
+    *,
+    live: bool = True,
+) -> dict[str, object]:
+    """Persist UTC-only `auto-schedule.status.json` without monotonic timestamps or secrets."""
+    asc = _require_auto_schedule_contract()
+    with _AUTO_SCHEDULE_LOCK:
+        target_state = state if state is not None else _AUTO_SCHEDULE_STATE
+        if target_state is None:
+            return {}
+        disk_doc = asc.serialize_schedule_for_disk(target_state)
+        if live:
+            cats = disk_doc.get("categories")
+            if isinstance(cats, dict) and isinstance(cats.get("config"), dict):
+                creds = cats["config"].get("credentials")
+                if isinstance(creds, dict):
+                    for slot in PLATFORM_PASSWORD_KEYS:
+                        if isinstance(creds.get(slot), dict):
+                            creds[slot]["has_password"] = bool(_RAM_PASSWORDS.get(slot))
+        disk_doc["updated_at"] = timestamp()
+        out_path = _worker_status_file_path(
+            AUTO_SCHEDULE_STATUS_FILE, _DEFAULT_AUTO_SCHEDULE_STATUS_CONST, "auto-schedule.status.json",
+        )
+        _write_json_status_atomic(out_path, ".auto-schedule.", disk_doc)
+        return disk_doc
+
+
+def _ack_quad_key_str(project: str, scope: str, activation_epoch: int, request_id: str) -> str:
+    return f"{project}\x1f{scope}\x1f{int(activation_epoch)}\x1f{request_id}"
+
+
+def _write_auto_schedule_acks_locked() -> None:
+    acks_serialized: dict[str, dict[str, object]] = {}
+    for (proj, scp, ep, rid), entry in _REQUEST_ACK_CACHE.items():
+        qkey = _ack_quad_key_str(proj, scp, ep, rid)
+        acks_serialized[qkey] = {
+            "project": proj,
+            "scope": scp,
+            "activation_epoch": ep,
+            "request_id": rid,
+            "params_sha256": entry["params_sha256"],
+            "http_status": entry["http_status"],
+            "confirmed": entry["confirmed"],
+            "schedule_version": entry["schedule_version"],
+            "action": entry["action"],
+            "result": entry["result"],
+            "acked_at_epoch": entry["acked_at_epoch"],
+        }
+    doc = {
+        "schema_version": 1,
+        "updated_at": timestamp(),
+        "acks": acks_serialized,
+        "attempt_outcomes": dict(_ATTEMPT_OUTCOMES),
+    }
+    out_path = _worker_status_file_path(
+        AUTO_SCHEDULE_ACKS_FILE, _DEFAULT_AUTO_SCHEDULE_ACKS_CONST, "auto-schedule.acks.json",
+    )
+    _write_json_status_atomic(out_path, ".auto-schedule-acks.", doc)
+
+
+def _record_attempt_outcome_locked(
+    attempt_nonce: str | None,
+    http_status: str,
+    payload: dict[str, object],
+    *,
+    now_epoch: float,
+) -> None:
+    if not attempt_nonce:
+        return
+    _ATTEMPT_OUTCOMES[attempt_nonce] = {
+        "http_status": http_status,
+        "confirmed": bool(payload.get("confirmed", False)),
+        "payload": copy.deepcopy(payload),
+        "at_epoch": float(now_epoch),
+    }
+    _ATTEMPT_OUTCOMES.move_to_end(attempt_nonce)
+    while len(_ATTEMPT_OUTCOMES) > MAX_ATTEMPT_OUTCOME_ENTRIES:
+        _ATTEMPT_OUTCOMES.popitem(last=False)
+
+
+def _compute_ipc_non_secret_sha256(req: Mapping[str, object], project: str, scope: str, epoch: int) -> str:
+    pws = req.get("passwords") if isinstance(req.get("passwords"), Mapping) else {}
+    pw_slots = sorted(k for k in PLATFORM_PASSWORD_KEYS if pws.get(k))
+    canonical_doc = {
+        "action": req.get("action"),
+        "selected_categories": list(req.get("selected_categories") or []),
+        "intervals": {k: int(v) for k, v in sorted((req.get("intervals") or {}).items())},  # type: ignore[union-attr]
+        "platforms": list(req.get("platforms") or []),
+        "expected_project": project,
+        "expected_scope": scope,
+        "expected_activation_epoch": int(epoch),
+        "expected_schedule_version": req.get("expected_schedule_version"),
+        "password_slots_present": pw_slots,
+    }
+    encoded = json.dumps(canonical_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _compute_ipc_ram_hmac(non_secret_sha256: str, passwords: Mapping[str, object] | None) -> str:
+    mac = hmac.new(_IPC_HMAC_KEY, non_secret_sha256.encode("ascii"), hashlib.sha256)
+    for slot in PLATFORM_PASSWORD_KEYS:
+        val = (passwords or {}).get(slot) or ""
+        encoded = str(val).encode("utf-8", errors="strict")
+        mac.update(f"|{slot}:{len(encoded)}:".encode("ascii"))
+        mac.update(encoded)
+    return mac.hexdigest()
+
+
+def initialize_auto_scheduler(
+    scope: str = "prod",
+    *,
+    now_mono: float | None = None,
+    now_epoch: float | None = None,
+    force_reload: bool = False,
+) -> dict[str, object]:
+    """Initialize or recover `Device / Link / Config` `Auto` state, migrating legacy config on first load."""
+    global _AUTO_SCHEDULE_STATE, _LINK_RUN_SEQ
+    asc = _require_auto_schedule_contract()
+    eff_mono = time.monotonic() if now_mono is None else float(now_mono)
+    eff_epoch = time.time() if now_epoch is None else float(now_epoch)
+
+    with _AUTO_SCHEDULE_LOCK:
+        ctx_ok, proj, resolved_scope, act_epoch = resolve_worker_active_identity(scope)
+        eff_proj = proj if (ctx_ok and proj) else "unbound"
+        eff_scope = resolved_scope if (ctx_ok and resolved_scope) else (scope if scope in {"prod", "air", "all"} else "prod")
+
+        if (
+            not force_reload
+            and _AUTO_SCHEDULE_STATE is not None
+            and _AUTO_SCHEDULE_STATE.get("project") == eff_proj
+            and _AUTO_SCHEDULE_STATE.get("scope") == eff_scope
+            and _AUTO_SCHEDULE_STATE.get("activation_epoch") == act_epoch
+        ):
+            return _AUTO_SCHEDULE_STATE
+
+        # Switching project or fresh boot clears RAM passwords so project A secrets never enter project B!
+        for slot in PLATFORM_PASSWORD_KEYS:
+            _RAM_PASSWORDS[slot] = None
+
+        sched_path = _worker_status_file_path(
+            AUTO_SCHEDULE_STATUS_FILE, _DEFAULT_AUTO_SCHEDULE_STATUS_CONST, "auto-schedule.status.json",
+        )
+        s_exists, s_valid, persisted = _read_regular_json_safe(sched_path)
+        if (
+            s_exists
+            and s_valid
+            and isinstance(persisted, dict)
+            and persisted.get("schema_version") == 1
+            and persisted.get("project") == eff_proj
+            and persisted.get("scope") == eff_scope
+            and persisted.get("activation_epoch") == act_epoch
+        ):
+            state = asc.recover_schedule_after_restart(
+                persisted, now_mono=eff_mono, now_epoch=eff_epoch,
+            )
+        else:
+            # First load for this project/epoch: check legacy continuous status files if no auto-schedule existed!
+            leg_col_path = _worker_status_file_path(
+                CONTINUOUS_STATUS_FILE, _DEFAULT_CONTINUOUS_STATUS_CONST, "continuous-collection.status.json",
+            )
+            leg_bak_path = _worker_status_file_path(
+                CONTINUOUS_BACKUP_STATUS_FILE, _DEFAULT_CONTINUOUS_BACKUP_CONST, "continuous-backup.status.json",
+            )
+            _lc_ex, lc_ok, leg_col = _read_regular_json_safe(leg_col_path)
+            _lb_ex, lb_ok, leg_bak = _read_regular_json_safe(leg_bak_path)
+            if not s_exists and (isinstance(leg_col, dict) or isinstance(leg_bak, dict)):
+                migrated = asc.migrate_legacy_continuous_config(
+                    leg_col if (lc_ok and isinstance(leg_col, dict)) else None,
+                    leg_bak if (lb_ok and isinstance(leg_bak, dict)) else None,
+                    project=eff_proj,
+                    scope=eff_scope,
+                    activation_epoch=act_epoch,
+                    now_epoch=eff_epoch,
+                )
+                state = asc.recover_schedule_after_restart(
+                    migrated, now_mono=eff_mono, now_epoch=eff_epoch,
+                )
+            else:
+                state = asc.create_initial_schedule_state(
+                    project=eff_proj,
+                    scope=eff_scope,
+                    activation_epoch=act_epoch,
+                )
+
+        ufm_slow = ((state.get("categories") or {}).get("link") or {}).get("ufm_slow")  # type: ignore[union-attr]
+        if isinstance(ufm_slow, dict):
+            _LINK_RUN_SEQ = max(
+                _LINK_RUN_SEQ,
+                int(ufm_slow.get("bound_link_seq") or 0),
+                int(ufm_slow.get("pending_bound_link_seq") or 0),
+            )
+        _sync_credentials_metadata_to_state(state, live=True)
+        _AUTO_SCHEDULE_STATE = state
+        write_auto_schedule_status(state, live=True)
+        return state
+
+
+def get_auto_schedule_snapshot() -> dict[str, object]:
+    asc = _require_auto_schedule_contract()
+    with _AUTO_SCHEDULE_LOCK:
+        if _AUTO_SCHEDULE_STATE is None:
+            return {}
+        snap = asc.serialize_schedule_for_disk(_AUTO_SCHEDULE_STATE)
+        _sync_credentials_metadata_to_state(snap, live=True)
+        return snap
+
+
+def record_backup_credential_outcomes(
+    dispatch_ctx: Mapping[str, object],
+    *,
+    auth_failures: Mapping[str, str],
+    missing_passwords: Mapping[str, str],
+) -> None:
+    """Apply `credential_version`-guarded `auth_halted` updates (`R25-23` + Codex R25/R26)."""
+    with _AUTO_SCHEDULE_LOCK:
+        if _AUTO_SCHEDULE_STATE is None:
+            return
+        if (
+            _AUTO_SCHEDULE_STATE.get("project") != dispatch_ctx.get("project")
+            or _AUTO_SCHEDULE_STATE.get("activation_epoch") != dispatch_ctx.get("activation_epoch")
+        ):
+            return
+        cats = _AUTO_SCHEDULE_STATE.get("categories")
+        if not isinstance(cats, dict) or not isinstance(cats.get("config"), dict):
+            return
+        creds = cats["config"].get("credentials")
+        if not isinstance(creds, dict):
+            return
+        dispatched_versions: Mapping[str, int] = dispatch_ctx.get("credential_versions", {})  # type: ignore[assignment]
+        dispatched_had_pw: Mapping[str, bool] = dispatch_ctx.get("had_password", {})  # type: ignore[assignment]
+        changed = False
+        for slot, reason in auth_failures.items():
+            if slot not in PLATFORM_PASSWORD_KEYS or not isinstance(creds.get(slot), dict):
+                continue
+            cur_slot = creds[slot]
+            cur_ver = int(cur_slot.get("credential_version", 0))
+            disp_ver = int(dispatched_versions.get(slot, -1))
+            # CRITICAL: Only halt if dispatched_credential_version == current.credential_version!
+            if dispatched_had_pw.get(slot) and cur_ver == disp_ver:
+                cur_slot["auth_halted"] = True
+                cur_slot["halt_reason"] = str(reason)
+                changed = True
+        for slot, miss_reason in missing_passwords.items():
+            if slot not in PLATFORM_PASSWORD_KEYS or not isinstance(creds.get(slot), dict):
+                continue
+            cur_slot = creds[slot]
+            if not _RAM_PASSWORDS.get(slot) and not cur_slot.get("auth_halted"):
+                cur_slot["halt_reason"] = str(miss_reason)
+                changed = True
+        if changed:
+            write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
+
+
+def complete_ufm_slow_run(*, succeeded: bool = True) -> dict[str, object]:
+    """Complete in-flight `ufm_slow` and promote pending marker only if not purged by `Stop`."""
+    with _AUTO_SCHEDULE_LOCK:
+        if _AUTO_SCHEDULE_STATE is None:
+            return {}
+        cats: dict[str, dict[str, object]] = _AUTO_SCHEDULE_STATE["categories"]  # type: ignore[assignment]
+        link_row = cats["link"]
+        ufm_slow = link_row.get("ufm_slow")
+        if not isinstance(ufm_slow, dict):
+            return get_auto_schedule_snapshot()
+        if ufm_slow.get("status") == "running" and succeeded:
+            ufm_slow["published_seq"] = int(ufm_slow.get("bound_link_seq") or 0)
+        if (
+            ufm_slow.get("pending") is True
+            and link_row.get("enabled") is True
+            and ufm_slow.get("pending_bound_link_seq") is not None
+        ):
+            ufm_slow["status"] = "running"
+            ufm_slow["attempt_seq"] = int(ufm_slow.get("attempt_seq", 0)) + 1
+            ufm_slow["bound_link_seq"] = int(ufm_slow["pending_bound_link_seq"])
+            ufm_slow["pending"] = False
+            ufm_slow["pending_bound_link_seq"] = None
+        else:
+            ufm_slow["status"] = "idle"
+            ufm_slow["pending"] = False
+            ufm_slow["pending_bound_link_seq"] = None
+        write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
+        return get_auto_schedule_snapshot()
+
+
+def complete_auto_category_run(
+    category: str,
+    run_id: str,
+    *,
+    now_mono: float | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, object]:
+    """Complete one `device|link|config|all` run and reconcile `manual` attachment state."""
+    global _AUTO_SCHEDULE_STATE
+    asc = _require_auto_schedule_contract()
+    eff_mono = time.monotonic() if now_mono is None else float(now_mono)
+    eff_epoch = time.time() if now_epoch is None else float(now_epoch)
+
+    with _AUTO_SCHEDULE_LOCK:
+        if _AUTO_SCHEDULE_STATE is None:
+            return {}
+        state = _AUTO_SCHEDULE_STATE
+        cats: dict[str, dict[str, object]] = state["categories"]  # type: ignore[assignment]
+        target_cats = ("device", "link") if category == "all" else (category,)
+        for cat in target_cats:
+            if cat in cats and cats[cat].get("in_flight_run_id") in {run_id, None}:
+                state = asc.complete_category_run(
+                    state, cat, now_mono=eff_mono, now_epoch=eff_epoch,
+                )
+        cats = state["categories"]  # type: ignore[assignment]
+        manual = state.get("manual")
+        if isinstance(manual, dict):
+            if category in {"device", "link", "all"} and isinstance(manual.get("collect"), dict):
+                mc = manual["collect"]
+                m_state = mc.get("state")
+                queued = list(mc.get("queued_categories") or [])
+                dev_busy = cats["device"].get("in_flight_run_id") is not None
+                link_busy = cats["link"].get("in_flight_run_id") is not None
+                if category == "all" or (m_state == "attached_in_progress" and not dev_busy and not link_busy):
+                    mc["state"] = "idle"
+                    mc["reused_categories"] = []
+                    mc["queued_categories"] = []
+                elif m_state == "running_queued_missing" and category in queued and not dev_busy and not link_busy:
+                    mc["state"] = "idle"
+                    mc["reused_categories"] = []
+                    mc["queued_categories"] = []
+            elif category == "config" and isinstance(manual.get("yaml_backup"), dict):
+                manual["yaml_backup"]["state"] = "idle"
+        _sync_credentials_metadata_to_state(state, live=True)
+        _AUTO_SCHEDULE_STATE = state
+        write_auto_schedule_status(state, live=True)
+        return get_auto_schedule_snapshot()
+
+
+def _build_backup_dispatch_credentials(
+    override_passwords: Mapping[str, str | None] | None = None,
+) -> tuple[dict[str, str], dict[str, object]]:
+    """Snapshot RAM credentials and `credential_version` under `_AUTO_SCHEDULE_LOCK`."""
+    with _AUTO_SCHEDULE_LOCK:
+        state = _AUTO_SCHEDULE_STATE or {}
+        creds = (((state.get("categories") or {}).get("config") or {}).get("credentials") or {})  # type: ignore[union-attr]
+        pw_map: dict[str, str] = {}
+        versions: dict[str, int] = {}
+        had_pw: dict[str, bool] = {}
+        for slot in PLATFORM_PASSWORD_KEYS:
+            c_info = creds.get(slot) if isinstance(creds, Mapping) else {}
+            c_ver = int(c_info.get("credential_version", 0)) if isinstance(c_info, Mapping) else 0
+            halted = bool(c_info.get("auth_halted")) if isinstance(c_info, Mapping) else False
+            override_val = (override_passwords or {}).get(slot)
+            if override_val:
+                pw_map[slot] = str(override_val)
+                versions[slot] = c_ver
+                had_pw[slot] = False  # ad-hoc manual override does not trip stored RAM version unless stored
+            elif not halted and _RAM_PASSWORDS.get(slot):
+                pw_map[slot] = str(_RAM_PASSWORDS[slot])
+                versions[slot] = c_ver
+                had_pw[slot] = True
+            else:
+                pw_map[slot] = ""
+                versions[slot] = c_ver
+                had_pw[slot] = False
+        ctx = {
+            "project": state.get("project"),
+            "activation_epoch": state.get("activation_epoch"),
+            "credential_versions": versions,
+            "had_password": had_pw,
+        }
+        return pw_map, ctx
+
+
+def _run_scheduled_or_manual_category_worker(
+    category: str,
+    run_id: str,
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    override_passwords: dict[str, str | None] | None = None,
+) -> bool:
+    try:
+        if category == "config":
+            pw_map, cred_ctx = _build_backup_dispatch_credentials(override_passwords)
+            return run_yaml_backup_safely(
+                "",
+                scope,
+                timeout,
+                lock_wait,
+                pw_map,
+                enforce_cooldown=False,
+                credential_dispatch_ctx=cred_ctx,
+            )
+        return collect_safely(
+            scope,
+            timeout,
+            lock_wait,
+            category=category,
+            enforce_cooldown=False,
+        )
+    finally:
+        complete_auto_category_run(category, run_id)
+
+
+def _dispatch_category_execution(
+    category: str,
+    run_id: str,
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    *,
+    origin: str = "continuous",
+    override_passwords: dict[str, str | None] | None = None,
+    dispatch_async: bool = True,
+) -> bool:
+    lane = BACKUP_LANE if category == "config" else COLLECTION_LANE
+    if not dispatch_async:
+        return True
+    started = start_lane_task(
+        lane,
+        origin,
+        _run_scheduled_or_manual_category_worker,
+        category,
+        run_id,
+        scope,
+        timeout,
+        lock_wait,
+        override_passwords,
+    )
+    if not started:
+        complete_auto_category_run(category, run_id)
+    return started
+
+
+def handle_auto_schedule_request(
+    message: Mapping[str, object],
+    worker_scope: str,
+    timeout: int = 3600,
+    lock_wait: int = 600,
+    *,
+    now_mono: float | None = None,
+    now_epoch: float | None = None,
+    dispatch_async: bool = True,
+) -> tuple[dict[str, object], str]:
+    """Process one v3.1.25 `Auto` or `manual_*` IPC message with secondary CAS & 256-entry ack cache."""
+    global _AUTO_SCHEDULE_STATE, _LINK_RUN_SEQ
+    asc = _require_auto_schedule_contract()
+    eff_mono = time.monotonic() if now_mono is None else float(now_mono)
+    eff_epoch = time.time() if now_epoch is None else float(now_epoch)
+
+    action = str(message.get("action") or "")
+    request_id = str(message.get("request_id") or uuid.uuid4().hex)
+    attempt_nonce = str(message["attempt_nonce"]) if message.get("attempt_nonce") else None
+    exp_proj = message.get("expected_project")
+    exp_scope = message.get("expected_scope")
+    exp_act_epoch = message.get("expected_activation_epoch")
+    exp_sched_ver_raw = message.get("expected_schedule_version")
+    exp_sched_ver = int(exp_sched_ver_raw) if isinstance(exp_sched_ver_raw, int) and not isinstance(exp_sched_ver_raw, bool) else None
+
+    with _AUTO_SCHEDULE_LOCK:
+        # 1) Secondary active `(project, scope, activation_epoch)` check before touching schedule or RAM!
+        ctx_ok, cur_proj, cur_scope, cur_act_epoch = resolve_worker_active_identity(worker_scope)
+        if (
+            not ctx_ok
+            or cur_proj is None
+            or cur_scope is None
+            or (exp_proj is not None and exp_proj != cur_proj)
+            or (exp_scope is not None and exp_scope != cur_scope)
+            or (exp_act_epoch is not None and exp_act_epoch != cur_act_epoch)
+        ):
+            err_payload = {
+                "error": "active_project_changed",
+                "confirmed": False,
+                "project": cur_proj,
+                "scope": cur_scope,
+                "activation_epoch": cur_act_epoch,
+            }
+            _record_attempt_outcome_locked(attempt_nonce, "409 Conflict", err_payload, now_epoch=eff_epoch)
+            _write_auto_schedule_acks_locked()
+            return err_payload, "409 Conflict"
+
+        state = initialize_auto_scheduler(
+            cur_scope, now_mono=eff_mono, now_epoch=eff_epoch,
+        )
+
+        # 2) 256-entry 4-tuple `(project, scope, activation_epoch, request_id)` idempotency & conflict check:
+        non_secret_sha = str(
+            message.get("params_sha256")
+            or _compute_ipc_non_secret_sha256(message, cur_proj, cur_scope, cur_act_epoch)
+        )
+        raw_pws = message.get("passwords") if isinstance(message.get("passwords"), Mapping) else None
+        ram_hmac = _compute_ipc_ram_hmac(non_secret_sha, raw_pws)
+        quad_tuple = (cur_proj, cur_scope, int(cur_act_epoch), request_id)
+
+        cached = _REQUEST_ACK_CACHE.get(quad_tuple)
+        if cached is not None:
+            if (
+                cached["params_sha256"] == non_secret_sha
+                and hmac.compare_digest(str(cached["ram_hmac"]), ram_hmac)
+            ):
+                _REQUEST_ACK_CACHE.move_to_end(quad_tuple)
+                replay_payload = {
+                    **copy.deepcopy(cached["result"]),  # type: ignore[arg-type]
+                    "confirmed": True,
+                    "idempotent_replay": True,
+                    "project": cur_proj,
+                    "scope": cur_scope,
+                    "activation_epoch": cur_act_epoch,
+                    "request_id": request_id,
+                    "schedule_version": cached["schedule_version"],
+                }
+                _record_attempt_outcome_locked(attempt_nonce, "200 OK", replay_payload, now_epoch=eff_epoch)
+                _write_auto_schedule_acks_locked()
+                return replay_payload, "200 OK"
+            conflict_payload = {
+                "error": "request_id_conflict",
+                "message": "request_id already used with different action or parameters",
+                "confirmed": False,
+                "request_id": request_id,
+            }
+            _record_attempt_outcome_locked(attempt_nonce, "400 Bad Request", conflict_payload, now_epoch=eff_epoch)
+            _write_auto_schedule_acks_locked()
+            return conflict_payload, "400 Bad Request"
+
+        # 3) `expected_schedule_version` CAS check:
+        try:
+            cur_ver = asc._verify_expected_schedule_version(state, exp_sched_ver)
+        except asc.ScheduleValidationError as exc:
+            http_st = "409 Conflict" if exc.code == "schedule_version_conflict" else "400 Bad Request"
+            cas_err = {
+                "error": exc.code,
+                "confirmed": False,
+                "schedule_version": state.get("schedule_version", 1),
+                "project": cur_proj,
+                "scope": cur_scope,
+                "activation_epoch": cur_act_epoch,
+            }
+            _record_attempt_outcome_locked(attempt_nonce, http_st, cas_err, now_epoch=eff_epoch)
+            _write_auto_schedule_acks_locked()
+            return cas_err, http_st
+
+        # 4) Pure transition & atomic validation BEFORE mutating RAM passwords or disk:
+        try:
+            validated_pws = asc.validate_password_batch(raw_pws)
+            next_state = copy.deepcopy(state)
+            result_info: dict[str, object] = {"action": action}
+            pending_dispatch: tuple[str, str, str, dict[str, str | None] | None] | None = None
+
+            if action == "auto_schedule_apply":
+                next_state = asc.apply_schedule_selection(
+                    next_state,
+                    selected_categories=message.get("selected_categories") or (),  # type: ignore[arg-type]
+                    intervals_by_category=message.get("intervals") or {},  # type: ignore[arg-type]
+                    now_mono=eff_mono,
+                    now_epoch=eff_epoch,
+                    expected_schedule_version=exp_sched_ver,
+                )
+            elif action == "auto_schedule_stop":
+                next_state = asc.stop_schedule_selection(
+                    next_state,
+                    selected_categories=message.get("selected_categories") or (),  # type: ignore[arg-type]
+                    expected_schedule_version=exp_sched_ver,
+                )
+            elif action == "auto_schedule_clear_passwords":
+                next_state["schedule_version"] = cur_ver + 1
+            elif action == "manual_collect":
+                plan = asc.plan_manual_collect_now(next_state)
+                next_state["manual"]["collect"] = copy.deepcopy(plan)  # type: ignore[index]
+                result_info["manual_collect"] = copy.deepcopy(plan)
+                result_info["state"] = plan["state"]
+                result_info["reused_categories"] = list(plan["reused_categories"])  # type: ignore[arg-type]
+                result_info["queued_categories"] = list(plan["queued_categories"])  # type: ignore[arg-type]
+                if plan["state"] == "started":
+                    run_id = f"manual-all-{uuid.uuid4().hex[:12]}"
+                    _LINK_RUN_SEQ += 1
+                    next_state = asc.start_category_run(
+                        next_state, "device", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch,
+                    )
+                    next_state = asc.start_category_run(
+                        next_state, "link", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch, link_seq=_LINK_RUN_SEQ,
+                    )
+                    next_state["manual"]["collect"]["state"] = "running"  # type: ignore[index]
+                    pending_dispatch = ("all", run_id, "manual", None)
+            elif action == "manual_yaml_backup":
+                cfg_row = next_state["categories"]["config"]  # type: ignore[index]
+                man_bak = next_state["manual"]["yaml_backup"]  # type: ignore[index]
+                if cfg_row.get("in_flight_run_id") is not None or man_bak.get("state") in {
+                    "running", "started", "attached_in_progress",
+                }:
+                    man_plan = {
+                        "state": "attached_in_progress",
+                        "reused_categories": ["config"],
+                        "queued_categories": [],
+                    }
+                    man_bak["state"] = "attached_in_progress"
+                else:
+                    run_id = f"manual-cfg-{uuid.uuid4().hex[:12]}"
+                    next_state = asc.start_category_run(
+                        next_state, "config", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch,
+                    )
+                    next_state["manual"]["yaml_backup"]["state"] = "running"  # type: ignore[index]
+                    man_plan = {
+                        "state": "started",
+                        "reused_categories": [],
+                        "queued_categories": ["config"],
+                    }
+                    pending_dispatch = ("config", run_id, "manual", dict(validated_pws))
+                result_info["manual_yaml_backup"] = man_plan
+                result_info["state"] = man_plan["state"]
+                result_info["reused_categories"] = man_plan["reused_categories"]
+                result_info["queued_categories"] = man_plan["queued_categories"]
+            else:
+                raise asc.ScheduleValidationError(f"unsupported action {action!r}")
+        except (asc.ScheduleValidationError, ValueError) as exc:
+            val_err = {
+                "error": getattr(exc, "code", "invalid_input"),
+                "message": str(exc),
+                "confirmed": False,
+            }
+            _record_attempt_outcome_locked(attempt_nonce, "400 Bad Request", val_err, now_epoch=eff_epoch)
+            _write_auto_schedule_acks_locked()
+            return val_err, "400 Bad Request"
+
+        # 5) Re-verify active `(project, scope, activation_epoch)` right before committing RAM & disk!
+        recheck_ok, recheck_proj, recheck_scope, recheck_epoch = resolve_worker_active_identity(worker_scope)
+        if (
+            not recheck_ok
+            or recheck_proj != cur_proj
+            or recheck_scope != cur_scope
+            or recheck_epoch != cur_act_epoch
+        ):
+            race_err = {
+                "error": "active_project_changed",
+                "confirmed": False,
+                "project": recheck_proj,
+                "scope": recheck_scope,
+                "activation_epoch": recheck_epoch,
+            }
+            _record_attempt_outcome_locked(attempt_nonce, "409 Conflict", race_err, now_epoch=eff_epoch)
+            _write_auto_schedule_acks_locked()
+            return race_err, "409 Conflict"
+
+        # 6) Atomically commit RAM passwords + `credential_version` updates:
+        creds_blk = next_state["categories"]["config"]["credentials"]  # type: ignore[index]
+        if action == "auto_schedule_apply":
+            for slot in PLATFORM_PASSWORD_KEYS:
+                new_pw = validated_pws.get(slot)
+                if new_pw:
+                    _RAM_PASSWORDS[slot] = new_pw
+                    slot_meta = creds_blk[slot]
+                    slot_meta["has_password"] = True
+                    slot_meta["credential_version"] = int(slot_meta.get("credential_version", 0)) + 1
+                    slot_meta["auth_halted"] = False
+                    slot_meta["halt_reason"] = None
+        elif action == "auto_schedule_clear_passwords":
+            target_plats = list(message.get("platforms") or PLATFORM_PASSWORD_KEYS)  # type: ignore[arg-type]
+            for slot in target_plats:
+                if slot in PLATFORM_PASSWORD_KEYS:
+                    _RAM_PASSWORDS[slot] = None
+                    slot_meta = creds_blk[slot]
+                    slot_meta["has_password"] = False
+                    slot_meta["credential_version"] = int(slot_meta.get("credential_version", 0)) + 1
+                    slot_meta["auth_halted"] = False
+                    slot_meta["halt_reason"] = None
+
+        _sync_credentials_metadata_to_state(next_state, live=True)
+        _AUTO_SCHEDULE_STATE = next_state
+        persisted_view = write_auto_schedule_status(next_state, live=True)
+
+        new_sched_ver = int(next_state["schedule_version"])  # type: ignore[arg-type]
+        result_info["schedule_version"] = new_sched_ver
+        result_info["categories"] = copy.deepcopy(persisted_view.get("categories", {}))
+        result_info["manual"] = copy.deepcopy(persisted_view.get("manual", {}))
+
+        _REQUEST_ACK_CACHE[quad_tuple] = {
+            "params_sha256": non_secret_sha,
+            "ram_hmac": ram_hmac,
+            "http_status": "200 OK",
+            "confirmed": True,
+            "schedule_version": new_sched_ver,
+            "action": action,
+            "result": copy.deepcopy(result_info),
+            "acked_at_epoch": float(eff_epoch),
+        }
+        _REQUEST_ACK_CACHE.move_to_end(quad_tuple)
+        while len(_REQUEST_ACK_CACHE) > MAX_REQUEST_ACK_CACHE_ENTRIES:
+            _REQUEST_ACK_CACHE.popitem(last=False)
+
+        ok_payload = {
+            **copy.deepcopy(result_info),
+            "confirmed": True,
+            "project": cur_proj,
+            "scope": cur_scope,
+            "activation_epoch": cur_act_epoch,
+            "request_id": request_id,
+            "schedule_version": new_sched_ver,
+        }
+        _record_attempt_outcome_locked(attempt_nonce, "200 OK", ok_payload, now_epoch=eff_epoch)
+        _write_auto_schedule_acks_locked()
+
+    if pending_dispatch is not None:
+        disp_cat, disp_run_id, disp_origin, disp_pws = pending_dispatch
+        _dispatch_category_execution(
+            disp_cat,
+            disp_run_id,
+            cur_scope,
+            timeout,
+            lock_wait,
+            origin=disp_origin,
+            override_passwords=disp_pws,
+            dispatch_async=dispatch_async,
+        )
+
+    return ok_payload, "200 OK"
+
+
+def tick_auto_scheduler(
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    *,
+    now_mono: float | None = None,
+    now_epoch: float | None = None,
+    dispatch_async: bool = True,
+) -> str | None:
+    """Single unified `Device / Link / Config` scheduler tick (replaces retired dual continuous loops)."""
+    global _AUTO_SCHEDULE_STATE, _LINK_RUN_SEQ
+    asc = _require_auto_schedule_contract()
+    eff_mono = time.monotonic() if now_mono is None else float(now_mono)
+    eff_epoch = time.time() if now_epoch is None else float(now_epoch)
+
+    pending_dispatch: tuple[str, str, str] | None = None
+    with _AUTO_SCHEDULE_LOCK:
+        ctx_ok, cur_proj, cur_scope, cur_act_epoch = resolve_worker_active_identity(scope)
+        if not ctx_ok or cur_proj is None or cur_scope is None:
+            # No active project: clear RAM secrets if bound to a previous project and skip tick!
+            if _AUTO_SCHEDULE_STATE is not None and _AUTO_SCHEDULE_STATE.get("project") not in {None, "unbound"}:
+                _clear_all_ram_passwords()
+                _AUTO_SCHEDULE_STATE = None
+            return None
+
+        state = initialize_auto_scheduler(
+            cur_scope, now_mono=eff_mono, now_epoch=eff_epoch,
+        )
+        cats: dict[str, dict[str, object]] = state["categories"]  # type: ignore[assignment]
+
+        # Mark `pending_merged` if an enabled `Running` category has passed `next_due_mono`:
+        merged_changed = False
+        for cat in asc.AUTO_CATEGORIES:
+            row = cats[cat]
+            if (
+                row.get("enabled")
+                and row.get("in_flight_run_id") is not None
+                and row.get("next_due_mono") is not None
+                and float(row["next_due_mono"]) <= eff_mono
+                and not row.get("pending_merged")
+            ):
+                row["pending_merged"] = True
+                merged_changed = True
+
+        any_auto_in_flight = any(
+            cats[cat].get("in_flight_run_id") is not None for cat in asc.AUTO_CATEGORIES
+        )
+        lanes_running = (lane_busy(COLLECTION_LANE) or lane_busy(BACKUP_LANE)) if dispatch_async else False
+        resource_busy = any_auto_in_flight or lanes_running
+
+        if resource_busy:
+            asc.select_next_due_category(state, now_mono=eff_mono, resource_busy=True)
+            if merged_changed:
+                write_auto_schedule_status(state, live=True)
+            return None
+
+        # Priority 0: Complete queued missing manual `Collect Now` category (`partial_attached_queued_missing`) once!
+        man_col = (state.get("manual") or {}).get("collect")  # type: ignore[union-attr]
+        if (
+            isinstance(man_col, dict)
+            and man_col.get("state") == "partial_attached_queued_missing"
+            and man_col.get("queued_categories")
+        ):
+            missing_cat = str(man_col["queued_categories"][0])  # type: ignore[index]
+            if missing_cat in {"device", "link"}:
+                run_id = f"manual-missing-{missing_cat}-{uuid.uuid4().hex[:12]}"
+                link_seq = None
+                if missing_cat == "link":
+                    _LINK_RUN_SEQ += 1
+                    link_seq = _LINK_RUN_SEQ
+                state = asc.start_category_run(
+                    state, missing_cat, run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch, link_seq=link_seq,
+                )
+                state["manual"]["collect"]["state"] = "running_queued_missing"  # type: ignore[index]
+                _sync_credentials_metadata_to_state(state, live=True)
+                _AUTO_SCHEDULE_STATE = state
+                write_auto_schedule_status(state, live=True)
+                pending_dispatch = (missing_cat, run_id, "manual")
+
+        if pending_dispatch is None:
+            winner = asc.select_next_due_category(
+                state, now_mono=eff_mono, resource_busy=False,
+            )
+            if winner is None:
+                if merged_changed:
+                    write_auto_schedule_status(state, live=True)
+                return None
+            run_id = f"auto-{winner}-{uuid.uuid4().hex[:12]}"
+            link_seq = None
+            if winner == "link":
+                _LINK_RUN_SEQ += 1
+                link_seq = _LINK_RUN_SEQ
+            state = asc.start_category_run(
+                state,
+                winner,
+                run_id=run_id,
+                now_mono=eff_mono,
+                now_epoch=eff_epoch,
+                link_seq=link_seq,
+            )
+            _sync_credentials_metadata_to_state(state, live=True)
+            _AUTO_SCHEDULE_STATE = state
+            write_auto_schedule_status(state, live=True)
+            pending_dispatch = (winner, run_id, "continuous")
+
+    disp_cat, disp_run_id, disp_origin = pending_dispatch
+    _dispatch_category_execution(
+        disp_cat,
+        disp_run_id,
+        cur_scope,
+        timeout,
+        lock_wait,
+        origin=disp_origin,
+        dispatch_async=dispatch_async,
+    )
+    return disp_cat
+
+
 def handle_memory_request(message: dict, scope: str, timeout: int, lock_wait: int) -> None:
     action = message["action"]
+    if action in NEW_AUTO_ACTIONS:
+        handle_auto_schedule_request(message, scope, timeout, lock_wait)
+        return
     if action == "yaml_backup":
-        if continuous_backup_enabled():
-            raise ValueError("manual YAML backup is disabled during continuous backup")
+        # v3.1.25 R25-21: `Paused / Scheduled` allows manual YAML backup!
+        with _AUTO_SCHEDULE_LOCK:
+            if _AUTO_SCHEDULE_STATE is not None:
+                cfg_in_flight = (
+                    ((_AUTO_SCHEDULE_STATE.get("categories") or {}).get("config") or {}).get("in_flight_run_id")  # type: ignore[union-attr]
+                )
+                if cfg_in_flight is not None:
+                    return
         write_yaml_backup_status("queued", scope=scope, queued_at=timestamp())
         backup_args: tuple[object, ...] = (
             (message["password"], scope, timeout, lock_wait, dict(message["passwords"]))
@@ -4959,16 +6519,72 @@ def handle_memory_request(message: dict, scope: str, timeout: int, lock_wait: in
         if lane_busy(COLLECTION_LANE):
             raise ValueError("another collection task is already running")
         configure_continuous_collection(message)
+        if auto_schedule_contract is not None and _AUTO_SCHEDULE_STATE is not None:
+            mins = int(message["interval_minutes"])
+            if mins % 60 == 0 and 1 <= (mins // 60) <= 24 and 20 <= mins <= 360:
+                handle_auto_schedule_request(
+                    {
+                        "action": "auto_schedule_apply",
+                        "request_id": f"legacy-col-start-{uuid.uuid4().hex[:12]}",
+                        "selected_categories": ["device", "link"],
+                        "intervals": {"device": mins // 60, "link": mins},
+                    },
+                    scope,
+                    timeout,
+                    lock_wait,
+                )
     elif action == "continuous_backup_start":
         if continuous_backup_enabled():
             raise ValueError("continuous backup is already enabled")
         if lane_busy(BACKUP_LANE):
             raise ValueError("another backup task is already running")
         configure_continuous_backup(message)
+        if auto_schedule_contract is not None and _AUTO_SCHEDULE_STATE is not None:
+            mins = int(message["interval_minutes"])
+            if mins % 60 == 0 and 1 <= (mins // 60) <= 24:
+                pw_map = dict(message.get("passwords") or {})
+                if not pw_map and message.get("password"):
+                    pw_map = {k: message["password"] for k in PLATFORM_PASSWORD_KEYS}
+                handle_auto_schedule_request(
+                    {
+                        "action": "auto_schedule_apply",
+                        "request_id": f"legacy-bak-start-{uuid.uuid4().hex[:12]}",
+                        "selected_categories": ["config"],
+                        "intervals": {"config": mins // 60},
+                        "passwords": pw_map,
+                    },
+                    scope,
+                    timeout,
+                    lock_wait,
+                )
     elif action == "continuous_collection_stop":
         stop_continuous_collection_mode("operator")
+        if auto_schedule_contract is not None and _AUTO_SCHEDULE_STATE is not None:
+            handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_stop",
+                    "request_id": f"legacy-col-stop-{uuid.uuid4().hex[:12]}",
+                    "selected_categories": ["device", "link"],
+                },
+                scope,
+                timeout,
+                lock_wait,
+            )
     elif action == "continuous_backup_stop":
         stop_continuous_backup_mode("operator")
+        if auto_schedule_contract is not None and _AUTO_SCHEDULE_STATE is not None:
+            handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_stop",
+                    "request_id": f"legacy-bak-stop-{uuid.uuid4().hex[:12]}",
+                    "selected_categories": ["config"],
+                },
+                scope,
+                timeout,
+                lock_wait,
+            )
+            _clear_all_ram_passwords()
+            write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
     else:
         raise ValueError("unsupported memory request")
 
@@ -5064,6 +6680,9 @@ def main() -> int:
     STATUS_DIR.mkdir(parents=True, exist_ok=True)
     write_status("idle", scope=args.scope)
     write_yaml_backup_status("idle", scope=args.scope)
+    _clear_all_ram_passwords()
+    if auto_schedule_contract is not None:
+        initialize_auto_scheduler(args.scope)
     stop_continuous_collection_mode("worker started")
     stop_continuous_backup_mode("worker started")
     memory_socket, socket_identity = open_memory_socket()
@@ -5098,10 +6717,15 @@ def main() -> int:
                         message["passwords"].clear()
             action = claim_request()
             if action == "collect":
-                if continuous_collection_enabled():
-                    write_status(
-                        "failed", scope=args.scope, finished_at=timestamp(),
-                        reason="manual collection is disabled during continuous collection",
+                if auto_schedule_contract is not None:
+                    handle_auto_schedule_request(
+                        {
+                            "action": "manual_collect",
+                            "request_id": f"file-collect-{uuid.uuid4().hex[:12]}",
+                        },
+                        args.scope,
+                        max(args.timeout, 60),
+                        max(args.lock_wait, 0),
                     )
                 else:
                     write_status("queued", scope=args.scope, queued_at=timestamp())
@@ -5113,28 +6737,26 @@ def main() -> int:
                             "failed", scope=args.scope, finished_at=timestamp(),
                             reason="another collection task is already running",
                         )
-            if (
-                continuous_collection_scheduled()
-                and time.monotonic() >= _CONTINUOUS_COLLECTION_NEXT_RUN
-                and not lane_busy(COLLECTION_LANE)
-                and not _shutdown_requested()
-            ):
-                start_lane_task(
-                    COLLECTION_LANE, "continuous", run_continuous_collection_cycle,
+            if auto_schedule_contract is not None and not _shutdown_requested():
+                tick_auto_scheduler(
                     args.scope, max(args.timeout, 60), max(args.lock_wait, 0),
                 )
-            if (
-                continuous_backup_scheduled()
-                and time.monotonic() >= _CONTINUOUS_BACKUP_NEXT_RUN
-                and not lane_busy(BACKUP_LANE)
-                and not _shutdown_requested()
-            ):
-                start_lane_task(
-                    BACKUP_LANE, "continuous", run_continuous_backup_cycle,
-                    args.scope, max(args.timeout, 60), max(args.lock_wait, 0),
-                )
-            time.sleep(max(args.poll, 1))
+            wait_slice = max(float(args.poll), 0.1)
+            sock_fd = getattr(memory_socket, "fileno", None)
+            if callable(sock_fd):
+                try:
+                    select.select([memory_socket], [], [], min(wait_slice, 0.25))
+                except (OSError, ValueError, TypeError):
+                    time.sleep(min(wait_slice, 0.25))
+            else:
+                time.sleep(wait_slice)
     finally:
+        _clear_all_ram_passwords()
+        if auto_schedule_contract is not None and _AUTO_SCHEDULE_STATE is not None:
+            try:
+                write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=False)
+            except OSError:
+                pass
         stop_continuous_collection_mode("worker stopped")
         stop_continuous_backup_mode("worker stopped")
         stop_all_collectors()

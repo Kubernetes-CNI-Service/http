@@ -1,6 +1,53 @@
 #!/bin/bash
-# Unified switch link collector — auto-detects SPX (SN56**/SN*) vs IB (Q*).
+# Unified switch link collector — auto-detects SPX (SN56**/SN*) vs IB (Q*) vs NVLink (MNV*/N*).
+# Ordinary ETH/OOB switches (non-SPX / VX) run sw-info.sh in Device only; Link fast-lane targets SPX/IB/NVLink.
 # Output: ./monitor/<hostname>.link
+
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CATEGORY="link"
+JSON_FAST=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            echo "Usage: bash sw-link.sh [--category all|link] [--json-fast]"
+            exit 0
+            ;;
+        --category)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "sw-link.sh: --category requires a value (all or link)" >&2
+                exit 2
+            fi
+            case "$2" in
+                all|link) CATEGORY="$2" ;;
+                *)
+                    echo "sw-link.sh: unsupported --category '${2}' (expected all or link)" >&2
+                    exit 2
+                    ;;
+            esac
+            shift 2
+            ;;
+        --category=*)
+            val="${1#*=}"
+            case "$val" in
+                all|link) CATEGORY="$val" ;;
+                *)
+                    echo "sw-link.sh: unsupported --category '${val}' (expected all or link)" >&2
+                    exit 2
+                    ;;
+            esac
+            shift
+            ;;
+        --json-fast)
+            JSON_FAST=1
+            shift
+            ;;
+        *)
+            echo "sw-link.sh: unknown argument '${1}'" >&2
+            exit 2
+            ;;
+    esac
+done
 
 BASEDIR=./monitor
 HOSTNAME=$(hostname)
@@ -56,6 +103,10 @@ case "${SYSTEM_TYPE}" in
     MSN*|SN*) SW_TYPE="SPX" ;;
     MQM*|Q*)  SW_TYPE="IB"  ;;
     MNV*|N*)  SW_TYPE="NVLINK" ;;
+    VX)
+        echo "${HOSTNAME}: ordinary ETH/VX switch '${SYSTEM_TYPE}' is Device-only, refusing link snapshot" >&2
+        exit 1
+        ;;
     *)
         echo "${HOSTNAME}: unknown switch type '${SYSTEM_TYPE:-empty}', refusing to publish a link snapshot" >&2
         exit 1

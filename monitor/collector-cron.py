@@ -54,6 +54,7 @@ import tempfile
 import termios
 import threading
 import time
+import types
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 SCRIPT_PATH = Path(__file__).resolve()
@@ -157,6 +158,12 @@ UFM_ALIVE_OPTS: tuple[str, ...] = (
 
 CONTAINER_ENGINE_PYTHON = "/opt/http-ztp/venv/bin/python"
 TASK_RESULT_PREFIX = "[HTTP_ZTP_TASK_RESULT] "
+STAGE_STATUS_PREFIX = "[COLLECTOR_STAGE_STATUS] "
+VALID_COLLECTION_CATEGORIES: tuple[str, ...] = ("all", "device", "link")
+
+
+class InterpreterIdentityError(RuntimeError):
+    """Raised when a candidate `.venvs` or engine Python interpreter fails fail-closed identity gates."""
 _HOSTNAME_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _UFM_SHORT_NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _COLON_MAC_RE = re.compile(r"^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
@@ -480,7 +487,7 @@ def same_network(left: str, right: str, prefix: str) -> bool:
 
 
 # ── Usage & CLI Parsing (REQ23 + cron.sh Compatibility) ───────────────────────
-CRON_COMPAT_USAGE = """Usage: bash cron.sh [--air | --prod | --scope auto|prod|air] [--device-type TYPE] [--devices LIST] [--wait-lock SECONDS] [--credentials-fd N] [-h|--help]
+CRON_COMPAT_USAGE = """Usage: bash cron.sh [--air | --prod | --scope auto|prod|air] [--category all|device|link] [--device-type TYPE] [--devices LIST] [--wait-lock SECONDS] [--credentials-fd N] [-h|--help]
 
 Collect switch information from the CSV linked in this monitor directory.
 
@@ -488,6 +495,9 @@ Options:
   --scope SCOPE Select operating scope: auto, prod, or air.
   --air         Collect AIR simulation Cumulus devices (shorthand for --scope air).
   --prod        Collect Production devices (shorthand for --scope prod).
+  --category CATEGORY
+                Select collection category: all (default), device (sw-info.sh only),
+                or link (sw-link.sh fast lane for SPX/IB/NVLink).
   --device-type TYPE
                 Filter by CSV device type (eth, eth_spx, spx, ethernet, ib, server_ufm, nvl, air).
                 Legacy --type is accepted only through the cron.sh compatibility shim;
@@ -510,6 +520,8 @@ class ParsedCollectorArgs:
     entry_path: Optional[str] = None
     is_cron_shim: bool = False
     network_override: Optional[str] = None
+    category: str = "all"
+    category_explicit: bool = False
     type_filter: str = ""
     scope_explicit: Optional[str] = None
     device_type_explicit: Optional[str] = None
@@ -542,6 +554,12 @@ def build_direct_parser() -> argparse.ArgumentParser:
         parser.add_argument("--device-type", dest="device_type", default=None)
         parser.add_argument("--devices", default=None)
 
+    parser.add_argument(
+        "--category",
+        choices=VALID_COLLECTION_CATEGORIES,
+        default=None,
+        help="指定采集任务分类。可选值：all（全量设备+链路）；device（仅设备信息 sw-info.sh）；link（仅高速链路 sw-link.sh，面向 SPX/IB/NVLink）。默认值：all。约束：保持既有 CLI 全量行为兼容。",
+    )
     parser.add_argument(
         "--network",
         choices=("ethernet", "infiniband", "nvlink"),
@@ -629,6 +647,8 @@ def parse_collector_argv(argv: Sequence[str]) -> ParsedCollectorArgs:
             entry_path=ns.entry_path,
             is_cron_shim=False,
             network_override=ns.network,
+            category=ns.category.lower() if ns.category else "all",
+            category_explicit=ns.category is not None,
             user_argv=user_tokens,
         )
         if not str(ns.wait_lock).isdigit():
@@ -757,6 +777,32 @@ def parse_collector_argv(argv: Sequence[str]) -> ParsedCollectorArgs:
                     _set_filter(val, f"{opt_name}={val}")
             else:
                 _set_filter(val, f"--type={val}")
+            i += 1
+        elif arg == "--category":
+            if i + 1 >= n or not user_tokens[i + 1]:
+                print("ERROR: --category requires a value", file=sys.stderr)
+                print(CRON_COMPAT_USAGE, file=sys.stderr, end="")
+                raise SystemExit(2)
+            cat_val = user_tokens[i + 1].lower()
+            if cat_val not in VALID_COLLECTION_CATEGORIES:
+                print(f"ERROR: invalid --category value: {cat_val}", file=sys.stderr)
+                raise SystemExit(2)
+            if out.category_explicit and out.category != cat_val:
+                print(f"ERROR: --category {cat_val} conflicts with --category {out.category}", file=sys.stderr)
+                raise SystemExit(2)
+            out.category = cat_val
+            out.category_explicit = True
+            i += 2
+        elif arg.startswith("--category="):
+            cat_val = arg.split("=", 1)[1].lower()
+            if not cat_val or cat_val not in VALID_COLLECTION_CATEGORIES:
+                print(f"ERROR: invalid --category value: {cat_val}", file=sys.stderr)
+                raise SystemExit(2)
+            if out.category_explicit and out.category != cat_val:
+                print(f"ERROR: --category={cat_val} conflicts with --category {out.category}", file=sys.stderr)
+                raise SystemExit(2)
+            out.category = cat_val
+            out.category_explicit = True
             i += 1
         elif arg == "--devices":
             if i + 1 >= n or not user_tokens[i + 1]:
@@ -1144,6 +1190,9 @@ class CollectorRun:
             if p not in sys.path:
                 sys.path.insert(0, p)
 
+        self.category: str = args.category or "all"
+        self.run_id: str = f"{_now_utc().strftime('%Y%m%d-%H%M%S')}-{self.area}-{self.category}-{secrets.token_hex(6)}"
+        self.run_started_epoch: float = 0.0
         self.type_filter: str = args.type_filter
         self.device_selector: str = args.device_selector
         self.collection_env: str = ""
@@ -1253,6 +1302,13 @@ class CollectorRun:
         self.ufm_run_record_file: str = ""
         self.key_failure_reasons: str = ""
         self.issue_tracker_venv_note_logged: bool = False
+        self.category_target_plan: Optional[dict[str, object]] = None
+        self.frozen_device_counts: Optional[Mapping[str, object]] = None
+        self.frozen_collection_payload: Optional[dict[str, object]] = None
+        self.postprocess_status: str = "ok"
+        self.postprocess_errors: list[str] = []
+        self.publication_status: str = "ok"
+        self.publication_errors: list[str] = []
         self._temp_files: list[Path] = []
         self._trace_session: object = None
 
@@ -1510,6 +1566,17 @@ class CollectorRun:
             else:
                 self.context_file = cfile
                 self.context_data = loaded if isinstance(loaded, dict) else {}
+                if isinstance(self.context_data, dict) and "category" in self.context_data:
+                    ctx_cat = str(self.context_data["category"] or "").strip().casefold()
+                    if ctx_cat not in VALID_COLLECTION_CATEGORIES:
+                        self._init_log_path()
+                        self.log(f"[A4] ERROR: invalid category in worker context: {ctx_cat!r}")
+                        raise SystemExit(1)
+                    if self.args.category_explicit and self.category != ctx_cat:
+                        self._init_log_path()
+                        self.log(f"[A4] ERROR: --category {self.category} disagrees with worker context {ctx_cat}")
+                        raise SystemExit(1)
+                    self.category = ctx_cat
 
         if self.area not in {"ethernet", "infiniband", "nvlink"}:
             print(f"[ERROR] unsupported collector entrypoint area: {self.area}", file=sys.stderr)
@@ -2333,10 +2400,60 @@ class CollectorRun:
             raise SystemExit(1)
         raise SystemExit(0)
 
+    def apply_category_filter(self) -> None:
+        """Apply `R25-17` / `R25-18` category target filtering (`all`, `device`, `link`) and freeze `category_target_plan`."""
+        scope = self.collection_env or ("air" if self.type_filter == "air" else "prod")
+        slot = f"{self.area}/{scope}"
+        if self.category == "device":
+            # Device-only: ordinary ETH + SPX + IB + NVL run sw-info.sh; zero Link collection or UFM diagnostics.
+            self.spx_hosts = []
+            self.ufm_hosts = []
+        elif self.category == "link":
+            # Link fast-lane: ONLY SPX / IB / NVLink switches (+ IB UFM REST snapshot); ordinary ETH / AIR excluded.
+            if self.area == "ethernet":
+                if scope == "air":
+                    self.eth_hosts = []
+                    self.spx_hosts = []
+                else:
+                    self.eth_hosts = []
+        active_rows = (
+            self.spx_hosts
+            if (self.area == "ethernet" and self.category == "link")
+            else (self.eth_hosts if self.area == "ethernet" else (self.ib_hosts if self.area == "infiniband" else self.nv_hosts))
+        )
+        seen_names: set[str] = set()
+        cat_names: list[str] = []
+        for r in active_rows:
+            if not r.strip() or r.lstrip().startswith("#"):
+                continue
+            nm = r.split("|", 1)[0].strip()
+            if nm and nm.casefold() not in seen_names:
+                seen_names.add(nm.casefold())
+                cat_names.append(nm)
+        has_link = False if scope == "air" else (
+            bool(self.spx_hosts) if self.area == "ethernet" else bool(cat_names)
+        )
+        applicable = bool(cat_names) and (self.category != "link" or has_link)
+        self.category_target_plan = {
+            "category": self.category,
+            "slot": slot,
+            "state": "present" if applicable else "not_applicable",
+            "planned_devices": list(cat_names) if applicable else [],
+            "planned_count": len(cat_names) if applicable else 0,
+            "has_link_targets": has_link,
+        }
+        if self.area == "infiniband" and self.ufm_hosts:
+            self.category_target_plan["ufm_targets"] = [u.split("|", 1)[0] for u in self.ufm_hosts if u.strip()]
+
     def record_planned_devices(self) -> None:
         seen: set[str] = set()
         planned: list[str] = []
-        for rows in (self.eth_hosts, self.ib_hosts, self.nv_hosts):
+        source_lists = (
+            (self.spx_hosts, self.ib_hosts, self.nv_hosts)
+            if self.category == "link"
+            else (self.eth_hosts, self.ib_hosts, self.nv_hosts)
+        )
+        for rows in source_lists:
             for row in rows:
                 if not row.strip() or row.lstrip().startswith("#"):
                     continue
@@ -2346,6 +2463,43 @@ class CollectorRun:
                     seen.add(key)
                     planned.append(name)
         self.planned_devices = planned
+
+    def freeze_device_collection_counts(self) -> tuple[dict[str, object], int]:
+        """Freeze `(planned, succeeded, failed_count, failed_devices)` immediately after SSH collection ends."""
+        payload, rc = build_collection_result_payload(self.planned_devices, self.device_failures)
+        self.frozen_collection_payload = json.loads(json.dumps(payload))
+        self.frozen_device_counts = types.MappingProxyType({
+            "planned": payload["planned"],
+            "succeeded": payload["succeeded"],
+            "failed_count": payload["failed_count"],
+            "failed_devices": tuple(types.MappingProxyType(dict(item)) for item in payload["failed_devices"]),  # type: ignore[union-attr]
+        })
+        return payload, rc
+
+    def build_run_outcome_summary(self) -> dict[str, object]:
+        """Return separated SSH device counts vs postprocess_status vs publication_status."""
+        counts = dict(self.frozen_device_counts) if self.frozen_device_counts is not None else {
+            "planned": len(self.planned_devices),
+            "succeeded": 0,
+            "failed_count": len(self.planned_devices),
+            "failed_devices": (),
+        }
+        counts["failed_devices"] = [dict(d) for d in counts["failed_devices"]]  # type: ignore[union-attr]
+        any_stage_failed = (
+            self.postprocess_status == "failed"
+            or self.publication_status == "failed"
+            or (counts["planned"] > 0 and counts["succeeded"] == 0)
+        )
+        return {
+            "run_id": self.run_id,
+            "category": self.category,
+            "frozen_device_counts": counts,
+            "postprocess_status": self.postprocess_status,
+            "postprocess_errors": list(self.postprocess_errors),
+            "publication_status": self.publication_status,
+            "publication_errors": list(self.publication_errors),
+            "advances_last_success_at": not any_stage_failed,
+        }
 
     def record_device_failure(self, operation: str, entry: str, reason: str) -> None:
         parts = entry.split("|")
@@ -3308,6 +3462,7 @@ class CollectorRun:
         remote_dir: str,
         ext: str,
         wait_limit: int,
+        script_args: str = "",
     ) -> tuple[bool, Optional[Path], int]:
         """Shared deploy -> trigger -> retrieve pipeline for one switch info/link phase."""
         directory = self.base / subdir / ts
@@ -3334,11 +3489,12 @@ class CollectorRun:
 
         self.log(f"{log_pad} triggering remote collection")
         parent_remote = remote_dir.rsplit("/", 1)[0] or "/"
+        arg_tail = f" {script_args.strip()}" if script_args.strip() else ""
         remote_trigger = (
             f"cd {parent_remote} || exit 1\n"
             f"rm -f monitor/*.{ext}\n"
             f"test -s monitor/{script_name} || exit 1\n"
-            f"nohup bash monitor/{script_name} </dev/null >/dev/null 2>&1 &"
+            f"nohup bash monitor/{script_name}{arg_tail} </dev/null >/dev/null 2>&1 &"
         )
         ok, surviving = self.run_parallel_action(
             surviving,
@@ -3378,6 +3534,7 @@ class CollectorRun:
 
     def collect_eth_info(self) -> bool:
         ts = f"{_now_utc().strftime('%Y%m%d-%H%M')}-{self.collection_env or 'prod'}"
+        info_cat = "device" if self.category == "device" else "all"
         ok, directory, count = self._run_switch_phase(
             "eth_hosts",
             subdir="eth-info",
@@ -3390,6 +3547,7 @@ class CollectorRun:
             remote_dir=ETH_REMOTE_DIR,
             ext="info",
             wait_limit=self.eth_wait,
+            script_args=f"--category {info_cat} --json-fast",
         )
         if not ok or directory is None:
             return ok
@@ -3406,6 +3564,7 @@ class CollectorRun:
 
     def collect_spx_link(self) -> bool:
         ts = _now_utc().strftime("%Y%m%d-%H%M")
+        link_cat = "link" if self.category == "link" else "all"
         ok, directory, _count = self._run_switch_phase(
             "spx_hosts",
             subdir="spx-link",
@@ -3418,6 +3577,7 @@ class CollectorRun:
             remote_dir=ETH_REMOTE_DIR,
             ext="link",
             wait_limit=self.spx_wait,
+            script_args=f"--category {link_cat}",
         )
         if not ok or directory is None:
             return ok
@@ -3433,6 +3593,7 @@ class CollectorRun:
 
     def collect_ib_info(self) -> bool:
         ts = _now_utc().strftime("%Y%m%d-%H%M")
+        info_cat = "device" if self.category == "device" else "all"
         ok, directory, _count = self._run_switch_phase(
             "ib_hosts",
             subdir="ib-info",
@@ -3445,6 +3606,7 @@ class CollectorRun:
             remote_dir=IB_REMOTE_DIR,
             ext="info",
             wait_limit=self.ib_wait,
+            script_args=f"--category {info_cat} --json-fast",
         )
         if not ok or directory is None:
             return ok
@@ -3457,6 +3619,7 @@ class CollectorRun:
 
     def collect_ib_link(self) -> bool:
         ts = _now_utc().strftime("%Y%m%d-%H%M")
+        link_cat = "link" if self.category == "link" else "all"
         ok, directory, _count = self._run_switch_phase(
             "ib_hosts",
             subdir="ib-link",
@@ -3469,6 +3632,7 @@ class CollectorRun:
             remote_dir=IB_REMOTE_DIR,
             ext="link",
             wait_limit=self.ibl_wait,
+            script_args=f"--category {link_cat}",
         )
         if not ok or directory is None:
             return ok
@@ -3484,6 +3648,7 @@ class CollectorRun:
 
     def collect_nv_info(self) -> bool:
         ts = _now_utc().strftime("%Y%m%d-%H%M")
+        info_cat = "device" if self.category == "device" else "all"
         ok, directory, _count = self._run_switch_phase(
             "nv_hosts",
             subdir="nvsw-info",
@@ -3496,6 +3661,7 @@ class CollectorRun:
             remote_dir=NV_REMOTE_DIR,
             ext="info",
             wait_limit=self.nv_wait,
+            script_args=f"--category {info_cat} --json-fast",
         )
         if not ok or directory is None:
             return ok
@@ -3508,6 +3674,7 @@ class CollectorRun:
 
     def collect_nv_link(self) -> bool:
         ts = _now_utc().strftime("%Y%m%d-%H%M")
+        link_cat = "link" if self.category == "link" else "all"
         ok, directory, _count = self._run_switch_phase(
             "nv_hosts",
             subdir="nvsw-link",
@@ -3520,6 +3687,7 @@ class CollectorRun:
             remote_dir=NV_REMOTE_DIR,
             ext="link",
             wait_limit=self.nvl_wait,
+            script_args=f"--category {link_cat}",
         )
         if not ok or directory is None:
             return ok
@@ -4876,64 +5044,136 @@ class CollectorRun:
                 seen_dirs.add(key)
                 _chown_tree(cand)
 
+    @staticmethod
+    def _verify_interpreter_identity(
+        interp_path: Path,
+        *,
+        trusted_uids: set[int],
+        check_parents: Sequence[Path] = (),
+    ) -> tuple[Path, os.stat_result, os.stat_result, os.stat_result]:
+        """Fail-closed ownership, mode, symlink-parent, and stat/lstat verification (`Codex R24/R25`)."""
+        if os.sep not in str(interp_path):
+            raise InterpreterIdentityError(f"bare non-path interpreter is forbidden: {interp_path!r}")
+        for dp in check_parents:
+            if not str(dp):
+                raise InterpreterIdentityError(f"empty parent component while checking {interp_path}")
+            try:
+                dst = dp.lstat()
+            except OSError as exc:
+                raise InterpreterIdentityError(
+                    f"interpreter parent lstat() failed for {dp}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                raise InterpreterIdentityError(
+                    f"interpreter parent {dp} is a symlink or not a directory"
+                )
+            if dst.st_uid not in trusted_uids:
+                raise InterpreterIdentityError(
+                    f"interpreter parent {dp} owned by untrusted uid {dst.st_uid} (trusted={sorted(trusted_uids)})"
+                )
+            if (dst.st_mode & 0o022) != 0:
+                raise InterpreterIdentityError(
+                    f"interpreter parent {dp} is group/other writable (mode={ oct(stat.S_IMODE(dst.st_mode)) })"
+                )
+
+        try:
+            link_st = interp_path.lstat()
+            parent_st = interp_path.parent.lstat()
+            resolved = Path(os.path.realpath(interp_path))
+            resolved_parent_st = resolved.parent.lstat()
+            eng_st = resolved.lstat()
+        except OSError as exc:
+            raise InterpreterIdentityError(
+                f"interpreter stat()/lstat() failed for {interp_path}: {exc}"
+            ) from exc
+
+        if stat.S_ISLNK(interp_path.parent.lstat().st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+            raise InterpreterIdentityError(f"interpreter parent {interp_path.parent} is not a real directory")
+        if stat.S_ISLNK(resolved_parent_st.st_mode) or not stat.S_ISDIR(resolved_parent_st.st_mode):
+            raise InterpreterIdentityError(f"resolved interpreter parent {resolved.parent} is not a real directory")
+        if not stat.S_ISREG(eng_st.st_mode):
+            raise InterpreterIdentityError(f"resolved interpreter {resolved} is not a regular file")
+        for label_p, st_obj in (
+            (interp_path, link_st),
+            (interp_path.parent, parent_st),
+            (resolved.parent, resolved_parent_st),
+            (resolved, eng_st),
+        ):
+            if st_obj.st_uid not in trusted_uids:
+                raise InterpreterIdentityError(
+                    f"interpreter component {label_p} owned by untrusted uid {st_obj.st_uid} (trusted={sorted(trusted_uids)})"
+                )
+            if label_p != interp_path or not stat.S_ISLNK(st_obj.st_mode):
+                if (st_obj.st_mode & 0o022) != 0:
+                    raise InterpreterIdentityError(
+                        f"interpreter component {label_p} is group/other writable (mode={ oct(stat.S_IMODE(st_obj.st_mode)) })"
+                    )
+        if not os.access(resolved, os.X_OK):
+            raise InterpreterIdentityError(f"interpreter {resolved} is not executable")
+        return resolved, eng_st, link_st, parent_st
+
     def select_engine_python(self, container_python: str = CONTAINER_ENGINE_PYTHON) -> str:
-        if container_python and os.path.isfile(container_python) and os.access(container_python, os.X_OK):
-            return container_python
         uid = os.geteuid()
         trusted_uids: set[int] = {uid, 0}
+        if container_python and os.path.lexists(container_python):
+            cp = Path(container_python)
+            self._verify_interpreter_identity(cp, trusted_uids=trusted_uids)
+            return str(cp)
+
         cand_homes: list[str] = []
         for raw_h in (os.environ.get("HOME"), os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME")):
             if raw_h and raw_h not in cand_homes:
                 cand_homes.append(raw_h)
-        try:
-            proj_dir = (self.http_root / "DAY0-Prepare/activate-project").resolve(strict=True)
-            proj_uid = proj_dir.lstat().st_uid
+        proj_link = self.http_root / "DAY0-Prepare/activate-project"
+        if os.path.lexists(proj_link):
+            try:
+                proj_dir = proj_link.resolve(strict=True)
+                proj_uid = proj_dir.lstat().st_uid
+            except OSError as exc:
+                raise InterpreterIdentityError(
+                    f"active project stat()/lstat() failed while resolving engine interpreter: {exc}"
+                ) from exc
             trusted_uids.add(proj_uid)
-            import pwd as _pwd
-            op_home = _pwd.getpwuid(proj_uid).pw_dir
-            if op_home and op_home not in cand_homes:
-                cand_homes.append(op_home)
-        except Exception:
-            pass
+            try:
+                import pwd as _pwd
+                op_home = _pwd.getpwuid(proj_uid).pw_dir
+                if op_home and op_home not in cand_homes:
+                    cand_homes.append(op_home)
+            except (ImportError, KeyError):
+                pass
+
         for home in cand_homes:
-            venv_py = Path(home) / ".venvs/http/cabletracker/bin/python"
+            home_p = Path(home)
+            venv_py = home_p / ".venvs/http/cabletracker/bin/python"
+            venvs_dir = home_p / ".venvs"
+            venv_http_dir = home_p / ".venvs/http"
             if os.path.lexists(venv_py):
-                venv_reason = ""
-                try:
-                    resolved = Path(os.path.realpath(venv_py))
-                except OSError:
-                    resolved = Path("")
-                check_paths = (
-                    Path(home) / ".venvs",
-                    Path(home) / ".venvs/http",
-                    Path(home) / ".venvs/http/cabletracker",
-                    Path(home) / ".venvs/http/cabletracker/bin",
-                    resolved.parent if str(resolved) else Path(""),
-                    resolved,
+                self._verify_interpreter_identity(
+                    venv_py,
+                    trusted_uids=trusted_uids,
+                    check_parents=(
+                        home_p,
+                        venvs_dir,
+                        venv_http_dir,
+                        home_p / ".venvs/http/cabletracker",
+                        home_p / ".venvs/http/cabletracker/bin",
+                    ),
                 )
-                for vp in check_paths:
-                    if not str(vp) or os.path.islink(vp) or not os.path.exists(vp):
-                        venv_reason = (
-                            f"{vp or 'the interpreter'} is a symlink, not owned by trusted uid {sorted(trusted_uids)}, "
-                            "or group/other writable"
-                        )
-                        break
-                    st = os.lstat(vp)
-                    if st.st_uid not in trusted_uids or (st.st_mode & 0o022) != 0:
-                        venv_reason = (
-                            f"{vp} is a symlink, not owned by trusted uid {sorted(trusted_uids)}, or group/other writable"
-                        )
-                        break
-                if not venv_reason and not os.access(resolved, os.X_OK):
-                    venv_reason = f"{resolved} is not executable"
-                if not venv_reason:
-                    return str(venv_py)
-                if not self.issue_tracker_venv_note_logged:
-                    self.issue_tracker_venv_note_logged = True
-                    self.log(
-                        f"[ISSUE-TRACKER] WARNING: not using {venv_py} ({venv_reason}); the engine runs with python3"
-                    )
-        return "python3"
+                return str(venv_py)
+            if os.path.lexists(venvs_dir):
+                # Validate .venvs directory ownership/permissions/non-symlink even if cabletracker venv not installed yet
+                self._verify_interpreter_identity(
+                    Path(sys.executable),
+                    trusted_uids=trusted_uids,
+                    check_parents=(home_p, venvs_dir),
+                )
+
+        # No container venv or operator .venvs/http present: verify current absolute sys.executable fail-closed (never bare 'python3'!).
+        resolved_self, *_ = self._verify_interpreter_identity(
+            Path(sys.executable),
+            trusted_uids=trusted_uids,
+        )
+        return str(resolved_self)
 
     def issue_tracker_sync(self, domain: str, container_python: str = CONTAINER_ENGINE_PYTHON) -> None:
         sync_script = self.http_root / "monitor/issue-tracker/issue-tracker-sync.py"
@@ -4941,58 +5181,65 @@ class CollectorRun:
             self.log(f"[ISSUE-TRACKER] WARNING: missing {sync_script}")
             return
         engine_py = self.select_engine_python(container_python=container_python)
-        drop_env: Optional[dict[str, str]] = None
-        drop_preexec: Optional[Callable[[], None]] = None
-        if os.geteuid() == 0 and os.sep in engine_py:
-            proj_uid = 0
-            proj_gid = 0
+        if os.sep not in engine_py:
+            raise InterpreterIdentityError(
+                f"refusing bare non-path engine interpreter: {engine_py!r}"
+            )
+        uid = os.geteuid()
+        trusted_uids: set[int] = {uid, 0}
+        proj_uid = 0
+        proj_gid = 0
+        proj_link = self.http_root / "DAY0-Prepare/activate-project"
+        if os.path.lexists(proj_link):
             try:
-                proj_dir = (self.http_root / "DAY0-Prepare/activate-project").resolve(strict=True)
+                proj_dir = proj_link.resolve(strict=True)
                 proj_st = proj_dir.lstat()
                 proj_uid = proj_st.st_uid
                 proj_gid = proj_st.st_gid
-            except Exception:
-                pass
+                trusted_uids.add(proj_uid)
+            except OSError as exc:
+                raise InterpreterIdentityError(
+                    f"active project stat()/lstat() failed in issue_tracker_sync: {exc}"
+                ) from exc
+
+        eng_path = Path(engine_py)
+        venv_parents: list[Path] = []
+        parts = eng_path.parts
+        if ".venvs" in parts:
+            v_idx = parts.index(".venvs")
+            if v_idx >= 1:
+                base_home = Path(*parts[:v_idx])
+                venv_parents.append(base_home)
+                cur_p = base_home
+                for sub_part in parts[v_idx:-1]:
+                    cur_p = cur_p / sub_part
+                    venv_parents.append(cur_p)
+
+        _resolved_eng, eng_st, link_st, parent_st = self._verify_interpreter_identity(
+            eng_path,
+            trusted_uids=trusted_uids,
+            check_parents=venv_parents,
+        )
+
+        drop_env: Optional[dict[str, str]] = None
+        drop_preexec: Optional[Callable[[], None]] = None
+        if uid == 0:
+            owner_uids = {eng_st.st_uid, link_st.st_uid, parent_st.st_uid}
             target_uid = 0
             target_gid = 0
-            identity_failed = False
-            try:
-                eng_path = Path(engine_py)
-                resolved_eng = Path(os.path.realpath(eng_path))
-                eng_st = resolved_eng.lstat()
-                link_st = eng_path.lstat()
-                parent_st = eng_path.parent.lstat()
-                owner_uids = {eng_st.st_uid, link_st.st_uid, parent_st.st_uid}
-                if proj_uid > 0 and proj_uid in owner_uids:
-                    target_uid = proj_uid
-                    target_gid = proj_gid
-                elif eng_st.st_uid > 0:
-                    target_uid = eng_st.st_uid
-                    target_gid = eng_st.st_gid
-                elif link_st.st_uid > 0:
-                    target_uid = link_st.st_uid
-                    target_gid = link_st.st_gid
-                if engine_py != container_python and (
-                    (eng_st.st_mode & 0o022) != 0
-                    or (target_uid == 0 and eng_st.st_uid != 0)
-                ):
-                    identity_failed = True
-            except OSError:
-                target_uid = 0
-                if engine_py != container_python:
-                    identity_failed = True
-            if identity_failed:
-                self.log(
-                    f"[ISSUE-TRACKER] WARNING: engine interpreter identity check failed for {engine_py}; "
-                    "falling back to python3"
+            if proj_uid > 0 and proj_uid in owner_uids:
+                target_uid = proj_uid
+                target_gid = proj_gid
+            elif eng_st.st_uid > 0:
+                target_uid = eng_st.st_uid
+                target_gid = eng_st.st_gid
+            elif link_st.st_uid > 0:
+                target_uid = link_st.st_uid
+                target_gid = link_st.st_gid
+            if engine_py != container_python and target_uid == 0 and eng_st.st_uid != 0:
+                raise InterpreterIdentityError(
+                    f"unable to resolve non-root owner uid for user interpreter {engine_py}"
                 )
-                engine_py = "python3"
-                if proj_uid > 0:
-                    target_uid = proj_uid
-                    target_gid = proj_gid
-                else:
-                    target_uid = 0
-                    target_gid = 0
             if target_uid > 0:
                 op_name = ""
                 op_home = ""
@@ -5106,6 +5353,7 @@ class CollectorRun:
             self._trace_session = None
 
     def execute(self) -> int:
+        self.run_started_epoch = time.time()
         self.read_and_close_credentials_fd()
         self.enforce_operator_identity()
         self.install_periodic_trace()
@@ -5130,19 +5378,23 @@ class CollectorRun:
 
         self.apply_device_selector()
         if self.apply_bringup_avoidance_if_standalone():
+            self.apply_category_filter()
             self.record_planned_devices()
-            payload, _rc = build_collection_result_payload(self.planned_devices, self.device_failures)
+            payload, _rc = self.freeze_device_collection_counts()
             print(TASK_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
             self.log("========== cron finish ==========")
             return 0
 
         self.maybe_emit_target_plan_and_exit()
+        self.apply_category_filter()
         self.record_planned_devices()
+        if self.category == "link" and not self.planned_devices and not self.ufm_hosts:
+            self.log(f"[LINK] category=link has 0 link-capable targets in {self.area}/{self.collection_env or 'prod'} (not_applicable)")
 
         ufm_failed = False
         ufm_active = False
         ufm_keys_rejected = False
-        if self.ufm_hosts:
+        if self.ufm_hosts and self.category in {"all", "link"}:
             if not (self.base / "ufm-info").is_dir() and not (self.base / "ufm-ibdiagnet").is_dir():
                 self.log(
                     f"[UFM] ERROR: {self.base}/ufm-info 与 ufm-ibdiagnet 都不存在："
@@ -5160,6 +5412,10 @@ class CollectorRun:
             if not ok:
                 key_prepare_failed = True
             self.spx_hosts = self.retain_prepared_hosts(self.spx_hosts, self.eth_hosts)
+        elif self.spx_hosts and self.category == "link":
+            ok, self.spx_hosts = self.deploy_ssh_keys(self.spx_hosts, "ETH", ETH_SSH_USER, ETH_REMOTE_DIR)
+            if not ok:
+                key_prepare_failed = True
         if self.ib_hosts:
             ok, self.ib_hosts = self.deploy_ssh_keys(self.ib_hosts, "IB", IB_SSH_USER, IB_REMOTE_DIR)
             if not ok:
@@ -5190,18 +5446,18 @@ class CollectorRun:
                 self.ufm_run_status = "skipped"
                 self.ufm_run_reason = f"公钥准备时全部 UFM 被拒：{self.key_failure_reasons}"
 
-        if self.spx_hosts:
+        if self.spx_hosts and self.category in {"all", "link"}:
             ok, self.spx_hosts = self.exclude_vx_from_spx(self.spx_hosts, ETH_SSH_USER)
             if not ok:
                 self.log("[SPX] ERROR: platform filtering failed; aborting collection")
                 return 1
 
         collection_failed = False
-        if self.eth_hosts and not self.collect_eth_info():
+        if self.category in {"all", "device"} and self.eth_hosts and not self.collect_eth_info():
             collection_failed = True
-        if self.spx_hosts and not self.collect_spx_link():
+        if self.category in {"all", "link"} and self.spx_hosts and not self.collect_spx_link():
             collection_failed = True
-        if self.area == "ethernet" and not self.eth_archive and self.planned_devices:
+        if self.area == "ethernet" and self.category in {"all", "device"} and not self.eth_archive and self.planned_devices:
             fail_ts = f"{_now_utc().strftime('%Y%m%d-%H%M')}-{self.collection_env or 'prod'}-failed"
             try:
                 self.persist_eth_plan_snapshot(fail_ts, "")
@@ -5210,38 +5466,45 @@ class CollectorRun:
 
         if ufm_active and not self.ufm_info_start():
             ufm_failed = True
-        if self.ib_hosts and not self.collect_ib_info():
+        if self.category in {"all", "device"} and self.ib_hosts and not self.collect_ib_info():
             collection_failed = True
         if ufm_active and not self.ufm_info_fetch():
             ufm_failed = True
-        if ufm_active and not self.ufm_ibdiag_start():
+        if ufm_active and self.category == "all" and not self.ufm_ibdiag_start():
             ufm_failed = True
-        if self.ib_hosts and not self.collect_ib_link():
+        if self.category in {"all", "link"} and self.ib_hosts and not self.collect_ib_link():
             collection_failed = True
-        if ufm_active and not self.ufm_ibdiag_fetch():
+        if ufm_active and self.category == "all" and not self.ufm_ibdiag_fetch():
             ufm_failed = True
-        if ufm_active:
+        if ufm_active and self.category == "all":
             self.ufm_ibdiag_record()
 
-        if self.nv_hosts and not self.collect_nv_info():
+        if self.category in {"all", "device"} and self.nv_hosts and not self.collect_nv_info():
             collection_failed = True
-        if self.nv_hosts and not self.collect_nv_link():
+        if self.category in {"all", "link"} and self.nv_hosts and not self.collect_nv_link():
             collection_failed = True
+
+        # Immediately freeze SSH device counts `(planned, succeeded, failed_count, failed_devices)` BEFORE any post-processing!
+        frozen_payload, frozen_result_rc = self.freeze_device_collection_counts()
+        self.postprocess_status = "ok"
+        self.postprocess_errors = []
+        self.publication_status = "ok"
+        self.publication_errors = []
 
         # Post-collection analysis, switch-status & monitor.html refresh
         post_collect = self.base / "post-collect.py"
         html_generator = self.http_root / "monitor/generate-monitor-html.py"
         env_scope = self.collection_env or "prod"
         eth_publish_allowed = True
-        post_report_errors: list[str] = []
 
         # Domain 10: Switch status (runs BEFORE MONITOR-HTML so fresh statuses appear on first pass)
         if env_scope == "prod":
-            if not self.eth_archive:
-                self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
-            self.switch_status("ib", self.ib_info_archive, self.planned_devices)
-            self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
-            if self.ufm_candidates:
+            if self.category in {"all", "device"}:
+                if not self.eth_archive:
+                    self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
+                self.switch_status("ib", self.ib_info_archive, self.planned_devices)
+                self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
+            if self.ufm_candidates and (self.category == "all" or self.ufm_info_archive):
                 self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
 
         if self.eth_archive:
@@ -5268,10 +5531,12 @@ class CollectorRun:
                 )
                 if post_rc == 1:
                     self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
-                    post_report_errors.append("ETH validation report or monitor.html refresh failed")
+                    self.postprocess_status = "failed"
+                    self.postprocess_errors.append("ETH validation report or monitor.html refresh failed")
             elif not post_collect.is_file():
                 self.log(f"[ETH-CLOSED-LOOP] ERROR: missing post-collection script: {post_collect}")
-                post_report_errors.append("ETH validation report or monitor.html refresh failed")
+                self.postprocess_status = "failed"
+                self.postprocess_errors.append("ETH validation report or monitor.html refresh failed")
             else:
                 if env_scope == "prod" and self.eth_archive_full_complete:
                     eth_publish_allowed = self._check_publish_every_cycles("eth", self.eth_archive)
@@ -5322,7 +5587,8 @@ class CollectorRun:
                     post_rc = self.with_report_writer(eth_reports, _run_sync_eth)
                 if post_rc != 0:
                     self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
-                    post_report_errors.append("ETH validation report or monitor.html refresh failed")
+                    self.postprocess_status = "failed"
+                    self.postprocess_errors.append("ETH validation report or monitor.html refresh failed")
 
         elif self.info_archive or self.link_archive or self.ufm_collected:
             if self.ufm_ibdiag_archive:
@@ -5375,7 +5641,9 @@ class CollectorRun:
                     if line:
                         self.log(f"[NVL-CLOSED-LOOP][stderr] {line}")
                 if r_nvl.returncode != 0:
-                    self.log("[NVL-CLOSED-LOOP] WARN: NVLink post-collection handoff failed")
+                    self.log("[NVL-CLOSED-LOOP] ERROR: NVLink post-collection handoff failed")
+                    self.postprocess_status = "failed"
+                    self.postprocess_errors.append("NVLink post-collection handoff failed")
 
             if os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
                 self.log(f"[MONITOR-HTML] deferred scope={env_scope} (HTTP_TOPOLOGY_REFRESH_DEFER_HTML=1)")
@@ -5385,12 +5653,14 @@ class CollectorRun:
                     page_rc = self.run_root_step("MONITOR-HTML", html_generator, html_flag, env_scope, "--no-p2p-convert")
                     if page_rc == 1:
                         self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
-                        post_report_errors.append("monitor.html refresh failed")
+                        self.publication_status = "failed"
+                        self.publication_errors.append("monitor.html refresh failed")
                     elif page_rc == 0:
                         self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
                 elif not html_generator.is_file():
                     self.log(f"[MONITOR-HTML] ERROR: missing generator: {html_generator}")
-                    post_report_errors.append("monitor.html refresh failed")
+                    self.publication_status = "failed"
+                    self.publication_errors.append("monitor.html refresh failed")
                 else:
                     r_html = _run_cmd([_python_bin(), str(html_generator), html_flag, env_scope], stdin=subprocess.DEVNULL)
                     if r_html.stdout:
@@ -5399,7 +5669,8 @@ class CollectorRun:
                         sys.stderr.write(r_html.stderr)
                     if r_html.returncode != 0:
                         self.log("[MONITOR-HTML] ERROR: monitor.html refresh failed")
-                        post_report_errors.append("monitor.html refresh failed")
+                        self.publication_status = "failed"
+                        self.publication_errors.append("monitor.html refresh failed")
                     else:
                         self.log(f"[MONITOR-HTML] refreshed scope={env_scope}")
 
@@ -5417,7 +5688,8 @@ class CollectorRun:
                 and self.eth_archive_full_complete
                 and not self.eth_post_dispatched_async
                 and eth_publish_allowed
-                and not post_report_errors
+                and self.postprocess_status == "ok"
+                and self.publication_status == "ok"
             ):
                 self.issue_tracker_sync("eth")
             if (
@@ -5429,7 +5701,7 @@ class CollectorRun:
                 if self._check_publish_every_cycles("ib", self.ufm_ibdiag_archive):
                     self.issue_tracker_sync("ib")
 
-        if ufm_active or ufm_keys_rejected:
+        if (ufm_active or ufm_keys_rejected) and self.category == "all":
             if not self.ufm_run_record_write():
                 ufm_failed = True
 
@@ -5447,14 +5719,15 @@ class CollectorRun:
         self.rotate_log(self.base / "cronjob.log")
         self.cleanup_shared_reports(self.http_root / "monitor/99-output-p2p")
 
-        # Domain 12: Structured task result & v2 sidecar publication
+        # Domain 12: Structured task result & v2 sidecar publication (strictly preserving frozen device counts!)
         ufm_note = " and UFM warnings" if ufm_failed else ""
         if collection_failed:
             self.emit_failed_collection_result()
             self.log(f"========== cron finish with errors{ufm_note} ==========")
             return 1
 
-        payload, result_rc = build_collection_result_payload(self.planned_devices, self.device_failures)
+        payload = dict(frozen_payload)
+        result_rc = frozen_result_rc
         result_line = TASK_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         if result_rc != 0:
             sys.stdout.write(result_line)
@@ -5462,10 +5735,20 @@ class CollectorRun:
             self.log(f"========== cron finish: every selected device failed{ufm_note} ==========")
             return 1
 
-        if post_report_errors:
+        if self.postprocess_status == "failed" or self.publication_status == "failed":
+            stage_doc = {
+                "category": self.category,
+                "postprocess_status": self.postprocess_status,
+                "publication_status": self.publication_status,
+                "planned": payload["planned"],
+                "succeeded": payload["succeeded"],
+                "failed_count": payload["failed_count"],
+            }
+            print(STAGE_STATUS_PREFIX + json.dumps(stage_doc, ensure_ascii=False, separators=(",", ":")), flush=True)
+            combined_errors = [*self.postprocess_errors, *self.publication_errors]
             self.emit_failed_collection_result(
                 base_payload=payload,
-                publication_error="; ".join(post_report_errors),
+                publication_error="; ".join(combined_errors),
             )
             self.log(f"========== cron finish with errors{ufm_note} ==========")
             return 1
@@ -5486,6 +5769,8 @@ class CollectorRun:
                 str(res_file),
                 "--planned-file",
                 str(plan_file),
+                "--category",
+                self.category,
             ]
             if self.info_archive:
                 em_args.extend(["--info", self.info_archive])
@@ -5515,21 +5800,32 @@ class CollectorRun:
                 text=True,
                 check=False,
             )
-            if em_res.stdout:
-                sys.stdout.write(em_res.stdout)
-                sys.stdout.flush()
             if em_res.stderr:
                 sys.stderr.write(em_res.stderr)
             if em_res.returncode != 0:
+                self.publication_status = "failed"
                 err_tail = " ".join((em_res.stderr or "").strip().split())
                 pub_msg = (
                     f"v2 evidence publication failed (exit {em_res.returncode}): {err_tail}"
                     if err_tail
                     else f"v2 evidence publication failed (exit {em_res.returncode})"
                 )
+                self.publication_errors.append(pub_msg)
+                stage_doc = {
+                    "category": self.category,
+                    "postprocess_status": self.postprocess_status,
+                    "publication_status": self.publication_status,
+                    "planned": payload["planned"],
+                    "succeeded": payload["succeeded"],
+                    "failed_count": payload["failed_count"],
+                }
+                print(STAGE_STATUS_PREFIX + json.dumps(stage_doc, ensure_ascii=False, separators=(",", ":")), flush=True)
                 self.emit_failed_collection_result(payload, publication_error=pub_msg)
                 self.log("========== cron finish: v2 evidence publication failed ==========")
                 return 1
+            if em_res.stdout:
+                sys.stdout.write(em_res.stdout)
+                sys.stdout.flush()
         else:
             sys.stdout.write(result_line)
             sys.stdout.flush()

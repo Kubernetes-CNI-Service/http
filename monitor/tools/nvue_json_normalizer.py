@@ -1,0 +1,647 @@
+"""Layer-2 pure fact normalizer for NVUE JSON & switch collection bundles (`v3.1.25` `R25-19`).
+
+Pure Python standard library only (zero `argparse`, zero CLI entrypoint, and zero imports
+of `health_classifier`, threshold configs, HTML renderers, or legacy table-header modules).
+Parses JSON via `json.loads(..., object_pairs_hook=reject_duplicate_keys)` and manages `0600`
+atomic caches at `<project>/99-output-monitor/.fact-cache/<scope>/<sha256>.<NORMALIZER_VERSION>.json`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+import copy, hashlib, json, math, os, re, secrets, tarfile
+
+NORMALIZER_VERSION = "v3.1.25-fact-1"
+SCHEMA_VERSION = 1
+_SCOPE_RE, _SHA256_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"), re.compile(r"^[0-9a-f]{64}$")
+_CMD_SEC_RE, _SHELL_TAIL_RE = re.compile(r"^# Execute Command:\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\s*2>/dev/null\s*(?:\|\|\s*true)?\s*$")
+_DEV_HDR_RE, _SW_TYPE_RE = re.compile(r"^Device:\s*(\S+)\s*$", re.MULTILINE), re.compile(r"^Switch Type:\s*([A-Za-z0-9_-]+)(?:\s*\(([^)]+)\))?", re.MULTILINE)
+_CTIME_RE = re.compile(r"^Collect Time:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s*$", re.MULTILINE)
+_MAC_SEP_RE, _MAC_HEX_RE, _NAT_RE = re.compile(r"[.:-]"), re.compile(r"^[0-9a-fA-F]{12}$"), re.compile(r"(\d+)")
+_MW_RE = re.compile(r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*mW\b", re.IGNORECASE)
+_DBM_RE, _NINF_RE = re.compile(r"(?:/\s*)?([-+]?(?:\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|inf|nan))\s*dBm\b", re.IGNORECASE), re.compile(r"(?:/\s*)?-\s*inf\s*dBm\b", re.IGNORECASE)
+
+_VIRT_PREFIXES = ("vxlan", "vtep", "nve", "tunnel", "lo", "br", "vlan", "mgmt", "docker", "dummy", "peerlink", "svi", "cpu")
+_VIRT_PORTS = frozenset({"lo", "eth0", "mgmt", "br_default", "cpu", "host", "peerlink"})
+_NON_DYN_FDB = frozenset({"permanent", "static", "self", "local", "evpn", "remote", "extern_learn", "extern-learn", "router"})
+_KNOWN_IF_KEYS = frozenset({"name", "interface", "type", "admin-status", "admin_status", "oper-status", "oper_status", "state", "speed", "mtu", "effective-ber", "effective_ber", "link", "phy", "stats", "counters", "lldp", "lldp_neighbors", "transceiver", "description", "ip"})
+_KNOWN_LINK_KEYS = frozenset({"admin-status", "admin_status", "oper-status", "oper_status", "state", "speed", "mtu", "carrier-transitions", "carrier_transitions", "oper-status-last-change", "oper_status_last_change", "phy", "stats", "counters", "fec"})
+_KNOWN_XCVR_KEYS = frozenset({"module", "present", "status", "diagnostics-status", "diagnostics_status", "vendor", "vendor-name", "part-number", "part_number", "serial-number", "serial_number", "cable-type", "cable_type", "temperature", "temperature_c", "high-alarm-threshold", "high-warn-threshold", "low-warn-threshold", "low-alarm-threshold", "channels", "alarm", "warning", "fault", "raw_reason"})
+_SNAP_KEYS = ("schema_version", "normalizer_version", "device", "collection_quality", "config_projection_safe", "bridge_fdb", "interfaces")
+_CACHE_KEYS = ("schema_version", "normalizer_version", "scope", "archive_sha256", "devices", "cache_path", "cache_hit")
+_DOM_TH_KEYS = ("high_alarm", "high_warn", "low_warn", "low_alarm")
+
+
+class DuplicateJsonKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys at the same object level."""
+    def __init__(self, key: str, message: str | None = None) -> None:
+        self.key = str(key)
+        super().__init__(message or f"duplicate JSON key rejected: {self.key!r}")
+
+
+def reject_duplicate_keys(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` `object_pairs_hook` rejecting duplicate keys in any JSON object."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DuplicateJsonKeyError(key)
+        obj[key] = value
+    return obj
+
+
+def loads_strict_json(raw: str | bytes) -> Any:
+    """Parse UTF-8 JSON while strictly rejecting duplicate object keys."""
+    return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw), object_pairs_hook=reject_duplicate_keys)
+
+
+def _nat_key(text: str) -> list[int | str]:
+    return [int(p) if p.isdigit() else p.casefold() for p in _NAT_RE.split(str(text))]
+
+def _canon_id(raw_name: str) -> str:
+    cleaned = str(raw_name or "").strip().rstrip(".")
+    return cleaned.split(".", 1)[0].casefold() if cleaned else "unknown"
+
+def _norm_unicast_mac(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    hx = _MAC_SEP_RE.sub("", value.strip())
+    low = hx.lower() if _MAC_HEX_RE.fullmatch(hx) else ""
+    return "" if (not low or low == "000000000000" or (int(low[:2], 16) & 1) != 0) else ":".join(low[i:i + 2] for i in range(0, 12, 2))
+
+def _to_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return value if isinstance(value, int) else (int(value) if math.isfinite(value) and value.is_integer() else None)
+    s = str(value).strip().replace(",", "")
+    return int(s, 10) if re.fullmatch(r"[-+]?\d+", s) else None
+
+def _to_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(float(value)) else None
+    s = re.sub(r"\s*°?\s*C\s*$", "", str(value).strip(), flags=re.IGNORECASE)
+    if not s or s.casefold() in {"-", "na", "n/a", "none", "null"}:
+        return None
+    try:
+        fv = float(s)
+    except ValueError:
+        return None
+    return fv if math.isfinite(fv) else None
+
+def _mw_dbm(value: Any) -> tuple[float | None, float | None, bool]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (None, float(value) if math.isfinite(float(value)) else None, float(value) == float("-inf"))
+    if not isinstance(value, str) or not value.strip():
+        return (None, None, False)
+    s = value.strip()
+    ninf = bool(_NINF_RE.search(s)) or s.casefold() in {"-inf", "-infinity"}
+    m_mw, m_dbm = _MW_RE.search(s), _DBM_RE.search(s)
+    mw = float(m_mw.group(1)) if m_mw and math.isfinite(float(m_mw.group(1))) else None
+    dbm = (float(m_dbm.group(1)) if math.isfinite(float(m_dbm.group(1))) else None) if m_dbm else (_to_float(s) if not m_mw and not ninf else None)
+    return (mw, dbm, ninf)
+
+def _expand_sel(selector: str) -> list[str]:
+    key = str(selector).strip()
+    if "," not in key and not re.search(r"\d-\d", key):
+        return [key]
+    out: list[str] = []
+    for tok in (t.strip() for t in key.split(",")):
+        if (mb := re.fullmatch(r"([A-Za-z_][A-Za-z_-]*)(\d+)(?:-(\d+))?s(\d+)(?:-(\d+))?", tok)) and int(mb.group(3) or mb.group(2)) >= int(mb.group(2)) and int(mb.group(5) or mb.group(4)) >= int(mb.group(4)) and (int(mb.group(3) or mb.group(2)) - int(mb.group(2)) + 1) * (int(mb.group(5) or mb.group(4)) - int(mb.group(4)) + 1) <= 1024:
+            out.extend(f"{mb.group(1)}{maj}s{mn}" for maj in range(int(mb.group(2)), int(mb.group(3) or mb.group(2)) + 1) for mn in range(int(mb.group(4)), int(mb.group(5) or mb.group(4)) + 1))
+        elif (mr := re.fullmatch(r"([A-Za-z_][A-Za-z_-]*)(\d+)(?:-(\d+))?", tok)) and int(mr.group(3) or mr.group(2)) >= int(mr.group(2)) and (int(mr.group(3) or mr.group(2)) - int(mr.group(2)) + 1) <= 1024:
+            out.extend(f"{mr.group(1)}{num}" for num in range(int(mr.group(2)), int(mr.group(3) or mr.group(2)) + 1))
+        else:
+            return [key]
+    return out or [key]
+
+
+class _KeyedMappingMixin(Mapping[str, Any]):
+    _KEYS = ()
+    def __getitem__(self, key: str) -> Any:
+        if key == "cache_path" and "cache_path" in self._KEYS:
+            return str(getattr(self, "cache_path"))
+        if key in self._KEYS:
+            return getattr(self, key)
+        raise KeyError(key)
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._KEYS)
+    def __len__(self) -> int:
+        return len(self._KEYS)
+
+
+@dataclass(frozen=True)
+class SwitchFactSnapshot(_KeyedMappingMixin):
+    """Immutable Layer-2 pure fact snapshot supporting both attribute and Mapping access."""
+    _KEYS = _SNAP_KEYS
+    schema_version: int
+    normalizer_version: str
+    device: dict[str, Any]
+    collection_quality: dict[str, Any]
+    config_projection_safe: dict[str, Any]
+    bridge_fdb: list[dict[str, Any]]
+    interfaces: dict[str, dict[str, Any]]
+    def to_dict(self) -> dict[str, Any]:
+        return {k: copy.deepcopy(getattr(self, k)) for k in _SNAP_KEYS}
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> SwitchFactSnapshot:
+        return cls(int(doc.get("schema_version", SCHEMA_VERSION)), str(doc.get("normalizer_version") or NORMALIZER_VERSION), copy.deepcopy(dict(doc.get("device") or {})), copy.deepcopy(dict(doc.get("collection_quality") or {})), copy.deepcopy(dict(doc.get("config_projection_safe") or {})), copy.deepcopy(list(doc.get("bridge_fdb") or [])), copy.deepcopy(dict(doc.get("interfaces") or {})))
+
+
+@dataclass(frozen=True)
+class FactCacheBundle(_KeyedMappingMixin):
+    """Versioned archive-level cache container holding per-switch `SwitchFactSnapshot` entries."""
+    _KEYS = _CACHE_KEYS
+    schema_version: int
+    normalizer_version: str
+    scope: str
+    archive_sha256: str
+    devices: dict[str, SwitchFactSnapshot]
+    cache_path: Path
+    cache_hit: bool
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {"schema_version": self.schema_version, "normalizer_version": self.normalizer_version, "scope": self.scope, "archive_sha256": self.archive_sha256, "devices": {did: snap.to_dict() for did, snap in sorted(self.devices.items())}}
+
+
+def _parse_uptime(raw: Any) -> int | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw) if raw >= 0 and math.isfinite(float(raw)) else None
+    text = str(raw or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return int(float(text))
+    total, hit = 0, False
+    for pat, mult in ((r"(\d+)\s*week", 604800), (r"(\d+)\s*day", 86400), (r"(\d+)\s*hour", 3600), (r"(\d+)\s*min", 60), (r"(\d+)\s*sec", 1)):
+        if m := re.search(pat, text, re.IGNORECASE):
+            total, hit = total + int(m.group(1)) * mult, True
+    if mh := re.search(r"(?:,\s*|\b)(\d+):(\d{2})(?::(\d{2}))?\b", text):
+        total, hit = total + int(mh.group(1)) * 3600 + int(mh.group(2)) * 60 + int(mh.group(3) or 0), True
+    return total if hit else None
+
+
+def _norm_fec(val: Any) -> str:
+    if isinstance(val, bool):
+        return "off" if val is False else "on"
+    s = str(val).strip()
+    return s.lower() if s.casefold() in {"off", "on", "auto", "rs", "baser", "none"} else s
+
+
+def _norm_cfg_tree(node: Any, *, pk: str = "") -> Any:
+    if isinstance(node, list):
+        return [_norm_cfg_tree(i, pk=pk) for i in node]
+    if not isinstance(node, Mapping):
+        return _norm_fec(node) if (pk == "fec" and node is not None) else copy.deepcopy(node)
+    return {(sk := (f"{rk // 60}:{rk % 60}" if pk == "route-target" and isinstance(rk, int) and not isinstance(rk, bool) else str(rk))): _norm_cfg_tree(rv, pk=sk) for rk, rv in node.items()}
+
+
+def _extract_cfg_safe(raw_cfg: Any) -> dict[str, Any]:
+    sdict: dict[str, Any] = {}
+    if isinstance(raw_cfg, list):
+        for item in raw_cfg:
+            if isinstance(item, Mapping) and isinstance(item.get("set"), Mapping):
+                sdict.update(_norm_cfg_tree(item["set"]))
+    elif isinstance(raw_cfg, Mapping):
+        sdict = _norm_cfg_tree(raw_cfg["set"] if isinstance(raw_cfg.get("set"), Mapping) else raw_cfg)
+
+    def _scan_rt(sub: Any, bkt: set[str]) -> None:
+        if isinstance(sub, Mapping):
+            for k, v in sub.items():
+                if k == "route-target" and isinstance(v, Mapping):
+                    bkt.update(s for rk in v.keys() if (s := (f"{rk // 60}:{rk % 60}" if isinstance(rk, int) and not isinstance(rk, bool) else str(rk).strip())))
+                else:
+                    _scan_rt(v, bkt)
+        elif isinstance(sub, list):
+            for item in sub:
+                _scan_rt(item, bkt)
+
+    vrf_rts: dict[str, list[str]] = {}
+    for vn, vb in (sdict["vrf"].items() if isinstance(sdict.get("vrf"), Mapping) else ()):
+        found: set[str] = set()
+        _scan_rt(vb, found)
+        if found:
+            vrf_rts[str(vn)] = sorted(found, key=_nat_key)
+
+    port_fec: dict[str, str] = {}
+    for sel, ib in (sdict["interface"].items() if isinstance(sdict.get("interface"), Mapping) else ()):
+        if isinstance(ib, Mapping) and (rf := (ib["link"].get("fec") if isinstance(ib.get("link"), Mapping) else ib.get("fec"))) is not None:
+            fs = _norm_fec(rf)
+            for p in _expand_sel(str(sel)):
+                port_fec[p] = fs
+    return {"vrf_route_targets_str_keys": vrf_rts, "port_fec_mode": dict(sorted(port_fec.items(), key=lambda kv: _nat_key(kv[0]))), "nvue_set": sdict}
+
+
+def _is_phys_port(port_name: str) -> bool:
+    p = str(port_name or "").strip()
+    low = p.casefold()
+    return bool(p) and low not in _VIRT_PORTS and not low.startswith(_VIRT_PREFIXES) and not low.startswith("bond")
+
+
+def _extract_fdb(fdb_json: Any, mac_tbl: Any, bonds: Mapping[str, Sequence[str]]) -> list[dict[str, Any]]:
+    by_pm: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _rec(rport: Any, rmac: Any, rvlan: Any, src: str) -> None:
+        p = str(rport or "").strip()
+        if p.casefold().startswith("bond"):
+            sl = bonds.get(p.casefold()) or bonds.get(p) or ()
+            p = str(sl[0]) if len(sl) == 1 and _is_phys_port(sl[0]) else ""
+        elif not _is_phys_port(p):
+            p = ""
+        if p and (mac := _norm_unicast_mac(rmac)):
+            vl = _to_int(rvlan)
+            if (p, mac) not in by_pm:
+                by_pm[(p, mac)] = {"port": p, "mac": mac, "vlan": vl, "source": src}
+            elif by_pm[(p, mac)]["vlan"] is None and vl is not None:
+                by_pm[(p, mac)]["vlan"] = vl
+
+    for e in (fdb_json if isinstance(fdb_json, list) else ()):
+        if isinstance(e, Mapping) and not any(e.get(k) for k in ("dst", "vni", "nhid", "remote_vtep", "remote-vtep", "extern_learn", "self", "permanent", "local")):
+            fl = {str(f).strip().casefold() for f in e["flags"]} if isinstance(e.get("flags"), list) else set()
+            if str(e.get("state") or "").strip().casefold() not in _NON_DYN_FDB and not (fl & _NON_DYN_FDB):
+                _rec(e.get("ifname") or e.get("port") or e.get("dev"), e.get("mac"), e.get("vlan"), "bridge_fdb_json")
+
+    def _insp_nvue(mv: Any, e: Mapping[str, Any], iv: Any) -> None:
+        if any(e.get(rk) for rk in ("dst", "remote-vtep", "remote_vtep", "vtep", "remote-ip", "extern-learn", "extern_learn")) or str(e.get("entry-type") or e.get("type") or e.get("state") or "").strip().casefold() in _NON_DYN_FDB:
+            return
+        rf = e.get("flags")
+        if (isinstance(rf, Mapping) and ({k.casefold() for k, fv in rf.items() if fv is not False} & _NON_DYN_FDB)) or (isinstance(rf, list) and ({str(x).strip().casefold() for x in rf} & _NON_DYN_FDB)):
+            return
+        rp = next(iter(e["interface"].keys())) if isinstance(e.get("interface"), Mapping) and len(e["interface"]) == 1 else (e.get("interface") or e.get("port") or e.get("ifname"))
+        rv = next(iter(e["vlan"].keys())) if isinstance(e.get("vlan"), Mapping) and len(e["vlan"]) == 1 else e.get("vlan", iv)
+        _rec(rp, mv, rv, "nvue_mac_table_json")
+
+    def _walk(node: Any, iv: Any = None) -> None:
+        if isinstance(node, list):
+            for it in node:
+                if isinstance(it, Mapping):
+                    _insp_nvue(it.get("mac"), it, iv)
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                if (mc := _norm_unicast_mac(k)) and isinstance(v, Mapping):
+                    _insp_nvue(mc, v, iv)
+                elif k in {"mac-table", "mac", "entries", "vlan"} and isinstance(v, (Mapping, list)):
+                    _walk(v, iv)
+                elif re.fullmatch(r"\d+", str(k)) and isinstance(v, (Mapping, list)):
+                    _walk(v, int(k))
+
+    _walk(mac_tbl)
+    return [by_pm[k] for k in sorted(by_pm.keys(), key=lambda pair: (_nat_key(pair[0]), pair[1]))]
+
+
+def _parse_lldp_map(lldp_json: Any) -> dict[str, list[dict[str, Any]]]:
+    by_if: dict[str, list[dict[str, Any]]] = {}
+
+    def _one(rn: Mapping[str, Any], fh: str = "", fr: str = "") -> dict[str, Any]:
+        rh, cid, ctype, sdescr, mips = str(rn.get("remote_host") or rn.get("remote-host") or rn.get("system-name") or fh or "").strip(), "", "", "", []
+        if isinstance(ch := rn.get("chassis"), Mapping):
+            for cn, cv in ([("", ch)] if ("id" in ch or "descr" in ch) else list(ch.items())):
+                if cn and not rh and str(cn).strip() != "id":
+                    rh = str(cn).strip()
+                if isinstance(cv, Mapping):
+                    if isinstance(ib := cv.get("id"), Mapping):
+                        cid, ctype = str(ib.get("value") or "").strip(), str(ib.get("type") or "").strip()
+                    sdescr = str(cv.get("descr") or "").strip()
+                    rips = cv.get("mgmt-ip")
+                    mips = [str(x).strip() for x in rips if str(x).strip()] if isinstance(rips, list) else ([str(rips).strip()] if rips else [])
+        cid = cid or str(rn.get("chassis_id") or rn.get("chassis-id") or "").strip()
+        pb = rn.get("port")
+        pid = str((pb["id"].get("value") if isinstance(pb.get("id"), Mapping) else pb.get("id")) or "").strip() if isinstance(pb, Mapping) else ""
+        pds = str(pb.get("descr") or "").strip() if isinstance(pb, Mapping) else ""
+        pid = pid or str(rn.get("remote_port_id") or rn.get("remote-port-id") or rn.get("remote_port") or rn.get("remote-port") or "").strip()
+        pds = pds or str(rn.get("remote_port_descr") or rn.get("remote-port-descr") or "").strip()
+        ep = pid if (pid and not _norm_unicast_mac(pid)) else (pds or pid)
+        return {"remote_host": rh, "remote_port": ep, "remote_port_id": pid or ep, "remote_port_descr": pds, "chassis_id": cid, "chassis_id_type": ctype, "mgmt_ips": mips, "sys_descr": sdescr, "rid": str(rn.get("rid") or fr or "").strip()}
+
+    def _add(ifn: str, rec: dict[str, Any]) -> None:
+        if ifn and any((rec["remote_host"], rec["remote_port"], rec["chassis_id"])):
+            bkt = by_if.setdefault(ifn, [])
+            sig = (rec["remote_host"], rec["remote_port"], rec["chassis_id"], rec["rid"])
+            if not any((x["remote_host"], x["remote_port"], x["chassis_id"], x["rid"]) == sig for x in bkt):
+                bkt.append(rec)
+
+    root = lldp_json["lldp"] if isinstance(lldp_json, Mapping) and "lldp" in lldp_json else lldp_json
+    ic = root["interface"] if isinstance(root, Mapping) and "interface" in root else root
+    pairs = [p for it in ic if isinstance(it, Mapping) for p in it.items()] if isinstance(ic, list) else (list(ic.items()) if isinstance(ic, Mapping) else [])
+    for ifn, rv in pairs:
+        if isinstance(rv, list):
+            for el in rv:
+                if isinstance(el, Mapping):
+                    _add(str(ifn), _one(el))
+        elif isinstance(rv, Mapping):
+            nm = rv.get("neighbor") or rv.get("neighbors")
+            if isinstance(nm, Mapping):
+                for nk, nv in nm.items():
+                    if isinstance(nv, Mapping):
+                        _add(str(ifn), _one(nv, fh=str(nk), fr=str(nk)))
+            elif isinstance(nm, list):
+                for idx, nv in enumerate(nm, 1):
+                    if isinstance(nv, Mapping):
+                        _add(str(ifn), _one(nv, fr=str(idx)))
+            else:
+                _add(str(ifn), _one(rv))
+    return by_if
+
+
+def _parse_xcvr_mod(mod_name: str, rm: Mapping[str, Any]) -> dict[str, Any]:
+    tb = rm.get("temperature")
+    tc = _to_float(tb.get("temperature", tb.get("current", tb.get("value")))) if isinstance(tb, Mapping) else _to_float(rm.get("temperature_c", tb))
+    tth = {tk: (_to_float(tb.get(f"{tk.replace('_', '-')}-threshold", tb.get(tk))) if isinstance(tb, Mapping) else (_to_float(rm.get("high-alarm-threshold")) if tk == "high_alarm" else None)) for tk in _DOM_TH_KEYS}
+
+    def _ch(cn: int, d: str, dobj: Mapping[str, Any], lobj: Mapping[str, Any]) -> dict[str, Any]:
+        mw, dbm, ninf = _mw_dbm(dobj.get("power", dobj.get("power_dbm", dobj.get("value"))))
+        mw = _to_float(dobj.get("power_mw")) if (mw is None and "power_mw" in dobj) else mw
+        dbm = _to_float(dobj.get("power_dbm")) if (dbm is None and "power_dbm" in dobj) else dbm
+        rth = dobj["thresholds_dbm"] if isinstance(dobj.get("thresholds_dbm"), Mapping) else {}
+        th_dbm = {tk: (_to_float(rth[tk]) if tk in rth else _mw_dbm(dobj.get(f"{tk.replace('_', '-')}-threshold"))[1]) for tk in _DOM_TH_KEYS}
+        rnf = dobj.get("native_flags")
+        al, wn = (bool(rnf.get("alarm")), bool(rnf.get("warning"))) if isinstance(rnf, Mapping) else (False, False)
+        rsn = [str(rnf["raw_reason"])] if (isinstance(rnf, Mapping) and rnf.get("raw_reason")) else []
+        for fk, is_al in ((f"{d}-los", True), (f"{d}_los", True), (f"{d}-fault", True), (f"{d}_fault", True), (f"{d}-cdr-lol", True), ("high-alarm", True), ("low-alarm", True), ("high-warn", False), ("low-warn", False)):
+            fv = dobj.get(fk, lobj.get(fk))
+            if fv is True or str(fv or "").strip().casefold() in {"true", "alarm", "warn", "on", "yes"}:
+                al, wn = (True, wn) if is_al else (al, True)
+                rsn.append(fk.replace("-", "_"))
+        if ninf and f"{d}_no_light" not in rsn:
+            rsn.append(f"{d}_no_light")
+        return {"channel": cn, "lane": f"CH{cn}", "direction": d, "power_mw": mw, "power_dbm": dbm, "thresholds_dbm": th_dbm, "native_flags": {"alarm": al, "warning": wn, "raw_reason": ",".join(rsn)}}
+
+    chs: list[dict[str, Any]] = []
+    if isinstance(rc := rm.get("channels"), list):
+        chs.extend(_ch(_to_int(ci.get("channel")) or i, str(ci.get("direction") or "rx").strip().lower(), ci, ci) for i, ci in enumerate(rc, 1) if isinstance(ci, Mapping))
+    elif isinstance(rc, Mapping):
+        for ck, cv in sorted(rc.items(), key=lambda kv: _nat_key(str(kv[0]))):
+            if isinstance(cv, Mapping):
+                cn = int(m.group(1)) if (m := re.search(r"(\d+)", str(ck))) else 1
+                chs.extend(_ch(cn, dn, cv[dk], cv) for dn, dk in (("rx", "rx-power"), ("tx", "tx-power")) if isinstance(cv.get(dk), Mapping))
+    for k, v in sorted(rm.items(), key=lambda kv: _nat_key(str(kv[0]))):
+        if (mc := re.match(r"^channel[-_](\d+)$", str(k), re.IGNORECASE)) and isinstance(v, Mapping):
+            chs.extend(_ch(int(mc.group(1)), dn, v[dk], v) for dn, dk in (("rx", "rx-power"), ("tx", "tx-power")) if isinstance(v.get(dk), Mapping))
+
+    unm = {str(k): copy.deepcopy(v) for k, v in rm.items() if str(k) not in _KNOWN_XCVR_KEYS and not re.match(r"^channel[-_]\d+$", str(k), re.IGNORECASE)}
+    pres = rm["present"] if isinstance(rm.get("present"), bool) else (str(rm.get("status") or "").strip().casefold() not in {"absent", "removed", "not present", "non present"})
+    mal, mwn = any(c["native_flags"]["alarm"] for c in chs) or bool(rm.get("alarm") or rm.get("fault")), any(c["native_flags"]["warning"] for c in chs) or bool(rm.get("warning"))
+    return {
+        "module": mod_name, "present": bool(pres), "vendor": str(rm.get("vendor") or rm.get("vendor-name") or "").strip(),
+        "part_number": str(rm.get("part_number") or rm.get("part-number") or "").strip(),
+        "serial_number": str(rm.get("serial_number") or rm.get("serial-number") or "").strip(),
+        "cable_type": str(rm.get("cable_type") or rm.get("cable-type") or "").strip(), "temperature_c": tc, "temperature_thresholds_c": tth,
+        "native_flags": {"alarm": mal, "warning": mwn, "raw_reason": ";".join(c["native_flags"]["raw_reason"] for c in chs if c["native_flags"]["raw_reason"])},
+        "channels": chs, "unmapped_raw_fields": unm,
+    }
+
+
+def _mod_for_if(ifname: str) -> str:
+    low = ifname.strip().lower()
+    m = re.match(r"^(swp\d+)s\d+$", low) or re.match(r"^(sw\d+)p\d+$", low)
+    return m.group(1) if m else low
+
+
+def _parse_cli_if_table(text: str) -> dict[str, dict[str, Any]]:
+    lines = text.splitlines()
+    hi = next((i for i, ln in enumerate(lines) if "Interface" in ln and ("Oper Status" in ln or "State" in ln)), None)
+    if hi is None or hi + 1 >= len(lines) or len(st := [s.start() for s in re.finditer(r"-+", lines[hi + 1])]) < 2:
+        return {}
+    col = lambda s, i: s[st[i]:(st[i + 1] if i + 1 < len(st) else len(s))].strip() if i < len(st) and st[i] < len(s) else ""
+    hdrs = [col(lines[hi], i).casefold() for i in range(len(st))]
+    out: dict[str, dict[str, Any]] = {}
+    for ln in lines[hi + 2:]:
+        if ln.startswith(("#", "=")):
+            break
+        if ifn := col(ln, 0):
+            rm = {hdrs[i]: col(ln, i) for i in range(len(st))}
+            rh, rp = rm.get("remote host", ""), rm.get("remote port", "")
+            nbrs = [{"remote_host": rh, "remote_port": rp, "remote_port_id": rp, "remote_port_descr": "", "chassis_id": "", "chassis_id_type": "", "mgmt_ips": [], "sys_descr": "", "rid": "1"}] if (rh and rh.casefold() not in {"-", "na", "n/a", "none"}) else []
+            out[ifn] = {"admin-status": rm.get("admin status", ""), "oper-status": rm.get("oper status") or rm.get("state", ""), "speed": rm.get("speed", ""), "mtu": _to_int(rm.get("mtu")), "type": rm.get("type", ""), "lldp_neighbors": nbrs}
+    return out
+
+
+def normalize_switch_facts(
+    raw_input: str | bytes | Mapping[str, Any],
+    *,
+    canonical_id: str | None = None,
+    collected_epoch: int | float | None = None,
+    strict_duplicate_keys: bool = False,
+) -> SwitchFactSnapshot:
+    """Normalize raw switch JSON bundle, command map, or `.info` text into `SwitchFactSnapshot`."""
+    dup_rej, miss_cmds, fail_cmds, cmd_json, cmd_text = [], [], [], {}, {}
+    hdr_dev, hdr_swt, hdr_mod = "", "", ""
+    eff_ep: int | None = int(collected_epoch) if isinstance(collected_epoch, (int, float)) and not isinstance(collected_epoch, bool) else None
+
+    def _try_json(cname: str, payload: Any) -> Any:
+        if isinstance(payload, (Mapping, list)):
+            return payload
+        if not isinstance(payload, (str, bytes, bytearray)):
+            return None
+        s = (payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else payload).strip()
+        if not s:
+            if cname not in miss_cmds:
+                miss_cmds.append(cname)
+            return None
+        if not s.startswith(("{", "[")):
+            return None
+        try:
+            return loads_strict_json(s)
+        except DuplicateJsonKeyError as exc:
+            if strict_duplicate_keys:
+                raise
+            dup_rej.append(f"{cname}:{exc.key}" if cname else exc.key)
+            if cname and cname not in fail_cmds:
+                fail_cmds.append(cname)
+            return None
+        except ValueError:
+            if ("-o json" in cname or " -j " in cname or "-f json" in cname) and cname not in fail_cmds:
+                fail_cmds.append(cname)
+            return None
+
+    raw_input = raw_input.decode("utf-8", errors="replace") if isinstance(raw_input, (bytes, bytearray)) else raw_input
+    if isinstance(raw_input, str):
+        if raw_input.strip().startswith("{"):
+            pt = _try_json("bundle_json", raw_input.strip())
+            raw_map: Mapping[str, Any] = pt if isinstance(pt, Mapping) else {}
+        else:
+            hdr_dev = md.group(1).strip() if (md := _DEV_HDR_RE.search(raw_input)) else ""
+            hdr_swt, hdr_mod = ((ms.group(1) or "").strip(), (ms.group(2) or "").strip()) if (ms := _SW_TYPE_RE.search(raw_input)) else ("", "")
+            if eff_ep is None and (mc := _CTIME_RE.search(raw_input)):
+                try:
+                    eff_ep = int(datetime.strptime(mc.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+                except ValueError:
+                    pass
+            ms_all = list(_CMD_SEC_RE.finditer(raw_input))
+            raw_map = {m.group(1).strip(): re.sub(r"^#{4,}\s*", "", re.sub(r"(?:\r?\n)={10,}\s*\r?\n#\s*Collect complete[\s\S]*$", "", raw_input[m.end():(ms_all[i + 1].start() if i + 1 < len(ms_all) else len(raw_input))]).strip()).strip() for i, m in enumerate(ms_all)}
+    elif isinstance(raw_input, Mapping):
+        if raw_input.get("schema_version") == SCHEMA_VERSION and "interfaces" in raw_input and "device" in raw_input:
+            return SwitchFactSnapshot.from_dict(raw_input)
+        raw_map = raw_input
+    else:
+        raise TypeError(f"unsupported raw_input type: {type(raw_input).__name__}")
+
+    cmds = raw_map["commands"] if isinstance(raw_map.get("commands"), Mapping) else raw_map
+    for mk, dst in (("missing_commands", miss_cmds), ("failed_commands", fail_cmds)):
+        if isinstance(raw_map.get(mk), list):
+            dst.extend(str(x) for x in raw_map[mk] if str(x) not in dst)
+    for rk, v in cmds.items():
+        ck = _SHELL_TAIL_RE.sub("", str(rk)).strip()
+        if isinstance(v, Mapping) and ("stdout" in v or "returncode" in v or "rc" in v):
+            if v.get("returncode", v.get("rc", 0)) not in (0, None):
+                if ck not in fail_cmds:
+                    fail_cmds.append(ck)
+                continue
+            v = v.get("stdout", v.get("data", ""))
+        if isinstance(v, str):
+            cmd_text[ck] = v
+        if (pj := _try_json(ck, v)) is not None:
+            cmd_json[ck] = pj
+
+    pick = lambda *ks: next((cmd_json[k] for k in ks if k in cmd_json), None)
+    pobj, sobj = pick("nv show platform -o json", "nv show platform", "platform") or {}, pick("nv show system -o json", "nv show system version -o json", "nv show system", "system") or {}
+    dmeta = raw_map["device"] if isinstance(raw_map.get("device"), Mapping) else {}
+
+    cid = _canon_id(canonical_id or str(dmeta.get("canonical_id") or dmeta.get("hostname") or sobj.get("hostname") or hdr_dev or raw_map.get("hostname") or "unknown"))
+    plat = str(dmeta.get("platform") or pobj.get("system-type") or pobj.get("platform-name") or pobj.get("product-name") or hdr_mod or "").strip()
+    model = str(dmeta.get("model") or pobj.get("product-name") or pobj.get("hardware-model") or pobj.get("part-number") or plat).strip()
+    os_ver = str(dmeta.get("os_version") or sobj.get("os-version") or sobj.get("version-id") or sobj.get("release") or pobj.get("software-version") or "").strip()
+    pu = (plat or hdr_swt).upper()
+    os_fam = str(dmeta.get("os_family") or ("cumulus" if pu.startswith(("SN", "MSN", "VX", "ETH")) or "cumulus" in str(sobj).casefold() else ("nvos" if pu.startswith(("Q", "MQM", "MNV", "N", "IB", "NV")) else "linux"))).strip().lower()
+    up_s = _parse_uptime(dmeta.get("uptime_seconds") or sobj.get("uptime") or cmd_text.get("uptime -p"))
+    boot_ep = _to_int(dmeta.get("boot_epoch_utc") or sobj.get("boot-time") or sobj.get("boot_epoch_utc"))
+    boot_ep = (eff_ep - up_s) if (boot_ep is None and eff_ep is not None and up_s is not None and eff_ep >= up_s) else boot_ep
+
+    rcfg = pick("nv config show -o json", "nv config show", "config")
+    cfg_safe = _extract_cfg_safe(rcfg) if rcfg is not None else {"vrf_route_targets_str_keys": {}, "port_fec_mode": {}, "nvue_set": {}}
+
+    bonds: dict[str, list[str]] = {}
+    for lk in (pick("ip -j -d link show", "ip_link") or ()) if isinstance(pick("ip -j -d link show", "ip_link"), list) else ():
+        if isinstance(lk, Mapping) and lk.get("master") and lk.get("ifname"):
+            bonds.setdefault(str(lk["master"]).casefold(), []).append(str(lk["ifname"]))
+    for bn, bc in (cfg_safe["nvue_set"]["interface"].items() if isinstance(cfg_safe["nvue_set"].get("interface"), Mapping) else ()):
+        if isinstance(bc, Mapping) and isinstance(bc.get("bond"), Mapping) and isinstance(bc["bond"].get("member"), Mapping):
+            bonds.setdefault(str(bn).casefold(), []).extend(str(m) for m in bc["bond"]["member"].keys())
+
+    mtbl = pick("nv show bridge domain br_default mac-table -o json", "mac_table") or next((cv for ck, cv in cmd_json.items() if "bridge domain" in ck and "mac-table" in ck), None)
+    fdb = _extract_fdb(pick("bridge -j fdb show", "bridge_fdb"), mtbl, bonds)
+
+    lldp_if: dict[str, list[dict[str, Any]]] = {}
+    for lkey in ("lldpcli -f json show neighbors details", "nv show lldp -o json", "nv show service lldp -o json", "lldp"):
+        if lkey in cmd_json:
+            for ifn, nl in _parse_lldp_map(cmd_json[lkey]).items():
+                lldp_if.setdefault(ifn, []).extend(nl)
+
+    xr = pick("nv show platform transceiver detail -o json", "nv show platform transceiver -o json", "transceivers", "transceiver")
+    xmods = {str(mn).strip().lower(): _parse_xcvr_mod(str(mn).strip().lower(), mb) for mn, mb in xr.items() if isinstance(mb, Mapping)} if isinstance(xr, Mapping) else {}
+    rif_obj = pick("nv show interface -o json", "interfaces")
+    rif_obj = _parse_cli_if_table(cmd_text["nv show interface"]) if (rif_obj is None and "nv show interface" in cmd_text) else rif_obj
+    rif = rif_obj if isinstance(rif_obj, Mapping) else {}
+
+    empty_th = {tk: None for tk in _DOM_TH_KEYS}
+    if_out: dict[str, dict[str, Any]] = {}
+    for ifn in sorted(set(rif.keys()) | set(lldp_if.keys()), key=_nat_key):
+        im: Mapping[str, Any] = rif[ifn] if isinstance(rif.get(ifn), Mapping) else {}
+        lnk = im["link"] if isinstance(im.get("link"), Mapping) else {}
+        phy = lnk["phy"] if isinstance(lnk.get("phy"), Mapping) else (im["phy"] if isinstance(im.get("phy"), Mapping) else {})
+        sts = lnk["stats"] if isinstance(lnk.get("stats"), Mapping) else (im["counters"] if isinstance(im.get("counters"), Mapping) else (im["stats"] if isinstance(im.get("stats"), Mapping) else {}))
+        oper = lnk.get("oper-status", lnk.get("oper_status", im.get("oper-status", im.get("oper_status", ""))))
+        sf = lnk.get("state", im.get("state"))
+        oper = oper or (next(iter(sf.keys()), "") if isinstance(sf, Mapping) else (sf or ""))
+        ber = phy.get("effective-ber", phy.get("effective_ber", im.get("effective-ber", im.get("effective_ber"))))
+        cnt = {
+            "effective_errors": _to_int(phy.get("effective-errors", phy.get("effective-error", sts.get("effective_errors", sts.get("effective-errors"))))),
+            "carrier_transitions": _to_int(lnk.get("carrier-transitions", lnk.get("carrier_transitions", sts.get("carrier_transitions")))),
+            "carrier_down_count": _to_int(sts.get("carrier-down-count", sts.get("carrier_down_count"))), "link_downed": _to_int(sts.get("link-downed", sts.get("link_downed"))),
+            "ecn_marked": _to_int(sts.get("ecn-marked-packets", sts.get("ecn_marked"))), "pfc_rx": _to_int(sts.get("pfc-rx", sts.get("pfc_rx"))), "pfc_tx": _to_int(sts.get("pfc-tx", sts.get("pfc_tx"))),
+            "qp1_drops": _to_int(sts.get("qp1-drops", sts.get("qp1_drops"))), "qp1_drops_rx": _to_int(sts.get("qp1-drops-rx", sts.get("qp1_drops_rx"))), "qp1_drops_tx": _to_int(sts.get("qp1-drops-tx", sts.get("qp1_drops_tx"))),
+            "rx_errors": _to_int(sts.get("in-errors", sts.get("rx_errors"))), "tx_errors": _to_int(sts.get("out-errors", sts.get("tx_errors"))),
+            "oper_status_last_change": str(lnk.get("oper-status-last-change", lnk.get("oper_status_last_change", sts.get("oper_status_last_change") or ""))).strip(),
+        }
+        nbrs = [copy.deepcopy(x) for x in im.get("lldp_neighbors", ()) if isinstance(x, Mapping)] if isinstance(im.get("lldp_neighbors"), list) else []
+        if isinstance(im.get("lldp"), (Mapping, list)):
+            nbrs.extend(_parse_lldp_map({ifn: im["lldp"]}).get(ifn, []))
+        for en in lldp_if.get(ifn, ()):
+            sig = (en["remote_host"], en["remote_port"], en["chassis_id"], en["rid"])
+            if not any((x.get("remote_host"), x.get("remote_port"), x.get("chassis_id"), x.get("rid")) == sig for x in nbrs):
+                nbrs.append(copy.deepcopy(en))
+        mk = _mod_for_if(ifn)
+        xcvr = _parse_xcvr_mod(mk, im["transceiver"]) if isinstance(im.get("transceiver"), Mapping) else (copy.deepcopy(xmods[mk]) if mk in xmods else {"module": mk, "present": False, "vendor": "", "part_number": "", "serial_number": "", "cable_type": "", "temperature_c": None, "temperature_thresholds_c": dict(empty_th), "native_flags": {"alarm": False, "warning": False, "raw_reason": ""}, "channels": [], "unmapped_raw_fields": {}})
+        uif = {str(k): copy.deepcopy(v) for k, v in im.items() if str(k) not in _KNOWN_IF_KEYS}
+        if ulnk := {str(k): copy.deepcopy(v) for k, v in lnk.items() if str(k) not in _KNOWN_LINK_KEYS}:
+            uif["link"] = ulnk
+        if_out[ifn] = {"name": ifn, "admin_status": str(lnk.get("admin-status", lnk.get("admin_status", im.get("admin-status", im.get("admin_status", "")))) or "").strip().lower(), "oper_status": str(oper or "").strip().lower() or "unknown", "speed": str(lnk.get("speed", im.get("speed") or "")).strip(), "mtu": _to_int(lnk.get("mtu", im.get("mtu"))), "type": str(im.get("type") or "").strip().lower(), "effective_ber": str(ber).strip() if ber is not None and str(ber).strip() != "" else None, "counters": cnt, "lldp_neighbors": nbrs, "transceiver": xcvr, "unmapped_raw_fields": uif}
+
+    caps = sorted({"nvue", *(["bridge_fdb"] if fdb else []), *(["lldp"] if any(i["lldp_neighbors"] for i in if_out.values()) else []), *(["transceiver_dom"] if any(i["transceiver"]["present"] or i["transceiver"]["channels"] for i in if_out.values()) else []), *(["evpn"] if cfg_safe["vrf_route_targets_str_keys"] else [])})
+    return SwitchFactSnapshot(SCHEMA_VERSION, NORMALIZER_VERSION, {"canonical_id": cid, "platform": plat, "os_family": os_fam, "os_version": os_ver, "model": model, "capabilities": caps, "boot_epoch_utc": boot_ep, "uptime_seconds": up_s}, {"duplicate_json_keys_rejected": dup_rej, "missing_commands": miss_cmds, "failed_commands": fail_cmds}, cfg_safe, fdb, if_out)
+
+
+def fact_cache_path(project_dir: Path | str, scope: str, archive_sha256: str, *, normalizer_version: str | None = None) -> Path:
+    """Return `<project>/99-output-monitor/.fact-cache/<scope>/<archive_sha256>.<NORMALIZER_VERSION>.json`."""
+    ns, nsha, ver = str(scope or "").strip(), str(archive_sha256 or "").strip().lower(), str(normalizer_version or NORMALIZER_VERSION).strip()
+    if not _SCOPE_RE.fullmatch(ns) or not _SHA256_RE.fullmatch(nsha) or not ver or "/" in ver or "\\" in ver or ".." in ver:
+        raise ValueError(f"unsafe fact-cache path parameters: scope={scope!r}, sha={archive_sha256!r}, ver={ver!r}")
+    return Path(project_dir) / "99-output-monitor" / ".fact-cache" / ns / f"{nsha}.{ver}.json"
+
+
+def _write_0600_json(target: Path, payload: Mapping[str, Any]) -> None:
+    for anc in (target.parents[2], target.parents[1], target.parent):
+        if os.path.lexists(anc) and os.path.islink(anc):
+            raise ValueError(f"refusing symlinked fact-cache directory: {anc}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(target) and os.path.islink(target):
+        raise ValueError(f"refusing symlinked fact-cache file: {target}")
+    enc = (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    tmp = target.parent / f".{target.name}.{secrets.token_hex(10)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    ok = False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(enc)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o600)
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        ok = True
+    finally:
+        if not ok:
+            tmp.unlink(missing_ok=True)
+
+
+def load_or_build_fact_cache(project_dir: Path | str, scope: str, archive_path: Path | str) -> FactCacheBundle:
+    """Load `0600` versioned fact cache if valid for `(archive_sha256, NORMALIZER_VERSION)`, else rebuild offline."""
+    arch = Path(archive_path)
+    if not arch.is_file():
+        raise FileNotFoundError(f"archive_path does not exist: {arch}")
+    abytes = arch.read_bytes()
+    asha, ver, ns = hashlib.sha256(abytes).hexdigest(), NORMALIZER_VERSION, str(scope or "").strip()
+    cpath = fact_cache_path(project_dir, ns, asha, normalizer_version=ver)
+    if cpath.is_file() and not cpath.is_symlink():
+        try:
+            doc = loads_strict_json(cpath.read_bytes())
+            if isinstance(doc, Mapping) and doc.get("schema_version") == SCHEMA_VERSION and doc.get("normalizer_version") == ver and doc.get("scope") == ns and doc.get("archive_sha256") == asha and isinstance(doc.get("devices"), Mapping):
+                devs = {str(did): SwitchFactSnapshot.from_dict(sd) for did, sd in doc["devices"].items() if isinstance(sd, Mapping)}
+                return FactCacheBundle(SCHEMA_VERSION, ver, ns, asha, devs, cpath, True)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    devs_built: dict[str, SwitchFactSnapshot] = {}
+    if tarfile.is_tarfile(arch):
+        cep: int | None = None
+        with tarfile.open(arch, "r:*") as tf:
+            ms = [m for m in tf.getmembers() if m.isfile()]
+            if (cm := next((m for m in ms if Path(m.name).name == "collection.json"), None)) is not None and (s := tf.extractfile(cm)) is not None:
+                try:
+                    cmeta = loads_strict_json(s.read())
+                    if isinstance(cmeta, Mapping) and isinstance(cmeta.get("collected_at"), str):
+                        cep = int(datetime.fromisoformat(cmeta["collected_at"].replace("Z", "+00:00")).timestamp())
+                except (ValueError, TypeError):
+                    pass
+            for m in sorted(ms, key=lambda it: it.name.casefold()):
+                lf = Path(m.name).name
+                if lf != "collection.json" and lf.casefold().endswith((".json", ".info")) and (st := tf.extractfile(m)) is not None:
+                    sn = normalize_switch_facts(st.read(), canonical_id=re.sub(r"\.(?:json|info)$", "", lf, flags=re.IGNORECASE), collected_epoch=cep)
+                    devs_built[sn.device["canonical_id"]] = sn
+    else:
+        sn = normalize_switch_facts(abytes, canonical_id=re.sub(r"\.(?:json|info)$", "", arch.name, flags=re.IGNORECASE))
+        devs_built[sn.device["canonical_id"]] = sn
+    bundle = FactCacheBundle(SCHEMA_VERSION, ver, ns, asha, devs_built, cpath, False)
+    _write_0600_json(cpath, bundle.to_cache_dict())
+    return bundle

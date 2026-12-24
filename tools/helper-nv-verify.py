@@ -21,6 +21,7 @@ import copy
 import csv
 import hashlib
 import inspect
+import io
 import itertools
 import json
 import os
@@ -1474,7 +1475,317 @@ def measure_device(d,phase,n,folder,ctrl,args,stop,*,run_probes=True):
     return rec
 
 
-def measure_phase(rows,phase,n,run,args):
+def run_probe_phase(rows, n, dest, records, args):
+    """Execute isolated Phase P (`--probe-batch`) outside primary A/B benchmark `wall_s` and `elapsed_s`."""
+    workers = min(len(rows), args.jobs)
+    stop = threading.Event()
+    started = utc()
+    rec_by_id = {r["id"]: r for r in records}
+    t_probe0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="nv-probe-", dir="/tmp") as s, ThreadPoolExecutor(workers) as pool:
+        try:
+            ptasks = [
+                pool.submit(probe_device, d, "candidate", dest, Path(s) / (d["id"] + "-probe"), args, stop, rec_by_id[d["id"]])
+                for d in rows
+            ]
+            for fut in as_completed(ptasks):
+                fut.result()
+            probe_wall_s = round(time.monotonic() - t_probe0, 4)
+        except BaseException:
+            stop.set()
+            for task in locals().get("ptasks", []):
+                task.cancel()
+            raise
+    probe_calls = int(sum(int(r.get("probe_calls", 0)) for r in records))
+    probe_ms = round(sum(float(r.get("probe_ms", 0.0)) for r in records), 3)
+    probe_bytes = int(sum(int(r.get("probe_bytes", 0)) for r in records))
+    probe_ok = int(sum(int(r.get("probe_ok", 0)) for r in records))
+    probe_failed = int(sum(int(r.get("probe_failed", 0)) for r in records))
+    probe_status = "failed" if probe_failed else ("ok" if probe_ok else "none")
+    return dict(
+        round=n,
+        phase="P",
+        target_phase="candidate",
+        devices=len(rows),
+        workers=workers,
+        start_utc=started,
+        end_utc=utc(),
+        probe_wall_s=probe_wall_s,
+        probe_calls=probe_calls,
+        probe_ms=probe_ms,
+        probe_bytes=probe_bytes,
+        probe_ok=probe_ok,
+        probe_failed=probe_failed,
+        probe_status=probe_status,
+    )
+
+
+def _extract_counter_decimals(samples):
+    values = []
+    if samples is None:
+        return values
+
+    def _visit(item):
+        if item is None or isinstance(item, bool):
+            return
+        if isinstance(item, (int, float, Decimal)):
+            d = Decimal(str(item))
+            if d.is_finite():
+                values.append(d)
+        elif isinstance(item, str):
+            s = item.strip()
+            if s:
+                try:
+                    d = Decimal(s)
+                    if d.is_finite():
+                        values.append(d)
+                except InvalidOperation:
+                    pass
+        elif isinstance(item, dict):
+            for v in item.values():
+                _visit(v)
+        elif isinstance(item, (list, tuple, set)):
+            for v in item:
+                _visit(v)
+
+    _visit(samples)
+    return values
+
+
+def evaluate_replaceability(
+    *,
+    comparable_ports: int = 0,
+    platform: str | None = None,
+    os_version: str | None = None,
+    baseline_platform: str | None = None,
+    candidate_platform: str | None = None,
+    baseline_os_version: str | None = None,
+    candidate_os_version: str | None = None,
+    baseline_cohort: tuple[str, str] | None = None,
+    candidate_cohort: tuple[str, str] | None = None,
+    same_platform_os: bool | None = None,
+    probe_rc: int = 0,
+    stderr: str | bytes = "",
+    missing_positions: int = 0,
+    mismatched_positions: int = 0,
+    within_tolerance: bool = True,
+    max_observed_delta: Decimal | float | int | str = 0,
+    tolerance: Decimal | float | int | str = 0,
+    counter_samples=None,
+    observed_nonzero_counters: int | None = None,
+    all_zero_counters: bool | None = None,
+) -> dict[str, object]:
+    """Evaluate 4-gate NVUE batch replaceability (`R25-24`) & mark `zero_only_sample` conservatively."""
+    gate_ports = (
+        not isinstance(comparable_ports, bool)
+        and isinstance(comparable_ports, int)
+        and comparable_ports > 0
+    )
+
+    if baseline_cohort is not None or candidate_cohort is not None:
+        gate_cohort = (
+            isinstance(baseline_cohort, (tuple, list))
+            and isinstance(candidate_cohort, (tuple, list))
+            and len(baseline_cohort) == 2
+            and len(candidate_cohort) == 2
+            and bool(str(baseline_cohort[0]).strip())
+            and bool(str(baseline_cohort[1]).strip())
+            and (str(baseline_cohort[0]).strip(), str(baseline_cohort[1]).strip())
+            == (str(candidate_cohort[0]).strip(), str(candidate_cohort[1]).strip())
+            and (same_platform_os is not False)
+        )
+    elif any(x is not None for x in (baseline_platform, candidate_platform, baseline_os_version, candidate_os_version)):
+        bp = str(baseline_platform if baseline_platform is not None else (platform or "")).strip()
+        cp = str(candidate_platform if candidate_platform is not None else (platform or "")).strip()
+        bv = str(baseline_os_version if baseline_os_version is not None else (os_version or "")).strip()
+        cv = str(candidate_os_version if candidate_os_version is not None else (os_version or "")).strip()
+        gate_cohort = bool(bp and cp and bv and cv) and bp == cp and bv == cv and (same_platform_os is not False)
+    elif platform is not None or os_version is not None:
+        gate_cohort = (
+            bool(str(platform or "").strip())
+            and bool(str(os_version or "").strip())
+            and (same_platform_os is not False)
+        )
+    elif same_platform_os is not None:
+        gate_cohort = same_platform_os is True
+    else:
+        gate_cohort = False
+
+    stderr_text = (
+        stderr.decode("utf-8", "replace")
+        if isinstance(stderr, (bytes, bytearray))
+        else str("" if stderr is None else stderr)
+    )
+    gate_probe = (
+        not isinstance(probe_rc, bool)
+        and isinstance(probe_rc, int)
+        and probe_rc == 0
+        and stderr_text == ""
+    )
+
+    missing_ok = (
+        not isinstance(missing_positions, bool)
+        and isinstance(missing_positions, int)
+        and missing_positions == 0
+    )
+    mismatch_ok = (
+        not isinstance(mismatched_positions, bool)
+        and isinstance(mismatched_positions, int)
+        and mismatched_positions == 0
+    )
+    delta_ok = False
+    try:
+        d_obs = Decimal(str(max_observed_delta))
+        d_tol = Decimal(str(tolerance))
+        delta_ok = d_obs.is_finite() and d_tol.is_finite() and d_tol >= 0 and abs(d_obs) <= d_tol
+    except InvalidOperation:
+        delta_ok = False
+    gate_aligned = bool(missing_ok and mismatch_ok and (within_tolerance is True) and delta_ok)
+
+    gates = {
+        "comparable_ports": gate_ports,
+        "same_platform_os": gate_cohort,
+        "clean_probe_rc_and_stderr": gate_probe,
+        "zero_missing_and_within_tolerance": gate_aligned,
+    }
+    failed_gates = [name for name, passed in gates.items() if not passed]
+    replaceable = not failed_gates
+
+    if all_zero_counters is not None:
+        zero_only = bool(all_zero_counters)
+    elif observed_nonzero_counters is not None:
+        zero_only = int(observed_nonzero_counters) <= 0
+    elif counter_samples is not None:
+        nums = _extract_counter_decimals(counter_samples)
+        zero_only = not nums or all(v == 0 for v in nums)
+    else:
+        zero_only = True
+
+    return {
+        "replaceable": replaceable,
+        "zero_only_sample": zero_only,
+        "nonzero_error_alert_verified": bool(replaceable and not zero_only),
+        "qualification": (
+            "unreplaceable"
+            if not replaceable
+            else ("replaceable_zero_only_unverified_nonzero_alerts" if zero_only else "replaceable_verified")
+        ),
+        "gates": gates,
+        "failed_gates": failed_gates,
+    }
+
+
+def _check_csv_member_hygiene(member_name: str, raw: bytes) -> int:
+    if raw.startswith(b"\x1f\x8b"):
+        raise ValueError(f"CSV member {member_name!r} starts with gzip magic 0x1f8b")
+    if raw.startswith(b"PK\x03\x04") or raw.startswith(b"PK\x05\x06") or raw.startswith(b"PK\x07\x08"):
+        raise ValueError(f"CSV member {member_name!r} starts with ZIP PK magic")
+    if raw.startswith(b"ustar") or (len(raw) >= 262 and raw[257:262] == b"ustar"):
+        raise ValueError(f"CSV member {member_name!r} is a POSIX ustar tar stream")
+    if b"\x00" in raw:
+        raise ValueError(f"CSV member {member_name!r} contains binary NUL bytes")
+    try:
+        text = raw.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"CSV member {member_name!r} is not valid UTF-8: {exc}") from exc
+    if not text.strip():
+        raise ValueError(f"CSV member {member_name!r} is empty")
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+    except csv.Error as exc:
+        raise ValueError(f"CSV member {member_name!r} failed strict RFC-4180 parsing: {exc}") from exc
+    if not rows or not rows[0] or not any(cell.strip() for cell in rows[0]):
+        raise ValueError(f"CSV member {member_name!r} has missing or empty header")
+    expected_cols = len(rows[0])
+    for rec_idx, row in enumerate(rows[1:], start=2):
+        if len(row) != expected_cols:
+            raise ValueError(
+                f"CSV member {member_name!r} logical record {rec_idx} has {len(row)} columns, expected {expected_cols}"
+            )
+    dict_rows = list(csv.DictReader(io.StringIO(text, newline="")))
+    if len(dict_rows) != len(rows) - 1:
+        raise ValueError(f"CSV member {member_name!r} logical record count mismatch")
+    return len(rows) - 1
+
+
+def verify_benchmark_archive_hygiene(work_dir: Path, out_archive: Path) -> dict[str, object]:
+    """Verify `out_archive` is outside `work_dir` and all `.csv` members are genuine valid UTF-8 CSVs (`R25-24`)."""
+    work_p = Path(work_dir)
+    arch_p = Path(out_archive)
+    work_abs = Path(os.path.abspath(work_p))
+    arch_abs = Path(os.path.abspath(arch_p))
+    work_real = work_p.resolve()
+    arch_parent_real = arch_p.parent.resolve()
+    arch_real = arch_p.resolve() if arch_p.exists() else (arch_parent_real / arch_p.name)
+
+    if (
+        arch_abs == work_abs
+        or arch_abs.is_relative_to(work_abs)
+        or arch_real == work_real
+        or arch_real.is_relative_to(work_real)
+    ):
+        raise ValueError(f"output archive {out_archive} must not reside inside work_dir {work_dir}")
+    if arch_p.is_symlink() or not arch_p.is_file():
+        raise ValueError(f"output archive {out_archive} is missing or not a regular file")
+    if arch_p.stat().st_size <= 0:
+        raise ValueError(f"output archive {out_archive} is empty")
+
+    records_by_member: dict[str, int] = {}
+    lower_name = arch_p.name.lower()
+    if lower_name.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(arch_p, "r") as zf:
+                for info in zf.infolist():
+                    parts = [p for p in Path(info.filename).parts if p not in ("", ".")]
+                    if not parts or any(p == ".." for p in parts) or info.filename.startswith("/"):
+                        raise ValueError(f"unsafe archive member path: {info.filename!r}")
+                    if parts[-1] == arch_p.name:
+                        raise ValueError(f"archive self-inclusion detected: {info.filename!r}")
+                    if not info.is_dir() and info.filename.lower().endswith(".csv"):
+                        records_by_member[info.filename] = _check_csv_member_hygiene(
+                            info.filename, zf.read(info.filename)
+                        )
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"corrupt zip archive {arch_p.name}: {exc}") from exc
+    else:
+        try:
+            with tarfile.open(arch_p, mode="r:*") as tf:
+                for member in tf.getmembers():
+                    parts = [p for p in Path(member.name).parts if p not in ("", ".")]
+                    if not parts or any(p == ".." for p in parts) or member.name.startswith("/"):
+                        raise ValueError(f"unsafe archive member path: {member.name!r}")
+                    if parts[-1] == arch_p.name:
+                        raise ValueError(f"archive self-inclusion detected: {member.name!r}")
+                    if member.name.lower().endswith(".csv"):
+                        if not member.isfile() or member.issym() or member.islnk():
+                            raise ValueError(f"CSV member {member.name!r} must be a regular file")
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            raise ValueError(f"CSV member {member.name!r} could not be read")
+                        records_by_member[member.name] = _check_csv_member_hygiene(
+                            member.name, extracted.read()
+                        )
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise ValueError(f"invalid benchmark archive {arch_p.name}: {exc}") from exc
+
+    return {
+        "ok": True,
+        "archive": str(arch_real),
+        "csv_members_checked": len(records_by_member),
+        "records_by_member": records_by_member,
+    }
+
+
+def _recompute_phase_probe_totals(meta, records):
+    for k in ("probe_calls", "probe_ms", "probe_bytes", "probe_ok", "probe_failed"):
+        meta[k] = round(sum(r[k] for r in records), 3)
+    for int_k in ("probe_calls", "probe_bytes", "probe_ok", "probe_failed"):
+        meta[int_k] = int(meta[int_k])
+    meta["probe_status"] = "failed" if meta["probe_failed"] else ("ok" if meta["probe_ok"] else "none")
+    meta["total_wall_s"] = round(meta["wall_s"] + meta["probe_wall_s"], 4) if meta["probe_wall_s"] else meta["wall_s"]
+
+
+def measure_phase(rows,phase,n,run,args,*,defer_probes=False):
     dest=run/f"r{n:02}"/phase
     dest.mkdir(parents=True)
     workers=min(len(rows),args.jobs)
@@ -1493,21 +1804,15 @@ def measure_phase(rows,phase,n,run,args):
                 if i%10==0 or i==len(rows) or r["status"]=="error":
                     print(f"{phase} {i}/{len(rows)} {r['id']} {r['status']} {r['elapsed_s']}s",flush=True)
             wall_s=round(time.monotonic()-t0,4)
-            if phase=="candidate" and getattr(args,"probe_batch",False):
-                rec_by_id={r["id"]:r for r in records}
-                t_probe0=time.monotonic()
-                ptasks=[pool.submit(probe_device,d,phase,dest,Path(s)/(d["id"]+"-probe"),args,stop,rec_by_id[d["id"]]) for d in rows]
-                for fut in as_completed(ptasks):
-                    fut.result()
-                probe_wall_s=round(time.monotonic()-t_probe0,4)
         except BaseException:
             stop.set()
             for task in locals().get("tasks",[]):
                 task.cancel()
-            for task in locals().get("ptasks",[]):
-                task.cancel()
             raise
-    total_wall_s=round(time.monotonic()-t0,4) if probe_wall_s else wall_s
+    if phase=="candidate" and getattr(args,"probe_batch",False) and not defer_probes:
+        p_meta=run_probe_phase(rows,n,dest,records,args)
+        probe_wall_s=p_meta["probe_wall_s"]
+    total_wall_s=round(wall_s+probe_wall_s,4) if probe_wall_s else wall_s
     meta=dict(round=n,phase=phase,devices=len(rows),workers=workers,start_utc=started,end_utc=utc(),
               wall_s=wall_s,probe_wall_s=probe_wall_s,total_wall_s=total_wall_s)
     records.sort(key=lambda r:r["id"])
@@ -1553,6 +1858,7 @@ def run_csv(rows,skipped,args):
         skipped=skipped,script_sha256=digest(Path(__file__).read_bytes()),
         input_sha256=args.input_sha256,transport="SSH ControlMaster per device per phase"))
     batches=[]
+    probe_phases=[]
     devices=[]
     comparisons=[]
     results=[]
@@ -1565,12 +1871,15 @@ def run_csv(rows,skipped,args):
     review=False
     for n in range(1,args.rounds+1):
         phases=["legacy","candidate"] if args.mode=="compare" else [args.mode]
+        defer_p=bool(len(phases)==2 and getattr(args,"probe_batch",False))
         byphase={}
+        byphase_meta={}
         for phase in (phases if n%2 else phases[::-1]):
-            meta,records=measure_phase(rows,phase,n,run,args)
+            meta,records=measure_phase(rows,phase,n,run,args,defer_probes=defer_p)
             batches.append(meta)
             devices.extend(records)
             byphase[phase]=records
+            byphase_meta[phase]=meta
             review |= bool(meta["errors"] or meta["review"])
             dict_csv(run/"phases.csv",batches)
             dict_csv(run/"devices.csv",devices)
@@ -1593,8 +1902,27 @@ def run_csv(rows,skipped,args):
             else:
                 results.extend(["",f"第 {n} 轮只有 {matched}/{len(rows)} 台符合计时对照条件，整批不计算提速比例。"])
                 review=True
+        if defer_p:
+            p_meta=run_probe_phase(rows,n,run/f"r{n:02}"/"candidate",byphase["candidate"],args)
+            probe_phases.append(p_meta)
+            byphase_meta["candidate"]["probe_wall_s"]=p_meta["probe_wall_s"]
+            _recompute_phase_probe_totals(byphase_meta["candidate"],byphase["candidate"])
+            dict_csv(run/"phases.csv",batches)
+            dict_csv(run/"devices.csv",devices)
+            dict_csv(run/"probe_phases.csv",probe_phases)
+        elif "candidate" in byphase_meta and getattr(args,"probe_batch",False):
+            cand_m=byphase_meta["candidate"]
+            probe_phases.append(dict(
+                round=n,phase="P",target_phase="candidate",devices=cand_m["devices"],
+                workers=cand_m["workers"],start_utc=cand_m["start_utc"],end_utc=cand_m["end_utc"],
+                probe_wall_s=cand_m["probe_wall_s"],probe_calls=cand_m["probe_calls"],
+                probe_ms=cand_m["probe_ms"],probe_bytes=cand_m["probe_bytes"],
+                probe_ok=cand_m["probe_ok"],probe_failed=cand_m["probe_failed"],
+                probe_status=cand_m["probe_status"],
+            ))
+            dict_csv(run/"probe_phases.csv",probe_phases)
         (run/"summary.md").write_text("\n".join(notes+results)+"\n",encoding="utf-8")
-        dump(run/"report.json",dict(phases=batches,devices=devices,comparisons=comparisons))
+        dump(run/"report.json",dict(phases=batches,probe_phases=probe_phases,devices=devices,comparisons=comparisons))
     return int(review)
 
 
@@ -1848,6 +2176,7 @@ def main():
     archive=run.with_name(run.name+".tar.gz")
     with tarfile.open(archive,"x:gz",compresslevel=4) as tf:
         tf.add(run,arcname=run.name)
+    verify_benchmark_archive_hygiene(run,archive)
     print("Archive",archive)
     print("存在待复核项，证据已保存。" if incomplete else "已核对的字段一致。请另核验未比较字段。")
     return 1 if incomplete else 0
