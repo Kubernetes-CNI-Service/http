@@ -24,7 +24,7 @@
       "root-entrypoint-workflow": "NOT COVERED (requires Linux EUID 0 private namespace)"
     },
     "schema_version": 1,
-    "snapshot_sha256": "e41e1dbf979612c3b8787ad3c7d2e87b724ac9a71aac9f506cfdaff28a3f14af"
+    "snapshot_sha256": "0582db4fd92f4f2745e3fa417f5763ea6a1463158b56354a6d44784260926d44"
   },
   "impact_manifest_sha256": "5f09a77964d148b9a75e6561bea26384c10406810278ff3e452b05264465c0df",
   "schema_version": 1,
@@ -63,7 +63,7 @@
     },
     "ethernet/monitor/analyze-tool": {
       "canonical": "tools/lldp-analyze-tool/analyze_lldp.py",
-      "sha256": "06835b25450b4560d49d79d1b36073a7f8cbf0594afcd402a1987cac61b7afb1"
+      "sha256": "95d7f1544364c6b487b1b9c09a4e1fa32b8796b8324e389f0008757086af9a7e"
     },
     "ethernet/monitor/cron.sh": {
       "canonical": "ethernet/monitor/cron.sh",
@@ -199,7 +199,7 @@
     },
     "monitor/collector-cron.py": {
       "canonical": "monitor/collector-cron.py",
-      "sha256": "c086c57070461d66dbfe07301b341f76f1a5c4fd0560c0afc2c24ba27e47b8bc"
+      "sha256": "cf28f50994f4e4045df19eb6997e627fe21f648e8778d00105dfd26271ddc392"
     },
     "monitor/generate-monitor-html.py": {
       "canonical": "monitor/generate-monitor-html.py",
@@ -223,7 +223,7 @@
     },
     "monitor/issue-tracker/issue-tracker-sync.py": {
       "canonical": "monitor/issue-tracker/issue-tracker-sync.py",
-      "sha256": "1d66aca59438f83a46ffe8864a2f4dc898b2c9040fdb2d7a3bf09d43bf09d14c"
+      "sha256": "2700b5febccf846a97696aa175377b3190e9f981a3d16d6d4caecdde9b6c834d"
     },
     "monitor/issue-tracker/switch-status.py": {
       "canonical": "monitor/issue-tracker/switch-status.py",
@@ -447,7 +447,7 @@
     },
     "tools/helper-nv-verify.py": {
       "canonical": "tools/helper-nv-verify.py",
-      "sha256": "eec3ff0cafeb4bd6570333e16879674ba03b153b39f8e61a6ac7596aad360032"
+      "sha256": "d51db01ff5719b035722b8c61d058a976f87c985ef0fc9fde390c6bfaecd4626"
     },
     "tools/hostname_ranges.py": {
       "canonical": "tools/hostname_ranges.py",
@@ -559,7 +559,7 @@
     },
     "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py": {
       "canonical": "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
-      "sha256": "86ec1cd70853e45c259235047b7923872dac4b945e77acd9976a69132bad63b5"
+      "sha256": "908424d5492e99edf524654d240e0f056e4e7f6993fa0f73c68f9d35997c5971"
     },
     "tools/ibsw_device.py": {
       "canonical": "tools/ibsw_device.py",
@@ -603,7 +603,7 @@
     },
     "tools/lldp-analyze-tool/analyze_lldp.py": {
       "canonical": "tools/lldp-analyze-tool/analyze_lldp.py",
-      "sha256": "06835b25450b4560d49d79d1b36073a7f8cbf0594afcd402a1987cac61b7afb1"
+      "sha256": "95d7f1544364c6b487b1b9c09a4e1fa32b8796b8324e389f0008757086af9a7e"
     },
     "tools/lldp-analyze-tool/build_report.py": {
       "canonical": "tools/lldp-analyze-tool/build_report.py",
@@ -1207,7 +1207,7 @@
     "tools/ibdiagnet-analyze-tool/config/port_profiles.csv": "e7ae6b43105be68b6d1fc58403de22cd6e06ab2977f6657948abe1228a648c57",
     "tools/lldp-analyze-tool/04-lldp-device-aliases.json": "595529fac28098b504d67809026a59ecfa0345375ada9b16057ff069e5179250",
     "tools/os-image-sources.json": "961e178483e7b537ab6ed4db7fc015e2cf9caeaa9d544bb8c52fde1e4afaefa7",
-    "user-manual.html": "a048815c72b508ae30bd8af0dd023a0f2374d71d31674c58e63f4234ac05198e",
+    "user-manual.html": "3f630a51b853cb78670a2f29c9622dd8d8ab674d9e26f3c70c827f52e1fd4c93",
     "ztp/config/cumulus/ar_profile_custom.conf": "9316fe81c3238ef99076ee598abf303c955dc38343df4176ba22bc4c27729c1c",
     "ztp/config/cumulus/default.yaml": "6e3f950a5c964fabbac8106720920d3061e90bf94436f22b6ad049c64c1b5934",
     "ztp/config/cumulus/default_5.16.5.yaml": "6e3f950a5c964fabbac8106720920d3061e90bf94436f22b6ad049c64c1b5934",
@@ -1664,7 +1664,7 @@
     "test_cases.test_ufm_jump_transport_workflow": "bf3033257c8fc028ac071428b0c5a41beef22e5060849e0e89c339c35ac0da0b",
     "test_cases.test_ufm_login_routes": "23b7c7a302abcd9176dd0254f184f9238369eb9782022807e99bd389c69a88b7",
     "test_cases.test_ufm_login_routes_workflow": "51277bcf9601354b986da3e182717451e49ca935715d30c4501f2437efd2f4ad",
-    "test_cases.test_ufm_monitor_cron_workflow": "ea14ccc4fa39ed7c179f4ff89304dac4c37f59498704c661a1ae381d9736be73",
+    "test_cases.test_ufm_monitor_cron_workflow": "d2073900e7e636de53e65cd6276db95e76a4736dac36490fe45c10b797f56add",
     "test_cases.test_ufm_monitor_scripts": "2803b5d78bb0288e7a49fbd8bde51f3587a119a4064e8a6121cccc654adadfdb",
     "test_cases.test_ufm_node_selection": "445815112ae738dd6cbb92dca31c463e5652244247ca572b2be63ff249c3baa7",
     "test_cases.test_ufm_partial_notice_workflow": "07d6e3139f29f8ffdb69c367cb11cf325e750c5803f15969b7d6b695bff8b987",
@@ -1697,7 +1697,7 @@
     "test_cases.test_v3116_wt3a_eth_analyzer": "6df8abb0afd58f24efa2628c1feb7fb7990d50d033e57e8c8b409d764fc378cf",
     "test_cases.test_v3116_wt3b_ib_sync": "3fddefa9c2a4805f324562082ea1696261402b4bc544698f4e488ead2c51e5c4",
     "test_cases.test_v3116_wt3c1_collect_point_a": "2f212353dffc7e912e85b914c3b3acbc7d1092099fbc04dffbbddb5495477336",
-    "test_cases.test_v3116_wt3c2_post_collect_autoalias": "d7f0b6d5da247250bbb76d1beb408155703303d26b128bcd5235211614fdfaab",
+    "test_cases.test_v3116_wt3c2_post_collect_autoalias": "776bfe968e5ecaea9c914a2392236b00f7cd3b15ba518c2590ababbeee0db440",
     "test_cases.test_v3116_wt3d1_switch_status_history": "8a8163bf07961cb4d05b83ea5439e8ff3b4e8dbc4e0b1facc44210d9379ff870",
     "test_cases.test_v3116_wt3d2_monitor_html": "313f377d0189c6ac4a5cc44f0e3354e623ce3c4b8ce8c77966d69f681f06a6a3",
     "test_cases.test_v3121_apache_alias_k4": "cb5663a7877449f97d092d2197bb86ab85a96cc4afc8e41851cf17dfa87f944e",
@@ -1713,12 +1713,12 @@
     "test_cases.test_v3121_worker_nonroot": "737cffa75cc535b0fc8d020a930d18cc1eebcdbd820653a080c0730af89d080b",
     "test_cases.test_v3122_cabletracker_p10": "0700bf312b2b1cdeb0dc0352b5a96ca1a36c04fd05fe52668d215ef9e3336a53",
     "test_cases.test_v3122_cli_unified": "136c1ec5b7221d65fa2fc73e25eea46f7af82293d634e9955f80793ce1403f8e",
-    "test_cases.test_v3122_collector_cron": "e208c2244230d1dc4cd9d1992fd53abd28e515be3f32eefc146a7f08b1769341",
-    "test_cases.test_v3122_fb8_hardening": "202dc7d039c2b30c409a354456c7aa15bdaeaea0b57ae57fab5754adf4d39778",
+    "test_cases.test_v3122_collector_cron": "55003a508edc3b18908c98b814a2f0cfe40090b3d4d72e6e1dee7cb83611f20e",
+    "test_cases.test_v3122_fb8_hardening": "92ca23b2cf9178a584e7db22da59746bd2415517034381afdfe99bd8f88cfef0",
     "test_cases.test_v3122_generic_docker_deploy": "ced70936bad3c9a97044b8735392ab1d3b8b201db75ebd31ec1bc82df6f156e8",
     "test_cases.test_v3122_hotfix_doctor_download": "e73f0948b45f41542a6d2b8e3a8b1cd98334e5c1e50115b1195b9c61da2057c8",
     "test_cases.test_v3122_legacy_retire": "c6388670f64d19203e2ab5c38ac7fc175a3f94978ed85de7563011edf45c8732",
-    "test_cases.test_v3122_manual_slim": "8b3944a328e1d83561806710d42d2c27a1483ad909f09bf6cc924f2d53d64b06",
+    "test_cases.test_v3122_manual_slim": "1282f07dca72731b4a9001a1ca10c901c9791b89899fe82e552cb971a14664a5",
     "test_cases.test_v3122_miswire_attribution": "3827ce297e3139db4b7368f0925ef814ff63c0a1fc199980d09171eea82de5ea",
     "test_cases.test_v3122_mk_project_loader": "7e387703d584da02303f18cae0e422148206a11f1a2a2dde4d1af7ecbce347d7",
     "test_cases.test_v3122_monitor_5in1": "e4e5d7c6c7b238fc114d7d8c07562c5add5df607b269817d364415dd977ce515",
@@ -1728,14 +1728,14 @@
     "test_cases.test_v3122_p2p_intra_rack": "999428689ace21bf41de3c7e65da5c31919c1510225a86d52bfd4241a5647e19",
     "test_cases.test_v3122_setup_validate": "549a30adc3abd7dcec1702f11a3ab5a0b3f300e6a214f643fc2d39e4173456d4",
     "test_cases.test_v3122_spx_dualhash": "4e83be08a925950e730b8bb89757525e4f79608c1390580786cb5bb1e4780a6a",
-    "test_cases.test_v3122_ztp_sn_provision": "c29f096417d911ebe2496d45b591469e3228978129d603fe6335d1cf0e43c830",
+    "test_cases.test_v3122_ztp_sn_provision": "c7ab35dd18213bf879ebf97cdb781da5c66f88e33a55646689fbf8b568423523",
     "test_cases.test_v3123_bringup_reentry_trace": "e502619fce1f83cf4583880a68eb8f6f56f49975973f396f7eb93acd8422fe10",
     "test_cases.test_v3123_consistency_and_id_guard": "eb5b7dd9f173ad0c4cdd1ea5af29bdbee6618869fd6043351166ebab422de514",
     "test_cases.test_v3123_csv_ext_any_column": "e4db0800fad9eb3507df48541c1d435c809f786fbe9bc9eadd6dec7c09578fa8",
     "test_cases.test_v3123_device_replace_rma": "80693ce3da3ceaa6fedc6e54ec50d95df063815c54998f248f4b1aa16031ddb3",
-    "test_cases.test_v3123_fb10_docker_bootstrap": "89192bb6065a601f2aa2434fa6d2e314422e82b329de3e672506efc356d9341d",
+    "test_cases.test_v3123_fb10_docker_bootstrap": "2b6c4b6f0303bb936b843723435bad5b4e018035aded9f576f83e8f731db86ca",
     "test_cases.test_v3123_fb11_hardening": "618e59961d19b7c1b1321ab8b8e8e21b3c450a56f3dd19ca99227914507e6a07",
-    "test_cases.test_v3123_fb13_collector_identity_docker": "5e8b241e870dee84c54eb4699e53341d4758e0d2c6e94eb514bac2291467d1e3",
+    "test_cases.test_v3123_fb13_collector_identity_docker": "8f7e18514631bb8caa6dac323b879726b2684a76c3cf31d57e645f9dfc97d6aa",
     "test_cases.test_v3123_fb13_lifecycle_load_unload": "885c677c135b810c916859da821d2489cf8b8de4a30eabe6bce8b1148c6373ea",
     "test_cases.test_v3123_load_diff_drift": "e8f0772116d869ceb5357b8815b17b702616d6811f67c097ccfd5765a4f686ec",
     "test_cases.test_v3123_mk_exec_trace": "7406e041b3c82c14f3fb7afaeb32df92b21fbfc1cb49e7674ac813352228d2bc",
@@ -1743,19 +1743,19 @@
     "test_cases.test_v3123_real_project_bringup_ops_fixes": "ffd875f70f56185d0bcd8146e72f66a4afc984b2d6a428c6df2029c9e2cc57ed",
     "test_cases.test_v3123_real_project_load_fixes": "5c1e47b5d7e37f170077d75ab2015615fba505a0b6d35a4088cb439fc634bb35",
     "test_cases.test_v3123_real_project_monitor_scale_fixes": "fe682911d3a02b719a660ad88944e11c255748edf209042ac59876a63552826d",
-    "test_cases.test_v3123_topology_refresh": "0857d4972e52a95cc60f161fdedf9a9d7edc9b73bae68a76199190a8ac0d39ee",
+    "test_cases.test_v3123_topology_refresh": "a7bc55d45147f7b5cb364b8ada801b9c03e1283bdde38a917014910903ea1568",
     "test_cases.test_v3123_ufm_obs_collector": "57be695a13b3030f51d99d3a895db3cd10f85ba50407c8285dce3d55f35c8c2c",
     "test_cases.test_v3123_ufm_obs_unhealthy_port": "25abb8bb92d308ebf39c6ec48daefd38d48bd2762c97e2a018dd655c800410fd",
     "test_cases.test_v3123_ztp_timeline_unassociated": "e6b25991419b2ea77163799c8483a29a4906e9f508890c150cc254fac1f04e06",
-    "test_cases.test_v3124_eth_bf3_strike_and_link_id": "33fc1f2ca098e762e1f9097b1a1cc629911430453d6d8219ca9a74ab5b0d0177",
+    "test_cases.test_v3124_eth_bf3_strike_and_link_id": "b3c920f227c7a097e48e41018d94ac24906e2313f07b405e50cbfe18f46d8278",
     "test_cases.test_v3124_extract_snmac_and_backup": "7a8b44e8db872a2d29d9a319a9f3b655ce1bf504e32353ba5e2fe4a7899b84c6",
     "test_cases.test_v3124_ib_scout_nicos_and_headers": "b4816fb71d025efba024a923dab531a65b068a56b3c0e1b7498f8ed5454b6174",
     "test_cases.test_v3124_infra_ubuntu2604_cgi": "321394ab92a6e7fcc5a30817ae684051cd85726713f1793988e8de993a92e95c",
-    "test_cases.test_v3124_lldp_bf3_asu_and_refresh": "bab9c758a06f2dd50e5996393fe51873aa71e7dc7ef35a9e94da2a19e9ffa1bd",
+    "test_cases.test_v3124_lldp_bf3_asu_and_refresh": "e73986068f3100208f9619033d82bf1552820e2194cfc56c904ce133d9d6e5a8",
     "test_cases.test_v3124_load_home_acl_and_perms": "5ac24d232eef1496aa18d45d7005d9439cc545f298bdd3fb6bc36648b756ecb0",
     "test_cases.test_v3124_mk24a_core": "c09f9f9bd3f95f8fb35a491c7250f59a2c283395aaa411f15a9412af8d345e41",
     "test_cases.test_v3124_monitor_ui_and_switch_status": "7c1fa4c48d236c81e3d17fa7e1bf469e359aa579c3c495c8073c1f23a8cc1afa",
-    "test_cases.test_v3124_parallel_worker_and_collector": "de286e28d610b54f2b45cb53ff0f6750135be07d8cfb8238a4be05524ecf8cc3",
+    "test_cases.test_v3124_parallel_worker_and_collector": "631ab592ecbc8fbe7e9d4bfa82963bfc81876cc8f61fc9a41c22487d3ca6e49d",
     "test_cases.test_v5r_page_lock_workflow": "e333617903ae2f520db6a1168fd1009d5ce9d20829c42ba6113e4575796030b9",
     "test_cases.test_vm_validation_runner": "69f9f4c2d56302cea2e89bed3c3376660badd4ab9cfb15bf2826f3c7dca10d58",
     "test_cases.test_worker_status_publication": "314560fdaa1ee5aa710d4aeb29f8f66831d16a28eaaa0149d81c4b774b4295b5",
