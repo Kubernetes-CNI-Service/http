@@ -414,6 +414,31 @@ class ProjectContractV3123Tests(unittest.TestCase):
         m_srv_ufm_upg["servers"][0]["ufm"]["upgrade"]["target_version"] = "2.6.1-9"  # type: ignore[index]
         independent_mutations.append(("servers[0].ufm.upgrade", m_srv_ufm_upg))
 
+        m_ufm_vip = copy.deepcopy(base_doc)
+        m_ufm_vip["ufm"]["vip"] = "198.51.100.99"  # type: ignore[index]
+        independent_mutations.append(("ufm.vip", m_ufm_vip))
+
+        m_ufm_ha = copy.deepcopy(base_doc)
+        m_ufm_ha["ufm"]["ha"]["primary_ip"] = "198.51.100.91"  # type: ignore[index]
+        independent_mutations.append(("ufm.ha.primary_ip", m_ufm_ha))
+
+        m_srv_ufm_vip = copy.deepcopy(base_doc)
+        m_srv_ufm_vip["servers"][0]["ufm"]["vip"] = "198.51.100.99"  # type: ignore[index]
+        independent_mutations.append(("servers[0].ufm.vip", m_srv_ufm_vip))
+
+        m_srv_ufm_if = copy.deepcopy(base_doc)
+        m_srv_ufm_if["servers"][0]["ufm"]["interfaces"]["alias"]["eth0"] = "eno8403"  # type: ignore[index]
+        independent_mutations.append(("servers[0].ufm.interfaces", m_srv_ufm_if))
+
+        m_no_ufm_or_srv = copy.deepcopy(base_doc)
+        del m_no_ufm_or_srv["ufm"]
+        del m_no_ufm_or_srv["servers"]
+        independent_mutations.append(("remove entire ufm and servers[].ufm", m_no_ufm_or_srv))
+
+        m_srv_map_ufm = copy.deepcopy(base_doc)
+        m_srv_map_ufm["servers"] = {"ufm": {"version": "2.6.2-1", "vip": "198.51.100.55"}}
+        independent_mutations.append(("mapping-form servers.ufm", m_srv_map_ufm))
+
         m_it = copy.deepcopy(base_doc)
         m_it["common"]["mgmt"]["issue-tracker"] = {  # type: ignore[index]
             "status": "enabled",
@@ -515,17 +540,9 @@ class ProjectContractV3123Tests(unittest.TestCase):
         z_thresh["common"]["thresholds"]["ber_warn"] = "1e-10"  # type: ignore[index]
         ztp_mutations.append(("common.thresholds", z_thresh))
 
-        z_ufm_vip = copy.deepcopy(base_doc)
-        z_ufm_vip["ufm"]["vip"] = "198.51.100.99"  # type: ignore[index]
-        ztp_mutations.append(("ufm.vip", z_ufm_vip))
-
-        z_ufm_ha = copy.deepcopy(base_doc)
-        z_ufm_ha["ufm"]["ha"]["primary_ip"] = "198.51.100.91"  # type: ignore[index]
-        ztp_mutations.append(("ufm.ha.primary_ip", z_ufm_ha))
-
-        z_srv_ufm_vip = copy.deepcopy(base_doc)
-        z_srv_ufm_vip["servers"][0]["ufm"]["vip"] = "198.51.100.99"  # type: ignore[index]
-        ztp_mutations.append(("servers[0].ufm.vip", z_srv_ufm_vip))
+        z_srv_non_ufm = copy.deepcopy(base_doc)
+        z_srv_non_ufm["servers"][0]["mgmt_relay"] = {"ip": "198.51.100.77"}  # type: ignore[index]
+        ztp_mutations.append(("servers[0].non_ufm_key", z_srv_non_ufm))
 
         for label, mutated in ztp_mutations:
             with self.subTest(ztp_mutation=label):
@@ -1384,6 +1401,55 @@ class ExecTraceEt1AndEt2Tests(unittest.TestCase):
                 self.assertNotIn("oob-leaf-01", body, f"hostname not anonymized in {member.name}")
                 self.assertNotIn("198.51.100.11", body, f"IP not anonymized in {member.name}")
                 self.assertNotIn("02:00:00:00:00:11", body, f"MAC not anonymized in {member.name}")
+
+    def test_r25_37_system_exit_returncode_fidelity_in_session_and_metrics(self) -> None:
+        """R25-37: raise SystemExit(rc) and sys.exit(rc) must persist exact normalized rc to session & metrics."""
+        repo, proj = _make_day0_tree(self.workdir, project_name="2026-mk25a-rc-site")
+        trace_dir = proj / "99-output-trace"
+        clean_env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("HTTP_TRACE")},
+            "HTTP_TRACE": "light",
+        }
+
+        cases = (
+            ("ok_zero", "raise SystemExit(0)", 0),
+            ("biz_fail_raise", "def cli():\n    return 1\nraise SystemExit(cli())", 1),
+            ("argparse_two", "import argparse\np = argparse.ArgumentParser()\np.parse_args(['--unknown-flag'])", 2),
+            ("string_exit", "raise SystemExit('missing required images')", 1),
+            ("caught_then_ok", "try:\n    raise SystemExit(7)\nexcept SystemExit:\n    pass\nx = 0", 0),
+        )
+        for slug, body_code, expected_rc in cases:
+            with self.subTest(case=slug):
+                script = self.workdir / f"entry_{slug}.py"
+                script.write_text(
+                    "import sys\n"
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    "from tools import exec_trace\n"
+                    f"exec_trace.install_entrypoint_trace(__file__, sys.argv, project_dir={str(proj)!r})\n"
+                    + body_code
+                    + "\n",
+                    encoding="utf-8",
+                )
+                cp = subprocess.run(
+                    [sys.executable, "-B", str(script)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=clean_env,
+                )
+                self.assertEqual(expected_rc, cp.returncode, cp.stderr)
+                sess_dirs = [d for d in (trace_dir / "sessions").iterdir() if f"entry_{slug}" in d.name]
+                self.assertEqual(1, len(sess_dirs))
+                sess_doc = json.loads((sess_dirs[0] / "session.json").read_text(encoding="utf-8"))
+                self.assertEqual(expected_rc, sess_doc["rc"], f"{slug}: session.json rc mismatch")
+                metrics_rows = [
+                    json.loads(ln)
+                    for ln in (trace_dir / "metrics-30d.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                matching_metrics = [m for m in metrics_rows if m["session_id"] == sess_doc["session_id"]]
+                self.assertEqual(1, len(matching_metrics))
+                self.assertEqual(expected_rc, matching_metrics[0]["rc"], f"{slug}: metrics-30d.jsonl rc mismatch")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ identity verification and confirmation happen before any remote ZTP action.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import csv
 from datetime import datetime
 import difflib
@@ -49,6 +50,8 @@ from project_contract import (
     validate_service_endpoint,
     validate_ztp_url_prefix,
     active_project_dir,
+    verify_committed_global_yaml_equivalence,
+    verify_pure_monitor_devices_csv_equivalence,
 )
 from deployment_lock import (
     DeploymentLockError,
@@ -162,8 +165,9 @@ def sha256_path(path: Path) -> str:
 def validate_parent_release_input_hashes(
     project: Path, expected_inputs: dict, *,
     expected_p2p_source: dict | None = None,
-) -> None:
-    """Require current project inputs to match the committed parent release."""
+    parent: Mapping | None = None,
+) -> dict[str, object] | None:
+    """Require current project inputs to match (or semantically qualify under) the committed parent release."""
     if expected_p2p_source is not None:
         source_name = expected_p2p_source.get("path") if isinstance(expected_p2p_source, dict) else None
         source_digest = expected_p2p_source.get("sha256") if isinstance(expected_p2p_source, dict) else None
@@ -194,8 +198,54 @@ def validate_parent_release_input_hashes(
                 raise ManualZtpError("统一 release 输入 p2p.xlsx 已变化（真实来源）")
         except OSError as exc:
             raise ManualZtpError(f"统一 release P2P 真实来源无法读取: {exc}") from exc
+
+    eff_parent: Mapping | None = parent
+    if eff_parent is None:
+        rel_candidate = project / "99-output-ztp/current-release.json"
+        if rel_candidate.is_file():
+            try:
+                loaded_parent = json.loads(rel_candidate.read_text(encoding="utf-8"))
+                if isinstance(loaded_parent, dict) and loaded_parent.get("inputs") == expected_inputs:
+                    eff_parent = loaded_parent
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                eff_parent = None
+
+    global_path = project / "01-global.yaml"
+    expected_global = str(expected_inputs.get("global") or "")
+    try:
+        global_bytes = global_path.read_bytes()
+    except OSError as exc:
+        raise ManualZtpError(
+            f"统一 release 输入 01-global.yaml 无法读取: {exc}"
+        ) from exc
+    if not expected_global:
+        raise ManualZtpError(
+            f"统一 release 输入 01-global.yaml 已变化；{UNIFIED_LOAD_RECOVERY}"
+        )
+    actual_global = hashlib.sha256(global_bytes).hexdigest()
+    both_pure_monitor = False
+    if actual_global != expected_global:
+        if eff_parent is None:
+            raise ManualZtpError(
+                f"统一 release 输入 01-global.yaml 已变化；{UNIFIED_LOAD_RECOVERY}"
+            )
+        ok_global, both_pure_monitor, reason_global = verify_committed_global_yaml_equivalence(
+            project, eff_parent, global_bytes,
+        )
+        if not ok_global:
+            raise ManualZtpError(
+                f"统一 release 输入 01-global.yaml 已变化 ({reason_global})；{UNIFIED_LOAD_RECOVERY}"
+            )
+    elif eff_parent is not None:
+        ok_global, both_pure_monitor, _reason_global = verify_committed_global_yaml_equivalence(
+            project, eff_parent, global_bytes,
+        )
+        if not ok_global and _reason_global == "frozen_global_corrupt":
+            raise ManualZtpError(
+                f"统一 release 输入 01-global.yaml 封存基准损坏；{UNIFIED_LOAD_RECOVERY}"
+            )
+
     input_paths = {
-        "global": (project / "01-global.yaml", "01-global.yaml"),
         "devices": (project / "02-devices_config.csv", "02-devices_config.csv"),
         "subnet": (
             project / "02-dhcp-subnet_config.csv",
@@ -216,18 +266,53 @@ def validate_parent_release_input_hashes(
             project / MINI_AIR_DEVICES_NAME, "mini AIR 设备清单",
         )
 
+    projected_csv_domains: dict[str, object] | None = None
     for name, (path, label) in input_paths.items():
         expected = str(expected_inputs.get(name) or "")
+        if name == "devices":
+            try:
+                devices_bytes = path.read_bytes()
+            except OSError as exc:
+                raise ManualZtpError(
+                    f"统一 release 输入 {label} 无法读取: {exc}"
+                ) from exc
+            actual = hashlib.sha256(devices_bytes).hexdigest()
+            if not expected:
+                raise ManualZtpError(
+                    f"统一 release 输入 {label} 已变化；{UNIFIED_LOAD_RECOVERY}"
+                )
+            if actual != expected:
+                if eff_parent is None or not both_pure_monitor:
+                    raise ManualZtpError(
+                        f"统一 release 输入 {label} 已变化；{UNIFIED_LOAD_RECOVERY}"
+                    )
+                try:
+                    projected_csv_domains = verify_pure_monitor_devices_csv_equivalence(
+                        project, eff_parent, devices_bytes, both_pure_monitor=both_pure_monitor,
+                    )
+                except ValueError as exc:
+                    raise ManualZtpError(
+                        f"统一 release 输入 {label} 已变化 ({exc})；{UNIFIED_LOAD_RECOVERY}"
+                    ) from exc
+            continue
+
         try:
             actual = sha256_path(path)
         except OSError as exc:
             raise ManualZtpError(
                 f"统一 release 输入 {label} 无法读取: {exc}"
             ) from exc
-        if not expected or actual != expected:
+        if not expected:
             raise ManualZtpError(
                 f"统一 release 输入 {label} 已变化；{UNIFIED_LOAD_RECOVERY}"
             )
+        if actual != expected:
+            if name == "subnet" and both_pure_monitor:
+                continue
+            raise ManualZtpError(
+                f"统一 release 输入 {label} 已变化；{UNIFIED_LOAD_RECOVERY}"
+            )
+    return projected_csv_domains
 
 
 def current_project_dhcp_status(project: Path) -> str:
@@ -807,8 +892,9 @@ def validate_parent_release_binding(project: Path, device: dict) -> dict[str, st
     input_sources = parent.get("input_sources")
     if not isinstance(input_sources, dict) or set(input_sources) != {"p2p"}:
         raise ManualZtpError("统一 current-release 缺少 P2P 真实来源")
-    validate_parent_release_input_hashes(
+    projected_csv_domains = validate_parent_release_input_hashes(
         project, expected_inputs, expected_p2p_source=input_sources["p2p"],
+        parent=parent,
     )
 
     components = parent.get("components")
@@ -967,14 +1053,23 @@ def validate_parent_release_binding(project: Path, device: dict) -> dict[str, st
         if "csv_identity_macs" in device
         else (device.get("identity_macs") or {"eth0": device.get("mac_plain") or ""})
     )
+    projected_id_entry = (
+        projected_csv_domains["identity_by_hostname"].get(hostname_key)  # type: ignore[index]
+        if isinstance(projected_csv_domains, dict)
+        and isinstance(projected_csv_domains.get("identity_by_hostname"), Mapping)
+        else None
+    )
+    if projected_csv_domains is not None and projected_id_entry is None:
+        raise ManualZtpError("设备未唯一绑定到纯监控投影 inventory")
+    reference_identity = projected_id_entry if projected_id_entry is not None else inventory_device
     for interface in ("eth0", "eth1"):
         actual_mac = normalize_mac(identity_macs.get(interface) or "")
-        expected_mac = normalize_mac(inventory_device.get(f"{interface}_mac") or "")
+        expected_mac = normalize_mac(reference_identity.get(f"{interface}_mac") or "")
         if actual_mac != expected_mac:
             raise ManualZtpError(
                 f"设备 {interface} MAC 与统一 current-release inventory 不一致"
             )
-    inv_sn = str(inventory_device.get("sn") or "").strip().upper()
+    inv_sn = str(reference_identity.get("sn") or "").strip().upper()
     dev_sn = str(device.get("sn") or "").strip().upper()
     if inv_sn and dev_sn != inv_sn:
         raise ManualZtpError("设备 SN 与统一 current-release inventory 不一致")

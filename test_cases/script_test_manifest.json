@@ -395,7 +395,8 @@
         "test_cases.test_v3123_fb13_collector_identity_docker",
         "test_cases.test_v3124_parallel_worker_and_collector",
         "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
-        "test_cases.test_v3124_monitor_ui_and_switch_status"
+        "test_cases.test_v3124_monitor_ui_and_switch_status",
+        "test_cases.test_v3125_mk25a_health_and_summary"
       ]
     },
     {
@@ -822,9 +823,12 @@
     "monitor/switch-collection-control.cgi": "monitor/switch-collection-control.cgi",
     "monitor/switch-collection-worker.py": "monitor/switch-collection-worker.py",
     "monitor/tools/alias_extractor.py": "monitor/tools/alias_extractor.py",
+    "monitor/tools/auto_schedule_contract.py": "monitor/tools/auto_schedule_contract.py",
     "monitor/tools/collection_ufm_run_binding.py": "monitor/tools/collection_ufm_run_binding.py",
     "monitor/tools/collection_v2_emitter.py": "monitor/tools/collection_v2_emitter.py",
+    "monitor/tools/domain_bundle_store.py": "monitor/tools/domain_bundle_store.py",
     "monitor/tools/dot_to_html.py": "monitor/tools/dot_to_html.py",
+    "monitor/tools/health_classifier.py": "monitor/tools/health_classifier.py",
     "monitor/tools/issue_tracker_activity_source.py": "monitor/tools/issue_tracker_activity_source.py",
     "monitor/tools/issue_tracker_cycle_source.py": "monitor/tools/issue_tracker_cycle_source.py",
     "monitor/tools/link_id_ledger.py": "monitor/tools/link_id_ledger.py",
@@ -3889,6 +3893,24 @@
       ],
       "tests": [
         "test_cases.test_v3124_ib_scout_nicos_and_headers"
+      ]
+    },
+    {
+      "id": "v3125_mk25a_health_and_summary_direct",
+      "paths": [
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "tools/device_identity.py",
+        "tools/project_contract.py",
+        "monitor/tools/switch_collection_gate.py",
+        "tools/http-doctor.py",
+        "ztp/manual-ztp.py",
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "tools/exec_trace.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_mk25a_health_and_summary"
       ]
     }
   ],
@@ -7288,6 +7310,24 @@
       ],
       "tests": [
         "test_cases.test_v3124_ib_scout_nicos_and_headers"
+      ]
+    },
+    {
+      "id": "v3125_mk25a_health_and_summary_workflow",
+      "members": [
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "tools/project_contract.py",
+        "monitor/tools/switch_collection_gate.py",
+        "tools/http-doctor.py",
+        "ztp/manual-ztp.py",
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "tools/device_identity.py",
+        "tools/exec_trace.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_mk25a_health_and_summary"
       ]
     }
   ],

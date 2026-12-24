@@ -216,11 +216,16 @@ def _detect_added_pubkeys(
     rel_doc: dict[str, object],
     *,
     http_root: Path | None = None,
+    ztp_disabled: bool | None = None,
 ) -> tuple[list[str], str | None]:
+    if ztp_disabled is None:
+        _dhcp_off, ztp_disabled = _read_mgmt_feature_flags(project)
+
     pub_baseline: dict[str, str] = {}
     recorded_pubs = rel_doc.get("published_pubkeys")
-    if isinstance(recorded_pubs, dict):
-        for k, v in recorded_pubs.items():
+    has_explicit_baseline = isinstance(recorded_pubs, dict)
+    if has_explicit_baseline:
+        for k, v in recorded_pubs.items():  # type: ignore[union-attr]
             if isinstance(k, str) and isinstance(v, str):
                 pub_baseline[k] = v
     else:
@@ -230,20 +235,32 @@ def _detect_added_pubkeys(
                 g_doc = json.loads(gen_report.read_text(encoding="utf-8"))
                 keys_rows = g_doc.get("keys") if isinstance(g_doc, dict) else None
                 if isinstance(keys_rows, list):
+                    has_explicit_baseline = True
                     for row in keys_rows:
                         if isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("sha256"), str):
                             pub_baseline[row["name"]] = row["sha256"]
             except Exception:
                 pass
-        elif http_root is not None and (http_root / "ztp/config/publickey").is_dir():
-            for pub_link in sorted((http_root / "ztp/config/publickey").glob("*.pub")):
-                try:
-                    if pub_link.is_file() and pub_link.stat().st_size > 0:
-                        pub_baseline[pub_link.name] = _sha256_file_readonly(pub_link.resolve())
-                except OSError:
+        if not pub_baseline and http_root is not None:
+            pubkey_dirs = (
+                ("ztp/config/publickey", "ethernet/publickey", "infiniband/publickey", "nvlink/publickey")
+                if ztp_disabled
+                else ("ztp/config/publickey",)
+            )
+            for rel_dir in pubkey_dirs:
+                pk_dir = http_root / rel_dir
+                if not pk_dir.is_dir():
                     continue
+                for pub_link in sorted(pk_dir.glob("*.pub")):
+                    if pub_link.name in pub_baseline:
+                        continue
+                    try:
+                        if pub_link.is_file() and pub_link.stat().st_size > 0:
+                            pub_baseline[pub_link.name] = _sha256_file_readonly(pub_link.resolve())
+                    except OSError:
+                        continue
 
-    if not pub_baseline:
+    if not pub_baseline and not has_explicit_baseline and not ztp_disabled:
         return [], None
 
     added_or_updated: list[str] = []
@@ -260,10 +277,17 @@ def _detect_added_pubkeys(
     if not added_or_updated:
         return [], None
     names_csv = ", ".join(added_or_updated)
-    hint = (
-        f"检测到新增/变更 SSH 公钥 ({names_csv})：执行 11-load.py 将自动注入新开局设备；"
-        "对已完成上线的存量交换机，可通过 ssh-copy-id -i <key.pub> <user>@<switch_ip> 或 manual-ztp 幂等补推公钥（无需重装系统）"
-    )
+    if ztp_disabled:
+        hint = (
+            f"检测到新增/变更 SSH 公钥 ({names_csv})：当前 ztp 已禁用，无需执行 11-load.py；"
+            "可使用密码或 ssh-copy-id -i <key.pub> <user>@<device_ip> 刷入目标设备；"
+            "若新增全新 .pub 文件名供 bringup 引用，可执行一次 DAY0-Prepare/01-a-setup.py"
+        )
+    else:
+        hint = (
+            f"检测到新增/变更 SSH 公钥 ({names_csv})：执行 11-load.py 将自动注入新开局设备；"
+            "对已完成上线的存量交换机，可通过 ssh-copy-id -i <key.pub> <user>@<switch_ip> 或 manual-ztp 幂等补推公钥（无需重装系统）"
+        )
     return added_or_updated, hint
 
 
@@ -353,10 +377,63 @@ def _inspect_load_drift(project: Path | None, *, http_root: Path | None = None) 
     if isinstance(p2p_src, dict) and isinstance(p2p_src.get("path"), str):
         source_map["p2p"] = p2p_src["path"]
 
-    _dhcp_disabled, ztp_disabled = _read_mgmt_feature_flags(project)
+    dhcp_disabled, ztp_disabled = _read_mgmt_feature_flags(project)
     drifted: list[str] = []
     independent_ops_only = False
+    both_pure_monitor = False
+    baseline_insufficient = False
+    baseline_insufficient_msg: str | None = None
+
+    # Evaluate `global` first so `both_pure_monitor` is resolved regardless of JSON key ordering in `inputs`.
+    if "global" in inputs:
+        global_cand = project / source_map["global"]
+        expected_global_sha = inputs.get("global")
+        try:
+            if not global_cand.exists():
+                drifted.append("global")
+            else:
+                global_bytes = global_cand.resolve().read_bytes()
+                actual_global_sha = hashlib.sha256(global_bytes).hexdigest()
+                ok_g, both_pure_monitor, reason_g = project_contract.verify_committed_global_yaml_equivalence(
+                    project, rel_doc, global_bytes,
+                )
+                if actual_global_sha == expected_global_sha:
+                    if not ok_g:
+                        drifted.append("global")
+                else:
+                    if ok_g:
+                        independent_ops_only = True
+                    else:
+                        legacy_matched = False
+                        if reason_g == "baseline_insufficient" and not (dhcp_disabled and ztp_disabled):
+                            base_dom = _resolve_baseline_global_domains(project, rel_doc)
+                            if base_dom is not None:
+                                try:
+                                    cur_doc = project_contract.safe_load_global_yaml(
+                                        global_bytes.decode("utf-8-sig", errors="strict")
+                                    )
+                                    cur_dom = project_contract.compute_global_yaml_domain_hashes(cur_doc)
+                                    if cur_dom["ztp_delivery_sha256"] == base_dom["ztp_delivery_sha256"]:
+                                        legacy_matched = True
+                                        independent_ops_only = True
+                                except Exception:
+                                    legacy_matched = False
+                        if not legacy_matched:
+                            if reason_g == "baseline_insufficient" and (dhcp_disabled and ztp_disabled):
+                                baseline_insufficient = True
+                                baseline_insufficient_msg = (
+                                    f"baseline_insufficient: 缺少完整封存基准输入，请执行 "
+                                    f"python3 -B DAY0-Prepare/11-load.py -p {project.name} --no-upgrade 建立纯监控基准"
+                                )
+                            drifted.append("global")
+        except PermissionError:
+            return {"status": "UNKNOWN", "drifted_inputs": drifted, "receipt_status": receipt_status, "detail": f"无权限读取项目输入 {source_map['global']}"}
+        except OSError:
+            drifted.append("global")
+
     for key, expected_sha in inputs.items():
+        if key == "global":
+            continue
         rel_name = source_map.get(key)
         if not rel_name:
             continue
@@ -366,38 +443,65 @@ def _inspect_load_drift(project: Path | None, *, http_root: Path | None = None) 
                 if key == "p2p" and ztp_disabled and (project / "p2p.xlsx").exists():
                     independent_ops_only = True
                     continue
+                if key == "subnet" and both_pure_monitor:
+                    independent_ops_only = True
+                    continue
                 drifted.append(key)
             elif _sha256_file_readonly(candidate.resolve()) != expected_sha:
                 if key == "p2p" and ztp_disabled:
                     independent_ops_only = True
                     continue
-                if key == "global":
-                    base_dom = _resolve_baseline_global_domains(project, rel_doc)
-                    if base_dom is not None:
-                        try:
-                            cur_doc = project_contract.safe_load_global_yaml(
-                                candidate.resolve().read_text(encoding="utf-8")
-                            )
-                            cur_dom = project_contract.compute_global_yaml_domain_hashes(cur_doc)
-                            if cur_dom["ztp_delivery_sha256"] == base_dom["ztp_delivery_sha256"]:
-                                if cur_dom["independent_ops_sha256"] != base_dom["independent_ops_sha256"]:
-                                    independent_ops_only = True
-                                continue
-                        except Exception:
-                            pass
+                if key == "subnet" and both_pure_monitor:
+                    independent_ops_only = True
+                    continue
+                if key == "devices":
+                    dev_bytes = candidate.resolve().read_bytes()
+                    try:
+                        project_contract.verify_pure_monitor_devices_csv_equivalence(
+                            project, rel_doc, dev_bytes, both_pure_monitor=both_pure_monitor,
+                        )
+                    except ValueError as exc:
+                        if "baseline_insufficient" in str(exc):
+                            baseline_insufficient = True
+                            baseline_insufficient_msg = str(exc)
+                        drifted.append(key)
+                    else:
+                        independent_ops_only = True
+                    continue
                 drifted.append(key)
         except PermissionError:
             return {"status": "UNKNOWN", "drifted_inputs": drifted, "receipt_status": receipt_status, "detail": f"无权限读取项目输入 {rel_name}"}
         except OSError:
             drifted.append(key)
 
-    added_pubkeys, pubkey_hint = _detect_added_pubkeys(project, rel_doc, http_root=http_root)
+    added_pubkeys, pubkey_hint = _detect_added_pubkeys(
+        project, rel_doc, http_root=http_root, ztp_disabled=ztp_disabled,
+    )
     pubkey_fields = {
         "added_pubkeys": added_pubkeys,
         "pubkey_push_hint": pubkey_hint,
     }
 
     if drifted:
+        if baseline_insufficient:
+            detail_msg = (
+                f"项目输入已变化 ({', '.join(drifted)})；{baseline_insufficient_msg}"
+                if baseline_insufficient_msg
+                else (
+                    f"baseline_insufficient: 项目输入已变化 ({', '.join(drifted)}) 且缺少完整封存基准输入，"
+                    f"请执行 python3 -B DAY0-Prepare/11-load.py -p {project.name} --no-upgrade 建立纯监控基准"
+                )
+            )
+            return {
+                "status": "WARN",
+                "drift_state": "baseline_insufficient",
+                "baseline_insufficient": True,
+                "drifted_inputs": drifted,
+                "receipt_status": receipt_status,
+                "release_id": rel_doc.get("release_id"),
+                "detail": detail_msg,
+                **pubkey_fields,
+            }
         return {
             "status": "WARN",
             "drift_state": "load_required",

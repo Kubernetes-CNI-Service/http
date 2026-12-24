@@ -60,12 +60,25 @@ DEVICE_TYPE_TO_NETWORK: Mapping[str, str] = MappingProxyType({
     "server_mgmt": "server",
 })
 
-# v3.1.11 §3 ALIASES / §12 AUTOALIAS / v3.1.22 P1 3-col Generator Name: canonical `04-device-aliases.csv` constants.
+# v3.1.11 §3 ALIASES / §12 AUTOALIAS / v3.1.22 P1 3-col / v3.1.25 R25-34 multi-Source `04-device-aliases.csv`.
 DEVICE_ALIASES_FILENAME = "04-device-aliases.csv"
 MANUAL_ALIAS_HEADERS = ("p2p device name", "alias")
 EXTENDED_ALIAS_HEADERS = ("p2p device name", "alias", "generator name")
-SUPPORTED_ALIAS_HEADERS = (MANUAL_ALIAS_HEADERS, EXTENDED_ALIAS_HEADERS)
+SOURCE_ALIAS_HEADERS = ("source", "p2p device name", "alias")
+SOURCE_EXTENDED_ALIAS_HEADERS = ("source", "p2p device name", "alias", "generator name")
+SUPPORTED_ALIAS_HEADERS = (
+    MANUAL_ALIAS_HEADERS,
+    EXTENDED_ALIAS_HEADERS,
+    SOURCE_ALIAS_HEADERS,
+    SOURCE_EXTENDED_ALIAS_HEADERS,
+)
 AUTO_ALIAS_SECTION_MARKER = "# --- AUTO-GENERATED-ALIASES ---"
+SOURCE_VALID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+FATAL_ALIAS_DIAGNOSTIC_CODES: frozenset[str] = frozenset({
+    "invalid_header",
+    "duplicate_source_device",
+    "alias_claimed_by_multiple_devices",
+})
 
 # v3.1.22 REQ24: hardware serial number (SN) normalization & anti-placeholder rules.
 SN_EMPTY_WORDS: frozenset[str] = frozenset({"", "na", "n/a", "-"})
@@ -126,6 +139,13 @@ class DeviceAliasSnapshot:
     canonical_to_generator: Mapping[str, str] = _EMPTY_STR_MAP
     generator_to_alias: Mapping[str, str] = _EMPTY_STR_MAP
     display_generators: Mapping[str, str] = _EMPTY_STR_MAP
+    has_source_column: bool = False
+    entries_by_source: Mapping[str, tuple[tuple[str, str, str], ...]] = _EMPTY_TUPLE_MAP  # type: ignore[assignment]
+
+    @property
+    def by_source(self) -> Mapping[str, tuple[tuple[str, str, str], ...]]:
+        """Alias of `entries_by_source` (`R25-34` per-source `(raw_p2p, raw_alias, raw_generator)` tuples)."""
+        return self.entries_by_source
 
 
 @dataclass(frozen=True)
@@ -138,6 +158,8 @@ class _ParsedAliasRow:
     norm_alias: str
     raw_generator: str = ""
     norm_generator: str = ""
+    raw_source: str = ""
+    norm_source: str = ""
 
 
 def short_name(hostname: str) -> str:
@@ -348,17 +370,49 @@ def normalize_alias_token(value: str) -> str:
     return value.strip().rstrip(".").casefold()
 
 
-def _alias_header_columns(row: list[str]) -> Optional[int]:
+def is_auto_alias_source(norm_source: str) -> bool:
+    """True when normalized `Source` belongs to the Tier-3 auto-extracted tier (`auto`, `auto_*`, `auto-*`)."""
+    return norm_source == "auto" or norm_source.startswith(("auto_", "auto-"))
+
+
+def is_manual_alias_source(norm_source: str) -> bool:
+    """True when normalized `Source` belongs to the Tier-1 manual highest-priority tier (`manual`, `manual_*`, `manual-*`)."""
+    return norm_source == "manual" or norm_source.startswith(("manual_", "manual-"))
+
+
+def alias_source_tier(norm_source: str) -> int:
+    """Return tier rank: 1 (`manual*`), 2 (`p2p` and custom authoritative sources), or 3 (`auto*`)."""
+    if is_manual_alias_source(norm_source):
+        return 1
+    if is_auto_alias_source(norm_source):
+        return 3
+    return 2
+
+
+def _source_priority_key(norm_source: str) -> tuple[int, int, str]:
+    return (alias_source_tier(norm_source), 0 if norm_source == "p2p" else 1, norm_source)
+
+
+def _parse_alias_header(row: list[str]) -> Optional[tuple[int, bool]]:
     folded = tuple(cell.strip().casefold() for cell in row)
     if folded == MANUAL_ALIAS_HEADERS:
-        return 2
+        return (2, False)
     if folded == EXTENDED_ALIAS_HEADERS:
-        return 3
+        return (3, False)
+    if folded == SOURCE_ALIAS_HEADERS:
+        return (3, True)
+    if folded == SOURCE_EXTENDED_ALIAS_HEADERS:
+        return (4, True)
     return None
 
 
+def _alias_header_columns(row: list[str]) -> Optional[int]:
+    parsed = _parse_alias_header(row)
+    return parsed[0] if parsed is not None else None
+
+
 def _is_valid_alias_header(row: list[str]) -> bool:
-    return _alias_header_columns(row) is not None
+    return _parse_alias_header(row) is not None
 
 
 def _missing_alias_snapshot(source_path: Optional[Path]) -> DeviceAliasSnapshot:
@@ -453,9 +507,11 @@ def parse_device_aliases_bytes(
     in_auto = False
     manual_header_state = "unseen"  # "unseen" | "valid" | "invalid"
     manual_header_cols = 2
+    manual_has_source = False
     auto_first_row = False
     auto_header_valid = False
     auto_header_cols = 2
+    auto_has_source = False
 
     saw_any_row = False
     saw_non_header_row = False
@@ -474,6 +530,9 @@ def parse_device_aliases_bytes(
     manual_self_canonicals: set[str] = set()
     auto_self_canonicals: set[str] = set()
 
+    source_valid_rows: list[_ParsedAliasRow] = []
+    auto_line_indices: set[int] = set()
+
     idx = 0
     total_lines = len(text_lines)
     while idx < total_lines:
@@ -488,12 +547,14 @@ def parse_device_aliases_bytes(
                 auto_first_row = True
                 auto_header_valid = manual_header_state == "valid"
                 auto_header_cols = manual_header_cols
+                auto_has_source = manual_has_source
             idx += 1
             continue
         if stripped.startswith("#"):
             idx += 1
             continue
 
+        row_start_idx = idx
         lineno = idx + 1
         row, consumed = _read_single_csv_record(text_lines, idx)
         idx += consumed
@@ -502,10 +563,10 @@ def parse_device_aliases_bytes(
 
         if not in_auto:
             if manual_header_state == "unseen":
-                cols = _alias_header_columns(row)
-                if cols is not None:
+                hdr = _parse_alias_header(row)
+                if hdr is not None:
                     manual_header_state = "valid"
-                    manual_header_cols = cols
+                    manual_header_cols, manual_has_source = hdr
                 else:
                     saw_non_header_row = True
                     manual_header_state = "invalid"
@@ -513,7 +574,7 @@ def parse_device_aliases_bytes(
                         lineno,
                         raw_tuple,
                         "invalid_header",
-                        "expected header 'P2P Device Name,Alias' or 'P2P Device Name,Alias,Generator Name' before manual alias rows",
+                        "expected header '[Source,]P2P Device Name,Alias[,Generator Name]' before manual alias rows",
                     )
                 continue
             if manual_header_state == "invalid":
@@ -522,10 +583,10 @@ def parse_device_aliases_bytes(
         else:
             if auto_first_row:
                 auto_first_row = False
-                cols = _alias_header_columns(row)
-                if cols is not None:
+                hdr = _parse_alias_header(row)
+                if hdr is not None:
                     auto_header_valid = True
-                    auto_header_cols = cols
+                    auto_header_cols, auto_has_source = hdr
                     continue
                 if not auto_header_valid:
                     saw_non_header_row = True
@@ -533,7 +594,7 @@ def parse_device_aliases_bytes(
                         lineno,
                         raw_tuple,
                         "invalid_header",
-                        "expected header 'P2P Device Name,Alias' or 'P2P Device Name,Alias,Generator Name' before auto alias rows",
+                        "expected header '[Source,]P2P Device Name,Alias[,Generator Name]' before auto alias rows",
                     )
                     continue
             elif not auto_header_valid:
@@ -541,7 +602,80 @@ def parse_device_aliases_bytes(
                 continue
 
         saw_non_header_row = True
+        row_has_source = auto_has_source if in_auto else manual_has_source
         expected_cols = auto_header_cols if in_auto else manual_header_cols
+
+        if row_has_source:
+            if expected_cols == 3:
+                if len(row) != 3:
+                    _add_diag(
+                        lineno,
+                        raw_tuple,
+                        "wrong_column_count",
+                        f"expected 3 columns ('Source,P2P Device Name,Alias'), got {len(row)}",
+                    )
+                    continue
+                raw_gen = ""
+            else:
+                if len(row) not in {3, 4}:
+                    _add_diag(
+                        lineno,
+                        raw_tuple,
+                        "wrong_column_count",
+                        f"expected 3 or 4 columns ('Source,P2P Device Name,Alias[,Generator Name]'), got {len(row)}",
+                    )
+                    continue
+                raw_gen = row[3].strip() if len(row) == 4 else ""
+
+            raw_source = row[0]
+            norm_source = raw_source.strip().casefold()
+            if not norm_source or not SOURCE_VALID_RE.fullmatch(norm_source):
+                _add_diag(
+                    lineno,
+                    raw_tuple,
+                    "invalid_source",
+                    f"invalid alias source {raw_source!r}: expected ^[a-z0-9][a-z0-9._-]{{0,31}}$",
+                )
+                continue
+
+            if is_auto_alias_source(norm_source):
+                auto_line_indices.update(range(row_start_idx, row_start_idx + consumed))
+
+            norm_gen = (
+                ""
+                if not raw_gen or raw_gen.casefold() in SN_EMPTY_WORDS
+                else normalize_alias_token(raw_gen)
+            )
+            raw_p2p = row[1].strip()
+            raw_alias = row[2].strip()
+            norm_p2p = normalize_alias_token(raw_p2p)
+            norm_alias = normalize_alias_token(raw_alias)
+
+            if not raw_p2p or not norm_p2p or ((not raw_alias or not norm_alias) and not norm_gen):
+                _add_diag(
+                    lineno,
+                    raw_tuple,
+                    "empty_field",
+                    "both 'P2P Device Name' and 'Alias' must be non-empty",
+                )
+                continue
+
+            source_valid_rows.append(
+                _ParsedAliasRow(
+                    lineno=lineno,
+                    raw_row=raw_tuple,
+                    raw_p2p=raw_p2p,
+                    raw_alias=raw_alias,
+                    norm_p2p=norm_p2p,
+                    norm_alias=norm_alias,
+                    raw_generator=raw_gen,
+                    norm_generator=norm_gen,
+                    raw_source=raw_source.strip(),
+                    norm_source=norm_source,
+                )
+            )
+            continue
+
         if expected_cols == 2:
             if len(row) != 2:
                 _add_diag(
@@ -582,6 +716,24 @@ def parse_device_aliases_bytes(
             )
             continue
 
+        if manual_has_source and in_auto:
+            auto_line_indices.update(range(row_start_idx, row_start_idx + consumed))
+            source_valid_rows.append(
+                _ParsedAliasRow(
+                    lineno=lineno,
+                    raw_row=raw_tuple,
+                    raw_p2p=raw_p2p,
+                    raw_alias=raw_alias,
+                    norm_p2p=norm_p2p,
+                    norm_alias=norm_alias,
+                    raw_generator=raw_gen,
+                    norm_generator=norm_gen,
+                    raw_source="auto",
+                    norm_source="auto",
+                )
+            )
+            continue
+
         if norm_gen and not in_auto:
             generator_rows.append(
                 _ParsedAliasRow(
@@ -618,11 +770,26 @@ def parse_device_aliases_bytes(
         else:
             manual_rows.append(parsed)
 
-    manual_sha256 = (
-        full_sha256
-        if marker_byte_offset is None
-        else hashlib.sha256(raw_bytes[:marker_byte_offset]).hexdigest()
+    has_source_column = (
+        manual_has_source
+        if manual_header_state == "valid"
+        else (auto_has_source if auto_header_valid else False)
     )
+    effective_header_cols = (
+        manual_header_cols if manual_header_state == "valid" else auto_header_cols
+    )
+
+    if marker_byte_offset is not None:
+        manual_sha256 = hashlib.sha256(raw_bytes[:marker_byte_offset]).hexdigest()
+    elif has_source_column and auto_line_indices:
+        non_auto_bytes = b"".join(
+            raw_line
+            for line_i, raw_line in enumerate(raw_byte_lines)
+            if line_i not in auto_line_indices
+        )
+        manual_sha256 = hashlib.sha256(non_auto_bytes).hexdigest()
+    else:
+        manual_sha256 = full_sha256
 
     known_canon_set: set[str] = set()
     if known_canonicals is not None:
@@ -631,173 +798,415 @@ def parse_device_aliases_bytes(
             if tok:
                 known_canon_set.add(tok)
 
-    # Resolve manual tier first: canonical collisions -> deduplicate -> mutual exclusion on owner conflicts.
-    manual_canon_set = known_canon_set | manual_self_canonicals | {r.norm_p2p for r in manual_rows}
-    manual_dedup: list[_ParsedAliasRow] = []
-    seen_manual_pairs: set[tuple[str, str]] = set()
-    for r in manual_rows:
-        if r.norm_alias in manual_canon_set:
-            _add_diag(
-                r.lineno,
-                r.raw_row,
-                "alias_collides_canonical",
-                f"alias {r.raw_alias!r} collides with canonical device name",
-            )
-            continue
-        pair = (r.norm_p2p, r.norm_alias)
-        if pair in seen_manual_pairs:
-            continue
-        seen_manual_pairs.add(pair)
-        manual_dedup.append(r)
-
-    manual_by_alias: dict[str, list[_ParsedAliasRow]] = {}
-    for r in manual_dedup:
-        manual_by_alias.setdefault(r.norm_alias, []).append(r)
-
-    manual_conflict_summaries: dict[str, str] = {}
-    for alias_key, group in manual_by_alias.items():
-        summary = _bounded_conflict_owners_summary(group, tier_label="manual")
-        if summary is not None:
-            manual_conflict_summaries[alias_key] = summary
-
-    accepted_manual: list[_ParsedAliasRow] = []
-    manual_alias_owner: dict[str, str] = {}
-    manual_conflicted_aliases: set[str] = set(manual_conflict_summaries)
-    for r in manual_dedup:
-        conflict_summary = manual_conflict_summaries.get(r.norm_alias)
-        if conflict_summary is not None:
-            _add_diag(
-                r.lineno,
-                r.raw_row,
-                "alias_conflicts_owner",
-                f"alias {r.raw_alias!r} is {conflict_summary}",
-            )
-        else:
-            accepted_manual.append(r)
-            manual_alias_owner[r.norm_alias] = r.norm_p2p
-
-    # Resolve auto tier: manual takes strict priority; same-tier auto conflicts mutually exclude.
-    all_canon_set = (
-        manual_canon_set
-        | auto_self_canonicals
-        | {
-            r.norm_p2p
-            for r in auto_rows
-            if r.norm_p2p not in manual_alias_owner and r.norm_p2p not in manual_conflicted_aliases
-        }
-    )
-    auto_dedup: list[_ParsedAliasRow] = []
-    seen_auto_pairs: set[tuple[str, str]] = set()
-    for r in auto_rows:
-        if r.norm_alias in all_canon_set:
-            _add_diag(
-                r.lineno,
-                r.raw_row,
-                "alias_collides_canonical",
-                f"alias {r.raw_alias!r} collides with canonical device name",
-            )
-            continue
-        if r.norm_alias in manual_alias_owner:
-            owner = manual_alias_owner[r.norm_alias]
-            if owner == r.norm_p2p:
-                # Exact duplicate of active manual mapping; manual retains ownership without error.
-                continue
-            _add_diag(
-                r.lineno,
-                r.raw_row,
-                "alias_conflicts_owner",
-                f"auto alias {r.raw_alias!r} for {r.raw_p2p!r} conflicts with manual owner {owner!r}",
-            )
-            continue
-        if (
-            r.norm_alias in manual_conflicted_aliases
-            or r.norm_p2p in manual_alias_owner
-            or r.norm_p2p in manual_conflicted_aliases
-        ):
-            _add_diag(
-                r.lineno,
-                r.raw_row,
-                "alias_conflicts_owner",
-                f"auto row ({r.raw_p2p!r}, {r.raw_alias!r}) conflicts with manual alias ownership",
-            )
-            continue
-        pair = (r.norm_p2p, r.norm_alias)
-        if pair in seen_auto_pairs:
-            continue
-        seen_auto_pairs.add(pair)
-        auto_dedup.append(r)
-
-    auto_by_alias: dict[str, list[_ParsedAliasRow]] = {}
-    for r in auto_dedup:
-        auto_by_alias.setdefault(r.norm_alias, []).append(r)
-
-    auto_conflict_summaries: dict[str, str] = {}
-    for alias_key, group in auto_by_alias.items():
-        summary = _bounded_conflict_owners_summary(group, tier_label="auto")
-        if summary is not None:
-            auto_conflict_summaries[alias_key] = summary
-
-    accepted_auto: list[_ParsedAliasRow] = []
-    for r in auto_dedup:
-        conflict_summary = auto_conflict_summaries.get(r.norm_alias)
-        if conflict_summary is not None:
-            _add_diag(
-                r.lineno,
-                r.raw_row,
-                "alias_conflicts_owner",
-                f"alias {r.raw_alias!r} is {conflict_summary}",
-            )
-        else:
-            accepted_auto.append(r)
-
     canon_aliases_mut: dict[str, set[str]] = {}
     alias_to_canon_mut: dict[str, str] = {}
     display_canon_mut: dict[str, str] = {}
     display_aliases_mut: dict[str, list[str]] = {}
     auto_entries_mut: dict[str, set[str]] = {}
-
-    for r in accepted_manual:
-        canon_aliases_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
-        alias_to_canon_mut[r.norm_alias] = r.norm_p2p
-        display_canon_mut.setdefault(r.norm_p2p, r.raw_p2p)
-        display_aliases_mut.setdefault(r.norm_p2p, []).append(r.raw_alias)
-
-    for r in accepted_auto:
-        canon_aliases_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
-        alias_to_canon_mut[r.norm_alias] = r.norm_p2p
-        display_canon_mut.setdefault(r.norm_p2p, r.raw_p2p)
-        display_aliases_mut.setdefault(r.norm_p2p, []).append(r.raw_alias)
-        auto_entries_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
-
-    gen_by_key: dict[str, list[_ParsedAliasRow]] = {}
-    seen_gen_pairs: set[tuple[str, str]] = set()
-    for gr in generator_rows:
-        gpair = (gr.norm_p2p, gr.norm_generator)
-        if gpair in seen_gen_pairs:
-            continue
-        seen_gen_pairs.add(gpair)
-        gen_by_key.setdefault(gr.norm_generator, []).append(gr)
-
     gen_to_canon_mut: dict[str, str] = {}
     canon_to_gen_mut: dict[str, str] = {}
     gen_to_alias_mut: dict[str, str] = {}
     display_gen_mut: dict[str, str] = {}
-    for gen_key, group in gen_by_key.items():
-        summary = _bounded_conflict_owners_summary(group, tier_label="generator")
-        if summary is not None:
-            for item in group:
-                _add_diag(
-                    item.lineno,
-                    item.raw_row,
-                    "generator_conflicts_owner",
-                    f"generator name {item.raw_generator!r} is {summary}",
+    entries_by_source_mut: dict[str, tuple[tuple[str, str, str], ...]] = {}
+
+    if has_source_column:
+        # Gate 1: Same-source single-device uniqueness `(norm_source, norm_p2p)` across all rows.
+        by_source_device: dict[tuple[str, str], list[_ParsedAliasRow]] = {}
+        file_trusted_canonicals: set[str] = set()
+        for r in source_valid_rows:
+            by_source_device.setdefault((r.norm_source, r.norm_p2p), []).append(r)
+            if not is_auto_alias_source(r.norm_source):
+                file_trusted_canonicals.add(r.norm_p2p)
+
+        unique_rows: list[_ParsedAliasRow] = []
+        for (_norm_src, _norm_dev), grp in by_source_device.items():
+            if len(grp) > 1:
+                for item in grp:
+                    _add_diag(
+                        item.lineno,
+                        item.raw_row,
+                        "duplicate_source_device",
+                        f"source {item.norm_source!r} declares device {item.raw_p2p!r} {len(grp)} times (expected at most once)",
+                    )
+            else:
+                unique_rows.append(grp[0])
+
+        trusted_unique = [r for r in unique_rows if not is_auto_alias_source(r.norm_source)]
+        auto_unique = [r for r in unique_rows if is_auto_alias_source(r.norm_source)]
+        trusted_canon_set = known_canon_set | file_trusted_canonicals
+
+        # Resolve Generator Name mappings deterministically across non-auto sources.
+        gen_groups: dict[str, list[_ParsedAliasRow]] = {}
+        for r in trusted_unique:
+            if r.norm_generator:
+                gen_groups.setdefault(r.norm_generator, []).append(r)
+
+        gen_owners_by_key: dict[str, set[str]] = {
+            gk: {item.norm_p2p for item in grp}
+            for gk, grp in gen_groups.items()
+        }
+        conflicted_gen_keys: set[str] = set()
+        accepted_gen_choices: list[tuple[str, _ParsedAliasRow]] = []
+        for gen_key, group in gen_groups.items():
+            summary = _bounded_conflict_owners_summary(group, tier_label="generator")
+            if summary is not None:
+                conflicted_gen_keys.add(gen_key)
+                for item in group:
+                    _add_diag(
+                        item.lineno,
+                        item.raw_row,
+                        "generator_conflicts_owner",
+                        f"generator name {item.raw_generator!r} is {summary}",
+                    )
+            else:
+                ordered_group = sorted(
+                    group,
+                    key=lambda item: (*_source_priority_key(item.norm_source), item.norm_p2p, item.norm_generator),
                 )
-        else:
-            chosen = group[0]
+                accepted_gen_choices.append((gen_key, ordered_group[0]))
+
+        accepted_gen_choices.sort(
+            key=lambda pair: (*_source_priority_key(pair[1].norm_source), pair[0])
+        )
+        for gen_key, chosen in accepted_gen_choices:
             gen_to_canon_mut[gen_key] = chosen.norm_p2p
             canon_to_gen_mut.setdefault(chosen.norm_p2p, gen_key)
-            gen_to_alias_mut[gen_key] = chosen.norm_alias
+            gen_to_alias_mut[gen_key] = chosen.norm_alias or chosen.norm_p2p
             display_gen_mut.setdefault(chosen.norm_p2p, chosen.raw_generator)
+
+        # Gate 2: Cross-trusted-source anti-multi-owner & canonical/generator collision (`alias_claimed_by_multiple_devices`).
+        trusted_alias_rows: list[_ParsedAliasRow] = []
+        accepted_entries_for_source: list[_ParsedAliasRow] = []
+        accepted_self_gen_rows: list[_ParsedAliasRow] = []
+        for r in trusted_unique:
+            if not r.norm_alias or r.norm_alias == r.norm_p2p:
+                if r.norm_generator and r.norm_generator not in conflicted_gen_keys:
+                    accepted_entries_for_source.append(r)
+                    accepted_self_gen_rows.append(r)
+                continue
+            trusted_alias_rows.append(r)
+
+        trusted_by_alias: dict[str, list[_ParsedAliasRow]] = {}
+        for r in trusted_alias_rows:
+            trusted_by_alias.setdefault(r.norm_alias, []).append(r)
+
+        trusted_claimants: dict[str, set[str]] = {
+            ak: {item.norm_p2p for item in grp}
+            for ak, grp in trusted_by_alias.items()
+        }
+
+        accepted_trusted_alias_rows: list[_ParsedAliasRow] = []
+        trusted_alias_owner: dict[str, str] = {}
+        trusted_conflicted_aliases: set[str] = set()
+        for r in trusted_alias_rows:
+            if r.norm_alias in trusted_canon_set:
+                trusted_conflicted_aliases.add(r.norm_alias)
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_claimed_by_multiple_devices",
+                    f"alias {r.raw_alias!r} ({r.norm_source}) collides with canonical device name",
+                )
+            elif r.norm_alias in gen_owners_by_key and (gen_owners_by_key[r.norm_alias] - {r.norm_p2p}):
+                trusted_conflicted_aliases.add(r.norm_alias)
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_claimed_by_multiple_devices",
+                    f"alias {r.raw_alias!r} ({r.norm_source}) collides with another device's generator name",
+                )
+            elif len(trusted_claimants[r.norm_alias]) > 1:
+                trusted_conflicted_aliases.add(r.norm_alias)
+                summary = _bounded_conflict_owners_summary(
+                    trusted_by_alias[r.norm_alias], tier_label="trusted"
+                )
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_claimed_by_multiple_devices",
+                    f"alias {r.raw_alias!r} is {summary}",
+                )
+            else:
+                accepted_trusted_alias_rows.append(r)
+                trusted_alias_owner[r.norm_alias] = r.norm_p2p
+                accepted_entries_for_source.append(r)
+
+        # Tier 3: `auto*` yields on any collision and emits `auto_alias_suppressed`.
+        all_canon_set_src = (
+            trusted_canon_set
+            | {
+                r.norm_p2p
+                for r in source_valid_rows
+                if is_auto_alias_source(r.norm_source)
+                and r.norm_p2p not in trusted_alias_owner
+                and r.norm_p2p not in trusted_conflicted_aliases
+            }
+        )
+        auto_candidates: list[_ParsedAliasRow] = []
+        for r in auto_unique:
+            if r.norm_p2p in trusted_alias_owner or r.norm_p2p in trusted_conflicted_aliases:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "auto_alias_suppressed",
+                    f"auto row ({r.raw_p2p!r}, {r.raw_alias!r}) from {r.norm_source!r} suppressed by trusted alias ownership",
+                )
+                continue
+            if not r.norm_alias or r.norm_alias == r.norm_p2p:
+                continue
+            if r.norm_alias in all_canon_set_src:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "auto_alias_suppressed",
+                    f"auto alias {r.raw_alias!r} from {r.norm_source!r} suppressed (collides with canonical device name)",
+                )
+                continue
+            if r.norm_alias in gen_owners_by_key and (gen_owners_by_key[r.norm_alias] - {r.norm_p2p}):
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "auto_alias_suppressed",
+                    f"auto alias {r.raw_alias!r} from {r.norm_source!r} suppressed (collides with generator name)",
+                )
+                continue
+            if r.norm_alias in trusted_alias_owner:
+                owner = trusted_alias_owner[r.norm_alias]
+                if owner == r.norm_p2p:
+                    # Exact duplicate of active trusted mapping on the same device; trusted retains ownership without error.
+                    continue
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "auto_alias_suppressed",
+                    f"auto alias {r.raw_alias!r} for {r.raw_p2p!r} ({r.norm_source}) suppressed by trusted owner {owner!r}",
+                )
+                continue
+            if r.norm_alias in trusted_conflicted_aliases:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "auto_alias_suppressed",
+                    f"auto alias {r.raw_alias!r} for {r.raw_p2p!r} ({r.norm_source}) suppressed due to disputed trusted alias",
+                )
+                continue
+            auto_candidates.append(r)
+
+        auto_by_alias_src: dict[str, list[_ParsedAliasRow]] = {}
+        for r in auto_candidates:
+            auto_by_alias_src.setdefault(r.norm_alias, []).append(r)
+
+        accepted_auto_alias_rows: list[_ParsedAliasRow] = []
+        for r in auto_candidates:
+            summary = _bounded_conflict_owners_summary(auto_by_alias_src[r.norm_alias], tier_label="auto")
+            if summary is not None:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "auto_alias_suppressed",
+                    f"auto alias {r.raw_alias!r} is {summary}",
+                )
+            else:
+                accepted_auto_alias_rows.append(r)
+                accepted_entries_for_source.append(r)
+
+        # Row-order-independent deterministic ordering:
+        # `(tier_rank, 0 if norm_source == "p2p" else 1, norm_source, norm_alias)`
+        all_accepted_alias_rows = sorted(
+            accepted_trusted_alias_rows + accepted_auto_alias_rows,
+            key=lambda r: (
+                r.norm_p2p,
+                alias_source_tier(r.norm_source),
+                0 if r.norm_source == "p2p" else 1,
+                r.norm_source,
+                r.norm_alias,
+            ),
+        )
+        for r in all_accepted_alias_rows:
+            display_canon_mut.setdefault(r.norm_p2p, r.raw_p2p)
+            aset = canon_aliases_mut.setdefault(r.norm_p2p, set())
+            if r.norm_alias not in aset:
+                aset.add(r.norm_alias)
+                alias_to_canon_mut[r.norm_alias] = r.norm_p2p
+                display_aliases_mut.setdefault(r.norm_p2p, []).append(r.raw_alias)
+                if is_auto_alias_source(r.norm_source):
+                    auto_entries_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
+
+        for gr in sorted(
+            accepted_self_gen_rows,
+            key=lambda r: (*_source_priority_key(r.norm_source), r.norm_p2p),
+        ):
+            display_canon_mut.setdefault(gr.norm_p2p, gr.raw_p2p)
+
+        grouped_entries_by_src: dict[str, list[_ParsedAliasRow]] = {}
+        for r in accepted_entries_for_source:
+            grouped_entries_by_src.setdefault(r.norm_source, []).append(r)
+        for src in sorted(grouped_entries_by_src, key=_source_priority_key):
+            ordered_rows = sorted(
+                grouped_entries_by_src[src],
+                key=lambda r: (r.norm_p2p, r.norm_alias, r.norm_generator),
+            )
+            entries_by_source_mut[src] = tuple(
+                (r.raw_p2p, r.raw_alias, r.raw_generator) for r in ordered_rows
+            )
+    else:
+        # Legacy 2-col / 3-col path (100% preserved behavior and diagnostic codes).
+        manual_canon_set = known_canon_set | manual_self_canonicals | {r.norm_p2p for r in manual_rows}
+        manual_dedup: list[_ParsedAliasRow] = []
+        seen_manual_pairs: set[tuple[str, str]] = set()
+        for r in manual_rows:
+            if r.norm_alias in manual_canon_set:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_collides_canonical",
+                    f"alias {r.raw_alias!r} collides with canonical device name",
+                )
+                continue
+            pair = (r.norm_p2p, r.norm_alias)
+            if pair in seen_manual_pairs:
+                continue
+            seen_manual_pairs.add(pair)
+            manual_dedup.append(r)
+
+        manual_by_alias: dict[str, list[_ParsedAliasRow]] = {}
+        for r in manual_dedup:
+            manual_by_alias.setdefault(r.norm_alias, []).append(r)
+
+        manual_conflict_summaries: dict[str, str] = {}
+        for alias_key, group in manual_by_alias.items():
+            summary = _bounded_conflict_owners_summary(group, tier_label="manual")
+            if summary is not None:
+                manual_conflict_summaries[alias_key] = summary
+
+        accepted_manual: list[_ParsedAliasRow] = []
+        manual_alias_owner: dict[str, str] = {}
+        manual_conflicted_aliases: set[str] = set(manual_conflict_summaries)
+        for r in manual_dedup:
+            conflict_summary = manual_conflict_summaries.get(r.norm_alias)
+            if conflict_summary is not None:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_conflicts_owner",
+                    f"alias {r.raw_alias!r} is {conflict_summary}",
+                )
+            else:
+                accepted_manual.append(r)
+                manual_alias_owner[r.norm_alias] = r.norm_p2p
+
+        # Resolve auto tier: manual takes strict priority; same-tier auto conflicts mutually exclude.
+        all_canon_set = (
+            manual_canon_set
+            | auto_self_canonicals
+            | {
+                r.norm_p2p
+                for r in auto_rows
+                if r.norm_p2p not in manual_alias_owner and r.norm_p2p not in manual_conflicted_aliases
+            }
+        )
+        auto_dedup: list[_ParsedAliasRow] = []
+        seen_auto_pairs: set[tuple[str, str]] = set()
+        for r in auto_rows:
+            if r.norm_alias in all_canon_set:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_collides_canonical",
+                    f"alias {r.raw_alias!r} collides with canonical device name",
+                )
+                continue
+            if r.norm_alias in manual_alias_owner:
+                owner = manual_alias_owner[r.norm_alias]
+                if owner == r.norm_p2p:
+                    # Exact duplicate of active manual mapping; manual retains ownership without error.
+                    continue
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_conflicts_owner",
+                    f"auto alias {r.raw_alias!r} for {r.raw_p2p!r} conflicts with manual owner {owner!r}",
+                )
+                continue
+            if (
+                r.norm_alias in manual_conflicted_aliases
+                or r.norm_p2p in manual_alias_owner
+                or r.norm_p2p in manual_conflicted_aliases
+            ):
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_conflicts_owner",
+                    f"auto row ({r.raw_p2p!r}, {r.raw_alias!r}) conflicts with manual alias ownership",
+                )
+                continue
+            pair = (r.norm_p2p, r.norm_alias)
+            if pair in seen_auto_pairs:
+                continue
+            seen_auto_pairs.add(pair)
+            auto_dedup.append(r)
+
+        auto_by_alias: dict[str, list[_ParsedAliasRow]] = {}
+        for r in auto_dedup:
+            auto_by_alias.setdefault(r.norm_alias, []).append(r)
+
+        auto_conflict_summaries: dict[str, str] = {}
+        for alias_key, group in auto_by_alias.items():
+            summary = _bounded_conflict_owners_summary(group, tier_label="auto")
+            if summary is not None:
+                auto_conflict_summaries[alias_key] = summary
+
+        accepted_auto: list[_ParsedAliasRow] = []
+        for r in auto_dedup:
+            conflict_summary = auto_conflict_summaries.get(r.norm_alias)
+            if conflict_summary is not None:
+                _add_diag(
+                    r.lineno,
+                    r.raw_row,
+                    "alias_conflicts_owner",
+                    f"alias {r.raw_alias!r} is {conflict_summary}",
+                )
+            else:
+                accepted_auto.append(r)
+
+        for r in accepted_manual:
+            canon_aliases_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
+            alias_to_canon_mut[r.norm_alias] = r.norm_p2p
+            display_canon_mut.setdefault(r.norm_p2p, r.raw_p2p)
+            display_aliases_mut.setdefault(r.norm_p2p, []).append(r.raw_alias)
+
+        for r in accepted_auto:
+            canon_aliases_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
+            alias_to_canon_mut[r.norm_alias] = r.norm_p2p
+            display_canon_mut.setdefault(r.norm_p2p, r.raw_p2p)
+            display_aliases_mut.setdefault(r.norm_p2p, []).append(r.raw_alias)
+            auto_entries_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
+
+        gen_by_key: dict[str, list[_ParsedAliasRow]] = {}
+        seen_gen_pairs: set[tuple[str, str]] = set()
+        for gr in generator_rows:
+            gpair = (gr.norm_p2p, gr.norm_generator)
+            if gpair in seen_gen_pairs:
+                continue
+            seen_gen_pairs.add(gpair)
+            gen_by_key.setdefault(gr.norm_generator, []).append(gr)
+
+        for gen_key, group in gen_by_key.items():
+            summary = _bounded_conflict_owners_summary(group, tier_label="generator")
+            if summary is not None:
+                for item in group:
+                    _add_diag(
+                        item.lineno,
+                        item.raw_row,
+                        "generator_conflicts_owner",
+                        f"generator name {item.raw_generator!r} is {summary}",
+                    )
+            else:
+                chosen = group[0]
+                gen_to_canon_mut[gen_key] = chosen.norm_p2p
+                canon_to_gen_mut.setdefault(chosen.norm_p2p, gen_key)
+                gen_to_alias_mut[gen_key] = chosen.norm_alias
+                display_gen_mut.setdefault(chosen.norm_p2p, chosen.raw_generator)
 
     if manual_header_state == "invalid" or (
         saw_any_row and manual_header_state != "valid" and not auto_header_valid
@@ -838,11 +1247,17 @@ def parse_device_aliases_bytes(
             {canon: frozenset(aset) for canon, aset in auto_entries_mut.items()}
         ),
         diagnostics=sorted_diags,
-        header_columns=manual_header_cols if manual_header_state == "valid" else auto_header_cols,
+        header_columns=effective_header_cols,
         generator_to_canonical=MappingProxyType(gen_to_canon_mut),
         canonical_to_generator=MappingProxyType(canon_to_gen_mut),
         generator_to_alias=MappingProxyType(gen_to_alias_mut),
         display_generators=MappingProxyType(display_gen_mut),
+        has_source_column=has_source_column,
+        entries_by_source=(
+            MappingProxyType(entries_by_source_mut)
+            if has_source_column
+            else _EMPTY_TUPLE_MAP  # type: ignore[arg-type]
+        ),
     )
 
 

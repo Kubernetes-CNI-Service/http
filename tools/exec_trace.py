@@ -159,6 +159,25 @@ _ACTIVE_SESSION_LOCK = threading.RLock()
 _ACTIVE_SESSION: "TraceSession | None" = None
 _ACTIVE_SESSION_PID: int | None = None
 
+# Bytecode opcodes for normal frame return (`RETURN_VALUE` on 3.9+, plus `RETURN_CONST` on 3.12+),
+# computed directly from compiled lambdas so zero extra stdlib modules need to be imported.
+_NORMAL_RETURN_OPCODES: frozenset[int] = frozenset(
+    {(lambda x: x).__code__.co_code[-2], (lambda: None).__code__.co_code[-2]}
+)
+
+
+def _normalize_system_exit_code(code: object) -> int:
+    """Normalize `SystemExit.code` / `sys.exit` argument (`None->0`, `bool->int`, `int->code`, else `1`)."""
+    if isinstance(code, SystemExit):
+        code = code.code
+    if code is None:
+        return 0
+    if isinstance(code, bool):
+        return int(code)
+    if isinstance(code, int):
+        return int(code)
+    return 1
+
 HELP_EPILOG = """
 示例：
   # 驻场免改 01-global.yaml 动态开启轻量或详细追踪（写入 0600 .trace-mode）
@@ -1398,7 +1417,21 @@ class TraceSession:
         self._log_handler: _ScrubbedTraceLogHandler | None = None
         self._prev_root_level: int | None = None
         self._orig_excepthook: Any = None
+        self._excepthook_fn: Any = None
+        self._orig_sys_exit: Any = None
+        self._sys_exit_hook: Any = None
         self._prev_sigterm: Any = None
+        self._explicit_exit_code: int | None = None
+        self._sys_exit_pending_code: int | None = None
+        self._root_uncaught_exit_code: int | None = None
+        self._hook_exit_code: int | None = None
+        self._monitoring_tool_id: int | None = None
+        self._monitored_root_code: Any = None
+        self._prev_sys_trace: Any = None
+        self._global_trace_hook: Any = None
+        self._root_frame: Any = None
+        self._prev_root_f_trace: Any = None
+        self._root_trace_hook: Any = None
 
     def _fail_open(self, exc_or_reason: object) -> None:
         self._disabled = True
@@ -1552,17 +1585,145 @@ class TraceSession:
             self._cleanup_handles_quiet()
             self._fail_open(exc)
 
+    def record_exit_code(self, rc: object) -> int:
+        """Normalize and record an explicit exit code on this session."""
+        normalized = _normalize_system_exit_code(rc)
+        if not self._closed:
+            self._explicit_exit_code = normalized
+            self.rc = normalized
+        return normalized
+
+    def _install_root_exit_tracker(self) -> None:
+        """Capture top-level `raise SystemExit(...)` without child-call line tracing overhead."""
+        try:
+            root_frame: Any = sys._getframe()
+            while root_frame.f_back is not None:
+                root_frame = root_frame.f_back
+        except Exception:
+            return
+
+        mon = getattr(sys, "monitoring", None)
+        if mon is not None:
+            try:
+                chosen_tid: int | None = None
+                for cand_tid in (3, 4, 2):
+                    try:
+                        mon.use_tool_id(cand_tid, "http_exec_trace")
+                        chosen_tid = cand_tid
+                        break
+                    except ValueError:
+                        continue
+                if chosen_tid is not None:
+                    root_code = root_frame.f_code
+
+                    def _on_unwind(code: Any, _offset: int, exc: BaseException) -> Any:
+                        if code is root_code:
+                            if isinstance(exc, SystemExit):
+                                self._root_uncaught_exit_code = _normalize_system_exit_code(exc)
+                            elif isinstance(exc, KeyboardInterrupt):
+                                self._root_uncaught_exit_code = 130
+                            else:
+                                self._root_uncaught_exit_code = 1
+                        return None
+
+                    def _on_return(code: Any, _offset: int, _retval: object) -> Any:
+                        if code is root_code:
+                            self._root_uncaught_exit_code = None
+                            self._sys_exit_pending_code = None
+                        return None
+
+                    mon.register_callback(chosen_tid, mon.events.PY_UNWIND, _on_unwind)
+                    mon.register_callback(chosen_tid, mon.events.PY_RETURN, _on_return)
+                    mon.set_events(chosen_tid, mon.events.PY_UNWIND)
+                    mon.set_local_events(chosen_tid, root_code, mon.events.PY_RETURN)
+                    self._monitoring_tool_id = chosen_tid
+                    self._monitored_root_code = root_code
+                    return
+            except Exception:
+                if self._monitoring_tool_id is not None:
+                    try:
+                        mon.set_events(self._monitoring_tool_id, 0)
+                        mon.free_tool_id(self._monitoring_tool_id)
+                    except Exception:
+                        pass
+                    self._monitoring_tool_id = None
+                    self._monitored_root_code = None
+
+        try:
+            prev_sys_trace = sys.gettrace()
+            prev_root_trace = getattr(root_frame, "f_trace", None)
+
+            def _root_trace(frame: Any, event: str, arg: Any) -> Any:
+                if event == "exception":
+                    exc_type = arg[0]
+                    exc_val = arg[1]
+                    if isinstance(exc_type, type) and issubclass(exc_type, SystemExit):
+                        raw_code = exc_val.code if isinstance(exc_val, SystemExit) else exc_val
+                        self._root_uncaught_exit_code = _normalize_system_exit_code(raw_code)
+                    elif isinstance(exc_type, type) and issubclass(exc_type, KeyboardInterrupt):
+                        self._root_uncaught_exit_code = 130
+                    else:
+                        self._root_uncaught_exit_code = 1
+                elif event == "line":
+                    if sys.exc_info()[1] is None:
+                        self._root_uncaught_exit_code = None
+                        self._sys_exit_pending_code = None
+                elif event == "return":
+                    lasti = getattr(frame, "f_lasti", -1)
+                    co_bytes = frame.f_code.co_code
+                    if 0 <= lasti < len(co_bytes) and co_bytes[lasti] in _NORMAL_RETURN_OPCODES:
+                        self._root_uncaught_exit_code = None
+                        self._sys_exit_pending_code = None
+                if callable(prev_root_trace):
+                    prev_root_trace(frame, event, arg)
+                return _root_trace
+
+            def _global_trace(frame: Any, event: str, arg: Any) -> Any:
+                if frame is root_frame:
+                    return _root_trace
+                if callable(prev_sys_trace):
+                    return prev_sys_trace(frame, event, arg)
+                return None
+
+            root_frame.f_trace_opcodes = False
+            root_frame.f_trace_lines = True
+            root_frame.f_trace = _root_trace
+            sys.settrace(_global_trace)
+            self._prev_sys_trace = prev_sys_trace
+            self._global_trace_hook = _global_trace
+            self._root_frame = root_frame
+            self._prev_root_f_trace = prev_root_trace
+            self._root_trace_hook = _root_trace
+        except Exception:
+            pass
+
     def _install_lifecycle_hooks(self) -> None:
+        self._orig_sys_exit = sys.exit
+        orig_exit = self._orig_sys_exit
+
+        def _exit_wrapper(code: object = None) -> Any:
+            try:
+                self._sys_exit_pending_code = _normalize_system_exit_code(code)
+            except Exception:
+                pass
+            return orig_exit(code)
+
+        self._sys_exit_hook = _exit_wrapper
+        sys.exit = _exit_wrapper  # type: ignore[assignment]
+
         self._orig_excepthook = sys.excepthook
 
         def _hook(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
             try:
                 if issubclass(exc_type, SystemExit):
-                    code = getattr(exc_value, "code", 0)
-                    self.rc = 0 if code is None else (code if isinstance(code, int) else 1)
+                    norm_rc = _normalize_system_exit_code(getattr(exc_value, "code", exc_value))
+                    self._hook_exit_code = norm_rc
+                    self.rc = norm_rc
                 elif issubclass(exc_type, KeyboardInterrupt):
+                    self._hook_exit_code = 130
                     self.rc = 130
                 else:
+                    self._hook_exit_code = 1
                     self.rc = 1
                     tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
                     kind = (
@@ -1587,7 +1748,9 @@ class TraceSession:
             if self._orig_excepthook is not None:
                 self._orig_excepthook(exc_type, exc_value, exc_tb)
 
+        self._excepthook_fn = _hook
         sys.excepthook = _hook
+        self._install_root_exit_tracker()
         atexit.register(self.close)
 
         if threading.current_thread() is threading.main_thread():
@@ -1643,7 +1806,7 @@ class TraceSession:
         try:
             yield
         except BaseException as exc:
-            if not isinstance(exc, SystemExit) or getattr(exc, "code", 0) not in (0, None):
+            if not isinstance(exc, SystemExit) or _normalize_system_exit_code(exc) != 0:
                 status = "error"
                 err_type = type(exc).__name__
             raise
@@ -1706,6 +1869,41 @@ class TraceSession:
             self._fail_open(exc)
 
     def _cleanup_handles_quiet(self) -> None:
+        if self._sys_exit_hook is not None and sys.exit is self._sys_exit_hook and self._orig_sys_exit is not None:
+            sys.exit = self._orig_sys_exit
+        self._sys_exit_hook = None
+        if self._excepthook_fn is not None and sys.excepthook is self._excepthook_fn and self._orig_excepthook is not None:
+            sys.excepthook = self._orig_excepthook
+        self._excepthook_fn = None
+        if self._monitoring_tool_id is not None:
+            mon = getattr(sys, "monitoring", None)
+            if mon is not None:
+                try:
+                    mon.set_events(self._monitoring_tool_id, 0)
+                    if self._monitored_root_code is not None:
+                        mon.set_local_events(self._monitoring_tool_id, self._monitored_root_code, 0)
+                    mon.register_callback(self._monitoring_tool_id, mon.events.PY_UNWIND, None)
+                    mon.register_callback(self._monitoring_tool_id, mon.events.PY_RETURN, None)
+                    mon.free_tool_id(self._monitoring_tool_id)
+                except Exception:
+                    pass
+            self._monitoring_tool_id = None
+            self._monitored_root_code = None
+        if self._global_trace_hook is not None:
+            try:
+                if sys.gettrace() is self._global_trace_hook:
+                    sys.settrace(self._prev_sys_trace)
+            except Exception:
+                pass
+            self._global_trace_hook = None
+        if self._root_frame is not None:
+            try:
+                if getattr(self._root_frame, "f_trace", None) is self._root_trace_hook:
+                    self._root_frame.f_trace = self._prev_root_f_trace
+            except Exception:
+                pass
+            self._root_frame = None
+            self._root_trace_hook = None
         if self._stdout_tee is not None and sys.stdout is self._stdout_tee and self._orig_stdout is not None:
             sys.stdout = self._orig_stdout
         if self._stderr_tee is not None and sys.stderr is self._stderr_tee and self._orig_stderr is not None:
@@ -1748,7 +1946,15 @@ class TraceSession:
             return
         self._closed = True
         if rc is not None:
-            self.rc = int(rc)
+            self.rc = _normalize_system_exit_code(rc)
+        elif self._hook_exit_code is not None:
+            self.rc = self._hook_exit_code
+        elif self._root_uncaught_exit_code is not None:
+            self.rc = self._root_uncaught_exit_code
+        elif self._sys_exit_pending_code is not None:
+            self.rc = self._sys_exit_pending_code
+        elif self._explicit_exit_code is not None:
+            self.rc = self._explicit_exit_code
 
         try:
             if self._scrubber is not None and not self._disabled:
@@ -2002,6 +2208,15 @@ def stage(name: str, **metadata: object):
         return
     with sess.stage(name, **metadata):
         yield
+
+
+def record_exit_code(rc: object) -> int:
+    """Normalize and record an explicit exit code on the active `TraceSession` (no-op when disabled)."""
+    normalized = _normalize_system_exit_code(rc)
+    sess = get_active_session()
+    if sess is not None:
+        sess.record_exit_code(normalized)
+    return normalized
 
 
 def record_subprocess(

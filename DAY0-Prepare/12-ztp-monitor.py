@@ -9,6 +9,7 @@ import concurrent.futures
 import csv
 import datetime as dt
 import hashlib
+import io
 import ipaddress
 import json
 import math
@@ -61,7 +62,9 @@ from project_contract import (resolve_device_config_method, safe_load_global_yam
                               MacStringSafeLoader, GlobalSafeLoader,
                               active_project_dir, pointer_link_target,
                               recheck_release_inventory,
-                              topology_qualified_runtime_air_device)
+                              topology_qualified_runtime_air_device,
+                              verify_committed_global_yaml_equivalence,
+                              verify_pure_monitor_devices_csv_equivalence)
 from mini_inventory_scope import committed_mini_inventory
 from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
 from ztp.tools.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
@@ -457,7 +460,10 @@ def read_devices(
     has_identity_by_scoped_key: dict[tuple[str, str], bool] = {}
     id_mode_by_scoped_key: dict[tuple[str, str], str] = {}
     try:
-        ext_rows = devices_csv.read_columns(csv_path, strict_config_method=False)
+        ext_rows = devices_csv.read_columns(
+            selected_inventory.effective_payload if selected_inventory is not None else csv_path,
+            strict_config_method=False,
+        )
         for erow in ext_rows:
             edom = _network_domain(erow.type)
             eskey = (edom, device_identity.short_key(erow.hostname))
@@ -476,7 +482,12 @@ def read_devices(
     seen_full_hostnames: dict[str, tuple[int, str]] = {}
     seen_scoped_rows: dict[tuple[str, str], tuple[int, str]] = {}
     seen_sns: dict[str, tuple[int, str]] = {}
-    with csv_path.open(newline="", encoding="utf-8-sig") as handle:
+    csv_stream_ctx = (
+        io.StringIO(selected_inventory.effective_payload.decode("utf-8-sig", errors="strict"))
+        if selected_inventory is not None
+        else csv_path.open(newline="", encoding="utf-8-sig")
+    )
+    with csv_stream_ctx as handle:
         reader = csv.reader(handle)
         headers = next(reader, [])
         method_columns = [
@@ -3595,9 +3606,21 @@ def capture_monitor_method_input(project: Path, device: dict[str, Any], release:
         raise ValueError(METHOD_INPUT_DRIFT["01-global.yaml"]) from exc
     if current_release != release or parent.get("release_id") != release["release_id"]:
         raise ValueError("method current parent identity changed")
-    for key, name in (("global", "01-global.yaml"), ("devices", "02-devices_config.csv")):
-        if hashlib.sha256(_method_release_text(project, Path(name), operator_uid).encode()).hexdigest() != parent["inputs"].get(key):
-            raise ValueError(METHOD_INPUT_DRIFT[name])
+    global_raw_bytes = _method_release_text(project, Path("01-global.yaml"), operator_uid).encode("utf-8")
+    ok_global, both_pure_monitor, _reason_global = verify_committed_global_yaml_equivalence(
+        project, parent, global_raw_bytes,
+    )
+    if not ok_global:
+        raise ValueError(METHOD_INPUT_DRIFT["01-global.yaml"])
+    devices_raw_bytes = _method_release_text(project, Path("02-devices_config.csv"), operator_uid).encode("utf-8")
+    projected_csv_domains: Optional[dict[str, Any]] = None
+    if hashlib.sha256(devices_raw_bytes).hexdigest() != parent["inputs"].get("devices"):
+        try:
+            projected_csv_domains = verify_pure_monitor_devices_csv_equivalence(
+                project, parent, devices_raw_bytes, both_pure_monitor=both_pure_monitor,
+            )
+        except ValueError as exc:
+            raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"]) from exc
     component_name, output_name = (("nvos", "99-output-ib_nvl") if device.get("type") in {"ib", "nvl"}
                                    else ("cumulus", "99-output-eth"))
     component = parent["components"].get(component_name)
@@ -3637,11 +3660,18 @@ def capture_monitor_method_input(project: Path, device: dict[str, Any], release:
         if "csv_identity_macs" in device
         else (device.get("identity_macs") or {"eth0": device.get("mac_plain") or ""})
     )
+    ref_inventory = inventory
+    if projected_csv_domains is not None:
+        proj_map = projected_csv_domains.get("identity_by_hostname") or {}
+        proj_rec = proj_map.get(hostname.casefold())
+        if not isinstance(proj_rec, dict):
+            raise ValueError("method release device binding ambiguous")
+        ref_inventory = proj_rec
     for interface in ("eth0", "eth1"):
-        if normalize_mac(macs.get(interface) or "") != normalize_mac(inventory.get(interface + "_mac") or ""):
+        if normalize_mac(macs.get(interface) or "") != normalize_mac(ref_inventory.get(interface + "_mac") or ""):
             raise ValueError("method current inventory MAC differs")
     csv_sn = str(device.get("csv_sn") if "csv_sn" in device else (device.get("sn") or "")).strip().upper()
-    inv_sn = str(inventory.get("sn") or "").strip().upper()
+    inv_sn = str(ref_inventory.get("sn") or "").strip().upper()
     if inv_sn and csv_sn != inv_sn:
         raise ValueError("method current inventory SN differs")
     if child.get("config") != filename:
@@ -3652,8 +3682,11 @@ def capture_monitor_method_input(project: Path, device: dict[str, Any], release:
         raise ValueError("method current own YAML hash differs")
     if latest.resolve(strict=True) != target or _method_release_text(project, parent_path, operator_uid) != parent_text:
         raise ValueError("method release binding changed during capture")
-    return {"text": text, "input_sha256": digest, "parent_sha256": hashlib.sha256(parent_text.encode()).hexdigest(),
-            "manifest_sha256": component["manifest_sha256"], "release_dir": str(relative)}
+    captured_result = {"text": text, "input_sha256": digest, "parent_sha256": hashlib.sha256(parent_text.encode()).hexdigest(),
+                       "manifest_sha256": component["manifest_sha256"], "release_dir": str(relative)}
+    if projected_csv_domains is not None:
+        captured_result["devices_identity_sha256"] = str(projected_csv_domains["devices_identity_sha256"])
+    return captured_result
 
 
 def apply_current_config_sync_authority(
@@ -7648,10 +7681,23 @@ def load_release_identity(project: Path) -> dict[str, str]:
     global_text = _read_bounded_regular_text(
         project / "01-global.yaml", label="current global YAML",
     )
-    if inputs.get("global") != hashlib.sha256(global_text.encode("utf-8")).hexdigest():
-        raise _CurrentGlobalDigestDrift(
-            f"{METHOD_INPUT_DRIFT['01-global.yaml']}（current release global 输入 SHA-256 漂移: {path}）"
+    global_bytes = global_text.encode("utf-8")
+    if inputs.get("global") != hashlib.sha256(global_bytes).hexdigest():
+        ok_global, _both_pure_monitor, _reason_global = verify_committed_global_yaml_equivalence(
+            project, payload, global_bytes,
         )
+        if not ok_global:
+            raise _CurrentGlobalDigestDrift(
+                f"{METHOD_INPUT_DRIFT['01-global.yaml']}（current release global 输入 SHA-256 漂移: {path}）"
+            )
+    else:
+        ok_global, _both_pure_monitor, reason_global = verify_committed_global_yaml_equivalence(
+            project, payload, global_bytes,
+        )
+        if not ok_global and reason_global == "frozen_global_corrupt":
+            raise _CurrentGlobalDigestDrift(
+                f"{METHOD_INPUT_DRIFT['01-global.yaml']}（current release global 封存基准损坏: {path}）"
+            )
     try:
         global_document = safe_load_global_yaml(global_text)
         actual_status = global_document["common"]["mgmt"]["dhcp-server"]["status"]
@@ -8089,7 +8135,23 @@ def _is_valid_release_hot_reload(
     inputs = payload.get("inputs") if isinstance(payload, dict) else None
     if isinstance(inputs, dict) and "devices" in inputs:
         if inputs.get("devices") != current_identity[7]:
-            raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
+            global_bytes = _read_bounded_regular_text(
+                project / "01-global.yaml", label="current global YAML",
+            ).encode("utf-8")
+            ok_g, both_pure, _ = verify_committed_global_yaml_equivalence(
+                project, payload, global_bytes,
+            )
+            if not ok_g or not both_pure:
+                raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
+            devices_bytes = _read_bounded_regular_text(
+                project / "02-devices_config.csv", label="current devices CSV",
+            ).encode("utf-8")
+            try:
+                verify_pure_monitor_devices_csv_equivalence(
+                    project, payload, devices_bytes, both_pure_monitor=both_pure,
+                )
+            except ValueError as exc:
+                raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"]) from exc
     return True
 
 
@@ -8195,12 +8257,37 @@ def main(argv: Optional[list[str]] = None) -> int:
                         return 0
                     current_identity = _governed_watch_identity(args, project)
                     if current_identity != governed_identity:
-                        # Only the inventory digest changed: five identity fields, then
-                        # setup, global, inventory, release and the optional AIR digest.
-                        if (current_identity[:7] == governed_identity[:7]
+                        # Five identity fields, then setup(5), global(6), inventory(7), release(8) and optional AIR digest.
+                        if (current_identity[:6] == governed_identity[:6]
                                 and current_identity[8:] == governed_identity[8:]):
-                            raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
-                        if _is_valid_release_hot_reload(governed_identity, current_identity, project):
+                            rel_payload = json.loads(
+                                _read_bounded_regular_text(
+                                    project / "99-output-ztp/current-release.json",
+                                    label="current release",
+                                )
+                            )
+                            g_bytes = _read_bounded_regular_text(
+                                project / "01-global.yaml", label="current global YAML",
+                            ).encode("utf-8")
+                            ok_g, both_pure, _ = verify_committed_global_yaml_equivalence(
+                                project, rel_payload, g_bytes,
+                            )
+                            if not ok_g:
+                                raise ValueError("同一监控进程的 governed identity 已变化")
+                            if current_identity[7] != governed_identity[7]:
+                                if not both_pure:
+                                    raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
+                                d_bytes = _read_bounded_regular_text(
+                                    project / "02-devices_config.csv", label="current devices CSV",
+                                ).encode("utf-8")
+                                try:
+                                    verify_pure_monitor_devices_csv_equivalence(
+                                        project, rel_payload, d_bytes, both_pure_monitor=both_pure,
+                                    )
+                                except ValueError as exc:
+                                    raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"]) from exc
+                            governed_identity = current_identity
+                        elif _is_valid_release_hot_reload(governed_identity, current_identity, project):
                             log(
                                 f"[INFO] 检测到 current-release 代次热更新 "
                                 f"({governed_identity[2]} -> {current_identity[2]})，平滑合并设备监控状态"

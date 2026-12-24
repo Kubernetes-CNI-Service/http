@@ -6,9 +6,11 @@ from __future__ import annotations
 import copy
 from contextlib import contextmanager
 from collections.abc import Mapping
+import csv
 import fcntl
 import fnmatch
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -2797,9 +2799,11 @@ def normalize_ber_threshold(global_or_switch_doc: object) -> float:
     return val
 
 
-def _is_pure_monitor_non_ztp_mode(global_doc: Mapping[str, object]) -> bool:
+def is_pure_monitor_mode_doc(doc: Mapping[str, object]) -> bool:
     """Return True when both `common.mgmt.ztp` and `common.mgmt.dhcp-server` are explicitly `disabled`."""
-    common = global_doc.get("common")
+    if not isinstance(doc, Mapping):
+        return False
+    common = doc.get("common")
     if not isinstance(common, Mapping):
         return False
     mgmt = common.get("mgmt")
@@ -2812,22 +2816,25 @@ def _is_pure_monitor_non_ztp_mode(global_doc: Mapping[str, object]) -> bool:
     return ztp_status == "disabled" and dhcp_status == "disabled"
 
 
+_is_pure_monitor_non_ztp_mode = is_pure_monitor_mode_doc
+
+
 def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[str, str]:
-    """Partition `01-global.yaml` into `ztp_delivery_sha256` and `independent_ops_sha256` (`v3.1.24`).
+    """Partition `01-global.yaml` into `ztp_delivery_sha256` and `independent_ops_sha256` (`v3.1.25 R25-25`).
 
     `independent_ops_sha256` covers:
       - `switches[].{ib,nvl}.upgrade` (and mapping-form `switches.{ib,nvl}.upgrade`),
       - `switches[].{eth,spx,ib,nvl}.version` ONLY when both `ztp` and `dhcp-server` are `disabled`
         (pure HTTP/Monitor mode where `version` is used solely for Monitor UI target comparison),
-      - `ufm.{upgrade,monitoring,rest,telemetry}` and `servers[].ufm.{upgrade,monitoring,rest,telemetry}`
-        (never `ufm` network, VIP, HA, interfaces, or base version fields),
+      - entire top-level `ufm` mapping and `servers[].ufm` / mapping-form `servers.ufm` blocks
+        (while retaining any non-`ufm` server keys such as `mgmt_relay` in `ztp_delivery_v1`),
       - `common.mgmt.{issue-tracker,bcm,execution-trace}`,
       - `common.switch.ber-threshold`.
     """
     if not isinstance(global_doc, Mapping):
         raise ValueError("global_doc must be a mapping")
 
-    pure_monitor_mode = _is_pure_monitor_non_ztp_mode(global_doc)
+    pure_monitor_mode = is_pure_monitor_mode_doc(global_doc)
     ztp_doc = _canonicalize_yaml_domain_value(global_doc)
     assert isinstance(ztp_doc, dict)
     indep_doc: dict[str, object] = {}
@@ -2901,49 +2908,32 @@ def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[
         if sw_map_ver:
             indep_doc["switches.monitor_version"] = sw_map_ver
 
-    # 3) ufm.{upgrade,monitoring,rest,telemetry} (top-level and/or servers[].ufm.*)
-    _UFM_INDEP_KEYS = ("upgrade", "monitoring", "rest", "telemetry")
-    ufm_top = ztp_doc.get("ufm")
-    if isinstance(ufm_top, dict):
-        ufm_top_ops: dict[str, object] = {}
-        for uk in _UFM_INDEP_KEYS:
-            if uk in ufm_top:
-                ufm_top_ops[uk] = ufm_top.pop(uk)
-        if "upgrade" in ufm_top_ops:
-            indep_doc["ufm.upgrade"] = ufm_top_ops.pop("upgrade")
-        if ufm_top_ops:
-            indep_doc["ufm.obs"] = ufm_top_ops
-        if not ufm_top:
-            ztp_doc.pop("ufm", None)
+    # 3) R25-25: entire top-level `ufm` and `servers[].ufm` / mapping-form `servers.ufm`
+    if "ufm" in ztp_doc and (isinstance(ztp_doc["ufm"], dict) or ztp_doc["ufm"] is None):
+        indep_doc["ufm"] = ztp_doc.pop("ufm")
 
     servers = ztp_doc.get("servers")
     if isinstance(servers, list):
-        srv_ufm_ops: list[dict[str, object]] = []
-        srv_ufm_obs: list[dict[str, object]] = []
+        srv_ufm_blocks: list[dict[str, object]] = []
         empty_indices: list[int] = []
         for idx, srv_entry in enumerate(servers):
-            if isinstance(srv_entry, dict) and isinstance(srv_entry.get("ufm"), dict):
-                srv_ufm = srv_entry["ufm"]
-                if "upgrade" in srv_ufm:
-                    srv_ufm_ops.append({
-                        "index": idx,
-                        "upgrade": srv_ufm.pop("upgrade"),
-                    })
-                obs_part = {uk: srv_ufm.pop(uk) for uk in ("monitoring", "rest", "telemetry") if uk in srv_ufm}
-                if obs_part:
-                    srv_ufm_obs.append({"index": idx, **obs_part})
-                if not srv_ufm:
-                    srv_entry.pop("ufm", None)
-                    if not srv_entry:
-                        empty_indices.append(idx)
+            if isinstance(srv_entry, dict) and "ufm" in srv_entry:
+                srv_ufm_blocks.append({
+                    "index": idx,
+                    "ufm": srv_entry.pop("ufm"),
+                })
+                if not srv_entry:
+                    empty_indices.append(idx)
         for idx in reversed(empty_indices):
             servers.pop(idx)
         if empty_indices and not servers:
             ztp_doc.pop("servers", None)
-        if srv_ufm_ops:
-            indep_doc["servers.ufm.upgrade"] = srv_ufm_ops
-        if srv_ufm_obs:
-            indep_doc["servers.ufm.obs"] = srv_ufm_obs
+        if srv_ufm_blocks:
+            indep_doc["servers.ufm"] = srv_ufm_blocks
+    elif isinstance(servers, dict) and "ufm" in servers:
+        indep_doc["servers.ufm_map"] = servers.pop("ufm")
+        if not servers:
+            ztp_doc.pop("servers", None)
 
     ztp_bytes = canonical_collection_cycle_json({
         "domain": "ztp_delivery_v1",
@@ -4601,6 +4591,746 @@ def recheck_selected_dhcp_release(
     return selected
 
 
+_SWITCH_SCOPE_COVERED_TYPES: Mapping[str, frozenset[str]] = MappingProxyType({
+    "all": frozenset({"eth", "eth_spx", "spx", "air", "ib", "nvl"}),
+    "eth": frozenset({"eth", "eth_spx", "spx", "air"}),
+    "ib": frozenset({"ib"}),
+    "nvl": frozenset({"nvl"}),
+})
+_ALL_SWITCH_TYPES: frozenset[str] = _SWITCH_SCOPE_COVERED_TYPES["all"]
+_SAFE_CSV_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
+
+
+def _iter_csv_records_skipping_comments(text: str):
+    """Yield `('raw' | 'record', start_lineno, raw_slice, parsed_cells)` ignoring blank and `#` lines."""
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    idx = 0
+    while idx < total:
+        raw_line = lines[idx]
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            yield ("raw", idx + 1, raw_line, [])
+            idx += 1
+            continue
+        consumed = 0
+        start_idx = idx
+
+        def _gen():
+            nonlocal consumed
+            for pos in range(start_idx, total):
+                consumed += 1
+                yield lines[pos]
+
+        start_lineno = start_idx + 1
+        try:
+            record = next(csv.reader(_gen()))
+        except StopIteration:
+            break
+        except csv.Error as exc:
+            raise ValueError(f"devices_config.csv 第 {start_lineno} 行 CSV 语法错误：{exc}") from exc
+        step = max(consumed, 1)
+        raw_slice = "".join(lines[start_idx : start_idx + step])
+        idx += step
+        if not record or all(not str(c or "").strip() for c in record):
+            yield ("raw", start_lineno, raw_slice, [])
+        else:
+            yield ("record", start_lineno, raw_slice, record)
+
+
+def _parse_domain_csv_header(raw_header: list[str]) -> dict[str, object]:
+    raw_cols = tuple(str(c or "").strip().casefold() for c in raw_header)
+    if not raw_cols:
+        raise ValueError("devices_config.csv 表头为空")
+    for idx, col in enumerate(raw_cols):
+        if not col:
+            raise ValueError(f"devices_config.csv 第 {idx + 1} 列表头名称不能为空")
+    meta_start = len(raw_cols)
+    for idx, name in enumerate(raw_cols):
+        if name in DEVICE_SOURCE_METADATA_COLUMNS:
+            meta_start = idx
+            break
+    try:
+        if __package__:
+            from . import devices_csv as _dcsv
+        else:
+            import devices_csv as _dcsv
+        ext_names = set(_dcsv.REGISTERED_EXTENSION_COLUMNS)
+    except ImportError:
+        ext_names = {"config_method", "sn"}
+    non_ext_len = sum(1 for c in raw_cols[:meta_start] if c not in ext_names)
+    min_base = 7 if 7 <= non_ext_len < 11 else 11
+    hdr_info = parse_device_base_header(raw_header, min_base_columns=min_base)
+    body = hdr_info["body"]
+    if min_base < 11 and body != DEVICE_BASE_COLUMNS[: len(body)]:
+        raise ValueError(
+            "devices_config.csv 基础列顺序必须为：" + ",".join(DEVICE_BASE_COLUMNS[: len(body)])
+        )
+    return hdr_info
+
+
+def _pad_or_validate_domain_csv_row(
+    raw_row: list[str],
+    *,
+    header_width: int,
+    has_source_metadata: bool,
+    lineno: int,
+) -> list[str]:
+    try:
+        if __package__:
+            from . import devices_csv as _dcsv
+        else:
+            import devices_csv as _dcsv
+        return _dcsv.pad_or_validate_csv_row(
+            raw_row,
+            header_width=header_width,
+            has_source_metadata=has_source_metadata,
+            lineno=lineno,
+        )
+    except ImportError:
+        actual = len(raw_row)
+        if actual > header_width:
+            raise ValueError(
+                f"devices_config.csv 第 {lineno} 行列数超出表头（{actual} > {header_width}）"
+            )
+        if has_source_metadata and actual != header_width:
+            raise ValueError(
+                f"devices_config.csv 第 {lineno} 行含 source metadata 表头时列数必须等于表头"
+            )
+        padded = [str(c or "").strip() for c in raw_row]
+        if len(padded) < header_width:
+            padded.extend([""] * (header_width - len(padded)))
+        return padded
+
+
+def compute_devices_csv_domain_hashes(raw_bytes: bytes) -> dict[str, object]:
+    """Compute dual-domain hashes (`devices_core_sha256` & `devices_identity_sha256`) for `02-devices_config.csv` (`R25-28`)."""
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("devices_config.csv raw_bytes must be bytes")
+    data = bytes(raw_bytes)
+    if b"\x00" in data:
+        raise ValueError("devices_config.csv contains NUL byte")
+    try:
+        text = data.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"devices_config.csv is not valid UTF-8: {exc}") from exc
+
+    if __package__:
+        from . import device_identity as _identity
+    else:
+        import device_identity as _identity
+
+    records_iter = _iter_csv_records_skipping_comments(text)
+    raw_header: list[str] | None = None
+    for kind, _lineno, _raw_slice, cells in records_iter:
+        if kind == "record":
+            raw_header = cells
+            break
+    if raw_header is None:
+        raise ValueError("devices_config.csv 为空（缺少表头）")
+
+    hdr_info = _parse_domain_csv_header(raw_header)
+    header_tuple: tuple[str, ...] = hdr_info["columns"]  # type: ignore[assignment]
+    column_count = len(header_tuple)
+    has_source_metadata = bool(hdr_info["has_source_metadata"])
+    base_indices: Mapping[str, int] = hdr_info["base_indices"]  # type: ignore[assignment]
+    ext_indices: Mapping[str, int] = hdr_info["extension_indices"]  # type: ignore[assignment]
+
+    hostname_idx = base_indices["hostname"]
+    type_idx = base_indices["type"]
+    eth0_mac_idx = base_indices.get("eth0_mac")
+    eth1_mac_idx = base_indices.get("eth1_mac")
+    sn_idx = ext_indices.get("sn")
+    identity_col_indices = frozenset(
+        idx for idx in (sn_idx, eth0_mac_idx, eth1_mac_idx) if idx is not None
+    )
+
+    seen_full_hostnames: dict[str, tuple[int, str]] = {}
+    seen_scoped_keys: dict[tuple[str, str], tuple[int, str]] = {}
+    seen_macs: dict[str, tuple[int, str, str]] = {}
+    seen_sns: dict[str, tuple[int, str]] = {}
+
+    core_rows: list[tuple[int, tuple[str, ...]]] = []
+    identity_rows: list[tuple[str, str, str, str, str]] = []
+    identity_by_hostname: dict[str, dict[str, str]] = {}
+
+    row_idx = 0
+    for kind, lineno, _raw_slice, raw_row in records_iter:
+        if kind != "record":
+            continue
+        row = _pad_or_validate_domain_csv_row(
+            raw_row,
+            header_width=column_count,
+            has_source_metadata=has_source_metadata,
+            lineno=lineno,
+        )
+        hostname = row[hostname_idx].strip()
+        if not hostname or not _SAFE_CSV_HOSTNAME_RE.fullmatch(hostname):
+            raise ValueError(f"devices_config.csv 第 {lineno} 行 hostname={hostname!r} 无效")
+        norm_hostname = hostname.casefold()
+        if norm_hostname in seen_full_hostnames:
+            prev_ln, prev_hn = seen_full_hostnames[norm_hostname]
+            raise ValueError(
+                f"devices_config.csv 第 {lineno} 行 hostname {hostname!r} 与第 {prev_ln} 行 {prev_hn!r} 重复"
+            )
+        seen_full_hostnames[norm_hostname] = (lineno, hostname)
+
+        norm_type = row[type_idx].strip().casefold()
+        if not norm_type:
+            raise ValueError(f"devices_config.csv 第 {lineno} 行 [{hostname}] type 不能为空")
+        try:
+            network = _identity.device_network_from_type(norm_type)
+            scoped_key = _identity.scoped_short_key(network, hostname)
+        except ValueError as exc:
+            raise ValueError(f"devices_config.csv 第 {lineno} 行 [{hostname}] {exc}") from exc
+        if scoped_key in seen_scoped_keys:
+            prev_ln, prev_hn = seen_scoped_keys[scoped_key]
+            raise ValueError(
+                f"devices_config.csv 第 {lineno} 行 [{hostname}] 与第 {prev_ln} 行 [{prev_hn}] 在 {network} 网络域 short_key 重复"
+            )
+        seen_scoped_keys[scoped_key] = (lineno, hostname)
+
+        raw_eth0_mac = row[eth0_mac_idx] if eth0_mac_idx is not None else ""
+        raw_eth1_mac = row[eth1_mac_idx] if eth1_mac_idx is not None else ""
+        raw_sn = row[sn_idx] if sn_idx is not None else ""
+        try:
+            norm_eth0_mac = _identity.normalize_mac(raw_eth0_mac)
+            norm_eth1_mac = _identity.normalize_mac(raw_eth1_mac)
+            norm_sn = _identity.normalize_sn(raw_sn, allow_empty=True)
+        except ValueError as exc:
+            raise ValueError(f"devices_config.csv 第 {lineno} 行 [{hostname}] {exc}") from exc
+
+        for mac_col, mac_val in (("eth0_mac", norm_eth0_mac), ("eth1_mac", norm_eth1_mac)):
+            if mac_val:
+                prev_mac = seen_macs.get(mac_val)
+                if prev_mac is not None:
+                    prev_ln, prev_hn, prev_col = prev_mac
+                    raise ValueError(
+                        f"devices_config.csv 第 {lineno} 行 [{hostname}] {mac_col}={mac_val!r} "
+                        f"全局唯一性冲突（首次在第 {prev_ln} 行 [{prev_hn}] {prev_col}）"
+                    )
+                seen_macs[mac_val] = (lineno, hostname, mac_col)
+
+        if norm_sn:
+            prev_sn = seen_sns.get(norm_sn)
+            if prev_sn is not None:
+                prev_ln, prev_hn = prev_sn
+                raise ValueError(
+                    f"devices_config.csv 第 {lineno} 行 [{hostname}] sn={norm_sn!r} "
+                    f"全局唯一性冲突（首次在第 {prev_ln} 行 [{prev_hn}]）"
+                )
+            seen_sns[norm_sn] = (lineno, hostname)
+
+        core_cells = tuple(
+            row[col_i] for col_i in range(column_count) if col_i not in identity_col_indices
+        )
+        core_rows.append((row_idx, core_cells))
+        id_tuple = (hostname, norm_type, norm_sn, norm_eth0_mac, norm_eth1_mac)
+        identity_rows.append(id_tuple)
+        single_id_sha = hashlib.sha256(canonical_collection_cycle_json(id_tuple)).hexdigest()
+        identity_by_hostname[norm_hostname] = {
+            "hostname": hostname,
+            "type": norm_type,
+            "sn": norm_sn,
+            "eth0_mac": norm_eth0_mac,
+            "eth1_mac": norm_eth1_mac,
+            "identity_sha256": single_id_sha,
+        }
+        row_idx += 1
+
+    devices_core_sha256 = hashlib.sha256(
+        canonical_collection_cycle_json((header_tuple, core_rows))
+    ).hexdigest()
+    devices_identity_sha256 = hashlib.sha256(
+        canonical_collection_cycle_json(identity_rows)
+    ).hexdigest()
+    return {
+        "devices_core_sha256": devices_core_sha256,
+        "devices_identity_sha256": devices_identity_sha256,
+        "row_count": len(core_rows),
+        "column_count": column_count,
+        "identity_by_hostname": identity_by_hostname,
+    }
+
+
+def _read_sealed_generation_input(
+    project: Path,
+    release_id: str,
+    input_name: str,
+    *,
+    max_bytes: int = 64 * 1024 * 1024,
+) -> tuple[str, bytes | None]:
+    """Safely read `<project>/99-output-ztp/generations/<release_id>/inputs/<input_name>` without following symlinks."""
+    cursor = Path(project)
+    for part in ("99-output-ztp", "generations", release_id, "inputs"):
+        cursor = cursor / part
+        try:
+            st_dir = cursor.lstat()
+        except FileNotFoundError:
+            return ("missing", None)
+        except OSError:
+            return ("corrupt", None)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            return ("corrupt", None)
+
+    leaf_path = cursor / input_name
+    try:
+        named = leaf_path.lstat()
+    except FileNotFoundError:
+        return ("missing", None)
+    except OSError:
+        return ("corrupt", None)
+    if (
+        not stat.S_ISREG(named.st_mode)
+        or named.st_nlink != 1
+        or not 0 < named.st_size <= max_bytes
+    ):
+        return ("corrupt", None)
+
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(leaf_path, flags)
+    except FileNotFoundError:
+        return ("missing", None)
+    except OSError:
+        return ("corrupt", None)
+    try:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or (before.st_dev, before.st_ino, before.st_size) != (named.st_dev, named.st_ino, named.st_size)
+        ):
+            return ("corrupt", None)
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        payload = b"".join(chunks)
+        after = os.fstat(fd)
+        if len(payload) > max_bytes or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        ):
+            return ("corrupt", None)
+        return ("ok", payload)
+    except OSError:
+        return ("corrupt", None)
+    finally:
+        os.close(fd)
+
+
+def verify_committed_global_yaml_equivalence(
+    project: Path,
+    parent: Mapping,
+    current_global_bytes: bytes,
+) -> tuple[bool, bool, str]:
+    """Verify semantic equivalence of `01-global.yaml` against committed `parent` (`R25-28`).
+
+    Returns `(equivalent, both_pure_monitor, reason)`.
+    """
+    if not isinstance(parent, Mapping) or not isinstance(
+        current_global_bytes, (bytes, bytearray, memoryview)
+    ):
+        return (False, False, "invalid_input")
+    raw_cur = bytes(current_global_bytes)
+    if b"\x00" in raw_cur:
+        return (False, False, "invalid_current_global_yaml")
+
+    inputs = parent.get("inputs")
+    expected_sha = inputs.get("global") if isinstance(inputs, Mapping) else None
+    if not isinstance(expected_sha, str) or re.fullmatch(r"[0-9a-f]{64}", expected_sha) is None:
+        return (False, False, "invalid_parent_global_hash")
+
+    try:
+        cur_doc = safe_load_global_yaml(raw_cur.decode("utf-8-sig", errors="strict"))
+    except (UnicodeError, ValueError, yaml.YAMLError):
+        return (False, False, "invalid_current_global_yaml")
+    if not isinstance(cur_doc, Mapping):
+        return (False, False, "invalid_current_global_yaml")
+    try:
+        detect_global_schema_version(dict(cur_doc))
+        cur_dom = compute_global_yaml_domain_hashes(cur_doc)
+    except ValueError:
+        return (False, False, "invalid_current_global_yaml")
+
+    cur_pure = is_pure_monitor_mode_doc(cur_doc)
+    if parent.get("schema_version") == 2 and parent.get("dhcp_status") == "enabled":
+        cur_pure = False
+
+    actual_sha = hashlib.sha256(raw_cur).hexdigest()
+    release_id = parent.get("release_id")
+    valid_rel_id = isinstance(release_id, str) and re.fullmatch(r"[0-9a-f]{20}", release_id) is not None
+
+    if actual_sha == expected_sha:
+        if valid_rel_id:
+            state, frozen_bytes = _read_sealed_generation_input(Path(project), str(release_id), "global")
+            if state == "corrupt":
+                return (False, False, "frozen_global_corrupt")
+            if state == "ok" and (
+                frozen_bytes is None or hashlib.sha256(frozen_bytes).hexdigest() != expected_sha
+            ):
+                return (False, False, "frozen_global_corrupt")
+        return (True, cur_pure, "ok")
+
+    if not valid_rel_id:
+        return (False, False, "baseline_insufficient")
+
+    state, frozen_bytes = _read_sealed_generation_input(Path(project), str(release_id), "global")
+    if state == "missing":
+        return (False, False, "baseline_insufficient")
+    if (
+        state != "ok"
+        or frozen_bytes is None
+        or b"\x00" in frozen_bytes
+        or hashlib.sha256(frozen_bytes).hexdigest() != expected_sha
+    ):
+        return (False, False, "frozen_global_corrupt")
+
+    try:
+        old_doc = safe_load_global_yaml(frozen_bytes.decode("utf-8-sig", errors="strict"))
+        if not isinstance(old_doc, Mapping):
+            return (False, False, "frozen_global_corrupt")
+        detect_global_schema_version(dict(old_doc))
+        old_dom = compute_global_yaml_domain_hashes(old_doc)
+    except (UnicodeError, ValueError, yaml.YAMLError):
+        return (False, False, "frozen_global_corrupt")
+
+    old_pure = is_pure_monitor_mode_doc(old_doc)
+    both_pure = bool(old_pure and cur_pure)
+    if cur_dom["ztp_delivery_sha256"] == old_dom["ztp_delivery_sha256"]:
+        return (True, both_pure, "ok")
+    return (False, both_pure, "ztp_delivery_drift")
+
+
+def verify_pure_monitor_devices_csv_equivalence(
+    project: Path,
+    parent: Mapping,
+    current_devices_bytes: bytes,
+    *,
+    both_pure_monitor: bool,
+) -> dict[str, object]:
+    """Verify pure-monitor `02-devices_config.csv` identity-only updates against sealed baseline (`R25-28`)."""
+    if not both_pure_monitor:
+        raise ValueError("devices CSV SHA-256 drift")
+    if not isinstance(parent, Mapping):
+        raise ValueError("devices CSV SHA-256 drift")
+    if parent.get("schema_version") == 2 and parent.get("dhcp_status") != "disabled":
+        raise ValueError("devices CSV SHA-256 drift")
+
+    proj = Path(project)
+    baseline_err = (
+        f"baseline_insufficient: 缺少完整封存基准输入，请执行 "
+        f"python3 -B DAY0-Prepare/11-load.py -p {proj.name} --no-upgrade 建立纯监控基准"
+    )
+
+    cur = compute_devices_csv_domain_hashes(current_devices_bytes)
+
+    release_id = parent.get("release_id")
+    inputs = parent.get("inputs")
+    expected_dev_sha = inputs.get("devices") if isinstance(inputs, Mapping) else None
+    if (
+        not isinstance(release_id, str)
+        or re.fullmatch(r"[0-9a-f]{20}", release_id) is None
+        or not isinstance(expected_dev_sha, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_dev_sha) is None
+    ):
+        raise ValueError(baseline_err)
+
+    parent_switch_scope = str(parent.get("switch_scope", "all") or "all").strip().casefold()
+    covered_types = _SWITCH_SCOPE_COVERED_TYPES.get(parent_switch_scope)
+    id_map: Mapping[str, Mapping[str, str]] = cur["identity_by_hostname"]  # type: ignore[assignment]
+    csv_switch_types = {
+        str(info["type"])
+        for info in id_map.values()
+        if str(info["type"]) in _ALL_SWITCH_TYPES
+    }
+    if covered_types is None or not csv_switch_types.issubset(covered_types):
+        raise ValueError(baseline_err)
+
+    state, frozen_dev_bytes = _read_sealed_generation_input(proj, release_id, "devices")
+    if (
+        state != "ok"
+        or frozen_dev_bytes is None
+        or hashlib.sha256(frozen_dev_bytes).hexdigest() != expected_dev_sha
+    ):
+        raise ValueError(baseline_err)
+
+    exp = compute_devices_csv_domain_hashes(frozen_dev_bytes)
+    if cur["devices_core_sha256"] != exp["devices_core_sha256"]:
+        raise ValueError("devices CSV core configuration drift")
+    return cur
+
+
+def _project_identities_into_csv_bytes(
+    raw_bytes: bytes,
+    identity_by_hostname: Mapping[str, Mapping[str, object]],
+) -> bytes:
+    """Rewrite `(sn, eth0_mac, eth1_mac)` columns in `raw_bytes` using `identity_by_hostname` without disk writes."""
+    text = raw_bytes.decode("utf-8-sig", errors="strict")
+    records = list(_iter_csv_records_skipping_comments(text))
+    header_seen = False
+    hostname_idx = 0
+    sn_idx: int | None = None
+    eth0_mac_idx: int | None = None
+    eth1_mac_idx: int | None = None
+
+    out = io.StringIO()
+    for kind, _lineno, raw_slice, cells in records:
+        if kind != "record":
+            out.write(raw_slice)
+            continue
+        if not header_seen:
+            hdr_info = _parse_domain_csv_header(cells)
+            base_indices: Mapping[str, int] = hdr_info["base_indices"]  # type: ignore[assignment]
+            ext_indices: Mapping[str, int] = hdr_info["extension_indices"]  # type: ignore[assignment]
+            hostname_idx = base_indices["hostname"]
+            eth0_mac_idx = base_indices.get("eth0_mac")
+            eth1_mac_idx = base_indices.get("eth1_mac")
+            sn_idx = ext_indices.get("sn")
+            header_seen = True
+            out.write(raw_slice if raw_slice.endswith(("\n", "\r")) else raw_slice + "\n")
+            continue
+
+        norm_hn = cells[hostname_idx].strip().casefold() if hostname_idx < len(cells) else ""
+        ident = identity_by_hostname.get(norm_hn)
+        if ident is None:
+            out.write(raw_slice if raw_slice.endswith(("\n", "\r")) else raw_slice + "\n")
+            continue
+
+        updated = list(cells)
+        for col_idx, val_key in (
+            (sn_idx, "sn"),
+            (eth0_mac_idx, "eth0_mac"),
+            (eth1_mac_idx, "eth1_mac"),
+        ):
+            if col_idx is None:
+                continue
+            new_val = str(ident.get(val_key) or "")
+            if col_idx >= len(updated):
+                if new_val:
+                    updated.extend([""] * (col_idx + 1 - len(updated)))
+                    updated[col_idx] = new_val
+            else:
+                updated[col_idx] = new_val
+
+        line_ending = "\r\n" if raw_slice.endswith("\r\n") else "\n"
+        row_buf = io.StringIO()
+        csv.writer(row_buf, lineterminator=line_ending).writerow(updated)
+        out.write(row_buf.getvalue())
+
+    return out.getvalue().encode("utf-8")
+
+
+class DispatchedIdentitySnapshot(dict):
+    """Per-hostname dispatched identity snapshot carrying optional `devices_core_sha256`."""
+
+    def __init__(
+        self,
+        entries: Mapping[str, Mapping[str, str]],
+        *,
+        devices_core_sha256: str | None = None,
+        devices_identity_sha256: str | None = None,
+    ) -> None:
+        super().__init__({k: dict(v) for k, v in entries.items()})
+        self.devices_core_sha256 = devices_core_sha256
+        self.devices_identity_sha256 = devices_identity_sha256
+
+
+class DispatchedDeviceFilterResult(tuple):
+    """Tuple of unchanged dispatched hostnames supporting both sequence and `.unchanged` / `.changed` lookup."""
+
+    unchanged: tuple[str, ...]
+    changed: tuple[str, ...]
+    changed_reasons: Mapping[str, str]
+
+    def __new__(
+        cls,
+        unchanged: Iterable[str],
+        changed: Iterable[str] = (),
+        changed_reasons: Mapping[str, str] | None = None,
+    ) -> "DispatchedDeviceFilterResult":
+        unch_tuple = tuple(unchanged)
+        obj = super().__new__(cls, unch_tuple)
+        obj.unchanged = unch_tuple
+        obj.changed = tuple(changed)
+        obj.changed_reasons = MappingProxyType(dict(changed_reasons or {}))
+        return obj
+
+    def __getitem__(self, key: int | slice | str) -> object:
+        if isinstance(key, str):
+            if key == "unchanged":
+                return self.unchanged
+            if key == "changed":
+                return self.changed
+            if key == "changed_reasons":
+                return self.changed_reasons
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+
+def _extract_csv_domains_from_source(
+    source: object,
+) -> tuple[Mapping[str, Mapping[str, str]], str | None, str | None]:
+    if isinstance(source, SelectedReleaseInventory):
+        dom = compute_devices_csv_domain_hashes(source.effective_payload)
+        return (
+            dom["identity_by_hostname"],  # type: ignore[return-value]
+            str(dom["devices_core_sha256"]),
+            str(dom["devices_identity_sha256"]),
+        )
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        dom = compute_devices_csv_domain_hashes(bytes(source))
+        return (
+            dom["identity_by_hostname"],  # type: ignore[return-value]
+            str(dom["devices_core_sha256"]),
+            str(dom["devices_identity_sha256"]),
+        )
+    if isinstance(source, (Path, os.PathLike, str)):
+        if isinstance(source, str) and ("\n" in source or "\r" in source):
+            dom = compute_devices_csv_domain_hashes(source.encode("utf-8"))
+            return (
+                dom["identity_by_hostname"],  # type: ignore[return-value]
+                str(dom["devices_core_sha256"]),
+                str(dom["devices_identity_sha256"]),
+            )
+        p = Path(source)
+        csv_path = (p / "02-devices_config.csv") if p.is_dir() else p
+        selected = release_inventory_for_csv(csv_path)
+        payload = selected.effective_payload if selected is not None else csv_path.read_bytes()
+        dom = compute_devices_csv_domain_hashes(payload)
+        return (
+            dom["identity_by_hostname"],  # type: ignore[return-value]
+            str(dom["devices_core_sha256"]),
+            str(dom["devices_identity_sha256"]),
+        )
+    if isinstance(source, Mapping):
+        if "identity_by_hostname" in source and isinstance(source["identity_by_hostname"], Mapping):
+            return (
+                source["identity_by_hostname"],  # type: ignore[return-value]
+                str(source["devices_core_sha256"]) if source.get("devices_core_sha256") else None,
+                str(source["devices_identity_sha256"]) if source.get("devices_identity_sha256") else None,
+            )
+        return (source, None, None)  # type: ignore[return-value]
+    raise TypeError(f"unsupported inventory_or_csv_bytes type: {type(source).__name__}")
+
+
+def capture_dispatched_device_identities(
+    inventory_or_csv_bytes: object,
+    hostnames: Iterable[str] | None = None,
+) -> DispatchedIdentitySnapshot:
+    """Capture per-device `(hostname, type, sn, eth0_mac, eth1_mac, identity_sha256)` snapshot at dispatch (`R25-28`)."""
+    if __package__:
+        from . import device_identity as _identity
+    else:
+        import device_identity as _identity
+
+    id_map, core_sha, id_sha = _extract_csv_domains_from_source(inventory_or_csv_bytes)
+    if hostnames is None:
+        return DispatchedIdentitySnapshot(
+            id_map,
+            devices_core_sha256=core_sha,
+            devices_identity_sha256=id_sha,
+        )
+
+    captured: dict[str, Mapping[str, str]] = {}
+    for raw_host in hostnames:
+        cleaned = str(raw_host or "").strip()
+        if not cleaned:
+            raise ValueError("dispatched hostname cannot be empty")
+        norm = cleaned.casefold()
+        rec = id_map.get(norm)
+        if rec is None:
+            skey = _identity.short_key(cleaned)
+            matches = [
+                (k, v)
+                for k, v in id_map.items()
+                if _identity.short_key(str(v.get("hostname") or k)) == skey
+            ]
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous dispatched hostname: {cleaned!r}")
+            if len(matches) == 1:
+                norm, rec = matches[0]
+        if rec is None:
+            raise ValueError(f"unknown dispatched hostname not in inventory: {cleaned!r}")
+        entry = dict(rec)
+        entry.setdefault("dispatched_as", cleaned)
+        captured[norm] = entry
+
+    return DispatchedIdentitySnapshot(
+        captured,
+        devices_core_sha256=core_sha,
+        devices_identity_sha256=id_sha,
+    )
+
+
+def filter_unchanged_dispatched_devices(
+    snapshot: Mapping[str, object],
+    current_csv_bytes: object,
+) -> DispatchedDeviceFilterResult:
+    """Filter dispatched devices whose `(type, sn, eth0_mac, eth1_mac)` remained unchanged (`R25-28`).
+
+    Rejects core CSV configuration drift fail-closed when `snapshot` carries
+    `devices_core_sha256`, while filtering out individual RMA-replaced devices
+    whose identity changed mid-flight so unaffected devices still publish.
+    """
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("snapshot must be a mapping")
+    snap_entries: Mapping[str, Mapping[str, object]]
+    if "identity_by_hostname" in snapshot and isinstance(snapshot["identity_by_hostname"], Mapping):
+        snap_entries = snapshot["identity_by_hostname"]  # type: ignore[assignment]
+    elif "devices" in snapshot and isinstance(snapshot["devices"], Mapping):
+        snap_entries = snapshot["devices"]  # type: ignore[assignment]
+    else:
+        snap_entries = snapshot  # type: ignore[assignment]
+
+    cur_id_map, cur_core_sha, _cur_id_sha = _extract_csv_domains_from_source(current_csv_bytes)
+    snap_core_sha = getattr(snapshot, "devices_core_sha256", None) or (
+        snapshot.get("devices_core_sha256") if "identity_by_hostname" in snapshot else None
+    )
+    if (
+        isinstance(snap_core_sha, str)
+        and snap_core_sha
+        and cur_core_sha is not None
+        and cur_core_sha != snap_core_sha
+    ):
+        raise ValueError("devices CSV core configuration drift")
+
+    unchanged: list[str] = []
+    changed: list[str] = []
+    reasons: dict[str, str] = {}
+    for norm_key, raw_rec in snap_entries.items():
+        if not isinstance(raw_rec, Mapping):
+            raise ValueError(f"invalid snapshot entry for {norm_key!r}")
+        lookup_key = str(norm_key).strip().casefold()
+        out_name = str(raw_rec.get("dispatched_as") or raw_rec.get("hostname") or norm_key)
+        cur_rec = cur_id_map.get(lookup_key)
+        if cur_rec is None:
+            changed.append(out_name)
+            reasons[out_name] = "removed"
+            continue
+        expected_id_sha = raw_rec.get("identity_sha256")
+        if isinstance(expected_id_sha, str) and expected_id_sha:
+            same = cur_rec.get("identity_sha256") == expected_id_sha
+        else:
+            same = all(
+                str(cur_rec.get(field) or "") == str(raw_rec.get(field) or "")
+                for field in ("type", "sn", "eth0_mac", "eth1_mac")
+            )
+        if same:
+            unchanged.append(out_name)
+        else:
+            changed.append(out_name)
+            reasons[out_name] = "identity_changed"
+
+    return DispatchedDeviceFilterResult(unchanged, changed, reasons)
+
+
 @dataclass(frozen=True)
 class SelectedReleaseInventory:
     source_path: Path
@@ -4609,6 +5339,8 @@ class SelectedReleaseInventory:
     air_targets: Mapping
     binding: Mapping
     effective_payload: bytes = field(repr=False)
+    identity_by_hostname: Mapping | None = None
+    devices_identity_sha256: str | None = None
 
 
 def open_release_inventory(project: Path) -> SelectedReleaseInventory:
@@ -4696,6 +5428,8 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
         if parent.get("validation") != "passed":
             raise ValueError("inventory parent validation is not passed")
         selector = output / "current"
+        generation_fd = None
+        inputs_fd = None
         try:
             selector_stat = os.stat("current", dir_fd=output_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -4712,20 +5446,34 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
             generation_fd = directory(generations_fd, parent["release_id"], generation_path, sealed=True)
             if leaf(generation_fd, "current-release.json", generation_path / "current-release.json", limit=authority.PARENT_LIMIT) != parent_payload:
                 raise ValueError("inventory frozen generation differs from current parent")
+
         source = project / "02-devices_config.csv"
         source_payload = leaf(project_fd, source.name, source)
-        if parent["inputs"].get("devices") != hashlib.sha256(source_payload).hexdigest():
-            raise ValueError("inventory source CSV SHA-256 drift")
         global_path = project / "01-global.yaml"
         global_payload = leaf(project_fd, global_path.name, global_path)
-        if parent["inputs"].get("global") != hashlib.sha256(global_payload).hexdigest():
+
+        both_pure_monitor = False
+        if parent["inputs"].get("global") == hashlib.sha256(global_payload).hexdigest():
+            try:
+                cur_doc = safe_load_global_yaml(global_payload.decode("utf-8-sig", errors="strict"))
+                if isinstance(cur_doc, Mapping):
+                    both_pure_monitor = is_pure_monitor_mode_doc(cur_doc) and (
+                        parent.get("schema_version") != 2 or parent.get("dhcp_status") == "disabled"
+                    )
+            except Exception:
+                both_pure_monitor = False
+        else:
             domain_ok = False
             try:
                 cur_doc = safe_load_global_yaml(global_payload.decode("utf-8-sig", errors="strict"))
                 if isinstance(cur_doc, Mapping):
                     cur_dom = compute_global_yaml_domain_hashes(cur_doc)
+                    cur_pure = is_pure_monitor_mode_doc(cur_doc) and (
+                        parent.get("schema_version") != 2 or parent.get("dhcp_status") == "disabled"
+                    )
                     expected_ztp_dom = None
-                    if "generation_fd" in locals():
+                    old_pure = False
+                    if generation_fd is not None:
                         try:
                             inputs_fd = directory(generation_fd, "inputs", generation_path / "inputs", sealed=True)
                             frozen_global = leaf(inputs_fd, "global", generation_path / "inputs/global")
@@ -4733,8 +5481,10 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
                                 old_doc = safe_load_global_yaml(frozen_global.decode("utf-8-sig", errors="strict"))
                                 if isinstance(old_doc, Mapping):
                                     expected_ztp_dom = compute_global_yaml_domain_hashes(old_doc)["ztp_delivery_sha256"]
+                                    old_pure = is_pure_monitor_mode_doc(old_doc)
                         except Exception:
                             expected_ztp_dom = None
+                            old_pure = False
                     if not expected_ztp_dom:
                         expected_ztp_dom = parent.get("ztp_delivery_sha256")
                     if not expected_ztp_dom and isinstance(parent.get("global_domains"), dict):
@@ -4745,10 +5495,27 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
                         and cur_dom["ztp_delivery_sha256"] == expected_ztp_dom
                     ):
                         domain_ok = True
+                        both_pure_monitor = bool(old_pure and cur_pure)
             except Exception:
                 domain_ok = False
             if not domain_ok:
                 raise ValueError("inventory global input SHA-256 drift")
+
+        projected_domains: dict[str, object] | None = None
+        if parent["inputs"].get("devices") != hashlib.sha256(source_payload).hexdigest():
+            if not both_pure_monitor:
+                raise ValueError("inventory source CSV SHA-256 drift")
+            if generation_fd is not None:
+                try:
+                    if inputs_fd is None:
+                        inputs_fd = directory(generation_fd, "inputs", generation_path / "inputs", sealed=True)
+                    leaf(inputs_fd, "devices", generation_path / "inputs/devices")
+                except FileNotFoundError:
+                    pass
+            projected_domains = verify_pure_monitor_devices_csv_equivalence(
+                project, parent, source_payload, both_pure_monitor=both_pure_monitor,
+            )
+
         effective = source
         effective_payload = source_payload
         if "generated_inputs" in parent:
@@ -4769,6 +5536,14 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
             if value["sha256"] != hashlib.sha256(payload).hexdigest():
                 raise ValueError("inventory effective CSV SHA-256 drift")
             effective_payload = payload
+
+        projected_id_map: Mapping[str, Mapping[str, str]] | None = None
+        if projected_domains is not None:
+            projected_id_map = projected_domains["identity_by_hostname"]  # type: ignore[assignment]
+            effective_payload = _project_identities_into_csv_bytes(
+                effective_payload, projected_id_map,
+            )
+
         inventory = parent.get("inventory")
         if not isinstance(inventory, list):
             raise ValueError("inventory parent target list is invalid")
@@ -4838,7 +5613,49 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
                     raise ValueError("inventory parent has duplicate AIR target names")
                 if skey in targets and norm_iface is None:
                     raise ValueError("inventory parent has duplicate AIR target names")
-                targets.setdefault(skey, MappingProxyType(dict(record)))
+                rec_copy = dict(record)
+                if projected_id_map is not None and record.get("identity_source") != "air_json":
+                    proj_air = projected_id_map.get(full_hn)
+                    if proj_air is None:
+                        air_skey_matches = [
+                            v for k, v in projected_id_map.items()
+                            if v.get("type") == "air" and _identity.short_key(str(v.get("hostname") or k)) == skey
+                        ]
+                        if len(air_skey_matches) == 1:
+                            proj_air = air_skey_matches[0]
+                    if proj_air is not None:
+                        rec_copy["eth0_mac"] = proj_air["eth0_mac"]
+                        if "eth1_mac" in rec_copy or proj_air["eth1_mac"]:
+                            rec_copy["eth1_mac"] = proj_air["eth1_mac"]
+                        if "sn" in rec_copy or proj_air["sn"]:
+                            rec_copy["sn"] = proj_air["sn"]
+                        if "mac" in rec_copy:
+                            rec_copy["mac"] = (
+                                proj_air["eth1_mac"] if norm_iface == "eth1" else proj_air["eth0_mac"]
+                            )
+                        if "identity_state" in rec_copy:
+                            rec_copy["identity_state"] = (
+                                "managed" if (proj_air["eth0_mac"] or proj_air["sn"]) else "identity_pending"
+                            )
+                targets.setdefault(skey, MappingProxyType(rec_copy))
+
+        eff_identity_map: Mapping | None = None
+        eff_identity_sha: str | None = None
+        try:
+            eff_dom = (
+                projected_domains
+                if (projected_domains is not None and "generated_inputs" not in parent)
+                else compute_devices_csv_domain_hashes(effective_payload)
+            )
+            eff_identity_map = MappingProxyType({
+                k: MappingProxyType(dict(v))
+                for k, v in eff_dom["identity_by_hostname"].items()  # type: ignore[union-attr]
+            })
+            eff_identity_sha = str(eff_dom["devices_identity_sha256"])
+        except ValueError:
+            if projected_domains is not None:
+                raise
+
         for held_fd, parent_fd, name, held_path, identity, sealed, outer in held:
             named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             metadata = os.fstat(held_fd)
@@ -4856,10 +5673,24 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
                     or records[str(selector)]["identity"] != list(full(current_stat))
                     or records[str(selector)]["target"] != os.readlink("current", dir_fd=output_fd)):
                 raise ValueError("inventory selector changed during read")
-        binding = {"record_type": "selected-release-inventory-v1", "project": str(project),
-                   "release_id": parent["release_id"], "records": records}
-        return SelectedReleaseInventory(source, effective, parent["release_id"], MappingProxyType(targets), binding,
-                                        effective_payload)
+        binding: dict[str, object] = {
+            "record_type": "selected-release-inventory-v1",
+            "project": str(project),
+            "release_id": parent["release_id"],
+            "records": records,
+        }
+        if eff_identity_sha is not None:
+            binding["devices_identity_sha256"] = eff_identity_sha
+        return SelectedReleaseInventory(
+            source,
+            effective,
+            parent["release_id"],
+            MappingProxyType(targets),
+            binding,
+            effective_payload,
+            identity_by_hostname=eff_identity_map,
+            devices_identity_sha256=eff_identity_sha,
+        )
     except (OSError, authority.GenerationReportError) as exc:
         raise ValueError(f"release inventory authority unavailable: {exc}") from exc
     finally:

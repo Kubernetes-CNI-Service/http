@@ -14,7 +14,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 
 HTTP_ROOT = Path(__file__).resolve().parents[2]
@@ -263,10 +263,18 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
                 if preloaded_lines is not None
                 else inventory.read_text(encoding="utf-8-sig", errors="strict").splitlines()
             )
-            if not lines:
+            header_line_idx = next(
+                (
+                    idx
+                    for idx, raw_line in enumerate(lines)
+                    if raw_line.strip() and not raw_line.lstrip().startswith("#")
+                ),
+                None,
+            )
+            if header_line_idx is None:
                 raise CollectionGateError(f"active inventory is empty: {inventory}")
             header = tuple(
-                value.strip().casefold() for value in _parse_csv_fields(lines[0])
+                value.strip().casefold() for value in _parse_csv_fields(lines[header_line_idx])
             )
             if (
                 len(header) < 2
@@ -277,7 +285,7 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
                     f"active inventory must begin with hostname and contain type: {inventory}"
                 )
             type_idx = header.index("type")
-            for line in lines[1:]:
+            for line in lines[header_line_idx + 1 :]:
                 if not line.strip() or line.lstrip().startswith("#"):
                     continue
                 row_fields = _parse_csv_fields(line, max_fields=type_idx + 1)
@@ -293,6 +301,50 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
         except (OSError, UnicodeError, ValueError) as exc:
             raise CollectionGateError(f"cannot read active inventory: {inventory}: {exc}") from exc
     return tuple(dict.fromkeys(targets))
+
+
+def open_project_inventory(project: str | Path):
+    """Return committed `SelectedReleaseInventory` (including projected pure-monitor identities) or `None`."""
+    project_dir = Path(project)
+    devices = project_dir / "02-devices_config.csv"
+    try:
+        from project_contract import release_inventory_for_csv
+    except ModuleNotFoundError as exc:
+        if exc.name != "project_contract":
+            raise
+        from tools.project_contract import release_inventory_for_csv
+    try:
+        return release_inventory_for_csv(devices)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise CollectionGateError(f"cannot read active inventory: {devices}: {exc}") from exc
+
+
+def capture_dispatched_device_identities(
+    inventory_or_csv_bytes: object,
+    hostnames: Optional[Iterable[str]] = None,
+):
+    """Capture per-device dispatched identity snapshot via `project_contract` (`R25-28`)."""
+    try:
+        from project_contract import capture_dispatched_device_identities as _capture
+    except ModuleNotFoundError as exc:
+        if exc.name != "project_contract":
+            raise
+        from tools.project_contract import capture_dispatched_device_identities as _capture
+    return _capture(inventory_or_csv_bytes, hostnames)
+
+
+def filter_unchanged_dispatched_devices(
+    snapshot: Mapping[str, object],
+    current_csv_bytes: object,
+):
+    """Filter dispatched devices whose `(type, sn, eth0_mac, eth1_mac)` remained unchanged (`R25-28`)."""
+    try:
+        from project_contract import filter_unchanged_dispatched_devices as _filter
+    except ModuleNotFoundError as exc:
+        if exc.name != "project_contract":
+            raise
+        from tools.project_contract import filter_unchanged_dispatched_devices as _filter
+    return _filter(snapshot, current_csv_bytes)
 
 
 def _iso_at(epoch: float) -> str:
