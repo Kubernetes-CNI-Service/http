@@ -110,6 +110,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 from lib.reporting import (
     count_line as _summary_line,
     section as _section_full,
+    text_line as _text_line,
     write_sheets,
 )
 
@@ -146,9 +147,20 @@ def single_snapshot_cli(
     high_temp_brief: pd.DataFrame,
     ini_brief: pd.DataFrame,
     plane_faulty_brief: pd.DataFrame,
+    *,
+    counter_source: str | None = None,
 ) -> None:
+    if counter_source is not None:
+        _section("PM Counter Source")
+        if counter_source == "unavailable":
+            _text_line("Counter Source", "unavailable (PM counters missing; flap/error health unverified)")
+        else:
+            _text_line("Counter Source", counter_source)
     _section("Flapped Links")
-    _summary_line("Total", len(flapped_brief))
+    if counter_source == "unavailable":
+        _text_line("Status", "UNAVAILABLE (refusing to assert 0 flap errors)")
+    else:
+        _summary_line("Total", len(flapped_brief))
     if not flapped_brief.empty:
         ber_count = int((flapped_brief.get("High_BER", pd.Series()) == "Yes").sum())
         temp_count = int((flapped_brief.get("High_Temp", pd.Series()) == "Yes").sum())
@@ -459,7 +471,10 @@ def main() -> None:
             plane_x_brief, plane_y_brief,
         )
     else:
-        single_snapshot_cli(flapped_x_brief, high_ber_x_brief, high_temp_x_brief, ini_x_brief, plane_x_brief)
+        single_snapshot_cli(
+            flapped_x_brief, high_ber_x_brief, high_temp_x_brief, ini_x_brief, plane_x_brief,
+            counter_source=all_x.attrs.get("counter_source"),
+        )
         single_snapshot_excel(
             output, all_x, flapped_x, high_ber_x, high_temp_x, ini_x, plane_x,
             fnm_x, flapped_x_brief, high_ber_x_brief, high_temp_x_brief, ini_x_brief, plane_x_brief,

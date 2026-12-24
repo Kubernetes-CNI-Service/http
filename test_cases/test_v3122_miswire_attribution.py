@@ -611,7 +611,7 @@ class HostLinkValidationTests(unittest.TestCase):
         prov1 = doc1["provenance"]["provenance_sha256"]
         self.assertEqual("missing", doc1["provenance"]["inputs"]["host_interfaces"]["state"])
 
-        # 2) Materialize 04-device-aliases.csv + 04-host-interfaces.csv (short manual row!) -> transitions to Matching_Links!
+        # 2) Materialize 04-device-aliases.csv + 04-host-interfaces.csv (short manual row!) -> transitions to Loose_Matching_Links!
         (self.project / "04-device-aliases.csv").write_text(
             "P2P Device Name,Alias\nP2P-GPU-01,bcm-gpu-01\n",
             encoding="utf-8",
@@ -636,11 +636,15 @@ class HostLinkValidationTests(unittest.TestCase):
         )
         self.assertEqual(0, p2.returncode, p2.stdout + p2.stderr)
         matching2 = _read_xlsx_sheet(report, "Matching_Links")
+        loose_matching2 = _read_xlsx_sheet(report, "Loose_Matching_Links")
         undefined2 = _read_xlsx_sheet(report, "Undefined_Links")
-        self.assertEqual(3, len(matching2))
+        self.assertEqual(1, len(matching2))
+        self.assertEqual(3, len(loose_matching2))
         self.assertEqual(1, len(undefined2))
         self.assertEqual("ID", matching2[0][0])
-        self.assertEqual("CONFIRMED_HOST_MAC", matching2[1][matching2[0].index("Status")])
+        self.assertEqual("ID", loose_matching2[0][0])
+        self.assertEqual("CONFIRMED_HOST_MAC", loose_matching2[1][loose_matching2[0].index("Status")])
+        self.assertEqual("CONFIRMED_HOST_MAC", loose_matching2[2][loose_matching2[0].index("Status")])
         doc2 = json.loads(payload2.read_text(encoding="utf-8"))
         self.assertNotEqual(prov1, doc2["provenance"]["provenance_sha256"])
         self.assertEqual("present", doc2["provenance"]["inputs"]["host_interfaces"]["state"])
@@ -789,21 +793,28 @@ class HostLinkValidationTests(unittest.TestCase):
         self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
         report = self.out_p2p / "20261219-0200-prod-ethernet-topology-validation.xlsx"
         matching = _read_xlsx_sheet(report, "Matching_Links")
+        loose_matching = _read_xlsx_sheet(report, "Loose_Matching_Links")
         miswired = _read_xlsx_sheet(report, "Miswired_Links")
         undefined = _read_xlsx_sheet(report, "Undefined_Links")
 
         match_if_idx = matching[0].index("Interface A")
+        loose_if_idx = loose_matching[0].index("Interface A")
+        loose_st_idx = loose_matching[0].index("Status")
         mis_if_idx = miswired[0].index("Interface A")
         mis_st_idx = miswired[0].index("Status")
         undef_if_idx = undefined[0].index("Interface")
         undef_det_idx = undefined[0].index("Detail")
 
         match_ports = {r[match_if_idx]: r for r in matching[1:]}
+        loose_ports = {r[loose_if_idx]: r for r in loose_matching[1:]}
         mis_ports = {r[mis_if_idx]: r for r in miswired[1:]}
         undef_ports = {r[undef_if_idx]: r for r in undefined[1:]}
 
-        # swp1 (LACP MLAG + ARP bond0), swp3 (LACP localbond good slave), swp5 (single-member static bond) -> Matching!
-        self.assertEqual({"swp1", "swp3", "swp5"}, set(match_ports))
+        # swp1 (LACP MLAG + ARP bond0), swp3 (LACP localbond good slave), swp5 (single-member static bond) -> Loose_Matching_Links!
+        self.assertEqual(set(), set(match_ports))
+        self.assertEqual({"swp1", "swp3", "swp5"}, set(loose_ports))
+        for p_loose in ("swp1", "swp3", "swp5"):
+            self.assertEqual("CONFIRMED_HOST_MAC", loose_ports[p_loose][loose_st_idx])
         # swp4 (LACP localbond split-bond rogue partner gpu-99) -> Miswired!
         self.assertEqual({"swp4"}, set(mis_ports))
         self.assertEqual("WRONG_HOST_MAC", mis_ports["swp4"][mis_st_idx])
@@ -873,9 +884,9 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
         report = out_dir / "20261219-0300-prod-ethernet-topology-validation.xlsx"
         matching = _read_xlsx_sheet(report, "Matching_Links")
         miswired = _read_xlsx_sheet(report, "Miswired_Links")
-        missing = _read_xlsx_sheet(report, "Missing_Links")
+        missing = _read_xlsx_sheet(report, "Down_Links")
 
-        # Matching_Links has ID at col 0 & Source Ref at -1 (17 cols); Miswired & Missing end with Fix_Group, Suggested_Action, Source Ref!
+        # Matching_Links has ID at col 0 & Source Ref at -1 (17 cols); Miswired & Down_Links end with Fix_Group, Suggested_Action, Source Ref!
         self.assertEqual(17, len(matching[0]))
         self.assertEqual("ID", matching[0][0])
         self.assertEqual("Source Ref", matching[0][-1])
@@ -979,7 +990,7 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
         miswired = _read_xlsx_sheet(out_xlsx, "Miswired_Links")
-        missing = _read_xlsx_sheet(out_xlsx, "Missing_Links")
+        missing = _read_xlsx_sheet(out_xlsx, "Down_Links")
         self.assertEqual(["Fix_Group", "Suggested_Action", "Source-Ref"], miswired[0][-3:])
         self.assertEqual(["Fix_Group", "Suggested_Action", "Source-Ref"], missing[0][-3:])
 

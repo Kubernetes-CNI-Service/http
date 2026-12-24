@@ -59,7 +59,7 @@ class MiswiredEdgeInput:
 
 @dataclass(frozen=True)
 class MissingEdgeInput:
-    """Normalized representation of one `Missing_Links` candidate row."""
+    """Normalized representation of one `Down_Links` / `Missing_Links` candidate row."""
 
     index: int
     src_device: str
@@ -72,6 +72,9 @@ class MissingEdgeInput:
     exp_dst_key_port: str
     is_sw_sw: bool = False
     can_pair_spare: bool = True
+
+
+DownEdgeInput = MissingEdgeInput
 
 
 @dataclass(frozen=True)
@@ -100,7 +103,7 @@ class RowAttribution:
 
 @dataclass
 class AttributionSummary:
-    """Complete attribution result across `Miswired`, `Missing`, and `Undefined`."""
+    """Complete attribution result across `Miswired`, `Down` (`Missing`), and `Undefined`."""
 
     miswired: dict[int, RowAttribution] = field(default_factory=dict)
     missing: dict[int, RowAttribution] = field(default_factory=dict)
@@ -113,6 +116,10 @@ class AttributionSummary:
         "cautious_hints": 0,
         "groups": 0,
     })
+
+    @property
+    def down(self) -> dict[int, RowAttribution]:
+        return self.missing
 
     def to_metadata_dict(self) -> dict[str, object]:
         return {
@@ -151,13 +158,19 @@ def _undirected_wire(
 def attribute_topology_anomalies(
     *,
     miswired: Sequence[MiswiredEdgeInput],
-    missing: Sequence[MissingEdgeInput],
-    undefined: Sequence[UndefinedEdgeInput],
+    missing: Sequence[MissingEdgeInput] | None = None,
+    down: Sequence[MissingEdgeInput] | None = None,
+    undefined: Sequence[UndefinedEdgeInput] = (),
+    missing_sheet_name: str | None = None,
 ) -> AttributionSummary:
     """Match `Swap`, `Splitter-Flip`, and `Spare-Shift` patterns with strict ambiguity guards."""
+    if missing is not None and down is not None and missing is not down:
+        raise ValueError("pass either `down` or `missing` to attribute_topology_anomalies, not both")
+    eff_missing: Sequence[MissingEdgeInput] = down if down is not None else (missing or ())
+    eff_missing_sheet = missing_sheet_name or "Down_Links"
     summary = AttributionSummary(
         miswired={e.index: RowAttribution() for e in miswired},
-        missing={m.index: RowAttribution() for m in missing},
+        missing={m.index: RowAttribution() for m in eff_missing},
     )
 
     confirmed_wires: set[frozenset[tuple[str, str]]] = set()
@@ -300,9 +313,9 @@ def attribute_topology_anomalies(
             ],
         })
 
-    # Pass 2: `Spare-Shift` (`Missing_Links` expected peer found on `Undefined_Links` spare port).
+    # Pass 2: `Spare-Shift` (`Down_Links` / `Missing_Links` expected peer found on `Undefined_Links` spare port).
     missing_by_exp_target: dict[tuple[str, str], list[MissingEdgeInput]] = {}
-    for m in missing:
+    for m in eff_missing:
         if not m.can_pair_spare:
             continue
         if m.exp_dst_key_device and m.exp_dst_key_port:
@@ -317,7 +330,7 @@ def attribute_topology_anomalies(
                 undef_by_act_peer.setdefault((u.act_dst_key_device, u.act_dst_key_port), []).append(u)
 
     used_undef_indices: set[int] = set()
-    for m in missing:
+    for m in eff_missing:
         if not m.can_pair_spare:
             continue
         target = (m.exp_dst_key_device, m.exp_dst_key_port)
@@ -357,7 +370,7 @@ def attribute_topology_anomalies(
                 "pattern": "spare_shift",
                 "suggested_action": action,
                 "members": [
-                    {"sheet": "Missing_Links", "index": m.index, "device": m.src_device, "port": m.src_port},
+                    {"sheet": eff_missing_sheet, "index": m.index, "device": m.src_device, "port": m.src_port},
                     {"sheet": "Undefined_Links", "index": u.index, "device": u.src_device, "port": u.src_port},
                 ],
             })
@@ -386,7 +399,7 @@ def attribute_topology_anomalies(
     for e in miswired:
         planned_anomaly_endpoints.add((e.src_key_device, e.src_key_port))
         planned_anomaly_endpoints.add((e.exp_dst_key_device, e.exp_dst_key_port))
-    for m in missing:
+    for m in eff_missing:
         planned_anomaly_endpoints.add((m.src_key_device, m.src_key_port))
         planned_anomaly_endpoints.add((m.exp_dst_key_device, m.exp_dst_key_port))
 

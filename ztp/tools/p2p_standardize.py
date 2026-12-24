@@ -25,8 +25,9 @@ from collections import Counter, OrderedDict, defaultdict
 import csv
 from dataclasses import dataclass
 import errno
+import fcntl
 import hashlib
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import math
 import os
@@ -5364,6 +5365,269 @@ def load_intra_rack_links(
     )
 
 
+def _resolve_single_hop_alias_file(aliases_path: Path) -> tuple[Optional[Path], int]:
+    """Resolve optional single-hop symlink for `04-device-aliases.csv`; return `(None, 0o644)` when missing."""
+    file_path = Path(aliases_path)
+    try:
+        outer_stat = file_path.lstat()
+    except FileNotFoundError:
+        return None, 0o644
+
+    if stat.S_ISLNK(outer_stat.st_mode):
+        link_target = os.readlink(file_path)
+        open_target = Path(link_target) if os.path.isabs(link_target) else (file_path.parent / link_target)
+        try:
+            target_stat = open_target.lstat()
+        except FileNotFoundError:
+            return None, 0o644
+        if stat.S_ISLNK(target_stat.st_mode):
+            raise ConversionError(f"{file_path}: multi-hop leaf symlink chain is not allowed")
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise ConversionError(f"{file_path}: symlink target is not a regular file")
+        return open_target, (stat.S_IMODE(target_stat.st_mode) or 0o644)
+
+    if stat.S_ISREG(outer_stat.st_mode):
+        return file_path, (stat.S_IMODE(outer_stat.st_mode) or 0o644)
+
+    raise ConversionError(f"{file_path}: not a regular file")
+
+
+def _p2p_alias_lock_path(target_path: Path) -> Path:
+    monitor_out = target_path.parent / "99-output-monitor"
+    if monitor_out.is_dir() and not monitor_out.is_symlink():
+        return monitor_out / ".alias-extractor.lock"
+    digest = hashlib.sha256(str(target_path).encode("utf-8")).hexdigest()[:24]
+    tmp_root = Path(os.environ.get("TMPDIR", "/tmp"))
+    return tmp_root / f".http-alias-extractor-{os.geteuid()}-{digest}.lock"
+
+
+def _format_p2p_source_csv_row(
+    raw_p2p: str,
+    raw_alias: str,
+    *,
+    raw_generator: str = "",
+    header_columns: int = 3,
+    newline: str = "\n",
+) -> bytes:
+    buf = StringIO()
+    writer = csv.writer(buf, lineterminator=newline)
+    if header_columns >= 4:
+        writer.writerow(["p2p", raw_p2p, raw_alias, raw_generator])
+    else:
+        writer.writerow(["p2p", raw_p2p, raw_alias])
+    return buf.getvalue().encode("utf-8")
+
+
+def sync_p2p_source_aliases(
+    aliases_path: Path,
+    p2p_pairs: Sequence[tuple[str, str]],
+) -> bool:
+    """Idempotently replace `source == 'p2p'` rows in-place when `04-device-aliases.csv` has `has_source_column=True`.
+
+    - Retires stale P2P rack aliases automatically while preserving `bcm`, `vast`, `manual*`, `auto*`,
+      comments, and blank lines 100% intact.
+    - Performs zero disk writes (`return False`) when target is missing, uses legacy no-source header,
+      or has no effective change.
+    """
+    desired_by_norm_p2p: dict[str, tuple[str, str, str]] = {}
+    for raw_p2p, raw_alias in p2p_pairs:
+        p_str = str(raw_p2p or "").strip()
+        a_str = str(raw_alias or "").strip()
+        if not p_str or not a_str:
+            continue
+        norm_p = device_identity.normalize_alias_token(p_str)
+        norm_a = device_identity.normalize_alias_token(a_str)
+        if not norm_p or not norm_a or norm_p == norm_a:
+            continue
+        prev = desired_by_norm_p2p.get(norm_p)
+        if prev is not None:
+            if prev[2] != norm_a:
+                raise ConversionError(
+                    f"conflicting source=p2p aliases for device {p_str!r}: {prev[1]!r} vs {a_str!r}"
+                )
+            continue
+        desired_by_norm_p2p[norm_p] = (p_str, a_str, norm_a)
+
+    open_target, existing_mode = _resolve_single_hop_alias_file(Path(aliases_path))
+    if open_target is None:
+        return False
+
+    lock_file = _p2p_alias_lock_path(open_target)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        open_target, existing_mode = _resolve_single_hop_alias_file(Path(aliases_path))
+        if open_target is None:
+            return False
+
+        raw_existing = open_target.read_bytes()
+        existing_snap = device_identity.parse_device_aliases_bytes(
+            raw_existing, source_path=open_target
+        )
+        if not existing_snap.has_source_column or existing_snap.state == "invalid_header":
+            return False
+
+        raw_byte_lines = device_identity._PHYSICAL_LINE_RE.findall(raw_existing)
+        newline = "\r\n" if b"\r\n" in raw_existing else "\n"
+        text_lines = [
+            (
+                raw_line[len(device_identity._UTF8_BOM):].decode("utf-8")
+                if idx == 0 and raw_line.startswith(device_identity._UTF8_BOM)
+                else raw_line.decode("utf-8")
+            )
+            for idx, raw_line in enumerate(raw_byte_lines)
+        ]
+
+        kept_segments: list[bytes] = []
+        first_p2p_slot: Optional[int] = None
+        first_auto_slot: Optional[int] = None
+        raw_p2p_record_count = 0
+        existing_p2p_gen_by_canon: dict[str, str] = {}
+        existing_p2p_raw_pairs: list[tuple[str, str]] = []
+
+        saw_header = False
+        in_legacy_auto = False
+        legacy_auto_first_row = False
+        legacy_auto_has_source = True
+
+        idx = 0
+        total = len(text_lines)
+        while idx < total:
+            stripped = text_lines[idx].strip()
+            if not stripped:
+                kept_segments.append(raw_byte_lines[idx])
+                idx += 1
+                continue
+            if stripped == device_identity.AUTO_ALIAS_SECTION_MARKER:
+                if first_auto_slot is None:
+                    first_auto_slot = len(kept_segments)
+                if not in_legacy_auto:
+                    in_legacy_auto = True
+                    legacy_auto_first_row = True
+                kept_segments.append(raw_byte_lines[idx])
+                idx += 1
+                continue
+            if stripped.startswith("#"):
+                kept_segments.append(raw_byte_lines[idx])
+                idx += 1
+                continue
+
+            row, consumed = device_identity._read_single_csv_record(text_lines, idx)
+            rec_bytes = b"".join(raw_byte_lines[idx:idx + consumed])
+            idx += consumed
+
+            if not saw_header:
+                saw_header = True
+                kept_segments.append(rec_bytes)
+                continue
+
+            if in_legacy_auto and legacy_auto_first_row:
+                legacy_auto_first_row = False
+                folded = tuple(c.strip().casefold() for c in row)
+                if folded in device_identity.SUPPORTED_ALIAS_HEADERS:
+                    legacy_auto_has_source = bool(folded and folded[0] == "source")
+                    kept_segments.append(rec_bytes)
+                    continue
+
+            if in_legacy_auto and not legacy_auto_has_source:
+                norm_src = "auto"
+            else:
+                norm_src = row[0].strip().casefold() if row else ""
+
+            if norm_src == "p2p":
+                raw_p2p_record_count += 1
+                if first_p2p_slot is None:
+                    first_p2p_slot = len(kept_segments)
+                ep = row[1].strip() if len(row) > 1 else ""
+                ea = row[2].strip() if len(row) > 2 else ""
+                eg = row[3].strip() if len(row) > 3 else ""
+                enp = device_identity.normalize_alias_token(ep) if ep else ""
+                if enp and eg:
+                    existing_p2p_gen_by_canon.setdefault(enp, eg)
+                existing_p2p_raw_pairs.append((ep, ea))
+                continue
+
+            if device_identity.is_auto_alias_source(norm_src) and first_auto_slot is None:
+                first_auto_slot = len(kept_segments)
+            kept_segments.append(rec_bytes)
+
+        non_p2p_bytes = b"".join(kept_segments)
+        non_p2p_snap = device_identity.parse_device_aliases_bytes(
+            non_p2p_bytes, source_path=open_target
+        )
+        p2p_had_diags = len(existing_snap.diagnostics) > len(non_p2p_snap.diagnostics)
+
+        existing_active_p2p = {
+            (
+                device_identity.normalize_alias_token(rp),
+                device_identity.normalize_alias_token(ra),
+            )
+            for rp, ra, _rg in existing_snap.by_source.get("p2p", ())
+            if device_identity.normalize_alias_token(rp) and device_identity.normalize_alias_token(ra)
+        }
+        desired_active_p2p = {(np, val[2]) for np, val in desired_by_norm_p2p.items()}
+        desired_raw_set = {(val[0], val[1]) for val in desired_by_norm_p2p.values()}
+
+        if (
+            not p2p_had_diags
+            and raw_p2p_record_count == len(desired_active_p2p)
+            and existing_active_p2p == desired_active_p2p
+            and set(existing_p2p_raw_pairs) == desired_raw_set
+        ):
+            return False
+
+        ordered_desired = [
+            (np, desired_by_norm_p2p[np][0], desired_by_norm_p2p[np][1])
+            for np in sorted(desired_by_norm_p2p, key=lambda k: (k, desired_by_norm_p2p[k][2]))
+        ]
+        p2p_chunks = [
+            _format_p2p_source_csv_row(
+                raw_p,
+                raw_a,
+                raw_generator=existing_p2p_gen_by_canon.get(np, ""),
+                header_columns=existing_snap.header_columns,
+                newline=newline,
+            )
+            for np, raw_p, raw_a in ordered_desired
+        ]
+
+        insert_at = (
+            first_p2p_slot
+            if first_p2p_slot is not None
+            else (first_auto_slot if first_auto_slot is not None else len(kept_segments))
+        )
+        before_chunks = list(kept_segments[:insert_at])
+        after_chunks = list(kept_segments[insert_at:])
+        if p2p_chunks and before_chunks and not before_chunks[-1].endswith((b"\n", b"\r")):
+            before_chunks.append(newline.encode("utf-8"))
+        candidate_bytes = b"".join([*before_chunks, *p2p_chunks, *after_chunks])
+        if candidate_bytes == raw_existing:
+            return False
+
+        verified_snap = device_identity.parse_device_aliases_bytes(
+            candidate_bytes, source_path=open_target
+        )
+        base_fatals = sum(
+            1 for d in non_p2p_snap.diagnostics if d.reason in device_identity.FATAL_ALIAS_DIAGNOSTIC_CODES
+        )
+        new_fatals = [
+            d for d in verified_snap.diagnostics if d.reason in device_identity.FATAL_ALIAS_DIAGNOSTIC_CODES
+        ]
+        if len(new_fatals) > base_fatals:
+            raise ConversionError(
+                f"refusing to write source=p2p aliases that introduce fatal diagnostics: {new_fatals!r}"
+            )
+
+        _atomic_write_regular_bytes(open_target, candidate_bytes, mode=existing_mode)
+        return True
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 __all__ = [
     "ALL_LINKS_CSV_HEADERS",
     "AUXILIARY_SHEET_NAMES",
@@ -5412,6 +5676,7 @@ __all__ = [
     "resolve_oob_bindings",
     "standardize_p2p_workbook",
     "strip_location_prefixes",
+    "sync_p2p_source_aliases",
     "validate_xlsx_archive",
     "write_all_links_report_csv",
     "write_location_json",

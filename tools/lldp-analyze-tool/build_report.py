@@ -253,10 +253,13 @@ def _load_project_alias_map(monitor_dir: Path | None) -> dict[str, str]:
 def _allocate_display_ids(
     payload: Mapping[str, object],
     output_path: Path,
-) -> tuple[list[str], list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     matching_items: Sequence[Mapping[str, object]] = payload.get("matching_links", ())  # type: ignore[assignment]
+    loose_matching_items: Sequence[Mapping[str, object]] = payload.get("loose_matching_links", ())  # type: ignore[assignment]
     miswired_items: Sequence[Mapping[str, object]] = payload.get("miswired_links", ())  # type: ignore[assignment]
-    missing_items: Sequence[Mapping[str, object]] = payload.get("missing_links", ())  # type: ignore[assignment]
+    down_items: Sequence[Mapping[str, object]] = (  # type: ignore[assignment]
+        payload["down_links"] if "down_links" in payload else payload.get("missing_links", ())
+    )
     undefined_items: Sequence[Mapping[str, object]] = payload.get("undefined_links", ())  # type: ignore[assignment]
 
     try:
@@ -275,8 +278,9 @@ def _allocate_display_ids(
             return f"eth|{kt}|{lo[0]}:{lo[1]}<->{hi[0]}:{hi[1]}"
 
         m_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in matching_items]
+        l_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in loose_matching_items]
         w_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in miswired_items]
-        s_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in missing_items]
+        d_keys = [_fb_key(i["device_a"], i["interface_a"], i["device_b"], i["interface_b"], "planned") for i in down_items]
         u_keys = [
             _fb_key(
                 i["device_a"],
@@ -289,49 +293,36 @@ def _allocate_display_ids(
         ]
         seq = 100001
         id_map: dict[str, str] = {}
-        for k in sorted(set(m_keys + w_keys + s_keys + u_keys)):
+        for k in sorted(set(m_keys + l_keys + w_keys + d_keys + u_keys)):
             id_map[k] = str(seq)
             seq += 1
         return (
             [id_map[k] for k in m_keys],
+            [id_map[k] for k in l_keys],
             [id_map[k] for k in w_keys],
-            [id_map[k] for k in s_keys],
+            [id_map[k] for k in d_keys],
             [id_map[k] for k in u_keys],
         )
 
     monitor_dir = ledger.resolve_project_monitor_dir(output_path)
     alias_map = _load_project_alias_map(monitor_dir)
 
-    m_specs = [
-        (
-            ledger.canonical_link_key(
-                "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
-                kind="planned", alias_map=alias_map,
-            ),
-            i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
-        )
-        for i in matching_items
-    ]
-    w_specs = [
-        (
-            ledger.canonical_link_key(
-                "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
-                kind="planned", alias_map=alias_map,
-            ),
-            i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
-        )
-        for i in miswired_items
-    ]
-    s_specs = [
-        (
-            ledger.canonical_link_key(
-                "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
-                kind="planned", alias_map=alias_map,
-            ),
-            i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
-        )
-        for i in missing_items
-    ]
+    def _planned_specs(items: Sequence[Mapping[str, object]]):
+        return [
+            (
+                ledger.canonical_link_key(
+                    "eth", i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+                    kind="planned", alias_map=alias_map,
+                ),
+                i["device_a"], i["interface_a"], i["device_b"], i["interface_b"],
+            )
+            for i in items
+        ]
+
+    m_specs = _planned_specs(matching_items)
+    l_specs = _planned_specs(loose_matching_items)
+    w_specs = _planned_specs(miswired_items)
+    d_specs = _planned_specs(down_items)
     u_specs = [
         (
             ledger.canonical_link_key(
@@ -351,7 +342,7 @@ def _allocate_display_ids(
         for i in undefined_items
     ]
 
-    all_keys = [spec[0] for spec in (*m_specs, *w_specs, *s_specs, *u_specs)]
+    all_keys = [spec[0] for spec in (*m_specs, *l_specs, *w_specs, *d_specs, *u_specs)]
     link_ids = ledger.assign_link_ids("eth", all_keys, monitor_dir=monitor_dir)
     fault_map = ledger.load_fault_id_map(monitor_dir, "eth")
 
@@ -362,7 +353,13 @@ def _allocate_display_ids(
             out.append(ledger.format_display_id(link_ids.get(key, ""), fid))
         return out
 
-    return _fmt_specs(m_specs), _fmt_specs(w_specs), _fmt_specs(s_specs), _fmt_specs(u_specs)
+    return (
+        _fmt_specs(m_specs),
+        _fmt_specs(l_specs),
+        _fmt_specs(w_specs),
+        _fmt_specs(d_specs),
+        _fmt_specs(u_specs),
+    )
 
 
 def _base_prefix_row(item, display_id: str = ""):
@@ -424,18 +421,24 @@ def build(payload, output_path):
     except FileNotFoundError:
         pass
 
-    m_ids, w_ids, s_ids, u_ids = _allocate_display_ids(payload, output_path)
+    m_ids, l_ids, w_ids, d_ids, u_ids = _allocate_display_ids(payload, output_path)
+    raw_loose = payload.get("loose_matching_links", ())
+    raw_down = payload["down_links"] if "down_links" in payload else payload.get("missing_links", ())
     matching_src = [
         {**item, "_display_id": m_ids[idx]} if idx < len(m_ids) else dict(item)
         for idx, item in enumerate(payload["matching_links"])
+    ]
+    loose_matching_src = [
+        {**item, "_display_id": l_ids[idx]} if idx < len(l_ids) else dict(item)
+        for idx, item in enumerate(raw_loose)
     ]
     miswired_src = [
         {**item, "_display_id": w_ids[idx]} if idx < len(w_ids) else dict(item)
         for idx, item in enumerate(payload["miswired_links"])
     ]
-    missing_src = [
-        {**item, "_display_id": s_ids[idx]} if idx < len(s_ids) else dict(item)
-        for idx, item in enumerate(payload["missing_links"])
+    down_src = [
+        {**item, "_display_id": d_ids[idx]} if idx < len(d_ids) else dict(item)
+        for idx, item in enumerate(raw_down)
     ]
 
     temporary = output_path.with_name(f".{output_path.name}.{secrets.token_hex(8)}.tmp")
@@ -476,8 +479,9 @@ def build(payload, output_path):
                 for item in payload["interface_status"]
             ]
             matching = result_rows(matching_src)
+            loose_matching = result_rows(loose_matching_src)
             miswired = anomaly_result_rows(miswired_src)
-            missing = anomaly_result_rows(missing_src)
+            down = anomaly_result_rows(down_src)
             undefined = [
                 [
                     u_ids[idx] if idx < len(u_ids) else "",
@@ -510,26 +514,28 @@ def build(payload, output_path):
                 ["Interface Records", len(interfaces), "eth*/swp* records"],
                 [
                     "Analyzed P2P Links",
-                    len(matching) + len(miswired) + len(missing) + pending_host_count,
-                    "Matching + Miswired + Missing + Pending Host (Undefined)",
+                    len(matching) + len(loose_matching) + len(miswired) + len(down) + pending_host_count,
+                    "Matching + Loose Matching + Miswired + Down + Pending Host (Undefined)",
                 ],
                 ["Matching Links", len(matching), "confirmed planned links"],
                 ["CONFIRMED_BOTH_SIDE", counts(matching, "CONFIRMED_BOTH_SIDE"), "both switch sides match"],
                 ["CONFIRMED_SW_SIDE", counts(matching, "CONFIRMED_SW_SIDE"), "switch side matches via LLDP"],
-                ["CONFIRMED_HOST_MAC", counts(matching, "CONFIRMED_HOST_MAC"), "host side confirmed via 04-host-interfaces.csv + FDB/ARP/Bond"],
+                ["Loose Matching Links", len(loose_matching), "verified via 04-host-interfaces.csv MAC (placeholder LLDP or FDB/LACP)"],
+                ["CONFIRMED_HOST_MAC", counts(loose_matching, "CONFIRMED_HOST_MAC"), "host side verified via 04-host-interfaces.csv MAC"],
                 ["Miswired Links", len(miswired), "explicit peer/host mismatch"],
                 ["WRONG_PEER", counts(miswired, "WRONG_PEER"), "different LLDP peer"],
                 ["SW_LLDP_PRESENT", counts(miswired, "SW_LLDP_PRESENT"), "LLDP differs from P2P"],
                 ["WRONG_HOST_MAC", counts(miswired, "WRONG_HOST_MAC"), "host MAC/LACP partner differs from P2P"],
                 ["NO_LLDP", counts(miswired, "NO_LLDP"), "SW-SW Up without matching LLDP"],
-                ["Missing Links", len(missing), "Down or cannot be collected"],
-                ["DOWN", counts(missing, "DOWN"), "not operationally Up"],
-                ["Missing Device/Interface", counts(missing, "MISSING_DEVICE") + counts(missing, "MISSING_INTERFACE"), "snapshot or interface absent"],
+                ["Down Links", len(down), "confirmed physical Down or unverified missing interface/device"],
+                ["DOWN", counts(down, "DOWN"), "confirmed physical link Down (A Oper == down)"],
+                ["MISSING_INTERFACE", counts(down, "MISSING_INTERFACE"), "unverified interface absent in nv show interface"],
+                ["MISSING_DEVICE", counts(down, "MISSING_DEVICE"), "unverified switch snapshot not collected"],
                 ["Undefined Links", len(undefined), "unplanned Up port or unverified non-LLDP host port"],
                 ["Miswire Fix Groups", fix_group_count, "REQ18 Swap / Spare-Shift / Splitter-Flip groups"],
                 ["Collection Warnings", len(payload["warnings"]), " | ".join(payload["warnings"])],
                 ["Accounting Check", 0, "must equal 0"],
-                ["Validation Result", "FAIL" if miswired or missing or undefined else "PASS", "issue counts must be 0"],
+                ["Validation Result", "FAIL" if miswired or down or undefined else "PASS", "issue counts must be 0"],
             ]
             summary = workbook.add_worksheet("Summary")
             summary.freeze_panes(1, 0)
@@ -597,8 +603,9 @@ def build(payload, output_path):
                 },
             }
             write_sheet(workbook, fmts, "Matching_Links", RESULT_HEADERS, matching, **matching_opts)
+            write_sheet(workbook, fmts, "Loose_Matching_Links", RESULT_HEADERS, loose_matching, **matching_opts)
             write_sheet(workbook, fmts, "Miswired_Links", ANOMALY_RESULT_HEADERS, miswired, **anomaly_opts)
-            write_sheet(workbook, fmts, "Missing_Links", ANOMALY_RESULT_HEADERS, missing, **anomaly_opts)
+            write_sheet(workbook, fmts, "Down_Links", ANOMALY_RESULT_HEADERS, down, **anomaly_opts)
             write_sheet(
                 workbook,
                 fmts,

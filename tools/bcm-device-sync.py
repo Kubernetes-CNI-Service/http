@@ -53,15 +53,19 @@ from tools import project_loader  # noqa: E402
 
 
 HOST_INTERFACES_FILENAME = project_contract.HOST_INTERFACES_FILENAME
-CSV_HEADERS = getattr(
-    project_contract,
-    "HOST_INTERFACES_COLUMNS",
-    ("source", "hostname", "sn", "interface", "mac", "ip", "bond_master", "timestamp"),
-)
-VALID_SOURCES = frozenset({"bcm", "manual"})
+CSV_HEADERS_8 = ("source", "hostname", "sn", "interface", "mac", "ip", "bond_master", "timestamp")
+CSV_HEADERS_9 = (*CSV_HEADERS_8, "guid")
+CSV_HEADERS = CSV_HEADERS_8
+TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
+SIM_SOURCES = frozenset({"oem_lom_sim"})
+VALID_SOURCES = TRUSTED_SOURCES | SIM_SOURCES
 
 _ZERO_MACS = frozenset({"00:00:00:00:00:00", "000000000000", "ff:ff:ff:ff:ff:ff"})
 _ZERO_IPS = frozenset({"", "0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", "na", "n/a", "none", "null", "-"})
+_EMPTY_GUID_WORDS = frozenset({"", "na", "n/a", "none", "null", "-"})
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+_COLON_GUID_RE = re.compile(r"^[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4}){3}$")
+ZERO_GUID = "0x0000000000000000"
 _SAFE_SN_FALLBACK_RE = re.compile(r"^[A-Za-z0-9._/-]{2,64}$")
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
 
@@ -85,15 +89,16 @@ class HostInterfaceRow:
     ip: str
     bond_master: str
     timestamp: str
+    guid: str = ""
 
     def identity_key(self) -> tuple[str, str, str]:
         return (self.source.casefold(), self.hostname.casefold(), self.interface.casefold())
 
-    def attribute_tuple(self) -> tuple[str, str, str, str, str, str]:
-        return (self.hostname, self.sn, self.interface, self.mac, self.ip, self.bond_master)
+    def attribute_tuple(self) -> tuple[str, str, str, str, str, str, str]:
+        return (self.hostname, self.sn, self.interface, self.mac, self.ip, self.bond_master, self.guid)
 
-    def to_csv_list(self) -> list[str]:
-        return [
+    def to_csv_list(self, *, include_guid: bool = False) -> list[str]:
+        base = [
             self.source,
             self.hostname,
             self.sn,
@@ -103,6 +108,9 @@ class HostInterfaceRow:
             self.bond_master,
             self.timestamp,
         ]
+        if include_guid:
+            base.append(self.guid)
+        return base
 
 
 def _utc_now_iso() -> str:
@@ -157,6 +165,24 @@ def _normalize_host_sn(raw: object) -> str:
         return ""
 
 
+def _normalize_host_guid(raw: object) -> str:
+    text = str(raw or "").strip()
+    if text.casefold() in _EMPTY_GUID_WORDS:
+        return ""
+    if text.casefold().startswith("0x"):
+        hex_body = text[2:]
+    elif _COLON_GUID_RE.fullmatch(text):
+        hex_body = text.replace(":", "")
+    else:
+        hex_body = text
+    if not _HEX16_RE.fullmatch(hex_body):
+        raise BcmSyncError(f"非法 GUID 格式 {raw!r}（期望 0x + 16 位十六进制 HCA PortGUID）")
+    norm = f"0x{hex_body.lower()}"
+    if norm == ZERO_GUID:
+        raise BcmSyncError(f"严禁全零 GUID {raw!r}")
+    return norm
+
+
 def _validate_and_normalize_row(
     *,
     source: str,
@@ -167,11 +193,13 @@ def _validate_and_normalize_row(
     ip: str,
     bond_master: str,
     timestamp: str,
+    guid: str = "",
     strict_required: bool,
 ) -> Optional[HostInterfaceRow]:
     src = str(source or "").strip().casefold()
     if src not in VALID_SOURCES:
-        raise BcmSyncError(f"source 列值非法：{source!r}（仅支持 bcm 或 manual）")
+        allowed_disp = ", ".join(sorted(VALID_SOURCES))
+        raise BcmSyncError(f"source 列值非法：{source!r}（仅支持 {allowed_disp}）")
     host = str(hostname or "").strip()
     iface = str(interface or "").strip()
     if not host or not iface:
@@ -182,18 +210,19 @@ def _validate_and_normalize_row(
     norm_mac = _normalize_host_mac(mac)
     norm_ip = _normalize_host_ip(ip)
     norm_sn = _normalize_host_sn(sn)
+    norm_guid = _normalize_host_guid(guid)
     norm_bond = str(bond_master or "").strip()
     norm_ts = str(timestamp or "").strip()
 
-    if not norm_mac and not norm_ip:
+    if not norm_mac and not norm_ip and not norm_guid:
         if strict_required:
-            raise BcmSyncError(f"{host}:{iface} 缺少有效 mac 与 ip")
+            raise BcmSyncError(f"{host}:{iface} 缺少有效 mac、ip 与 guid")
         return None
 
     is_bond_iface = iface.casefold().startswith("bond")
-    if not norm_mac and not is_bond_iface:
+    if not norm_mac and not is_bond_iface and not norm_guid:
         if strict_required:
-            raise BcmSyncError(f"非 bond 接口 {host}:{iface} 必须提供有效 MAC 地址")
+            raise BcmSyncError(f"非 bond 接口 {host}:{iface} 必须提供有效 MAC 地址或 HCA GUID")
         return None
 
     return HostInterfaceRow(
@@ -205,18 +234,19 @@ def _validate_and_normalize_row(
         ip=norm_ip,
         bond_master=norm_bond,
         timestamp=norm_ts,
+        guid=norm_guid,
     )
 
 
-def parse_host_interfaces_csv_text(
+def _parse_host_interfaces_csv_with_meta(
     text: str,
     *,
     source_label: str = HOST_INTERFACES_FILENAME,
-) -> list[HostInterfaceRow]:
-    """Parse `04-host-interfaces.csv` tolerating UTF-8 BOM, comments, and omitted trailing commas."""
+) -> tuple[list[HostInterfaceRow], bool]:
+    """Parse `04-host-interfaces.csv` (8-col or 9-col with `guid`) returning `(rows, has_guid_header)`."""
     cleaned_text = text.lstrip("\ufeff")
     if not cleaned_text.strip():
-        return []
+        return [], False
 
     logical_lines: list[tuple[int, str]] = []
     for lineno, raw_line in enumerate(cleaned_text.splitlines(), start=1):
@@ -225,14 +255,20 @@ def parse_host_interfaces_csv_text(
             continue
         logical_lines.append((lineno, raw_line))
     if not logical_lines:
-        return []
+        return [], False
 
     header_lineno, header_raw = logical_lines[0]
-    header_cells = [c.strip().casefold() for c in next(csv.reader([header_raw]))]
-    if tuple(header_cells) != CSV_HEADERS:
+    header_cells = tuple(c.strip().casefold() for c in next(csv.reader([header_raw])))
+    if header_cells == CSV_HEADERS_8:
+        has_guid_col = False
+        expected_cols = len(CSV_HEADERS_8)
+    elif header_cells == CSV_HEADERS_9:
+        has_guid_col = True
+        expected_cols = len(CSV_HEADERS_9)
+    else:
         raise BcmSyncError(
-            f"{source_label}:{header_lineno}: 非法表头 {header_cells!r}；"
-            f"期望固定 8 列 {list(CSV_HEADERS)!r}"
+            f"{source_label}:{header_lineno}: 非法表头 {list(header_cells)!r}；"
+            f"期望 8 列 {list(CSV_HEADERS_8)!r} 或 9 列 {list(CSV_HEADERS_9)!r}"
         )
 
     rows: list[HostInterfaceRow] = []
@@ -240,11 +276,11 @@ def parse_host_interfaces_csv_text(
         cells = [c.strip() for c in next(csv.reader([raw_line]))]
         if not any(cells):
             continue
-        if len(cells) > len(CSV_HEADERS):
+        if len(cells) > expected_cols:
             raise BcmSyncError(
-                f"{source_label}:{lineno}: 列数超出 8 列上限（收到 {len(cells)} 列）"
+                f"{source_label}:{lineno}: 列数超出 {expected_cols} 列上限（收到 {len(cells)} 列）"
             )
-        padded = cells + [""] * (len(CSV_HEADERS) - len(cells))
+        padded = cells + [""] * (expected_cols - len(cells))
         try:
             parsed = _validate_and_normalize_row(
                 source=padded[0],
@@ -255,12 +291,23 @@ def parse_host_interfaces_csv_text(
                 ip=padded[5],
                 bond_master=padded[6],
                 timestamp=padded[7],
+                guid=padded[8] if has_guid_col else "",
                 strict_required=True,
             )
         except (BcmSyncError, ValueError) as exc:
             raise BcmSyncError(f"{source_label}:{lineno}: {exc}") from exc
         if parsed is not None:
             rows.append(parsed)
+    return rows, has_guid_col
+
+
+def parse_host_interfaces_csv_text(
+    text: str,
+    *,
+    source_label: str = HOST_INTERFACES_FILENAME,
+) -> list[HostInterfaceRow]:
+    """Parse `04-host-interfaces.csv` tolerating UTF-8 BOM, comments, omitted trailing commas, and 8/9-col headers."""
+    rows, _has_guid = _parse_host_interfaces_csv_with_meta(text, source_label=source_label)
     return rows
 
 
@@ -374,8 +421,8 @@ def bcm_entities_to_rows(entities: Iterable[dict]) -> list[HostInterfaceRow]:
     )
 
 
-def _load_incoming_from_file(path: Path) -> tuple[list[HostInterfaceRow], bool]:
-    """Return `(incoming_rows, is_full_bcm_snapshot)`."""
+def _load_incoming_from_file(path: Path) -> tuple[list[HostInterfaceRow], bool, bool]:
+    """Return `(incoming_rows, is_full_bcm_snapshot, incoming_has_guid_col)`."""
     if not path.is_file():
         raise BcmSyncError(f"--from-file 指定文件不存在：{path}")
     raw_text = path.read_text(encoding="utf-8", errors="replace")
@@ -385,12 +432,12 @@ def _load_incoming_from_file(path: Path) -> tuple[list[HostInterfaceRow], bool]:
         "",
     )
     if first_non_comment.casefold().startswith("source,hostname,"):
-        csv_rows = parse_host_interfaces_csv_text(raw_text, source_label=str(path))
+        csv_rows, has_guid_col = _parse_host_interfaces_csv_with_meta(raw_text, source_label=str(path))
         has_only_bcm = all(r.source == "bcm" for r in csv_rows)
-        return csv_rows, has_only_bcm
+        return csv_rows, has_only_bcm, has_guid_col
 
     entities = extract_bcm_entities_from_text(raw_text, source_label=str(path))
-    return bcm_entities_to_rows(entities), True
+    return bcm_entities_to_rows(entities), True, False
 
 
 def _resolve_project_credential_file(project_dir: Path, filename: str, label: str) -> Path:
@@ -496,17 +543,17 @@ def reconcile_host_interfaces(
     full_bcm_snapshot: bool,
     now_iso: str,
 ) -> tuple[list[HostInterfaceRow], dict[str, int]]:
-    """Reconcile incoming rows with existing CSV rows preserving first-seen `timestamp` & `manual` rows."""
-    manual_by_key: dict[tuple[str, str, str], HostInterfaceRow] = {}
-    manual_order: list[tuple[str, str, str]] = []
+    """Reconcile incoming rows with existing CSV rows preserving first-seen `timestamp`, non-`bcm` rows & existing non-empty `guid`."""
+    non_bcm_by_key: dict[tuple[str, str, str], HostInterfaceRow] = {}
+    non_bcm_order: list[tuple[str, str, str]] = []
     bcm_by_key: dict[tuple[str, str, str], HostInterfaceRow] = {}
 
     for row in existing_rows:
         key = row.identity_key()
-        if row.source == "manual":
-            if key not in manual_by_key:
-                manual_order.append(key)
-            manual_by_key[key] = row
+        if row.source != "bcm":
+            if key not in non_bcm_by_key:
+                non_bcm_order.append(key)
+            non_bcm_by_key[key] = row
         else:
             bcm_by_key[key] = row
 
@@ -520,27 +567,32 @@ def reconcile_host_interfaces(
 
     for inc in incoming_rows:
         key = inc.identity_key()
-        if inc.source == "manual":
-            old_m = manual_by_key.get(key)
-            if old_m is None:
+        if inc.source != "bcm":
+            old_nb = non_bcm_by_key.get(key)
+            if old_nb is None:
                 ts = inc.timestamp or now_iso
-                manual_order.append(key)
-                manual_by_key[key] = HostInterfaceRow(
-                    source="manual", hostname=inc.hostname, sn=inc.sn,
+                non_bcm_order.append(key)
+                non_bcm_by_key[key] = HostInterfaceRow(
+                    source=inc.source, hostname=inc.hostname, sn=inc.sn,
                     interface=inc.interface, mac=inc.mac, ip=inc.ip,
-                    bond_master=inc.bond_master, timestamp=ts,
+                    bond_master=inc.bond_master, timestamp=ts, guid=inc.guid,
                 )
                 added += 1
-            elif old_m.attribute_tuple() == inc.attribute_tuple() and old_m.timestamp:
-                unchanged += 1
             else:
-                ts = inc.timestamp or (old_m.timestamp if old_m.attribute_tuple() == inc.attribute_tuple() else "") or now_iso
-                manual_by_key[key] = HostInterfaceRow(
-                    source="manual", hostname=inc.hostname, sn=inc.sn,
-                    interface=inc.interface, mac=inc.mac, ip=inc.ip,
-                    bond_master=inc.bond_master, timestamp=ts,
+                eff_guid = inc.guid or old_nb.guid
+                inc_eff_attrs = (
+                    inc.hostname, inc.sn, inc.interface, inc.mac, inc.ip, inc.bond_master, eff_guid,
                 )
-                updated += 1
+                if old_nb.attribute_tuple() == inc_eff_attrs and old_nb.timestamp:
+                    unchanged += 1
+                else:
+                    ts = inc.timestamp or (old_nb.timestamp if old_nb.attribute_tuple() == inc_eff_attrs else "") or now_iso
+                    non_bcm_by_key[key] = HostInterfaceRow(
+                        source=inc.source, hostname=inc.hostname, sn=inc.sn,
+                        interface=inc.interface, mac=inc.mac, ip=inc.ip,
+                        bond_master=inc.bond_master, timestamp=ts, guid=eff_guid,
+                    )
+                    updated += 1
             continue
 
         seen_bcm_keys.add(key)
@@ -550,64 +602,69 @@ def reconcile_host_interfaces(
             next_bcm[key] = HostInterfaceRow(
                 source="bcm", hostname=inc.hostname, sn=inc.sn,
                 interface=inc.interface, mac=inc.mac, ip=inc.ip,
-                bond_master=inc.bond_master, timestamp=ts,
+                bond_master=inc.bond_master, timestamp=ts, guid=inc.guid,
             )
             added += 1
-        elif old_b.attribute_tuple() == inc.attribute_tuple():
-            preserved_ts = old_b.timestamp or inc.timestamp or now_iso
-            if not old_b.timestamp and preserved_ts != old_b.timestamp:
-                updated += 1
-            else:
-                unchanged += 1
-            next_bcm[key] = HostInterfaceRow(
-                source="bcm", hostname=old_b.hostname, sn=old_b.sn,
-                interface=old_b.interface, mac=old_b.mac, ip=old_b.ip,
-                bond_master=old_b.bond_master, timestamp=preserved_ts,
-            )
         else:
-            ts = inc.timestamp or now_iso
-            next_bcm[key] = HostInterfaceRow(
-                source="bcm", hostname=inc.hostname, sn=inc.sn,
-                interface=inc.interface, mac=inc.mac, ip=inc.ip,
-                bond_master=inc.bond_master, timestamp=ts,
+            eff_guid = inc.guid or old_b.guid
+            inc_eff_attrs = (
+                inc.hostname, inc.sn, inc.interface, inc.mac, inc.ip, inc.bond_master, eff_guid,
             )
-            updated += 1
+            if old_b.attribute_tuple() == inc_eff_attrs:
+                preserved_ts = old_b.timestamp or inc.timestamp or now_iso
+                if not old_b.timestamp and preserved_ts != old_b.timestamp:
+                    updated += 1
+                else:
+                    unchanged += 1
+                next_bcm[key] = HostInterfaceRow(
+                    source="bcm", hostname=old_b.hostname, sn=old_b.sn,
+                    interface=old_b.interface, mac=old_b.mac, ip=old_b.ip,
+                    bond_master=old_b.bond_master, timestamp=preserved_ts, guid=eff_guid,
+                )
+            else:
+                ts = inc.timestamp or now_iso
+                next_bcm[key] = HostInterfaceRow(
+                    source="bcm", hostname=inc.hostname, sn=inc.sn,
+                    interface=inc.interface, mac=inc.mac, ip=inc.ip,
+                    bond_master=inc.bond_master, timestamp=ts, guid=eff_guid,
+                )
+                updated += 1
 
     removed = len(set(bcm_by_key) - seen_bcm_keys) if full_bcm_snapshot else 0
     if not full_bcm_snapshot:
         unchanged += len(set(bcm_by_key) - seen_bcm_keys)
 
-    ordered_manual = [
-        HostInterfaceRow(
-            source="manual", hostname=r.hostname, sn=r.sn, interface=r.interface,
-            mac=r.mac, ip=r.ip, bond_master=r.bond_master, timestamp=r.timestamp,
-        )
-        for k in manual_order
-        for r in (manual_by_key[k],)
-    ]
+    ordered_non_bcm = [non_bcm_by_key[k] for k in non_bcm_order]
     ordered_bcm = sorted(
         next_bcm.values(),
         key=lambda r: (_natural_key(r.hostname), _natural_key(r.interface)),
     )
-    merged = ordered_manual + ordered_bcm
+    merged = ordered_non_bcm + ordered_bcm
     stats = {
         "added": added,
         "updated": updated,
         "removed": removed,
         "unchanged": unchanged,
-        "manual_preserved": len(ordered_manual),
+        "manual_preserved": sum(1 for r in ordered_non_bcm if r.source == "manual"),
+        "non_bcm_preserved": len(ordered_non_bcm),
         "bcm_total": len(ordered_bcm),
         "total_rows": len(merged),
     }
     return merged, stats
 
 
-def render_host_interfaces_csv(rows: Sequence[HostInterfaceRow]) -> str:
+def render_host_interfaces_csv(
+    rows: Sequence[HostInterfaceRow],
+    *,
+    include_guid: Optional[bool] = None,
+) -> str:
+    emit_guid = bool(include_guid) or any(bool(r.guid) for r in rows)
+    headers = CSV_HEADERS_9 if emit_guid else CSV_HEADERS_8
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(CSV_HEADERS)
+    writer.writerow(headers)
     for row in rows:
-        writer.writerow(row.to_csv_list())
+        writer.writerow(row.to_csv_list(include_guid=emit_guid))
     return buf.getvalue()
 
 
@@ -690,15 +747,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise BcmSyncError(f"拒绝软链接目标文件：{target_csv}")
 
         existing_rows: list[HostInterfaceRow] = []
+        existing_has_guid_col = False
         target_existed = target_csv.is_file()
         if target_existed:
-            existing_rows = parse_host_interfaces_csv_text(
+            existing_rows, existing_has_guid_col = _parse_host_interfaces_csv_with_meta(
                 target_csv.read_text(encoding="utf-8", errors="replace"),
                 source_label=str(target_csv),
             )
 
+        incoming_has_guid_col = False
         if args.from_file is not None:
-            incoming_rows, full_snapshot = _load_incoming_from_file(Path(args.from_file).expanduser())
+            incoming_rows, full_snapshot, incoming_has_guid_col = _load_incoming_from_file(
+                Path(args.from_file).expanduser()
+            )
             mode = "from-file"
         else:
             incoming_rows = _fetch_online_bcm_rows(project_dir)
@@ -712,12 +773,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             full_bcm_snapshot=full_snapshot,
             now_iso=now_iso,
         )
-        has_effective_change = (stats["added"] + stats["updated"] + stats["removed"]) > 0
+        include_guid_header = (
+            existing_has_guid_col
+            or incoming_has_guid_col
+            or any(bool(r.guid) for r in merged_rows)
+        )
+        header_upgraded = target_existed and not existing_has_guid_col and include_guid_header
+        has_effective_change = (stats["added"] + stats["updated"] + stats["removed"]) > 0 or header_upgraded
         should_write = has_effective_change or (not target_existed and len(merged_rows) > 0)
 
         wrote_file = False
         if should_write and not args.dry_run:
-            rendered = render_host_interfaces_csv(merged_rows)
+            rendered = render_host_interfaces_csv(merged_rows, include_guid=include_guid_header)
             fs_atomic.atomic_write_text(target_csv, rendered, encoding="utf-8", mode=0o644)
             wrote_file = True
 

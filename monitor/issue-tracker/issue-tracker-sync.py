@@ -71,6 +71,7 @@ import sys
 import tarfile
 import tempfile
 from typing import Any, Callable, Iterable, Mapping, Sequence
+import zipfile
 
 
 BASE = Path(__file__).resolve().parent
@@ -164,16 +165,35 @@ FORBIDDEN_ENGINE_FLAGS = (
 # analyze_lldp statuses -> LLDPQ schema-v1 status and the A-side report text. The engine tags a
 # report containing "wrong device" or "port mismatch" as Mis-wiring and one containing "link down"
 # as Link Down; warning texts deliberately contain none of these markers.
-SUCCESS_STATUSES = frozenset({"CONFIRMED_BOTH_SIDE", "CONFIRMED_SW_SIDE", "CONFIRMED_HOST_MAC"})
+SUCCESS_STATUSES = frozenset({
+    "CONFIRMED_BOTH_SIDE",
+    "CONFIRMED_SW_SIDE",
+    "CONFIRMED_HOST_MAC",
+    "CONFIRMED_HOST_FDB",
+    "CONFIRMED_HOST_GUID",
+    "CONFIRMED_LOOSE",
+    "LOOSE_MATCH",
+    "LOOSE_MATCHING",
+})
 LLDPQ_STATUS = {
     "CONFIRMED_BOTH_SIDE": ("SUCCESS", ""),
     "CONFIRMED_SW_SIDE": ("SUCCESS", ""),
     "CONFIRMED_HOST_MAC": ("SUCCESS", ""),
+    "CONFIRMED_HOST_FDB": ("SUCCESS", ""),
+    "CONFIRMED_HOST_GUID": ("SUCCESS", ""),
+    "CONFIRMED_LOOSE": ("SUCCESS", ""),
+    "LOOSE_MATCH": ("SUCCESS", ""),
+    "LOOSE_MATCHING": ("SUCCESS", ""),
     "DOWN": ("FAILED", "Link Down"),
+    "LINK_DOWN": ("FAILED", "Link Down"),
+    "PHYSICAL_DOWN": ("FAILED", "Link Down"),
     "MISSING_INTERFACE": ("FAILED", "Interface missing"),
     "SW_LLDP_PRESENT": ("WARNING", "LLDP neighbor not confirmed"),
     "NO_LLDP": ("WARNING", "No LLDP neighbor"),
     "MISSING_DEVICE": ("NO INFO", "Switch not collected"),
+    "UNVERIFIED": ("NO INFO", "Unverified gap"),
+    "UNVERIFIED_GAP": ("NO INFO", "Unverified gap"),
+    "PENDING_HOST_OS": ("NO INFO", "Pending host OS"),
 }
 VALID_LLDPQ_WIRE_STATUSES = frozenset({"SUCCESS", "FAILED", "WARNING", "NO INFO"})
 DISPLAY_ONLY_KEYS = frozenset({
@@ -690,15 +710,313 @@ def lldpq_row(record: dict) -> dict:
     return row_out
 
 
+_XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_XLSX_REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_XLSX_PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_UNVERIFIED_GAP_STATUSES = frozenset({
+    "MISSING_DEVICE",
+    "NO_LLDP",
+    "SW_LLDP_PRESENT",
+    "PENDING_HOST_OS",
+    "UNVERIFIED",
+    "UNVERIFIED_GAP",
+    "NO INFO",
+})
+
+
+def _xlsx_col_to_index(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _read_xlsx_sheet_dicts(zf: zipfile.ZipFile, target_sheet: str) -> tuple[list[str], list[dict[str, str]]]:
+    from xml.etree import ElementTree as _ET
+
+    wb_root = _ET.fromstring(zf.read("xl/workbook.xml"))
+    rid: str | None = None
+    for s_el in wb_root.findall(f"{_XLSX_NS}sheets/{_XLSX_NS}sheet"):
+        if s_el.attrib.get("name", "") == target_sheet:
+            rid = s_el.attrib.get(f"{_XLSX_REL_NS}id") or s_el.attrib.get("id")
+            break
+    if not rid:
+        return [], []
+    rels_root = _ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    rel_target: str | None = None
+    for rel in rels_root.findall(f"{_XLSX_PKG_REL_NS}Relationship"):
+        if rel.attrib.get("Id") == rid:
+            rel_target = rel.attrib.get("Target", "")
+            break
+    if not rel_target:
+        return [], []
+    member = rel_target.lstrip("/")
+    if not member.startswith("xl/"):
+        member = f"xl/{member}"
+    if member not in zf.namelist():
+        return [], []
+
+    shared_strings: list[str] = []
+    if "xl/sharedStrings.xml" in zf.namelist():
+        sst = _ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        for si in sst.findall(f"{_XLSX_NS}si"):
+            shared_strings.append("".join(t.text or "" for t in si.iter(f"{_XLSX_NS}t")))
+
+    ws_root = _ET.fromstring(zf.read(member))
+    grid: list[list[str]] = []
+    for row_el in ws_root.findall(f".//{_XLSX_NS}sheetData/{_XLSX_NS}row"):
+        cells: dict[int, str] = {}
+        max_c = -1
+        for c_el in row_el.findall(f"{_XLSX_NS}c"):
+            c_idx = _xlsx_col_to_index(c_el.attrib.get("r", "")) if c_el.attrib.get("r") else (max_c + 1)
+            max_c = max(max_c, c_idx)
+            c_type = c_el.attrib.get("t", "")
+            if c_type == "inlineStr":
+                val = "".join(t.text or "" for t in c_el.iter(f"{_XLSX_NS}t"))
+            else:
+                v_el = c_el.find(f"{_XLSX_NS}v")
+                raw_v = (v_el.text or "") if v_el is not None else ""
+                val = shared_strings[int(raw_v)] if (c_type == "s" and raw_v.isdigit() and int(raw_v) < len(shared_strings)) else raw_v
+            cells[c_idx] = val.strip()
+        if max_c >= 0:
+            grid.append([cells.get(i, "") for i in range(max_c + 1)])
+
+    if not grid:
+        return [], []
+    headers = [h.strip() for h in grid[0]]
+    rows_out: list[dict[str, str]] = []
+    for r_vals in grid[1:]:
+        if not any(v.strip() for v in r_vals):
+            continue
+        rec = {
+            headers[i]: (r_vals[i].strip() if i < len(r_vals) else "")
+            for i in range(len(headers))
+            if headers[i]
+        }
+        rows_out.append(rec)
+    return headers, rows_out
+
+
+def _classify_down_sheet_row(row: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """Classify a `Down_Links` / `Missing_Links` row into `'physical_down'` vs `'unverified_gap'`."""
+    cols_cf = {k.strip().casefold(): v for k, v in row.items()}
+    a_node = (
+        cols_cf.get("srcdevice")
+        or cols_cf.get("device a")
+        or cols_cf.get("local_device")
+        or cols_cf.get("a-node")
+        or ""
+    ).strip()
+    a_port = (
+        cols_cf.get("srcport")
+        or cols_cf.get("interface a")
+        or cols_cf.get("local_port")
+        or cols_cf.get("a-port")
+        or ""
+    ).strip()
+    z_node = (
+        cols_cf.get("expected_dstdevice")
+        or cols_cf.get("expected device b")
+        or cols_cf.get("expected_device")
+        or cols_cf.get("z-node")
+        or cols_cf.get("dstdevice")
+        or ""
+    ).strip()
+    z_port = (
+        cols_cf.get("expected_dstport")
+        or cols_cf.get("expected interface b")
+        or cols_cf.get("expected_port")
+        or cols_cf.get("z-port")
+        or cols_cf.get("dstport")
+        or ""
+    ).strip()
+    status_raw = (cols_cf.get("status") or cols_cf.get("lldp_status") or "").strip().upper()
+    detail_raw = (cols_cf.get("detail") or cols_cf.get("reason") or cols_cf.get("suggested_action") or "").strip()
+    detail_cf = detail_raw.casefold()
+
+    is_unverified = (
+        status_raw in _UNVERIFIED_GAP_STATUSES
+        or "switch not collected" in detail_cf
+        or "missing_device" in detail_cf
+        or "unverified" in detail_cf
+        or "no lldp neighbor" in detail_cf
+        or "is up but has no lldp" in detail_cf
+        or "pending_host_os" in detail_cf
+    )
+    subkind = "unverified_gap" if is_unverified else "physical_down"
+    canonical = {
+        "logical_category": "down_link",
+        "down_subkind": subkind,
+        "is_fault_ticket": "false" if is_unverified else "true",
+        "local_device": a_node,
+        "local_port": a_port,
+        "expected_device": z_node,
+        "expected_port": z_port,
+        "status": status_raw or ("UNVERIFIED_GAP" if is_unverified else "DOWN"),
+        "detail": detail_raw,
+        "dedup_key": f"{a_node.casefold()}:{a_port.casefold()}<->{z_node.casefold()}:{z_port.casefold()}",
+    }
+    return subkind, canonical
+
+
+def read_validation_workbook_links(workbook_path: Path, *, domain: str = "auto") -> dict[str, Any]:
+    """Read ETH / IB `.xlsx` validation workbook with dual `Down_Links` | `Missing_Links` compatibility (`OCP-25-04`).
+
+    - Maps both `Down_Links` and historical `Missing_Links` to the exact same logical category (`down_link`)
+      and identical `dedup_key`, preventing duplicate tickets or false auto-closures on sheet rename.
+    - Excludes `Loose_Matching_Links` from fault ticket candidates (`fault_ticket_rows`).
+    - Splits `Down_Links` / `Missing_Links` into `physical_down_rows` vs `unverified_gap_rows`.
+    """
+    from xml.etree import ElementTree as _ET
+
+    p = Path(workbook_path)
+    if not p.is_file():
+        raise SyncError(f"validation workbook does not exist: {p}")
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            if "xl/workbook.xml" not in zf.namelist():
+                raise SyncError(f"invalid validation workbook (missing xl/workbook.xml): {p}")
+            wb_root = _ET.fromstring(zf.read("xl/workbook.xml"))
+            sheet_names = [
+                el.attrib.get("name", "")
+                for el in wb_root.findall(f"{_XLSX_NS}sheets/{_XLSX_NS}sheet")
+                if el.attrib.get("name")
+            ]
+            sheet_set = set(sheet_names)
+            has_down = "Down_Links" in sheet_set
+            has_missing = "Missing_Links" in sheet_set
+            if not has_down and not has_missing:
+                raise SyncError(
+                    f"validation workbook {p.name} is missing required Down_Links / Missing_Links sheet"
+                )
+            down_rows_raw: list[dict[str, str]] = []
+            down_sheet_used = "Down_Links" if has_down else "Missing_Links"
+            if has_down and has_missing:
+                _, d_rows = _read_xlsx_sheet_dicts(zf, "Down_Links")
+                _, m_rows = _read_xlsx_sheet_dicts(zf, "Missing_Links")
+                if d_rows != m_rows:
+                    raise SyncError(
+                        f"validation workbook {p.name} contains conflicting Down_Links and Missing_Links sheets"
+                    )
+                down_rows_raw = d_rows
+            elif has_down:
+                _, down_rows_raw = _read_xlsx_sheet_dicts(zf, "Down_Links")
+            else:
+                _, down_rows_raw = _read_xlsx_sheet_dicts(zf, "Missing_Links")
+
+            _, matching_rows = _read_xlsx_sheet_dicts(zf, "Matching_Links") if "Matching_Links" in sheet_set else ([], [])
+            _, loose_rows = (
+                _read_xlsx_sheet_dicts(zf, "Loose_Matching_Links")
+                if "Loose_Matching_Links" in sheet_set
+                else ([], [])
+            )
+            _, miswired_rows = _read_xlsx_sheet_dicts(zf, "Miswired_Links") if "Miswired_Links" in sheet_set else ([], [])
+            _, undefined_rows = _read_xlsx_sheet_dicts(zf, "Undefined_Links") if "Undefined_Links" in sheet_set else ([], [])
+    except SyncError:
+        raise
+    except (OSError, zipfile.BadZipFile, KeyError, _ET.ParseError) as exc:
+        raise SyncError(f"unreadable validation workbook {p}: {exc}") from None
+
+    physical_down_rows: list[dict[str, str]] = []
+    unverified_gap_rows: list[dict[str, str]] = []
+    down_canonical_rows: list[dict[str, str]] = []
+    for raw_r in down_rows_raw:
+        subkind, canon = _classify_down_sheet_row(raw_r)
+        down_canonical_rows.append(canon)
+        if subkind == "physical_down":
+            physical_down_rows.append(canon)
+        else:
+            unverified_gap_rows.append(canon)
+
+    miswired_canonical: list[dict[str, str]] = []
+    for raw_m in miswired_rows:
+        cols_cf = {k.strip().casefold(): v for k, v in raw_m.items()}
+        a_n = (cols_cf.get("srcdevice") or cols_cf.get("device a") or cols_cf.get("local_device") or "").strip()
+        a_p = (cols_cf.get("srcport") or cols_cf.get("interface a") or cols_cf.get("local_port") or "").strip()
+        z_n = (cols_cf.get("expected_dstdevice") or cols_cf.get("expected device b") or cols_cf.get("expected_device") or "").strip()
+        z_p = (cols_cf.get("expected_dstport") or cols_cf.get("expected interface b") or cols_cf.get("expected_port") or "").strip()
+        miswired_canonical.append({
+            "logical_category": "miswired_link",
+            "is_fault_ticket": "true",
+            "local_device": a_n,
+            "local_port": a_p,
+            "expected_device": z_n,
+            "expected_port": z_p,
+            "actual_device": (cols_cf.get("actual_dstdevice") or cols_cf.get("actual device") or "").strip(),
+            "actual_port": (cols_cf.get("actual_dstport") or cols_cf.get("actual interface") or "").strip(),
+            "dedup_key": f"{a_n.casefold()}:{a_p.casefold()}<->{z_n.casefold()}:{z_p.casefold()}",
+        })
+
+    return {
+        "domain": domain,
+        "sheet_names": sheet_names,
+        "down_sheet_name": down_sheet_used,
+        "matching_links": matching_rows,
+        "loose_matching_links": loose_rows,
+        "down_links": down_canonical_rows,
+        "physical_down_links": physical_down_rows,
+        "unverified_gap_links": unverified_gap_rows,
+        "miswired_links": miswired_canonical,
+        "undefined_links": undefined_rows,
+        # Loose_Matching_Links and unverified gaps NEVER enter fault_ticket_rows!
+        "fault_ticket_rows": [*miswired_canonical, *physical_down_rows],
+    }
+
+
 def lldpq_document(payload: dict, collected_at: float) -> dict:
     """Project analyze_lldp's payload onto the engine's LLDPQ schema v1: one row per P2P link,
     the Ethernet switch end as local (A), the planned peer as expected (Z)."""
     records = []
-    for key in ("matching_links", "miswired_links", "missing_links"):
-        group = payload.get(key)
+    for req_key in ("matching_links", "miswired_links"):
+        group = payload.get(req_key)
         if not isinstance(group, list):
-            raise StepError(f"LLDP analysis result has no {key} list")
+            raise StepError(f"LLDP analysis result has no {req_key} list")
         records.extend(group)
+
+    if "loose_matching_links" in payload and payload["loose_matching_links"] is not None:
+        loose_grp = payload["loose_matching_links"]
+        if not isinstance(loose_grp, list):
+            raise StepError("LLDP analysis result loose_matching_links must be a list")
+        existing_pairs = {
+            (
+                str(r.get("device_a") or "").strip().casefold(),
+                str(r.get("interface_a") or "").strip(),
+                str(r.get("device_b") or "").strip().casefold(),
+                str(r.get("interface_b") or "").strip(),
+            )
+            for r in records
+            if isinstance(r, dict)
+        }
+        for l_rec in loose_grp:
+            if not isinstance(l_rec, dict):
+                raise StepError("LLDP analysis result loose_matching_links item must be an object")
+            l_pair = (
+                str(l_rec.get("device_a") or "").strip().casefold(),
+                str(l_rec.get("interface_a") or "").strip(),
+                str(l_rec.get("device_b") or "").strip().casefold(),
+                str(l_rec.get("interface_b") or "").strip(),
+            )
+            if l_pair in existing_pairs:
+                continue
+            normalized_loose = dict(l_rec)
+            if normalized_loose.get("status") not in SUCCESS_STATUSES:
+                normalized_loose["status"] = "LOOSE_MATCH"
+            records.append(normalized_loose)
+
+    has_down = "down_links" in payload and payload["down_links"] is not None
+    has_missing = "missing_links" in payload and payload["missing_links"] is not None
+    if not has_down and not has_missing:
+        raise StepError("LLDP analysis result has no down_links / missing_links list")
+    if has_down and not isinstance(payload["down_links"], list):
+        raise StepError("LLDP analysis result has no down_links list")
+    if has_missing and not isinstance(payload["missing_links"], list):
+        raise StepError("LLDP analysis result has no missing_links list")
+    if has_down and has_missing and payload["down_links"] != payload["missing_links"]:
+        raise StepError("LLDP analysis result has conflicting down_links and missing_links lists")
+    down_group = payload["down_links"] if has_down else payload["missing_links"]
+    records.extend(down_group)
+
     rows = sorted((lldpq_row(record) for record in records),
                   key=lambda row: (row["local_device"].casefold(), row["local_port"],
                                    row["expected_device"].casefold(), row["expected_port"]))
@@ -1194,17 +1512,24 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any
         else None
     )
     profile_catalog = IB_DEFAULT_PROFILES if IB_DEFAULT_PROFILES.is_file() else None
+    host_ifaces = (
+        candidate_project / "04-host-interfaces.csv"
+        if (candidate_project / "04-host-interfaces.csv").is_file()
+        else None
+    )
 
     try:
         plan = parse_plan(cvt, profile_catalog, device_type_for=device_type_for)
         if tgz.suffix.casefold() in {".log", ".txt", ".out"}:
             circuits = build_cvt_payload_from_iblinkinfo(
-                plan, tgz, collected_epoch=snap_epoch, aliases=aliases, location_payload=loc_payload
+                plan, tgz, collected_epoch=snap_epoch, aliases=aliases,
+                location_payload=loc_payload, host_interfaces=host_ifaces,
             )
         else:
             with open_snapshot(tgz) as ibdir:
                 circuits = build_cvt_payload_from_ibdiagnet(
-                    plan, ibdir, actual_input=tgz, collected_epoch=snap_epoch, aliases=aliases, location_payload=loc_payload
+                    plan, ibdir, actual_input=tgz, collected_epoch=snap_epoch, aliases=aliases,
+                    location_payload=loc_payload, host_interfaces=host_ifaces,
                 )
         validated = _validate_ib_cvt_circuits(circuits)
         counts = summarize_cvt_payload(validated)
@@ -1553,6 +1878,8 @@ def consume_ib_b_group(
     rep_path = Path(_string(rep_entry.get("path"), "IB B-group report.path"))
     if not rep_path.is_file() or sha256(rep_path) != _string(rep_entry.get("sha256"), "IB B-group report.sha256"):
         raise SyncError("IB: B-group report XLSX missing or SHA-256 mismatch")
+    if zipfile.is_zipfile(rep_path):
+        read_validation_workbook_links(rep_path, domain="ib")
     rep_prov_sha = str(rep_entry.get("provenance_sha256") or "").strip()
     if rep_prov_sha:
         rep_sc = sidecar_path(rep_path)
@@ -1823,6 +2150,8 @@ def consume_eth_b_group(
             rep_path = Path(_string(rep_entry.get("path"), "ETH B-group report.path"))
             if not rep_path.is_file() or sha256(rep_path) != _string(rep_entry.get("sha256"), "ETH B-group report.sha256"):
                 raise SyncError("ETH: B-group report XLSX missing or SHA-256 mismatch")
+            if zipfile.is_zipfile(rep_path):
+                read_validation_workbook_links(rep_path, domain="eth")
 
         pay_entry = b_receipt.get("payload")
         if not isinstance(pay_entry, dict):
@@ -3002,8 +3331,15 @@ def _load_current_eth_lldpq_endpoints(
                 if ld and lp and zd:
                     _add_triple(eligible_pairs, ld, lp, zd)
             return eligible_pairs, "loaded"
-        if any(isinstance(doc.get(k), list) for k in ("matching_links", "miswired_links", "missing_links")):
-            for grp_k in ("matching_links", "miswired_links", "missing_links"):
+        link_group_keys = (
+            "matching_links",
+            "loose_matching_links",
+            "miswired_links",
+            "down_links",
+            "missing_links",
+        )
+        if any(isinstance(doc.get(k), list) for k in link_group_keys):
+            for grp_k in link_group_keys:
                 grp_val = doc.get(grp_k)
                 if grp_val is not None and not isinstance(grp_val, list):
                     return None, "corrupted"
@@ -3520,9 +3856,14 @@ def sync_eth_cabling_a_su(
                 f"ETH: WARN: post-write read-back mismatch on '{resolved_title}' row {r_1b} ({fid_u})"
             )
 
+    new_post_write_conflicts = verify_conflicts - conflicted_ids
     conflicted_ids |= verify_conflicts
+    if new_post_write_conflicts:
+        for pcf in sorted(new_post_write_conflicts):
+            emit(f"ETH: WARN: post-write read-back detected new conflicting Fault ID {pcf} on '{resolved_title}'")
+        readback_mismatches = max(readback_mismatches, len(new_post_write_conflicts))
     if readback_mismatches > 0:
-        verified_cnt = len(data_updates) - readback_mismatches
+        verified_cnt = max(0, len(data_updates) - readback_mismatches)
         return {
             "status": "readback-mismatch",
             "updated": verified_cnt,

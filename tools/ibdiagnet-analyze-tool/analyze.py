@@ -394,6 +394,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--location-json", metavar="JSON", default=None,
         help="optional BasicData location.json for SU/POD column",
     )
+    parser.add_argument(
+        "--host-interfaces", metavar="CSV", default=None,
+        help="optional project 04-host-interfaces.csv for HCA PortGUID loose matching",
+    )
     args = parser.parse_args(argv)
     args.batch_dir = None
     args.managed_entry = False
@@ -458,6 +462,7 @@ def forwarded_args(
     collected_epoch: float | None = None,
     device_aliases: Path | str | None = None,
     location_json: Path | str | None = None,
+    host_interfaces: Path | str | None = None,
 ) -> list[str]:
     if iblinkinfo is None:
         iblinkinfo = is_iblinkinfo_file(snapshot)
@@ -475,6 +480,8 @@ def forwarded_args(
         forwarded.extend(["--device-aliases", str(device_aliases)])
     if location_json is not None:
         forwarded.extend(["--location-json", str(location_json)])
+    if host_interfaces is not None:
+        forwarded.extend(["--host-interfaces", str(host_interfaces)])
     return forwarded
 
 
@@ -483,20 +490,24 @@ def _discover_project_p2p_sidecars(
     *,
     device_aliases: str | None,
     location_json: str | None,
+    host_interfaces: str | None = None,
     candidate_p2p_dir: Path | None = None,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
     eff_aliases = device_aliases
     eff_location = location_json
+    eff_host_interfaces = host_interfaces
     p2p_dir: Path | None = None
     for cand in (candidate_p2p_dir, workbook.expanduser().resolve().parent):
         if cand is not None and cand.resolve().name == "99-output-p2p":
             p2p_dir = cand.resolve()
             break
     if p2p_dir is None:
-        return eff_aliases, eff_location
+        return eff_aliases, eff_location, eff_host_interfaces
     proj_dir = p2p_dir.parent
     if eff_aliases is None and (proj_dir / "04-device-aliases.csv").is_file():
         eff_aliases = str((proj_dir / "04-device-aliases.csv").resolve())
+    if eff_host_interfaces is None and (proj_dir / "04-host-interfaces.csv").is_file():
+        eff_host_interfaces = str((proj_dir / "04-host-interfaces.csv").resolve())
     if eff_location is None:
         p2p_link = proj_dir / "p2p.xlsx"
         stem = None
@@ -506,7 +517,7 @@ def _discover_project_p2p_sidecars(
             stem = workbook.name[: -len("-cvt.xlsx")]
         if stem and (p2p_dir / f"{stem}-location.json").is_file():
             eff_location = str((p2p_dir / f"{stem}-location.json").resolve())
-    return eff_aliases, eff_location
+    return eff_aliases, eff_location, eff_host_interfaces
 
 
 def run_batch(args: argparse.Namespace) -> None:
@@ -522,10 +533,11 @@ def run_batch(args: argparse.Namespace) -> None:
     if output_dir is not None and output_dir.suffix.casefold() == ".xlsx":
         raise SystemExit("ERROR: --output must be a directory in batch mode")
 
-    eff_aliases, eff_location = _discover_project_p2p_sidecars(
+    eff_aliases, eff_location, eff_host_interfaces = _discover_project_p2p_sidecars(
         workbook,
         device_aliases=args.device_aliases,
         location_json=args.location_json,
+        host_interfaces=args.host_interfaces,
         candidate_p2p_dir=batch_root if getattr(args, "managed_entry", False) else None,
     )
 
@@ -566,7 +578,10 @@ def run_batch(args: argparse.Namespace) -> None:
         reserved_outputs.add(output)
         if output.is_file() and (payload_target is None or payload_target.is_file()):
             try:
-                existing = read_report_provenance(output)
+                existing = read_report_provenance(
+                    output,
+                    host_interfaces=Path(eff_host_interfaces) if eff_host_interfaces else None,
+                )
                 wanted_profile = Path(args.port_profiles or DEFAULT_PROFILE_CATALOG).resolve()
                 if (
                     existing["cvt"]["path"] != str(workbook.resolve())
@@ -595,6 +610,7 @@ def run_batch(args: argparse.Namespace) -> None:
                     collected_epoch=args.collected_epoch,
                     device_aliases=eff_aliases,
                     location_json=eff_location,
+                    host_interfaces=eff_host_interfaces,
                 )
             )
         except SystemExit as exc:
@@ -625,10 +641,11 @@ def main(argv: list[str] | None = None) -> None:
         run_batch(args)
         return
     workbook = Path(args.p2p)
-    eff_aliases, eff_location = _discover_project_p2p_sidecars(
+    eff_aliases, eff_location, eff_host_interfaces = _discover_project_p2p_sidecars(
         workbook,
         device_aliases=args.device_aliases,
         location_json=args.location_json,
+        host_interfaces=args.host_interfaces,
     )
     validate_main(
         forwarded_args(
@@ -641,6 +658,7 @@ def main(argv: list[str] | None = None) -> None:
             collected_epoch=args.collected_epoch,
             device_aliases=eff_aliases,
             location_json=eff_location,
+            host_interfaces=eff_host_interfaces,
         )
     )
 

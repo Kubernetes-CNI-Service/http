@@ -30,7 +30,11 @@ if str(ROOT) not in sys.path:
 
 from monitor.tools.link_id_ledger import write_fault_id_map  # noqa: E402
 from test_cases.test_ib_analysis_domain import IBDIAGNET_ROOT, isolated_tool_imports  # noqa: E402
-from ztp.tools.ib_topology_provenance import write_cvt_provenance  # noqa: E402
+from ztp.tools.ib_topology_provenance import (  # noqa: E402
+    ProvenanceError,
+    _check_report_sheets,
+    write_cvt_provenance,
+)
 
 ANALYZER_PY = ROOT / "tools" / "ibdiagnet-analyze-tool" / "analyze.py"
 VALIDATOR_PY = ROOT / "tools" / "ibdiagnet-analyze-tool" / "scripts" / "validate_ib_topology.py"
@@ -436,7 +440,7 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
                         ("ib", "ew-leaf005", "sw25p1", "su01-265", "G2", "CL!7"),
                         ("ib", "ew-leaf001", "sw25p2", "su01-266", "G1", "CL!8"),
                         ("ib", "ew-leaf005", "sw25p2", "su01-266", "G2", "CL!9"),
-                        # 5) Missing link (DOWN) -> Missing_Links (Fail)
+                        # 5) Down link (DOWN) -> Down_Links (Fail)
                         ("ib", "ew-leaf001", "sw30p1", "su01-999", "G1", "CL!10"),
                     ],
                 ),
@@ -515,6 +519,7 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
         return _write_tar_gz(
             path,
             {
+                "ibdiagnet2/ibdiagnet2.aports": b"APort=1 Host=ew-leaf001 Label=sw1p1\n",
                 "ibdiagnet2/ibdiagnet2.db_csv": ("\n".join(nodes_csv) + "\n").encode("utf-8"),
                 "ibdiagnet2/ibdiagnet2.net_dump": ("\n".join(net_dump) + "\n").encode("utf-8"),
                 "ibdiagnet2/ibdiagnet2.net_dump_ext": ("\n".join(ext) + "\n").encode("utf-8"),
@@ -570,12 +575,15 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
 
         wb1 = openpyxl.load_workbook(xlsx_r1, data_only=True)
         try:
+            self.assertNotIn("Missing_Links", wb1.sheetnames)
             ws_match = wb1["Matching_Links"]
-            ws_miss = wb1["Missing_Links"]
+            ws_loose = wb1["Loose_Matching_Links"]
+            ws_miss = wb1["Down_Links"]
             ws_undef = wb1["Undefined_Links"]
             ws_misw = wb1["Miswired_Links"]
 
             match_rows = [list(r) for r in ws_match.iter_rows(values_only=True)]
+            loose_rows = [list(r) for r in ws_loose.iter_rows(values_only=True)]
             miss_rows = [list(r) for r in ws_miss.iter_rows(values_only=True)]
             undef_rows = [list(r) for r in ws_undef.iter_rows(values_only=True)]
             misw_rows = [list(r) for r in ws_misw.iter_rows(values_only=True)]
@@ -588,6 +596,16 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
                     "DstDevice", "DstDevice_Alias", "DstPort_Alias", "DstPort", "Source-Ref",
                 ],
                 match_rows[0],
+            )
+            # Loose_Matching_Links retains full header row even when 0 rows!
+            self.assertEqual(1, len(loose_rows))
+            self.assertEqual(
+                [
+                    "ID", "SU/POD", "SrcDevice", "SrcPort_Alias", "SrcPort",
+                    "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort_Alias", "Expected_DstPort",
+                    "Actual_DstDevice", "Actual_DstPort", "Actual_DstGUID", "Reason", "Source-Ref",
+                ],
+                loose_rows[0],
             )
             self.assertEqual(
                 [
@@ -614,10 +632,19 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
                 undef_rows[0],
             )
 
-            # 2) Verify 5-group header row colors across all 4 comparison sheets
+            # 2) Verify 5-group header row colors across all 5 comparison sheets
             self.assertEqual(
                 ["#1E3A5F", "#1E3A5F", "#2B547E", "#2B547E", "#2B547E", "#2E6B3E", "#2E6B3E", "#2E6B3E", "#2E6B3E", "#4A3B6B"],
                 [_cell_fill_hex(ws_match, 1, c) for c in range(1, len(match_rows[0]) + 1)],
+            )
+            self.assertEqual(
+                [
+                    "#1E3A5F", "#1E3A5F", "#2B547E", "#2B547E", "#2B547E",
+                    "#2E6B3E", "#2E6B3E", "#2E6B3E", "#2E6B3E",
+                    "#7A4B1E", "#7A4B1E", "#7A4B1E",
+                    "#4A3B6B", "#4A3B6B",
+                ],
+                [_cell_fill_hex(ws_loose, 1, c) for c in range(1, len(loose_rows[0]) + 1)],
             )
             self.assertEqual(
                 ["#1E3A5F", "#1E3A5F", "#2B547E", "#2B547E", "#2B547E", "#2E6B3E", "#2E6B3E", "#2E6B3E", "#2E6B3E", "#4A3B6B", "#4A3B6B", "#4A3B6B"],
@@ -729,6 +756,58 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
             self.assertEqual(r1_019_id_g2, m2_by_ref["CL!5"])
         finally:
             wb2.close()
+
+        # --- Legacy Missing_Links compatibility read check (ib_topology_provenance + issue-tracker-sync) ---
+        legacy_xlsx = self.workdir / "legacy-missing-links-report.xlsx"
+        _write_xlsx_workbook(
+            legacy_xlsx,
+            [
+                ("Summary", [("Metric", "Value"), ("Missing", 1)]),
+                ("Matching_Links", [match_rows[0], *match_rows[1:]]),
+                ("Missing_Links", [miss_rows[0], *miss_rows[1:]]),
+                ("Miswired_Links", [misw_rows[0], *misw_rows[1:]]),
+            ],
+        )
+        _check_report_sheets(legacy_xlsx)
+        _check_report_sheets(xlsx_r1)
+
+        conflict_xlsx = self.workdir / "conflict-both-sheets-report.xlsx"
+        _write_xlsx_workbook(
+            conflict_xlsx,
+            [
+                ("Summary", [("Metric", "Value")]),
+                ("Down_Links", [miss_rows[0], *miss_rows[1:]]),
+                ("Missing_Links", [miss_rows[0]]),
+                ("Miswired_Links", [misw_rows[0]]),
+            ],
+        )
+        with self.assertRaises(ProvenanceError):
+            _check_report_sheets(conflict_xlsx)
+
+        neither_xlsx = self.workdir / "neither-down-nor-missing.xlsx"
+        _write_xlsx_workbook(
+            neither_xlsx,
+            [
+                ("Summary", [("Metric", "Value")]),
+                ("Miswired_Links", [misw_rows[0]]),
+            ],
+        )
+        with self.assertRaises(ProvenanceError):
+            _check_report_sheets(neither_xlsx)
+
+        sync_spec = importlib.util.spec_from_file_location(
+            "v3124_issue_tracker_sync",
+            ROOT / "monitor" / "issue-tracker" / "issue-tracker-sync.py",
+        )
+        assert sync_spec is not None and sync_spec.loader is not None
+        sync_mod = importlib.util.module_from_spec(sync_spec)
+        sys.modules[sync_spec.name] = sync_mod
+        sync_spec.loader.exec_module(sync_mod)
+        parsed_new = sync_mod.read_validation_workbook_links(xlsx_r1, domain="ib")
+        parsed_legacy = sync_mod.read_validation_workbook_links(legacy_xlsx, domain="ib")
+        self.assertEqual("Down_Links", parsed_new["down_sheet_name"])
+        self.assertEqual("Missing_Links", parsed_legacy["down_sheet_name"])
+        self.assertEqual(parsed_new["down_links"], parsed_legacy["down_links"])
 
 
 if __name__ == "__main__":

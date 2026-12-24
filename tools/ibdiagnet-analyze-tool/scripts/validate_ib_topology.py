@@ -36,6 +36,7 @@ from ib_topology_provenance import (  # noqa: E402
     devices_changed_since_cvt,
     read_cvt_provenance,
     recorded_name_column,
+    resolve_project_host_interfaces_path,
     sidecar_path,
     write_report_provenance,
 )
@@ -47,7 +48,12 @@ from lib.reporting import (  # noqa: E402
     section,
     write_sheets,
 )
-from lib.snapshot import default_report_path, open_snapshot  # noqa: E402
+from lib.snapshot import (  # noqa: E402
+    DataIncompleteError,
+    default_report_path,
+    open_snapshot,
+    verify_xdr_aports_integrity,
+)
 from lib.topology import (  # noqa: E402
     ActualResult,
     CompareResult,
@@ -203,6 +209,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--location-json", metavar="JSON", default=None,
         help="optional BasicData location.json for SU/POD column",
     )
+    parser.add_argument(
+        "--host-interfaces", metavar="CSV", default=None,
+        help="optional project 04-host-interfaces.csv for HCA PortGUID loose matching",
+    )
     args = parser.parse_args(argv)
     if args.collected_epoch is not None and not math.isfinite(args.collected_epoch):
         parser.error("--collected-epoch must be a finite number")
@@ -332,6 +342,8 @@ def _summary_frame(
         ("P2P Input", str(p2p_path.resolve()), ""),
         ("Expected Topology SHA256", expected_topology_sha256 or "UNVERIFIED", "CVT input bytes"),
         ("Actual Input", str(actual_input.resolve()), ""),
+        ("Raw Archive SHA256", actual.raw_archive_sha256 or "N/A", "bound input .tgz sha256"),
+        ("Counter Source", actual.counter_source, "pm_agg | db_csv_pm_info_fallback | unavailable"),
         ("Output", str(output.resolve()), ""),
         ("Actual Logical Links", actual_total, "SW-HCA + unique SW-SW"),
         ("Actual SW-HCA", actual_sw_hca, ""),
@@ -348,7 +360,8 @@ def _summary_frame(
         ("P2P Endpoint Conflicts", len(plan.endpoint_conflicts), "excluded"),
         ("Actual Endpoint Conflicts", len(compared.actual_conflicts), "excluded"),
         ("Matching", len(compared.matching), ""),
-        ("Missing", len(compared.missing), "in P2P, not in actual topology"),
+        ("Loose Matching", len(compared.loose_matching), "matched via registered HCA PortGUID in 04-host-interfaces.csv"),
+        ("Down", len(compared.missing), "in P2P, not in actual topology"),
         ("Undefined", len(compared.undefined), "in actual topology, not in P2P"),
         ("Miswired", len(compared.miswired), "wrong destination"),
     ]
@@ -400,23 +413,46 @@ def write_report(
         + [c for c in matching_df.columns if c not in matching_order]
     ].copy()
 
-    missing_df = decorate_comparison_sheet(
+    loose_matching_df = decorate_comparison_sheet(
+        _strip_internal(compared.loose_matching),
+        peer_col="Expected_DstDevice",
+        default_columns=[
+            "SrcDevice", "SrcPort_Alias", "SrcPort",
+            "Expected_DstDevice", "Expected_DstPort_Alias", "Expected_DstPort",
+            "Actual_DstDevice", "Actual_DstPort", "Actual_DstGUID",
+            "Reason", "Source-Ref",
+        ],
+        location_payload=location_payload,
+        aliases=aliases,
+    ).copy()
+    loose_order = [
+        "SU/POD", "SrcDevice", "SrcPort_Alias", "SrcPort",
+        "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort_Alias", "Expected_DstPort",
+        "Actual_DstDevice", "Actual_DstPort", "Actual_DstGUID",
+        "Reason", "Source-Ref",
+    ]
+    loose_matching_df = loose_matching_df[
+        [c for c in loose_order if c in loose_matching_df.columns]
+        + [c for c in loose_matching_df.columns if c not in loose_order]
+    ].copy()
+
+    down_df = decorate_comparison_sheet(
         _strip_internal(compared.missing),
         peer_col="Expected_DstDevice",
         default_columns=["SrcDevice", "SrcPort_Alias", "SrcPort", "Expected_DstDevice", "Expected_DstPort_Alias", "Expected_DstPort", "Source-Ref"],
         location_payload=location_payload,
         aliases=aliases,
     ).copy()
-    missing_df["Fix_Group"] = miss_fg if len(missing_df) == len(miss_fg) else pd.Series(dtype="object")
-    missing_df["Suggested_Action"] = miss_sa if len(missing_df) == len(miss_sa) else pd.Series(dtype="object")
-    missing_order = [
+    down_df["Fix_Group"] = miss_fg if len(down_df) == len(miss_fg) else pd.Series(dtype="object")
+    down_df["Suggested_Action"] = miss_sa if len(down_df) == len(miss_sa) else pd.Series(dtype="object")
+    down_order = [
         "SU/POD", "SrcDevice", "SrcPort_Alias", "SrcPort",
         "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort_Alias", "Expected_DstPort",
         "Fix_Group", "Suggested_Action", "Source-Ref",
     ]
-    missing_df = missing_df[
-        [c for c in missing_order if c in missing_df.columns]
-        + [c for c in missing_df.columns if c not in missing_order]
+    down_df = down_df[
+        [c for c in down_order if c in down_df.columns]
+        + [c for c in down_df.columns if c not in down_order]
     ].copy()
 
     raw_undef = compared.undefined if compared.undefined is not None else pd.DataFrame()
@@ -512,8 +548,12 @@ def write_report(
         matching_df, z_dev_col="DstDevice", z_port_col="DstPort",
         src_alias_col="SrcPort_Alias", z_alias_col="DstPort_Alias",
     )
-    miss_specs = _sheet_row_specs(
-        missing_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
+    loose_specs = _sheet_row_specs(
+        loose_matching_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
+        src_alias_col="SrcPort_Alias", z_alias_col="Expected_DstPort_Alias",
+    )
+    down_specs = _sheet_row_specs(
+        down_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
         src_alias_col="SrcPort_Alias", z_alias_col="Expected_DstPort_Alias",
     )
     undef_specs = _sheet_row_specs(
@@ -527,7 +567,7 @@ def write_report(
 
     all_link_keys = [
         spec[0]
-        for group_specs in (match_specs, miss_specs, undef_specs, misw_specs)
+        for group_specs in (match_specs, loose_specs, down_specs, undef_specs, misw_specs)
         for spec in group_specs
         if spec[0]
     ]
@@ -537,7 +577,8 @@ def write_report(
 
     for target_df, target_specs in (
         (matching_df, match_specs),
-        (missing_df, miss_specs),
+        (loose_matching_df, loose_specs),
+        (down_df, down_specs),
         (undefined_df, undef_specs),
         (miswired_df, misw_specs),
     ):
@@ -570,7 +611,8 @@ def write_report(
     write_sheets(workbook, pre_sheets)
     for cmp_name, cmp_df in (
         ("Matching_Links", matching_df),
-        ("Missing_Links", missing_df),
+        ("Loose_Matching_Links", loose_matching_df),
+        ("Down_Links", down_df),
         ("Undefined_Links", undefined_df),
         ("Miswired_Links", miswired_df),
     ):
@@ -660,6 +702,8 @@ def main(argv: list[str] | None = None) -> None:
         expected_inputs: dict | None = None
         device_type_for = None
 
+        explicit_hi = Path(args.host_interfaces).expanduser() if args.host_interfaces else None
+        host_interfaces_path: Path | None = None
         if _requires_cvt_provenance(p2p_path):
             try:
                 cvt_record = read_cvt_provenance(p2p_path)
@@ -675,7 +719,15 @@ def main(argv: list[str] | None = None) -> None:
             expected_digest = cvt_record["cvt_sha256"]
             if hashlib.sha256(cvt_bytes).hexdigest() != expected_digest:
                 raise ProvenanceError("CVT bytes changed before parsing")
-            expected_inputs = capture_report_inputs(actual_input, profile_catalog)
+            host_interfaces_path = resolve_project_host_interfaces_path(
+                p2p_path, explicit=explicit_hi, cvt_record=cvt_record
+            )
+            expected_inputs = capture_report_inputs(
+                actual_input,
+                profile_catalog,
+                cvt=p2p_path,
+                host_interfaces=host_interfaces_path,
+            )
             from topology_rules import load_inventory_sections, resolve_inventory_device_type
             sections = load_inventory_sections(Path(cvt_record["sources"]["inventory"]["resolved_path"]))
 
@@ -686,6 +738,11 @@ def main(argv: list[str] | None = None) -> None:
             device_type_for = _device_type_for
         else:
             cvt_bytes = p2p_path.read_bytes()
+            host_interfaces_path = resolve_project_host_interfaces_path(p2p_path, explicit=explicit_hi)
+            if host_interfaces_path is None and output.parent.name.casefold() in {"99-output-p2p", "output-p2p"}:
+                cand_hi = output.parent.parent / "04-host-interfaces.csv"
+                if cand_hi.is_file():
+                    host_interfaces_path = cand_hi
 
         aliases = None
         if args.device_aliases:
@@ -709,9 +766,19 @@ def main(argv: list[str] | None = None) -> None:
 
         print(f"Loading P2P/CVT: {p2p_path} ...")
         plan = parse_plan(io.BytesIO(cvt_bytes), profile_catalog, device_type_for=device_type_for)
+        planned_sw_models = (
+            [n.model for n in plan.cvt_data.nodes.values() if is_switch_type(n.node_type) and n.model]
+            if plan.cvt_data is not None
+            else []
+        )
 
         actual_details = None
         payload_records: list[dict] | None = None
+        eff_hi_for_match = (
+            host_interfaces_path
+            if (host_interfaces_path is not None and host_interfaces_path.is_file())
+            else None
+        )
         if args.iblinkinfo:
             print(f"Loading iblinkinfo input: {actual_input} ...")
             actual, actual_details = build_actual_links_from_iblinkinfo(actual_input)
@@ -721,11 +788,13 @@ def main(argv: list[str] | None = None) -> None:
                     actual_input,
                     collected_epoch=args.collected_epoch,
                     aliases=aliases,
+                    host_interfaces=eff_hi_for_match,
                 )
         else:
             print(f"Loading ibdiagnet input: {actual_input} ...")
             with open_snapshot(actual_input) as ibdir:
                 print(f"Using ibdiagnet snapshot: {ibdir}")
+                verify_xdr_aports_integrity(ibdir, switch_models=planned_sw_models)
                 _warn_if_unpacked_xdr_missing_aports(actual_input, ibdir, plan)
                 actual = build_actual_links(ibdir)
                 if payload_output is not None:
@@ -735,6 +804,7 @@ def main(argv: list[str] | None = None) -> None:
                         actual_input=actual_input,
                         collected_epoch=args.collected_epoch,
                         aliases=aliases,
+                        host_interfaces=eff_hi_for_match,
                     )
 
         compared = compare_links(
@@ -743,6 +813,8 @@ def main(argv: list[str] | None = None) -> None:
             mapping_failed=plan.mapping_failed if plan.format_name == "cvt" else None,
             aliases=aliases,
             cvt_data=plan.cvt_data,
+            host_interfaces=eff_hi_for_match,
+            switch_guids=actual.switch_guids,
         )
         if payload_records is not None:
             enrich_cvt_circuits_with_attribution(payload_records, plan, compared, aliases=aliases)
@@ -802,6 +874,7 @@ def main(argv: list[str] | None = None) -> None:
                     actual_input,
                     profile_catalog,
                     expected_inputs=expected_inputs,
+                    host_interfaces=host_interfaces_path,
                 )
         except BaseException:
             if not output_existed:
@@ -841,14 +914,18 @@ def main(argv: list[str] | None = None) -> None:
 
     section("Validation Results")
     count_line("Matching", len(compared.matching))
-    count_line("Missing", len(compared.missing))
+    count_line("Loose Matching", len(compared.loose_matching))
+    count_line("Down", len(compared.missing))
     count_line("Undefined", len(compared.undefined))
     count_line("Miswired", len(compared.miswired))
     count_line("Actual endpoint conflicts", len(compared.actual_conflicts))
 
     print(f"\nExcel report written: {output}")
     if payload_output is not None:
-        print(f"CVT payload JSON written: {payload_output}")
+        if payload_output.name.startswith(".") and payload_output.name.endswith(".tmp"):
+            print(f"CVT payload JSON staged: {payload_output}")
+        else:
+            print(f"CVT payload JSON written: {payload_output}")
 
 
 if __name__ == "__main__":

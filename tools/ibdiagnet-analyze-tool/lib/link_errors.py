@@ -29,9 +29,10 @@ from lib.inventory import (
 )
 from lib.connection import (
     build_link_table, parse_cable_info, parse_pm_counters, parse_ber_data,
-    _is_fnm_label,
+    resolve_pm_counters, inspect_pm_counter_source, _is_fnm_label,
 )
 from lib.parsers.net_dump import parse_links
+from lib.snapshot import DataIncompleteError, snapshot_raw_archive_sha256, verify_xdr_aports_integrity
 
 # ─── Thresholds ───────────────────────────────────────────────────────────────
 
@@ -90,12 +91,19 @@ def build_all_links(
     10. Rename to final column names
     """
     ibdiagnet_dir = Path(ibdiagnet_dir)
+    verify_xdr_aports_integrity(ibdiagnet_dir)
+    raw_sha = snapshot_raw_archive_sha256(ibdiagnet_dir)
+    pm_check = inspect_pm_counter_source(ibdiagnet_dir)
     ntmap = build_node_type_map(ibdiagnet_dir)
 
     # Step 1: link topology (from shared connection module)
     links = build_link_table(ibdiagnet_dir, ntmap, keep_down=True)
     if links.empty:
-        return pd.DataFrame()
+        empty_df = pd.DataFrame()
+        empty_df.attrs["counter_source"] = pm_check["counter_source"]
+        empty_df.attrs["counters_healthy"] = pm_check["counters_healthy"]
+        empty_df.attrs["raw_archive_sha256"] = raw_sha
+        return empty_df
 
     links["ib_port_str"] = links["ib_port"].astype(str)
     xdr = is_xdr(ibdiagnet_dir)
@@ -138,7 +146,7 @@ def build_all_links(
             links[col] = float("nan") if "fec" not in col else ""
 
     # Step 3: PM — join on (guid, ib_port) using per-ASIC GUID (same for NDR and XDR)
-    pm = parse_pm_counters(ibdiagnet_dir)
+    pm, counter_source = resolve_pm_counters(ibdiagnet_dir)
     if not pm.empty:
         pm_src = pm.rename(columns={"NodeGUID": "guid", "PortNumber": "ib_port_str"})
         links = links.merge(pm_src, on=["guid", "ib_port_str"], how="left")
@@ -313,6 +321,9 @@ def build_all_links(
 
     # Reorder to the four-block readability layout — see specification.MD §2.1.
     result = result.reindex(columns=_OUTPUT_COLS)
+    result.attrs["counter_source"] = counter_source
+    result.attrs["counters_healthy"] = pm_check["counters_healthy"]
+    result.attrs["raw_archive_sha256"] = raw_sha
 
     return result
 
@@ -646,11 +657,14 @@ def build_brief_links(df: pd.DataFrame) -> pd.DataFrame:
             else:
                 row["Faulty Planes"] = ""
 
-            # LinkDowned per plane: [N-N-N-N] format, NaN→0
+            # LinkDowned per plane: [N-N-N-N] format, preserving N/A when counters are unavailable
             for ld_col in ("Src LinkDowned", "Dst LinkDowned"):
                 if ld_col in grp.columns:
-                    vals = pd.to_numeric(grp[ld_col], errors="coerce").fillna(0).astype(int)
-                    row[ld_col] = "[" + "-".join(str(v) for v in vals) + "]"
+                    vals = pd.to_numeric(grp[ld_col], errors="coerce")
+                    if vals.isna().all():
+                        row[ld_col] = "N/A"
+                    else:
+                        row[ld_col] = "[" + "-".join(str(int(v)) if pd.notna(v) else "N/A" for v in vals) + "]"
                 else:
                     row[ld_col] = ""
 

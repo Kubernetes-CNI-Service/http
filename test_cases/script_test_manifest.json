@@ -396,7 +396,10 @@
         "test_cases.test_v3124_parallel_worker_and_collector",
         "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
         "test_cases.test_v3124_monitor_ui_and_switch_status",
-        "test_cases.test_v3125_mk25a_health_and_summary"
+        "test_cases.test_v3125_mk25a_health_and_summary",
+        "test_cases.test_v3125_switch_json_collectors_and_cron",
+        "test_cases.test_v3125_json_collectors_and_normalizer",
+        "test_cases.test_v3125_auto_scheduler_and_ram_auth"
       ]
     },
     {
@@ -831,7 +834,9 @@
     "monitor/tools/health_classifier.py": "monitor/tools/health_classifier.py",
     "monitor/tools/issue_tracker_activity_source.py": "monitor/tools/issue_tracker_activity_source.py",
     "monitor/tools/issue_tracker_cycle_source.py": "monitor/tools/issue_tracker_cycle_source.py",
+    "monitor/tools/legacy_projection_adapter.py": "monitor/tools/legacy_projection_adapter.py",
     "monitor/tools/link_id_ledger.py": "monitor/tools/link_id_ledger.py",
+    "monitor/tools/nvue_json_normalizer.py": "monitor/tools/nvue_json_normalizer.py",
     "monitor/tools/switch_collection_gate.py": "monitor/tools/switch_collection_gate.py",
     "monitor/tools/switch_status_xlsx.py": "monitor/tools/switch_status_xlsx.py",
     "monitor/ztp-monitor-control.cgi": "monitor/ztp-monitor-control.cgi",
@@ -3911,6 +3916,70 @@
       ],
       "tests": [
         "test_cases.test_v3125_mk25a_health_and_summary"
+      ]
+    },
+    {
+      "id": "v3125_switch_json_collectors_and_cron_direct",
+      "paths": [
+        "ethernet/monitor/sw-info.sh",
+        "infiniband/monitor/sw-info.sh",
+        "nvlink/monitor/sw-info.sh",
+        "ethernet/monitor/sw-link.sh",
+        "infiniband/monitor/sw-link.sh",
+        "nvlink/monitor/sw-link.sh",
+        "monitor/collector-cron.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/switch_collection_gate.py",
+        "tools/helper-nv-verify.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_switch_json_collectors_and_cron"
+      ]
+    },
+    {
+      "id": "v3125_json_collectors_and_normalizer_direct",
+      "paths": [
+        "monitor/tools/legacy_projection_adapter.py",
+        "monitor/tools/nvue_json_normalizer.py",
+        "monitor/tools/alias_extractor.py",
+        "ethernet/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py",
+        "ztp/optimize/feedback.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/topology_miswire_attribution.py",
+        "tools/topology_refresh.py",
+        "tools/bcm-device-sync.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/connection.py",
+        "tools/ibdiagnet-analyze-tool/lib/link_errors.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py",
+        "tools/ibdiagnet-analyze-tool/lib/snapshot.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/check_ib_link_errors.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "ztp/tools/ib_topology_provenance.py",
+        "ztp/tools/p2p_standardize.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_json_collectors_and_normalizer"
+      ]
+    },
+    {
+      "id": "v3125_auto_scheduler_and_ram_auth_direct",
+      "paths": [
+        "monitor/switch-collection-control.cgi",
+        "monitor/switch-collection-worker.py",
+        "monitor/tools/auto_schedule_contract.py",
+        "ztp/backup/yaml-collect.py",
+        "tools/project_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_auto_scheduler_and_ram_auth"
       ]
     }
   ],
@@ -7328,6 +7397,66 @@
       ],
       "tests": [
         "test_cases.test_v3125_mk25a_health_and_summary"
+      ]
+    },
+    {
+      "id": "v3125_switch_json_collectors_and_cron_workflow",
+      "members": [
+        "ethernet/monitor/sw-info.sh",
+        "ethernet/monitor/sw-link.sh",
+        "monitor/collector-cron.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/switch_collection_gate.py",
+        "tools/helper-nv-verify.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_switch_json_collectors_and_cron"
+      ]
+    },
+    {
+      "id": "v3125_json_collectors_and_normalizer_workflow",
+      "members": [
+        "monitor/tools/legacy_projection_adapter.py",
+        "monitor/tools/nvue_json_normalizer.py",
+        "monitor/tools/alias_extractor.py",
+        "ethernet/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py",
+        "ztp/optimize/feedback.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/topology_miswire_attribution.py",
+        "tools/topology_refresh.py",
+        "tools/bcm-device-sync.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/connection.py",
+        "tools/ibdiagnet-analyze-tool/lib/link_errors.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py",
+        "tools/ibdiagnet-analyze-tool/lib/snapshot.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/check_ib_link_errors.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "ztp/tools/ib_topology_provenance.py",
+        "ztp/tools/p2p_standardize.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_json_collectors_and_normalizer"
+      ]
+    },
+    {
+      "id": "v3125_auto_scheduler_and_ram_auth_workflow",
+      "members": [
+        "monitor/switch-collection-control.cgi",
+        "monitor/switch-collection-worker.py",
+        "monitor/tools/auto_schedule_contract.py",
+        "ztp/backup/yaml-collect.py",
+        "tools/project_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_auto_scheduler_and_ram_auth"
       ]
     }
   ],

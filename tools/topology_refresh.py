@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import csv
 from datetime import datetime, timezone
@@ -82,6 +83,24 @@ HELP_EPILOG = """
 
 class TopologyRefreshError(RuntimeError):
     """Raised when topology or validation baseline refresh fails validation or I/O checks."""
+
+
+class PartialRefreshError(TopologyRefreshError):
+    """Raised when one of the parallel network refreshes fails or frozen inputs drift mid-refresh."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_domains: Sequence[str] = (),
+        succeeded_domains: Sequence[str] = (),
+        reason: str = "partial_refresh_failed",
+    ) -> None:
+        self.status = "partial_refresh_failed"
+        self.failed_domains = list(failed_domains)
+        self.succeeded_domains = list(succeeded_domains)
+        self.reason = reason
+        super().__init__(message)
 
 
 def _utc_now_iso() -> str:
@@ -257,9 +276,13 @@ def _validate_aliases_and_host_interfaces(ctx: project_loader.ProjectContext) ->
         "invalid_header",
         "wrong_column_count",
         "empty_field",
+        "invalid_source",
+        "duplicate_source_device",
+        "alias_claimed_by_multiple_devices",
         "alias_collides_canonical",
         "alias_conflicts_owner",
         "generator_conflicts_owner",
+        *getattr(device_identity, "FATAL_ALIAS_DIAGNOSTIC_CODES", ()),
     }
     bad_diags = [d for d in ctx.aliases.diagnostics if d.reason in fatal_reasons]
     if bad_diags:
@@ -269,29 +292,51 @@ def _validate_aliases_and_host_interfaces(ctx: project_loader.ProjectContext) ->
         )
 
     host_csv = ctx.project_dir / project_contract.HOST_INTERFACES_FILENAME
-    host_info: dict[str, object] = {"path": None, "state": "missing", "sha256": None, "row_count": 0}
+    host_info: dict[str, object] = {
+        "path": None,
+        "state": "missing",
+        "sha256": None,
+        "row_count": 0,
+        "has_guid_column": False,
+        "column_count": 0,
+    }
     if os.path.lexists(host_csv):
         hst = host_csv.lstat()
         if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
             raise TopologyRefreshError(f"{project_contract.HOST_INTERFACES_FILENAME} 必须是普通文件：{host_csv}")
         raw_text = host_csv.read_text(encoding="utf-8-sig")
         row_cnt = 0
-        if raw_text.strip():
-            reader = csv.DictReader(
-                line for line in raw_text.splitlines() if line.strip() and not line.lstrip().startswith("#")
-            )
-            fields = {str(f or "").strip().casefold() for f in (reader.fieldnames or ())}
-            if not {"hostname", "interface", "mac"}.issubset(fields):
+        has_guid_col = False
+        col_cnt = 0
+        active_lines = [
+            (lineno, line)
+            for lineno, line in enumerate(raw_text.splitlines(), start=1)
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if active_lines:
+            _hdr_lineno, hdr_line = active_lines[0]
+            hdr_cells = [str(f or "").strip().casefold() for f in next(csv.reader([hdr_line]), [])]
+            col_cnt = len(hdr_cells)
+            fields = set(hdr_cells)
+            has_guid_col = "guid" in fields
+            if not ({"hostname", "interface", "mac"}.issubset(fields) or {"hostname", "interface", "guid"}.issubset(fields)):
                 raise TopologyRefreshError(
-                    f"{host_csv.name} 缺少必需表头列（至少需含 hostname, interface, mac）"
+                    f"{host_csv.name} 缺少必需表头列（至少需含 hostname, interface, mac 或 guid）"
                 )
-            for _row in reader:
+            for lineno, data_line in active_lines[1:]:
+                cells = next(csv.reader([data_line]), [])
+                if len(cells) > col_cnt:
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行列数超出表头（期望至多 {col_cnt} 列，实得 {len(cells)} 列）"
+                    )
                 row_cnt += 1
         host_info = {
             "path": str(host_csv.resolve()),
             "state": "present",
             "sha256": _sha256_file(host_csv),
             "row_count": row_cnt,
+            "has_guid_column": has_guid_col,
+            "column_count": col_cnt,
         }
     return host_info
 
@@ -417,12 +462,219 @@ def _snapshot_eth_config_artifacts(out_p2p: Path) -> dict[str, str]:
     return digests
 
 
+def _discover_newer_unbound_p2p_workbooks(project_dir: Path, selected_p2p: Path) -> list[str]:
+    """Find unbound P2P workbooks under `<project>/p2p/` or `<project>/` newer than `selected_p2p` without relinking."""
+    candidates: list[Path] = []
+    try:
+        import _package_common as pkg_common
+        candidates = list(pkg_common.project_p2p_candidates(project_dir))
+    except Exception:
+        candidates = []
+    for search_dir in (project_dir / "p2p", project_dir):
+        if not search_dir.is_dir():
+            continue
+        for p in sorted(search_dir.glob("*.xlsx")):
+            low = p.name.casefold()
+            if (
+                p.name.startswith(("~$", "."))
+                or p.name == "p2p.xlsx"
+                or "intra-rack" in low
+                or low.endswith(("-cvt.xlsx", "-topology-validation.xlsx"))
+                or not p.is_file()
+            ):
+                continue
+            if all(p.resolve() != c.resolve() for c in candidates):
+                candidates.append(p)
+
+    try:
+        sel_resolved = selected_p2p.resolve(strict=True)
+        sel_ver = _extract_hot_p2p_version(sel_resolved.stem)
+        sel_mtime = sel_resolved.stat().st_mtime_ns
+    except OSError:
+        return []
+
+    newer_rel: list[str] = []
+    for cand in candidates:
+        try:
+            cand_res = cand.resolve(strict=True)
+            if cand_res == sel_resolved:
+                continue
+            cand_ver = _extract_hot_p2p_version(cand_res.stem)
+            cand_mtime = cand_res.stat().st_mtime_ns
+            is_newer = False
+            if cand_ver and sel_ver:
+                is_newer = (cand_ver > sel_ver) or (cand_ver == sel_ver and cand_mtime > sel_mtime)
+            elif cand_ver and not sel_ver:
+                is_newer = True
+            else:
+                is_newer = cand_mtime > sel_mtime
+            if is_newer:
+                rel = cand.relative_to(project_dir).as_posix() if cand.is_relative_to(project_dir) else cand.name
+                if rel not in newer_rel:
+                    newer_rel.append(rel)
+        except OSError:
+            continue
+    return sorted(newer_rel)
+
+
+def _compute_p2p_conversion_input_signature(
+    *,
+    ctx: project_loader.ProjectContext,
+    selected_p2p: Path,
+    p2p_sha: str,
+    effective_scope: str,
+) -> dict[str, object]:
+    project_dir = ctx.project_dir
+    rules_dir = project_dir / "p2p-rules"
+
+    def _opt_sha(p: Path) -> str | None:
+        return _sha256_file(p) if p.is_file() and not p.is_symlink() else None
+
+    gen_map = {
+        str(k): str(v)
+        for k, v in sorted(ctx.aliases.display_generators.items())
+    }
+    return {
+        "p2p_resolved": str(selected_p2p),
+        "p2p_sha256": p2p_sha,
+        "scope": effective_scope,
+        "devices_sha256": _opt_sha(project_dir / "02-devices_config.csv"),
+        "inventory_sha256": _opt_sha(rules_dir / "01-inventory.log"),
+        "port_mapping_sha256": _opt_sha(rules_dir / "02-port-mapping.log"),
+        "splitter_sha256": _opt_sha(rules_dir / "03-splitter.log"),
+        "cvt_template_sha256": _opt_sha(rules_dir / "cvt-template.xlsx"),
+        "lldpq_template_sha256": _opt_sha(rules_dir / "lldpq-template.dot"),
+        "air_template_sha256": _opt_sha(rules_dir / "air-template-no-oob.json"),
+        "air_policy_sha256": _opt_sha(project_dir / "03-air-topology-policy.json"),
+        "generator_map": gen_map,
+    }
+
+
+def _try_reuse_cached_p2p_conversion(
+    *,
+    ctx: project_loader.ProjectContext,
+    http_root: Path,
+    effective_scope: str,
+    selected_p2p: Path,
+    p2p_sha: str,
+    has_eth_sheets: bool,
+    has_ib_sheets: bool,
+    prev_snapshot: Mapping[str, object] | None,
+    conv_sig: Mapping[str, object],
+) -> dict[str, object] | None:
+    if not isinstance(prev_snapshot, Mapping):
+        return None
+    if prev_snapshot.get("p2p_conversion_signature") != conv_sig:
+        return None
+
+    project_dir = ctx.project_dir
+    out_p2p = project_dir / "99-output-p2p"
+    stem = selected_p2p.stem
+    reused: dict[str, object] = {
+        "lldpq_dot": None,
+        "air_dot": None,
+        "splitter_profiles": None,
+        "description_intent": None,
+        "ib_cvt": None,
+        "ib_cvt_provenance": None,
+        "location_json": None,
+    }
+
+    ib_conv_path = http_root / "ztp/config/nvos/template/P2P/p2p-to-validation.py"
+    if has_ib_sheets and ib_conv_path.is_file():
+        from ztp.tools import ib_topology_provenance
+        cvt_target = out_p2p / f"{stem}-cvt.xlsx"
+        cvt_sidecar = ib_topology_provenance.sidecar_path(cvt_target)
+        if not cvt_target.is_file() or cvt_target.is_symlink() or not cvt_sidecar.is_file():
+            return None
+        try:
+            cvt_prov_doc = ib_topology_provenance.read_cvt_provenance(cvt_target)
+            src_p2p = (cvt_prov_doc.get("sources") or {}).get("p2p") or {}
+            if src_p2p.get("sha256") != p2p_sha:
+                return None
+        except Exception:
+            return None
+        reused["ib_cvt"] = {
+            "path": str(cvt_target),
+            "sha256": str(cvt_prov_doc["cvt_sha256"]),
+            "provenance_path": str(cvt_sidecar),
+            "provenance_sha256": _sha256_file(cvt_sidecar),
+        }
+        reused["ib_cvt_provenance"] = str(cvt_sidecar)
+
+    eth_conv_path = http_root / "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"
+    if has_eth_sheets and eth_conv_path.is_file():
+        dot_target = out_p2p / f"{stem}-lldpq.dot"
+        intent_path = out_p2p / f"{stem}-description-intent.json"
+        split_path = out_p2p / f"{stem}-splitter-profiles.json"
+        for req_f in (dot_target, intent_path, split_path):
+            if not req_f.is_file() or req_f.is_symlink():
+                return None
+        try:
+            dot_sha = _sha256_file(dot_target)
+            split_doc = json.loads(split_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(split_doc, dict)
+                or split_doc.get("workbook_sha256") != p2p_sha
+                or split_doc.get("lldpq_sha256") != dot_sha
+            ):
+                return None
+            json.loads(intent_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        reused["lldpq_dot"] = {"path": str(dot_target), "sha256": dot_sha}
+        reused["description_intent"] = {"path": str(intent_path), "sha256": _sha256_file(intent_path)}
+        reused["splitter_profiles"] = {"path": str(split_path), "sha256": _sha256_file(split_path)}
+
+        prev_arts = prev_snapshot.get("artifacts") if isinstance(prev_snapshot.get("artifacts"), Mapping) else {}
+        prev_air = prev_arts.get("air_dot") if isinstance(prev_arts, Mapping) else None
+        air_dot_target = out_p2p / f"{stem}-air.dot"
+        if isinstance(prev_air, Mapping):
+            if not air_dot_target.is_file() or not (out_p2p / "p2p-air.json").is_file():
+                return None
+            reused["air_dot"] = {"path": str(air_dot_target), "sha256": _sha256_file(air_dot_target)}
+        elif effective_scope in {"all", "air"} and air_dot_target.is_file():
+            reused["air_dot"] = {"path": str(air_dot_target), "sha256": _sha256_file(air_dot_target)}
+
+    from ztp.tools import p2p_standardize
+    loc_target = out_p2p / f"{stem}-location.json"
+    prev_da = prev_snapshot.get("device_aliases") if isinstance(prev_snapshot.get("device_aliases"), Mapping) else {}
+    if (
+        isinstance(prev_da, Mapping)
+        and prev_da.get("sha256") == ctx.aliases.sha256
+        and loc_target.is_file()
+        and not loc_target.is_symlink()
+    ):
+        try:
+            p2p_standardize.read_location_json(loc_target, expected_p2p_sha256=p2p_sha, allow_missing=False)
+            reused["location_json"] = {"path": str(loc_target), "sha256": _sha256_file(loc_target)}
+            return reused
+        except Exception:
+            pass
+
+    # P2P + rules + Generator Name unchanged, only non-Generator aliases or missing location.json:
+    # refresh lightweight `<stem>-location.json` while reusing heavy CVT + DOT conversions!
+    try:
+        loc_payload = p2p_standardize.extract_basicdata_locations(
+            selected_p2p,
+            expected_sha256=p2p_sha,
+            devices_csv_path=project_dir / "02-devices_config.csv",
+            aliases=ctx.aliases,
+        )
+        p2p_standardize.write_location_json(loc_target, loc_payload)
+        reused["location_json"] = {"path": str(loc_target), "sha256": _sha256_file(loc_target)}
+    except Exception:
+        return None
+    return reused
+
+
 def _refresh_project_topology_artifacts(
     *,
     ctx: project_loader.ProjectContext,
     http_root: Path,
     effective_scope: str,
     log_sink: io.StringIO,
+    prev_snapshot: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     project_dir = ctx.project_dir
     out_p2p = project_dir / "99-output-p2p"
@@ -430,6 +682,8 @@ def _refresh_project_topology_artifacts(
 
     result: dict[str, object] = {
         "p2p": None,
+        "p2p_conversion_reused": False,
+        "p2p_conversion_signature": None,
         "lldpq_dot": None,
         "air_dot": None,
         "splitter_profiles": None,
@@ -456,13 +710,49 @@ def _refresh_project_topology_artifacts(
 
     p2p_sha = _sha256_file(selected_p2p)
     stem = selected_p2p.stem
-    result["p2p"] = {
+    newer_unbound = _discover_newer_unbound_p2p_workbooks(project_dir, selected_p2p)
+    unbound_notice = (
+        f"[P2P-UNBOUND-NOTICE] 检测到未绑定的较新工作簿 ({', '.join(newer_unbound)})；"
+        f"当前显式钉选仍为 {selected_p2p.name} (sha256={p2p_sha[:12]}...)，未自动篡改 p2p.xlsx 软链。"
+        if newer_unbound
+        else None
+    )
+    p2p_meta: dict[str, object] = {
         "name": selected_p2p.name,
         "resolved_path": str(selected_p2p),
         "sha256": p2p_sha,
+        "newer_unbound_workbooks": newer_unbound,
     }
+    if unbound_notice:
+        p2p_meta["unbound_newer_notice"] = unbound_notice
+    result["p2p"] = p2p_meta
 
     has_eth_sheets, has_ib_sheets, _sheets = _inspect_workbook_sheet_kinds(selected_p2p)
+    conv_sig = _compute_p2p_conversion_input_signature(
+        ctx=ctx,
+        selected_p2p=selected_p2p,
+        p2p_sha=p2p_sha,
+        effective_scope=effective_scope,
+    )
+    result["p2p_conversion_signature"] = conv_sig
+
+    cached = _try_reuse_cached_p2p_conversion(
+        ctx=ctx,
+        http_root=http_root,
+        effective_scope=effective_scope,
+        selected_p2p=selected_p2p,
+        p2p_sha=p2p_sha,
+        has_eth_sheets=has_eth_sheets,
+        has_ib_sheets=has_ib_sheets,
+        prev_snapshot=prev_snapshot,
+        conv_sig=conv_sig,
+    )
+    if cached is not None:
+        result.update(cached)
+        result["p2p_conversion_reused"] = True
+        p2p_meta["conversion_reused"] = True
+        return result
+    p2p_meta["conversion_reused"] = False
 
     # 1) IB/NVL CVT conversion + `ib_topology_provenance.py` re-signing (sudo-free, zero ZTP touch)
     ib_conv_path = http_root / "ztp/config/nvos/template/P2P/p2p-to-validation.py"
@@ -1165,6 +1455,97 @@ def _evaluate_config_drift(
     return drift_detected, details, prev_baselines
 
 
+def _capture_frozen_input_snapshot(
+    *,
+    project_dir: Path,
+    target_archives: Mapping[str, Sequence[tuple[str, Path]]],
+) -> tuple[dict[str, object], str, device_identity.DeviceAliasSnapshot]:
+    """Capture a byte-bound frozen input digest snapshot across P2P, rules, aliases, host CSV, and archives."""
+    rules_dir = project_dir / "p2p-rules"
+
+    def _file_sig(p: Path, *, follow_symlink: bool = False) -> dict[str, object]:
+        if not os.path.lexists(p):
+            return {"state": "missing", "resolved_path": None, "sha256": None}
+        if not follow_symlink and p.is_symlink():
+            raise TopologyRefreshError(f"拒绝软链接输入文件：{p}")
+        resolved = p.resolve(strict=True)
+        if not resolved.is_file():
+            raise TopologyRefreshError(f"输入路径不是普通文件：{p}")
+        return {
+            "state": "present",
+            "resolved_path": str(resolved),
+            "sha256": _sha256_file(resolved),
+        }
+
+    p2p_entry = project_dir / "p2p.xlsx"
+    if os.path.lexists(p2p_entry):
+        if p2p_entry.is_symlink():
+            project_pointer.bound_project_workbook(project_dir)
+        p2p_sig = _file_sig(p2p_entry, follow_symlink=True)
+    else:
+        p2p_sig = {"state": "missing", "resolved_path": None, "sha256": None}
+
+    aliases_snap = device_identity.read_device_aliases(
+        project_dir / device_identity.DEVICE_ALIASES_FILENAME,
+        allow_missing=True,
+    )
+    fatal_alias_codes = {
+        "invalid_header",
+        "wrong_column_count",
+        "empty_field",
+        "invalid_source",
+        "duplicate_source_device",
+        "alias_claimed_by_multiple_devices",
+        "alias_collides_canonical",
+        "alias_conflicts_owner",
+        "generator_conflicts_owner",
+        *getattr(device_identity, "FATAL_ALIAS_DIAGNOSTIC_CODES", ()),
+    }
+    bad_alias_diags = [d for d in aliases_snap.diagnostics if d.reason in fatal_alias_codes]
+    if bad_alias_diags:
+        first = bad_alias_diags[0]
+        raise TopologyRefreshError(
+            f"04-device-aliases.csv 校验未通过（第 {first.lineno} 行 [{first.reason}]：{first.message}）"
+        )
+
+    arch_sigs: dict[str, list[dict[str, str]]] = {}
+    for dom in ("eth", "ib", "nvl"):
+        dom_list: list[dict[str, str]] = []
+        for env_name, arch_p in target_archives.get(dom, ()):
+            res_arch = arch_p.resolve(strict=True)
+            dom_list.append({
+                "environment": env_name,
+                "resolved_path": str(res_arch),
+                "sha256": _sha256_file(res_arch),
+            })
+        arch_sigs[dom] = dom_list
+
+    frozen_doc: dict[str, object] = {
+        "p2p": p2p_sig,
+        "devices_config": _file_sig(project_dir / "02-devices_config.csv"),
+        "p2p_rules": {
+            "inventory": _file_sig(rules_dir / "01-inventory.log"),
+            "port_mapping": _file_sig(rules_dir / "02-port-mapping.log"),
+            "splitter": _file_sig(rules_dir / "03-splitter.log"),
+            "cvt_template": _file_sig(rules_dir / "cvt-template.xlsx"),
+            "lldpq_template": _file_sig(rules_dir / "lldpq-template.dot"),
+            "air_template": _file_sig(rules_dir / "air-template-no-oob.json"),
+            "air_policy": _file_sig(project_dir / "03-air-topology-policy.json"),
+        },
+        "device_aliases_manual": {
+            "state": aliases_snap.state,
+            "path": str(aliases_snap.path) if aliases_snap.path is not None else None,
+            "manual_sha256": aliases_snap.manual_sha256,
+        },
+        "host_interfaces": _file_sig(project_dir / project_contract.HOST_INTERFACES_FILENAME),
+        "archives": arch_sigs,
+    }
+    digest = hashlib.sha256(
+        json.dumps(frozen_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return frozen_doc, digest, aliases_snap
+
+
 def _publish_active_topology_snapshot(
     *,
     ctx: project_loader.ProjectContext,
@@ -1172,10 +1553,13 @@ def _publish_active_topology_snapshot(
     topo_artifacts: Mapping[str, object],
     host_ifaces_info: Mapping[str, object],
     release_baselines: Mapping[str, object],
+    aliases_snap: device_identity.DeviceAliasSnapshot | None = None,
+    input_snapshot_sha256: str | None = None,
 ) -> Path:
     project_dir = ctx.project_dir
     out_p2p = project_dir / "99-output-p2p"
     rules_dir = project_dir / "p2p-rules"
+    eff_aliases = aliases_snap if aliases_snap is not None else ctx.aliases
 
     def _opt_sha(p: Path) -> str | None:
         return _sha256_file(p) if p.is_file() and not p.is_symlink() else None
@@ -1187,16 +1571,20 @@ def _publish_active_topology_snapshot(
         "project": project_dir.name,
         "project_key": project_contract.collection_cycle_project_key(str(project_dir.resolve())),
         "scope": effective_scope,
+        "input_snapshot_sha256": input_snapshot_sha256,
         "p2p": topo_artifacts.get("p2p"),
+        "p2p_conversion_reused": bool(topo_artifacts.get("p2p_conversion_reused", False)),
+        "p2p_conversion_signature": topo_artifacts.get("p2p_conversion_signature"),
         "p2p_rules": {
             "inventory_sha256": _opt_sha(rules_dir / "01-inventory.log"),
             "port_mapping_sha256": _opt_sha(rules_dir / "02-port-mapping.log"),
             "splitter_sha256": _opt_sha(rules_dir / "03-splitter.log"),
         },
         "device_aliases": {
-            "path": str(ctx.aliases.path) if ctx.aliases.path is not None else None,
-            "state": ctx.aliases.state,
-            "sha256": ctx.aliases.sha256,
+            "path": str(eff_aliases.path) if eff_aliases.path is not None else None,
+            "state": eff_aliases.state,
+            "sha256": eff_aliases.sha256,
+            "manual_sha256": eff_aliases.manual_sha256,
         },
         "host_interfaces": dict(host_ifaces_info),
         "artifacts": {
@@ -1219,7 +1607,8 @@ def _run_local_post_collect(
     *,
     cwd: Path,
     label: str,
-) -> subprocess.CompletedProcess[str]:
+    record_trace: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
     child_env = {
         **os.environ,
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -1241,26 +1630,43 @@ def _run_local_post_collect(
         )
     except subprocess.TimeoutExpired as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        _record_trace_subprocess(cmd, returncode=124, elapsed_ms=elapsed_ms, timed_out=True, error=exc, name=label)
+        trace_ev = {
+            "cmd": list(cmd),
+            "returncode": 124,
+            "elapsed_ms": elapsed_ms,
+            "timed_out": True,
+            "error": exc,
+            "name": label,
+        }
+        if record_trace:
+            _record_trace_subprocess(cmd, returncode=124, elapsed_ms=elapsed_ms, timed_out=True, error=exc, name=label)
         raise TopologyRefreshError(f"{label} 执行超时（>{exc.timeout}s）") from exc
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    _record_trace_subprocess(cmd, returncode=completed.returncode, elapsed_ms=elapsed_ms, name=label)
+    trace_ev = {
+        "cmd": list(cmd),
+        "returncode": completed.returncode,
+        "elapsed_ms": elapsed_ms,
+        "timed_out": False,
+        "error": None,
+        "name": label,
+    }
+    if record_trace:
+        _record_trace_subprocess(cmd, returncode=completed.returncode, elapsed_ms=elapsed_ms, name=label)
     if completed.returncode != 0:
         tail = "\n".join((completed.stderr or completed.stdout or "").splitlines()[-12:])
         raise TopologyRefreshError(f"{label} 返回退出码 {completed.returncode}：\n{tail}")
-    return completed
+    return completed, trace_ev
 
 
-def _refresh_local_validation_reports(
+def _discover_validation_targets(
     *,
     ctx: project_loader.ProjectContext,
     http_root: Path,
     target_envs: Sequence[str],
-) -> dict[str, list[dict[str, object]]]:
+) -> tuple[dict[str, list[tuple[str, Path]]], dict[str, Path]]:
     project_dir = ctx.project_dir
-    reports: dict[str, list[dict[str, object]]] = {"eth": [], "ib": [], "nvl": []}
+    targets: dict[str, list[tuple[str, Path]]] = {"eth": [], "ib": [], "nvl": []}
 
-    # 1) Ethernet archives (`99-output-monitor/ethernet/eth-info`)
     eth_post_script = http_root / "ethernet/monitor/post-collect.py"
     eth_info_dir = project_dir / "99-output-monitor/ethernet/eth-info"
     eth_status_dir = project_dir / "99-output-monitor/ethernet/eth-status"
@@ -1271,31 +1677,8 @@ def _refresh_local_validation_reports(
                 newest_arch, _inf_env = eth_mod.discover_newest_eth_archive(eth_info_dir, env_name)
             except ValueError:
                 continue
-            _run_local_post_collect(
-                [
-                    sys.executable,
-                    "-B",
-                    str(eth_post_script),
-                    "--archive",
-                    str(newest_arch),
-                    "--scope",
-                    env_name,
-                    "--project-dir",
-                    str(project_dir),
-                    "--status-dir",
-                    str(eth_status_dir),
-                    "--no-p2p-convert",
-                ],
-                cwd=http_root,
-                label=f"eth-post-collect({env_name})",
-            )
-            reports["eth"].append({
-                "environment": env_name,
-                "archive": str(newest_arch),
-                "latest_b": str(eth_status_dir / "latest-b.json") if (eth_status_dir / "latest-b.json").is_file() else None,
-            })
+            targets["eth"].append((env_name, newest_arch))
 
-    # 2) InfiniBand UFM ibdiagnet / iblinkinfo snapshots (`99-output-monitor/infiniband/ufm-ibdiagnet`)
     ib_post_script = http_root / "infiniband/monitor/post-collect.py"
     ib_arch_dir = project_dir / "99-output-monitor/infiniband/ufm-ibdiagnet"
     ib_status_dir = project_dir / "99-output-monitor/infiniband/ib-status"
@@ -1311,28 +1694,8 @@ def _refresh_local_validation_reports(
             if not candidates:
                 continue
             newest_ib = max(candidates, key=lambda p: (p.name[:13], p.stat().st_mtime_ns, p.name))
-            _run_local_post_collect(
-                [
-                    sys.executable,
-                    "-B",
-                    str(ib_post_script),
-                    "--archive",
-                    str(newest_ib),
-                    "--project-dir",
-                    str(project_dir),
-                    "--status-dir",
-                    str(ib_status_dir),
-                ],
-                cwd=http_root,
-                label=f"ib-post-collect({env_name})",
-            )
-            reports["ib"].append({
-                "environment": env_name,
-                "archive": str(newest_ib),
-                "latest_b": str(ib_status_dir / "latest-b.json") if (ib_status_dir / "latest-b.json").is_file() else None,
-            })
+            targets["ib"].append((env_name, newest_ib))
 
-    # 3) NVLink switch archives (`99-output-monitor/nvlink/nvsw-info`)
     nvl_post_script = http_root / "nvlink/monitor/post-collect.py"
     nvl_info_dir = project_dir / "99-output-monitor/nvlink/nvsw-info"
     nvl_status_dir = (
@@ -1348,29 +1711,118 @@ def _refresh_local_validation_reports(
                 newest_nvl, _inf_env = nvl_mod.discover_newest_nvl_archive(nvl_info_dir, env_name)
             except ValueError:
                 continue
-            _run_local_post_collect(
-                [
-                    sys.executable,
-                    "-B",
-                    str(nvl_post_script),
-                    "--archive",
-                    str(newest_nvl),
-                    "--scope",
-                    env_name,
-                    "--project-dir",
-                    str(project_dir),
-                    "--status-dir",
-                    str(nvl_status_dir),
+            targets["nvl"].append((env_name, newest_nvl))
+
+    status_dirs = {
+        "eth": eth_status_dir,
+        "ib": ib_status_dir,
+        "nvl": nvl_status_dir,
+    }
+    return targets, status_dirs
+
+
+def _refresh_local_validation_reports(
+    *,
+    ctx: project_loader.ProjectContext,
+    http_root: Path,
+    target_envs: Sequence[str],
+    discovered_targets: Mapping[str, Sequence[tuple[str, Path]]] | None = None,
+    status_dirs: Mapping[str, Path] | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    project_dir = ctx.project_dir
+    if discovered_targets is None or status_dirs is None:
+        discovered_targets, status_dirs = _discover_validation_targets(
+            ctx=ctx, http_root=http_root, target_envs=target_envs
+        )
+
+    eth_post_script = http_root / "ethernet/monitor/post-collect.py"
+    ib_post_script = http_root / "infiniband/monitor/post-collect.py"
+    nvl_post_script = http_root / "nvlink/monitor/post-collect.py"
+
+    def _run_domain(dom: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        dom_reports: list[dict[str, object]] = []
+        dom_traces: list[dict[str, object]] = []
+        st_dir = status_dirs[dom]
+        for env_name, arch_path in discovered_targets.get(dom, ()):
+            if dom == "eth":
+                cmd = [
+                    sys.executable, "-B", str(eth_post_script),
+                    "--archive", str(arch_path),
+                    "--scope", env_name,
+                    "--project-dir", str(project_dir),
+                    "--status-dir", str(st_dir),
                     "--no-p2p-convert",
-                ],
-                cwd=http_root,
-                label=f"nvl-post-collect({env_name})",
+                    "--topology-only",
+                ]
+            elif dom == "ib":
+                cmd = [
+                    sys.executable, "-B", str(ib_post_script),
+                    "--archive", str(arch_path),
+                    "--project-dir", str(project_dir),
+                    "--status-dir", str(st_dir),
+                    "--topology-only",
+                ]
+            else:
+                cmd = [
+                    sys.executable, "-B", str(nvl_post_script),
+                    "--archive", str(arch_path),
+                    "--scope", env_name,
+                    "--project-dir", str(project_dir),
+                    "--status-dir", str(st_dir),
+                    "--no-p2p-convert",
+                    "--topology-only",
+                ]
+            label = f"{dom}-post-collect({env_name})"
+            _comp, trace_ev = _run_local_post_collect(
+                cmd, cwd=http_root, label=label, record_trace=False
             )
-            reports["nvl"].append({
+            dom_traces.append(trace_ev)
+            dom_reports.append({
                 "environment": env_name,
-                "archive": str(newest_nvl),
-                "latest_b": str(nvl_status_dir / "latest-b.json") if (nvl_status_dir / "latest-b.json").is_file() else None,
+                "archive": str(arch_path),
+                "latest_b": str(st_dir / "latest-b.json") if (st_dir / "latest-b.json").is_file() else None,
             })
+        return dom_reports, dom_traces
+
+    reports: dict[str, list[dict[str, object]]] = {"eth": [], "ib": [], "nvl": []}
+    active_domains = [d for d in ("eth", "ib", "nvl") if discovered_targets.get(d)]
+    if not active_domains:
+        return reports
+
+    succeeded_domains: list[str] = []
+    failed_errors: dict[str, str] = {}
+    all_traces: list[dict[str, object]] = []
+
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="topo-refresh") as pool:
+        future_by_dom = {dom: pool.submit(_run_domain, dom) for dom in active_domains}
+        for dom in active_domains:
+            fut = future_by_dom[dom]
+            try:
+                dom_reps, dom_tr = fut.result()
+                reports[dom] = dom_reps
+                all_traces.extend(dom_tr)
+                succeeded_domains.append(dom)
+            except Exception as exc:
+                failed_errors[dom] = str(exc)
+
+    for tr in all_traces:
+        _record_trace_subprocess(
+            tr["cmd"],  # type: ignore[arg-type]
+            returncode=tr["returncode"],  # type: ignore[arg-type]
+            elapsed_ms=tr["elapsed_ms"],  # type: ignore[arg-type]
+            timed_out=bool(tr["timed_out"]),
+            error=tr["error"],  # type: ignore[arg-type]
+            name=str(tr["name"]),
+        )
+
+    if failed_errors:
+        err_summary = "; ".join(f"{d}: {msg}" for d, msg in failed_errors.items())
+        raise PartialRefreshError(
+            f"[partial_refresh_failed] 三网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
+            failed_domains=list(failed_errors),
+            succeeded_domains=succeeded_domains,
+            reason="domain_post_collect_failed",
+        )
 
     return reports
 
@@ -1614,12 +2066,13 @@ def run_topology_refresh(
             pre_eth_artifacts = _snapshot_eth_config_artifacts(out_p2p)
 
             with _trace_stage("convert_p2p_and_provenance", scope=effective_scope):
-                _emit_progress(as_json, 2, 4, f"重新转换 P2P 拓扑与签名快照 (scope={effective_scope})...")
+                _emit_progress(as_json, 2, 4, f"转换/校验 P2P 拓扑与来源绑定 (scope={effective_scope})...")
                 topo_artifacts = _refresh_project_topology_artifacts(
                     ctx=ctx,
                     http_root=root,
                     effective_scope=effective_scope,
                     log_sink=log_sink,
+                    prev_snapshot=prev_snapshot,
                 )
                 post_eth_artifacts = _snapshot_eth_config_artifacts(out_p2p)
                 drift_notice, drift_details, updated_baselines = _evaluate_config_drift(
@@ -1631,27 +2084,45 @@ def run_topology_refresh(
                     post_eth_artifacts=post_eth_artifacts,
                     p2p_info=topo_artifacts.get("p2p") if isinstance(topo_artifacts.get("p2p"), Mapping) else None,
                 )
-                snap_file = _publish_active_topology_snapshot(
-                    ctx=ctx,
-                    effective_scope=effective_scope,
-                    topo_artifacts=topo_artifacts,
-                    host_ifaces_info=host_ifaces_info,
-                    release_baselines=updated_baselines,
-                )
+
+            discovered_targets, status_dirs = _discover_validation_targets(
+                ctx=ctx,
+                http_root=root,
+                target_envs=target_envs,
+            )
+            frozen_before, frozen_digest, _aliases_before = _capture_frozen_input_snapshot(
+                project_dir=ctx.project_dir,
+                target_archives=discovered_targets,
+            )
 
             # Downgrade `.report-writer.lock` `LOCK_EX -> LOCK_SH` while keeping `.topology-refresh.lock` `LOCK_EX`
             downgrade_report_lock()
 
             with _trace_stage("recompute_validation_reports", scope=effective_scope):
-                _emit_progress(as_json, 3, 4, "重算最新采集归档验证报告...")
+                _emit_progress(as_json, 3, 4, "冻结输入快照并三网并行重算验证报告 (--topology-only)...")
                 validation_reports = _refresh_local_validation_reports(
                     ctx=ctx,
                     http_root=root,
                     target_envs=target_envs,
+                    discovered_targets=discovered_targets,
+                    status_dirs=status_dirs,
+                )
+
+            # Post-recompute recheck: reject mid-flight input mutation before rendering HTML or committing snapshot!
+            frozen_mid, frozen_mid_digest, aliases_after = _capture_frozen_input_snapshot(
+                project_dir=ctx.project_dir,
+                target_archives=discovered_targets,
+            )
+            if frozen_mid != frozen_before or frozen_mid_digest != frozen_digest:
+                raise PartialRefreshError(
+                    "[partial_refresh_failed] 刷新期间检测到项目拓扑/采集输入被并发修改，拒绝发布跨代混杂快照",
+                    failed_domains=[],
+                    succeeded_domains=[d for d in ("eth", "ib", "nvl") if validation_reports.get(d)],
+                    reason="inputs_mutated_during_refresh",
                 )
 
             with _trace_stage("refresh_monitor_html", scope=effective_scope):
-                _emit_progress(as_json, 4, 4, "刷新监控面板 monitor.html...")
+                _emit_progress(as_json, 4, 4, "刷新监控面板 monitor.html 并提交同代拓扑快照...")
                 html_warns: list[str] = []
                 html_path = _refresh_monitor_html(
                     ctx=ctx,
@@ -1665,16 +2136,43 @@ def run_topology_refresh(
                         sys.stdout.write(f"{html_warn}\n")
                         sys.stdout.flush()
 
+            frozen_final, frozen_final_digest, final_aliases = _capture_frozen_input_snapshot(
+                project_dir=ctx.project_dir,
+                target_archives=discovered_targets,
+            )
+            if frozen_final != frozen_before or frozen_final_digest != frozen_digest:
+                raise PartialRefreshError(
+                    "[partial_refresh_failed] 生成面板期间检测到项目输入被并发修改，保留上一代 active-topology-snapshot.json",
+                    failed_domains=[],
+                    succeeded_domains=[d for d in ("eth", "ib", "nvl") if validation_reports.get(d)],
+                    reason="inputs_mutated_during_refresh",
+                )
+
+            snap_file = _publish_active_topology_snapshot(
+                ctx=ctx,
+                effective_scope=effective_scope,
+                topo_artifacts=topo_artifacts,
+                host_ifaces_info=host_ifaces_info,
+                release_baselines=updated_baselines,
+                aliases_snap=final_aliases,
+                input_snapshot_sha256=frozen_digest,
+            )
+
         elapsed_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        p2p_info_out = topo_artifacts.get("p2p") if isinstance(topo_artifacts.get("p2p"), Mapping) else None
         payload = {
             "schema": TOPOLOGY_REFRESH_SCHEMA,
             "schema_version": 1,
             "ok": True,
+            "status": "ok",
             "project": ctx.project_dir.name,
             "project_dir": str(ctx.project_dir),
             "scope": effective_scope,
             "target_environments": list(target_envs),
             "elapsed_ms": elapsed_ms,
+            "input_snapshot_sha256": frozen_digest,
+            "p2p_workbook": dict(p2p_info_out) if p2p_info_out is not None else None,
+            "p2p_conversion_reused": bool(topo_artifacts.get("p2p_conversion_reused", False)),
             "topology_artifacts": {
                 **topo_artifacts,
                 "active_topology_snapshot": str(snap_file),
@@ -1693,6 +2191,13 @@ def run_topology_refresh(
                 f"[OK] 拓扑与验证基准热刷新完成：project={ctx.project_dir.name}, "
                 f"scope={effective_scope}, elapsed={elapsed_ms}ms\n"
             )
+            if p2p_info_out is not None:
+                cache_tag = " [cached]" if topo_artifacts.get("p2p_conversion_reused") else ""
+                sys.stdout.write(
+                    f"  - P2P Workbook : {p2p_info_out['name']} (sha256={p2p_info_out['sha256']}){cache_tag}\n"
+                )
+                if p2p_info_out.get("unbound_newer_notice"):
+                    sys.stdout.write(f"  {p2p_info_out['unbound_newer_notice']}\n")
             if topo_artifacts.get("lldpq_dot"):
                 sys.stdout.write(f"  - ETH DOT      : {topo_artifacts['lldpq_dot']['path']}\n")  # type: ignore[index]
             if topo_artifacts.get("ib_cvt"):
@@ -1708,6 +2213,22 @@ def run_topology_refresh(
             if drift_notice:
                 sys.stdout.write(f"{drift_details['notice']}\n")
         return 0
+    except PartialRefreshError as exc:
+        if as_json:
+            err_doc = {
+                "schema": TOPOLOGY_REFRESH_SCHEMA,
+                "schema_version": 1,
+                "ok": False,
+                "status": exc.status,
+                "reason": exc.reason,
+                "failed_domains": exc.failed_domains,
+                "succeeded_domains": exc.succeeded_domains,
+                "error": str(exc),
+            }
+            sys.stdout.write(json.dumps(err_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
     except ValueError as exc:
         if as_json:
             err_doc = {

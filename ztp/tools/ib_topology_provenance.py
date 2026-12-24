@@ -45,7 +45,14 @@ def _cvt_role_set_ok(roles) -> bool:
     return CVT_ROLES <= set(roles) <= CVT_ROLES | OPTIONAL_CVT_ROLES
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 REQUIRED_IB_REPORT_SHEETS = frozenset({"Summary", "Missing_Links", "Miswired_Links"})
+BASE_IB_REPORT_SHEETS = frozenset({"Summary", "Miswired_Links"})
+IB_VALIDATION_RULES_VERSION = "ib-validation-rules-v3.1.25-r25-35"
 WORKBOOK_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_GUID_COLON8_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7}$")
+_GUID_COLON4_RE = re.compile(r"^[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4}){3}$")
+_GUID_HEX_RE = re.compile(r"^(?:0[xX]([0-9a-fA-F]{1,16})|([0-9a-fA-F]{16}))$")
 
 
 class ProvenanceError(ValueError):
@@ -439,7 +446,75 @@ def _publish(path: Path, value: dict[str, object], parent_fd: int, *, fresh=Fals
             os.unlink(temporary, dir_fd=parent_fd)
 
 
+def _col_ref_to_index(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _read_xlsx_sheet_rows_from_zip(archive: zipfile.ZipFile, target_sheet: str) -> list[tuple[str, ...]]:
+    workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+    rid: str | None = None
+    for sheet in workbook.findall(f"{WORKBOOK_NS}sheets/{WORKBOOK_NS}sheet"):
+        if sheet.attrib.get("name", "") == target_sheet:
+            rid = sheet.attrib.get(f"{REL_NS}id") or sheet.attrib.get("id")
+            break
+    if not rid:
+        return []
+    rels_root = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+    rel_target: str | None = None
+    for rel in rels_root.findall(f"{PKG_REL_NS}Relationship"):
+        if rel.attrib.get("Id") == rid:
+            rel_target = rel.attrib.get("Target", "")
+            break
+    if not rel_target:
+        return []
+    member = rel_target.lstrip("/")
+    if not member.startswith("xl/"):
+        member = f"xl/{member}"
+    if member not in archive.namelist():
+        return []
+
+    shared_strings: list[str] = []
+    if "xl/sharedStrings.xml" in archive.namelist():
+        sst = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+        for si in sst.findall(f"{WORKBOOK_NS}si"):
+            parts = [t.text or "" for t in si.iter(f"{WORKBOOK_NS}t")]
+            shared_strings.append("".join(parts))
+
+    ws_root = ET.fromstring(archive.read(member))
+    rows_out: list[tuple[str, ...]] = []
+    for row_el in ws_root.findall(f".//{WORKBOOK_NS}sheetData/{WORKBOOK_NS}row"):
+        row_cells: dict[int, str] = {}
+        max_col = -1
+        for c_el in row_el.findall(f"{WORKBOOK_NS}c"):
+            c_idx = _col_ref_to_index(c_el.attrib.get("r", "")) if c_el.attrib.get("r") else (max_col + 1)
+            max_col = max(max_col, c_idx)
+            c_type = c_el.attrib.get("t", "")
+            val_str = ""
+            if c_type == "inlineStr":
+                val_str = "".join(t.text or "" for t in c_el.iter(f"{WORKBOOK_NS}t"))
+            else:
+                v_el = c_el.find(f"{WORKBOOK_NS}v")
+                raw_v = (v_el.text or "") if v_el is not None else ""
+                if c_type == "s" and raw_v.isdigit() and int(raw_v) < len(shared_strings):
+                    val_str = shared_strings[int(raw_v)]
+                else:
+                    val_str = raw_v
+            row_cells[c_idx] = val_str.strip()
+        if max_col >= 0:
+            tup = tuple(row_cells.get(i, "") for i in range(max_col + 1))
+            while tup and tup[-1] == "":
+                tup = tup[:-1]
+            if any(tup):
+                rows_out.append(tup)
+    return rows_out
+
+
 def _check_report_sheets(report: Path) -> None:
+    dual_conflict = False
     try:
         with _bound_parent(report) as parent_fd:
             before = os.stat(report.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -461,6 +536,11 @@ def _check_report_sheets(report: Path) -> None:
                         sheet.attrib.get("name", "")
                         for sheet in workbook.findall(f"{WORKBOOK_NS}sheets/{WORKBOOK_NS}sheet")
                     ]
+                    if "Missing_Links" in sheet_names and "Down_Links" in sheet_names:
+                        rows_missing = _read_xlsx_sheet_rows_from_zip(archive, "Missing_Links")
+                        rows_down = _read_xlsx_sheet_rows_from_zip(archive, "Down_Links")
+                        if rows_missing != rows_down:
+                            dual_conflict = True
                 after_fd = os.fstat(report_stream.fileno())
                 after_name = os.stat(report.name, dir_fd=parent_fd, follow_symlinks=False)
                 for current in (after_fd, after_name):
@@ -474,9 +554,14 @@ def _check_report_sheets(report: Path) -> None:
         raise ProvenanceError(f"invalid IB report workbook: {exc}") from exc
     if len(sheet_names) != len(set(sheet_names)):
         raise ProvenanceError("IB report has duplicate worksheet names")
-    missing = REQUIRED_IB_REPORT_SHEETS - set(sheet_names)
-    if missing:
-        raise ProvenanceError(f"IB report is missing required sheets: {sorted(missing)}")
+    sheet_set = set(sheet_names)
+    missing_base = BASE_IB_REPORT_SHEETS - sheet_set
+    if missing_base:
+        raise ProvenanceError(f"IB report is missing required sheets: {sorted(missing_base)}")
+    if "Down_Links" not in sheet_set and "Missing_Links" not in sheet_set:
+        raise ProvenanceError("IB report is missing required sheets: ['Down_Links'] (or legacy ['Missing_Links'])")
+    if dual_conflict:
+        raise ProvenanceError("IB report contains both Down_Links and Missing_Links with conflicting contents")
 
 
 def capture_sources(sources: Mapping[str, Path]) -> dict[str, dict[str, str]]:
@@ -695,41 +780,256 @@ def recorded_name_column(record: Mapping[str, object]) -> str | None:
     return column if isinstance(column, str) else None
 
 
-def capture_report_inputs(actual: Path, profile: Path) -> dict[str, dict[str, str]]:
-    return {"actual": _identity(actual, allow_directory=True), "profile": _identity(profile)}
+def _normalize_guid_digest_token(raw_guid: object) -> str | None:
+    text = str(raw_guid or "").strip()
+    if not text or text.casefold() in {"na", "n/a", "none", "null", "-"}:
+        return None
+    if _GUID_COLON8_RE.fullmatch(text) or _GUID_COLON4_RE.fullmatch(text):
+        hex_part = text.replace(":", "").lower()
+    else:
+        m = _GUID_HEX_RE.fullmatch(text)
+        if m is None:
+            return f"invalid:{text}"
+        hex_part = (m.group(1) or m.group(2) or "").lower().zfill(16)
+    if int(hex_part, 16) == 0:
+        return "invalid:zero"
+    return f"0x{hex_part}"
+
+
+def _read_regular_bytes_bound(path: Path) -> bytes:
+    try:
+        with _bound_digest_originals(path) as (parent_fd, source_fd, before_name):
+            before_fd = os.fstat(source_fd)
+            if (before_name.st_dev, before_name.st_ino) != (before_fd.st_dev, before_fd.st_ino):
+                raise ProvenanceError(f"source changed before read: {path}")
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(source_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            after_fd = os.fstat(source_fd)
+            after_name = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            for after in (after_fd, after_name):
+                if (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ) != (
+                    before_fd.st_dev, before_fd.st_ino, before_fd.st_size, before_fd.st_mtime_ns, before_fd.st_ctime_ns
+                ):
+                    raise ProvenanceError(f"source changed during read: {path}")
+            return b"".join(chunks)
+    except OSError as exc:
+        raise ProvenanceError(f"source cannot be read: {path}: {exc}") from exc
+
+
+def resolve_project_host_interfaces_path(
+    cvt: Path | None = None,
+    *,
+    explicit: Path | None = None,
+    cvt_record: Mapping[str, object] | None = None,
+) -> Path | None:
+    if explicit is not None:
+        return Path(os.path.abspath(Path(explicit).expanduser()))
+    if cvt is not None:
+        try:
+            cvt_res = Path(cvt).expanduser().resolve()
+            if cvt_res.parent.name.casefold() in {"99-output-p2p", "output-p2p"}:
+                return cvt_res.parent.parent / "04-host-interfaces.csv"
+        except OSError:
+            pass
+    if isinstance(cvt_record, Mapping):
+        sources = cvt_record.get("sources")
+        if isinstance(sources, Mapping):
+            inv = sources.get("inventory")
+            if isinstance(inv, Mapping) and isinstance(inv.get("resolved_path"), str):
+                inv_p = Path(inv["resolved_path"])
+                if inv_p.parent.name == "p2p-rules":
+                    return inv_p.parent.parent / "04-host-interfaces.csv"
+    return None
+
+
+def capture_host_interfaces_guid_summary(
+    cvt: Path | None = None,
+    *,
+    host_interfaces: Path | None = None,
+    cvt_record: Mapping[str, object] | None = None,
+) -> dict[str, object] | None:
+    cand = resolve_project_host_interfaces_path(cvt, explicit=host_interfaces, cvt_record=cvt_record)
+    if cand is None or not os.path.lexists(cand):
+        return None
+    try:
+        lexical = Path(os.path.abspath(cand.expanduser()))
+        if lexical.is_symlink():
+            raise ProvenanceError(f"04-host-interfaces.csv must not be a symlink: {lexical}")
+        canonical = lexical.resolve(strict=True)
+    except OSError as exc:
+        raise ProvenanceError(f"04-host-interfaces.csv cannot be resolved: {cand}: {exc}") from exc
+    raw_bytes = _read_regular_bytes_bound(canonical)
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ProvenanceError(f"04-host-interfaces.csv is not valid UTF-8: {cand}: {exc}") from exc
+
+    active_lines = [
+        ln for ln in text.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    has_guid_col = False
+    guid_entries: list[tuple[str, str, str, str]] = []
+    if active_lines:
+        reader = csv.reader(active_lines)
+        header_raw = next(reader, [])
+        headers_cf = [str(c or "").strip().casefold() for c in header_raw]
+        host_idx = headers_cf.index("hostname") if "hostname" in headers_cf else -1
+        iface_idx = headers_cf.index("interface") if "interface" in headers_cf else -1
+        src_idx = headers_cf.index("source") if "source" in headers_cf else -1
+        guid_idx = headers_cf.index("guid") if "guid" in headers_cf else -1
+        has_guid_col = guid_idx >= 0
+        if has_guid_col and host_idx >= 0 and iface_idx >= 0:
+            for row in reader:
+                h_val = row[host_idx].strip().rstrip(".").casefold() if host_idx < len(row) else ""
+                i_val = row[iface_idx].strip().casefold() if iface_idx < len(row) else ""
+                s_val = row[src_idx].strip().casefold() if (src_idx >= 0 and src_idx < len(row)) else ""
+                g_raw = row[guid_idx] if guid_idx < len(row) else ""
+                g_tok = _normalize_guid_digest_token(g_raw)
+                if g_tok is not None:
+                    guid_entries.append((h_val, i_val, s_val, g_tok))
+
+    guid_entries.sort()
+    h = hashlib.sha256(b"ib-host-interfaces-guid-v1\0")
+    h.update(b"1\0" if has_guid_col else b"0\0")
+    for h_val, i_val, s_val, g_tok in guid_entries:
+        rec_bytes = f"{h_val}\t{i_val}\t{s_val}\t{g_tok}\n".encode("utf-8")
+        h.update(len(rec_bytes).to_bytes(4, "big") + rec_bytes)
+
+    return {
+        "path": str(lexical),
+        "resolved_path": str(canonical),
+        "has_guid_column": has_guid_col,
+        "guid_count": len(guid_entries),
+        "guid_sha256": h.hexdigest(),
+    }
+
+
+def _check_host_guid_summary_shape(summary: object) -> None:
+    expected_keys = {"path", "resolved_path", "has_guid_column", "guid_count", "guid_sha256"}
+    if not isinstance(summary, dict) or set(summary) != expected_keys:
+        raise ProvenanceError("invalid host_interfaces_guid summary")
+    if not isinstance(summary["path"], str) or not Path(summary["path"]).is_absolute():
+        raise ProvenanceError("invalid host_interfaces_guid path")
+    if not isinstance(summary["resolved_path"], str) or not Path(summary["resolved_path"]).is_absolute():
+        raise ProvenanceError("invalid host_interfaces_guid resolved_path")
+    if not isinstance(summary["has_guid_column"], bool):
+        raise ProvenanceError("invalid host_interfaces_guid has_guid_column")
+    if type(summary["guid_count"]) is not int or summary["guid_count"] < 0:
+        raise ProvenanceError("invalid host_interfaces_guid guid_count")
+    if not isinstance(summary["guid_sha256"], str) or not SHA256_RE.fullmatch(summary["guid_sha256"]):
+        raise ProvenanceError("invalid host_interfaces_guid digest")
+
+
+def compute_report_sources_sha256(
+    *,
+    expected_topology_sha256: str,
+    cvt_provenance_sha256: str,
+    actual_sha256: str,
+    profile_sha256: str,
+    validation_rules_version: str = IB_VALIDATION_RULES_VERSION,
+    host_guid_sha256: str | None = None,
+) -> str:
+    payload = "|".join((
+        "ib-report-sources-v2",
+        expected_topology_sha256,
+        cvt_provenance_sha256,
+        actual_sha256,
+        profile_sha256,
+        validation_rules_version,
+        host_guid_sha256 or "absent",
+    ))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def capture_report_inputs(
+    actual: Path,
+    profile: Path,
+    *,
+    cvt: Path | None = None,
+    host_interfaces: Path | None = None,
+) -> dict[str, dict[str, object]]:
+    captured: dict[str, dict[str, object]] = {
+        "actual": _identity(actual, allow_directory=True),
+        "profile": _identity(profile),
+    }
+    if cvt is not None or host_interfaces is not None:
+        host_guid = capture_host_interfaces_guid_summary(cvt, host_interfaces=host_interfaces)
+        if host_guid is not None:
+            captured["host_interfaces_guid"] = host_guid
+    return captured
 
 
 def write_report_provenance(
     report: Path, cvt: Path, actual: Path, profile: Path,
-    *, expected_inputs: Mapping[str, dict[str, str]] | None = None,
+    *, expected_inputs: Mapping[str, dict[str, object]] | None = None,
+    host_interfaces: Path | None = None,
 ) -> dict[str, object]:
     with _bound_parent(report) as parent_fd:
         cvt_record = read_cvt_provenance(cvt)
         _check_report_sheets(report)
         inputs = capture_report_inputs(actual, profile)
-        if expected_inputs is not None and inputs != expected_inputs:
-            raise ProvenanceError("IB report inputs changed during validation")
+        host_guid = capture_host_interfaces_guid_summary(
+            cvt, host_interfaces=host_interfaces, cvt_record=cvt_record
+        )
+        if expected_inputs is not None:
+            if inputs["actual"] != expected_inputs.get("actual") or inputs["profile"] != expected_inputs.get("profile"):
+                raise ProvenanceError("IB report inputs changed during validation")
+            if "host_interfaces_guid" in expected_inputs and host_guid != expected_inputs.get("host_interfaces_guid"):
+                raise ProvenanceError("IB report host_interfaces guid changed during validation")
+        cvt_prov_sha = _regular_digest(sidecar_path(cvt))
+        sources_sha = compute_report_sources_sha256(
+            expected_topology_sha256=str(cvt_record["cvt"]["sha256"]),
+            cvt_provenance_sha256=cvt_prov_sha,
+            actual_sha256=str(inputs["actual"]["sha256"]),
+            profile_sha256=str(inputs["profile"]["sha256"]),
+            validation_rules_version=IB_VALIDATION_RULES_VERSION,
+            host_guid_sha256=str(host_guid["guid_sha256"]) if host_guid is not None else None,
+        )
         record: dict[str, object] = {
             "schema": "ib-report-provenance-v1",
             "report": _identity(report),
             "cvt": cvt_record["cvt"],
             "expected_topology_sha256": cvt_record["cvt"]["sha256"],
-            "cvt_provenance_sha256": _regular_digest(sidecar_path(cvt)),
+            "cvt_provenance_sha256": cvt_prov_sha,
             "actual": inputs["actual"],
             "profile": inputs["profile"],
+            "validation_rules_version": IB_VALIDATION_RULES_VERSION,
+            "sources_sha256": sources_sha,
         }
+        if host_guid is not None:
+            record["host_interfaces_guid"] = host_guid
         _publish(sidecar_path(report), record, parent_fd)
         return record
 
 
-def read_report_provenance(report: Path) -> dict[str, object]:
+def read_report_provenance(
+    report: Path,
+    *,
+    host_interfaces: Path | None = None,
+) -> dict[str, object]:
     record = _load(sidecar_path(report))
     required = {
         "schema", "report", "cvt", "expected_topology_sha256",
         "cvt_provenance_sha256", "actual", "profile",
+        "validation_rules_version", "sources_sha256",
     }
-    if set(record) != required or record["schema"] != "ib-report-provenance-v1":
+    optional = {"host_interfaces_guid"}
+    if not (required <= set(record) <= (required | optional)) or record["schema"] != "ib-report-provenance-v1":
         raise ProvenanceError("invalid IB report provenance schema")
+    if record.get("validation_rules_version") != IB_VALIDATION_RULES_VERSION:
+        raise ProvenanceError("IB report validation_rules_version changed; rerun validation")
+    if not isinstance(record.get("sources_sha256"), str) or not SHA256_RE.fullmatch(record["sources_sha256"]):
+        raise ProvenanceError("invalid IB report sources_sha256")
+    recorded_host_guid = record.get("host_interfaces_guid")
+    if recorded_host_guid is not None:
+        _check_host_guid_summary_shape(recorded_host_guid)
     _same_file_identity(record["report"], "report")
     _check_report_sheets(report)
     if _identity(report)["resolved_path"] != record["report"]["resolved_path"]:
@@ -742,8 +1042,29 @@ def read_report_provenance(report: Path) -> dict[str, object]:
     cvt_record = read_cvt_provenance(cvt_path)
     if cvt_record["cvt"] != cvt_identity:
         raise ProvenanceError("report CVT identity does not match producer")
-    if _regular_digest(sidecar_path(cvt_path)) != record["cvt_provenance_sha256"]:
+    cvt_prov_sha = _regular_digest(sidecar_path(cvt_path))
+    if cvt_prov_sha != record["cvt_provenance_sha256"]:
         raise ProvenanceError("CVT provenance changed after report")
-    _same_file_identity(record["actual"], "actual", allow_directory=True)
-    _same_file_identity(record["profile"], "profile")
+    actual_sha = _same_file_identity(record["actual"], "actual", allow_directory=True)
+    profile_sha = _same_file_identity(record["profile"], "profile")
+
+    eff_hi = host_interfaces
+    if eff_hi is None and isinstance(recorded_host_guid, dict):
+        eff_hi = Path(str(recorded_host_guid["path"]))
+    live_host_guid = capture_host_interfaces_guid_summary(
+        cvt_path, host_interfaces=eff_hi, cvt_record=cvt_record
+    )
+    if live_host_guid != recorded_host_guid:
+        raise ProvenanceError("04-host-interfaces.csv guid digest changed since IB report")
+
+    expected_sources_sha = compute_report_sources_sha256(
+        expected_topology_sha256=cvt_digest,
+        cvt_provenance_sha256=cvt_prov_sha,
+        actual_sha256=actual_sha,
+        profile_sha256=profile_sha,
+        validation_rules_version=IB_VALIDATION_RULES_VERSION,
+        host_guid_sha256=str(live_host_guid["guid_sha256"]) if live_host_guid is not None else None,
+    )
+    if record["sources_sha256"] != expected_sources_sha:
+        raise ProvenanceError("IB report sources_sha256 mismatch")
     return record

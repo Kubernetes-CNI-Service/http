@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from lib.snapshot import DataIncompleteError, parse_aports_file
+
 # Matches "START_<NAME>" at start of line; captures the section name.
 _SECTION_RE = re.compile(r"^START_(.+)$", re.MULTILINE)
 
@@ -135,5 +137,9 @@ def list_sections(db_csv_path: Path) -> list[str]:
 
 
 def is_xdr(ibdiagnet_dir: Path) -> bool:
-    """Return True if the ibdiagnet folder contains ibdiagnet2.aports (XDR/multi-plane fabric)."""
-    return (ibdiagnet_dir / "ibdiagnet2.aports").exists()
+    """Return True if the ibdiagnet folder contains a valid ibdiagnet2.aports (XDR/multi-plane fabric)."""
+    aports = Path(ibdiagnet_dir) / "ibdiagnet2.aports"
+    if not os.path.lexists(aports):
+        return False
+    parse_aports_file(aports)
+    return True

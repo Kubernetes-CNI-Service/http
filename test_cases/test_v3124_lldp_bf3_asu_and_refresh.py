@@ -622,10 +622,12 @@ class AnalyzeLldpBf3ShortAliasAndSummaryTests(unittest.TestCase):
 
         payload = json.loads(payload_json.read_text(encoding="utf-8"))
         matching = {r["interface_a"]: r for r in payload["matching_links"]}
+        loose_matching = {r["interface_a"]: r for r in payload["loose_matching_links"]}
         miswired = {r["interface_a"]: r for r in payload["miswired_links"]}
-        self.assertIn("swp1", matching)
-        self.assertEqual("CONFIRMED_HOST_MAC", matching["swp1"]["status"])
-        self.assertIn("su03-601:enP22s22f0np0", matching["swp1"]["detail"])
+        self.assertEqual({}, matching)
+        self.assertIn("swp1", loose_matching)
+        self.assertEqual("CONFIRMED_HOST_MAC", loose_matching["swp1"]["status"])
+        self.assertIn("su03-601:enP22s22f0np0", loose_matching["swp1"]["detail"])
 
         for p in ("swp2", "swp3", "swp4", "swp5"):
             self.assertIn(p, miswired)
