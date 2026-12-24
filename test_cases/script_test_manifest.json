@@ -233,7 +233,8 @@
         "test_cases.test_v3123_fb13_lifecycle_load_unload",
         "test_cases.test_v3124_mk24a_core",
         "test_cases.test_v3124_infra_ubuntu2604_cgi",
-        "test_cases.test_v3124_load_home_acl_and_perms"
+        "test_cases.test_v3124_load_home_acl_and_perms",
+        "test_cases.test_v3125_lifecycle_diff_and_hotfix"
       ]
     },
     {
@@ -937,6 +938,7 @@
     "tools/project_contract.py": "tools/project_contract.py",
     "tools/project_loader.py": "tools/project_loader.py",
     "tools/project_pointer.py": "tools/project_pointer.py",
+    "tools/release_publisher.py": "tools/release_publisher.py",
     "tools/ssh_key_preparation.py": "tools/ssh_key_preparation.py",
     "tools/storage_budget.py": "tools/storage_budget.py",
     "tools/tar-for-download.py": "tools/tar-for-download.py",
@@ -3980,6 +3982,24 @@
       ],
       "tests": [
         "test_cases.test_v3125_auto_scheduler_and_ram_auth"
+      ]
+    },
+    {
+      "id": "v3125_lifecycle_diff_and_hotfix_direct",
+      "paths": [
+        "tools/release_publisher.py",
+        "tools/device_lifecycle.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/hotfix.py",
+        "tools/http-doctor.py",
+        "tools/project_contract.py",
+        "tools/generation_report.py",
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "ztp/manual-ztp.py",
+        "monitor/tools/auto_schedule_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_lifecycle_diff_and_hotfix"
       ]
     }
   ],
@@ -7457,6 +7477,24 @@
       ],
       "tests": [
         "test_cases.test_v3125_auto_scheduler_and_ram_auth"
+      ]
+    },
+    {
+      "id": "v3125_lifecycle_diff_and_hotfix_workflow",
+      "members": [
+        "tools/release_publisher.py",
+        "tools/device_lifecycle.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/hotfix.py",
+        "tools/http-doctor.py",
+        "tools/project_contract.py",
+        "tools/generation_report.py",
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "ztp/manual-ztp.py",
+        "monitor/tools/auto_schedule_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_lifecycle_diff_and_hotfix"
       ]
     }
   ],
