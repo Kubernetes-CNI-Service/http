@@ -195,6 +195,47 @@ def _load_tool_module(name: str):
     return module
 
 
+def _load_monitor_tool_module(name: str):
+    """Load `monitor.tools.<name>` cleanly in both repository checkouts and minimal staged test trees."""
+    cache_key = f"monitor.tools.{name}"
+    cached = _TOOL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    candidates = [HTTP_ROOT / "monitor" / "tools" / f"{name}.py"]
+    try:
+        parser_root = PARSER.resolve().parent.parent
+        candidates.append(parser_root / "monitor" / "tools" / f"{name}.py")
+    except OSError:
+        pass
+    target = next((path for path in candidates if path.is_file()), None)
+    if target is None:
+        module = importlib.import_module(cache_key)
+        _TOOL_CACHE[cache_key] = module
+        return module
+    repo_root = str(target.parent.parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        module = importlib.import_module(cache_key)
+    except ModuleNotFoundError:
+        if name == "switch_status_xlsx":
+            _load_monitor_tool_module("health_classifier")
+        spec = importlib.util.spec_from_file_location(cache_key, target)
+        if spec is None or spec.loader is None:
+            raise InputError(f"cannot load {target}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[cache_key] = module
+        spec.loader.exec_module(module)
+    _TOOL_CACHE[cache_key] = module
+    return module
+
+
+def normalize_english_reason(raw: object, default: str = "") -> str:
+    """Normalize exported collection/status reason strings into clean English ASCII (`R25-05/11`)."""
+    xlsx_mod = _load_monitor_tool_module("switch_status_xlsx")
+    return xlsx_mod.normalize_switch_reason_ascii(raw, default)
+
+
 def format_host_list(hostnames: Iterable[str]) -> str:
     """Format a pure same-status terminal host list via `tools.hostname_ranges.compress` (WP-5)."""
     ranges = _load_tool_module("hostname_ranges")
@@ -1286,17 +1327,25 @@ def ufm_health_issue(info: dict, *, hardware: bool) -> dict | None:
     warning; that warning alone is not a second problem."""
     health = str(info.get("health") or "").casefold()
     summary = str(info.get("ha_summary") or "")
-    if summary and summary not in {"未就绪", "Not Ready", "-"}:  # apply_ufm_ha_status ran for this UFM
+    if summary and summary not in {"\u672a\u5c31\u7eea", "Not Ready", "-"}:  # apply_ufm_ha_status ran for this UFM
         if info.get("ha_ok"):
             return None
         state = health if health in ("error", "warning") else "warning"
-        sep = " | " if " | " in summary else " · "
-        role, _, online = summary.partition(sep)
-        text = f"UFM HA {state}: {UFM_HA_ROLES.get(role.strip(), role.strip().lower())}"
+        norm_summary = normalize_english_reason(summary, "")
+        sep = " | " if " | " in norm_summary else " \u00b7 "
+        role, _, online = norm_summary.partition(sep)
+        role_txt = UFM_HA_ROLES.get(role.strip(), normalize_english_reason(role.strip(), "").lower())
+        text = f"UFM HA {state}: {role_txt}"
         if online.strip():
-            text += ", " + online.strip().replace("在线", "online").replace("Online", "online")
-        return dict(kind="ha", component="ufm-ha", state=state, priority="High" if state == "error" else "Medium",
-                    text=text, detail=str(info.get("ha_detail") or ""))
+            text += ", " + normalize_english_reason(online.strip(), "").replace("Online", "online")
+        return dict(
+            kind="ha",
+            component="ufm-ha",
+            state=state,
+            priority="High" if state == "error" else "Medium",
+            text=normalize_english_reason(text, f"UFM HA {state}"),
+            detail=normalize_english_reason(info.get("ha_detail"), ""),
+        )
     if health == "error":
         return dict(kind="health", component="ufm-enterprise", state=health, priority="High",
                     text="UFM service ufm-enterprise: failed")
@@ -1341,28 +1390,60 @@ def _archive_subset_planned(archive: Path | None) -> set[str] | None:
 
 
 def is_sn2201_m_model(info: object) -> bool:
-    """Return True when switch model/system_type matches DC-busbar `SN2201_M` (`#10`)."""
-    if isinstance(info, dict):
-        raw = str(info.get("model") or info.get("system_type") or "")
-    else:
-        raw = str(info or "")
-    return "SN2201_M" in raw.strip().upper()
+    """Return True when switch model/system_type matches DC-busbar `SN2201_M` (`R25-04`)."""
+    hc = _load_monitor_tool_module("health_classifier")
+    return hc.is_sn2201_m_model(info)
 
 
-def _is_psu_only_health_reason(info: dict) -> bool:
-    """Return True when `system_health_reason` is non-empty and every reported item is a PSU entry."""
-    reason = str(info.get("system_health_reason") or "").strip()
-    if not reason or reason.casefold() == "no data":
-        return False
-    parts = [p.strip() for p in reason.split(";") if p.strip()]
-    return bool(parts) and all(re.match(r"^psu\d*(?:[-_/:\s]|$)", p, re.IGNORECASE) for p in parts)
+def _is_psu_only_health_reason(info: object) -> bool:
+    """Delegate PSU-only reason check to `health_classifier._is_psu_only_reason` (`R25-04`)."""
+    hc = _load_monitor_tool_module("health_classifier")
+    reason = str(info.get("system_health_reason") or "") if isinstance(info, dict) else str(info or "")
+    return hc._is_psu_only_reason(reason)
+
+
+def _normalize_switch_snapshot_step0(info: dict, *, ufm: bool) -> dict:
+    """Step-0 `SN2201_M` DC-busbar `PSU == '-'` normalization aligned with `health_classifier.py`."""
+    if ufm or not isinstance(info, dict) or not is_sn2201_m_model(info):
+        return info
+    hc = _load_monitor_tool_module("health_classifier")
+    norm = dict(info)
+    norm["psu_ok"] = 0
+    norm["psu_fail"] = 0
+    norm["psu_temperatures"] = []
+    norm["psu_temperature_details"] = []
+    norm["inventory_components"] = [
+        c for c in (info.get("inventory_components") or [])
+        if not (isinstance(c, dict) and str(c.get("type") or "").strip().casefold() == "psu")
+    ]
+    fan_bad = any(
+        isinstance(c, dict)
+        and str(c.get("type") or "").strip().casefold() == "fan"
+        and str(c.get("state") or "").strip().casefold() not in {"", "ok"}
+        for c in norm["inventory_components"]
+    ) or int(info.get("fan_fail") or 0) > 0
+    temp_bad = any(temperature_issue(s) is not None for s in (info.get("asic_temperature_details") or []))
+    eff_health = hc.compute_effective_switch_health(
+        info.get("health"),
+        model=info,
+        psu="-",
+        fan="fail" if fan_bad else "ok",
+        temp="crit" if temp_bad else "ok",
+        leaking=str(info.get("leakage_status") or ""),
+        system_health_reason=str(info.get("system_health_reason") or ""),
+    )
+    if eff_health.sn2201_dc_psu_exempted:
+        norm["health"] = "ok"
+        norm["sn2201_dc_psu_exempted"] = True
+    return norm
 
 
 def device_issues(info: dict, *, ufm: bool) -> list[dict]:
+    hc = _load_monitor_tool_module("health_classifier")
     issues = []
     hardware = False
     is_nvl = str(info.get("sw_type") or "").upper() in {"NVL", "NVLINK"}
-    is_sn2201_m = (not ufm) and is_sn2201_m_model(info)
+    is_sn2201_m = (not ufm) and hc.is_sn2201_m_model(info)
     absent_states = {"n/a", "na", "absent", "not present", "not-present", "none", "-", "removed"}
     for component in info.get("inventory_components") or []:
         kind = component.get("type")
@@ -1373,8 +1454,10 @@ def device_issues(info: dict, *, ufm: bool) -> list[dict]:
             if is_nvl and state.strip().casefold() in absent_states and int(info.get(f"{kind}_ok") or 0) == 0:
                 continue
             hardware = True
-            issues.append(dict(kind=kind, component=component.get("name", ""), state=state, priority="High",
-                               text=f'{component.get("name", kind.upper())}: state={state}'))
+            comp_name = normalize_english_reason(component.get("name", kind.upper()), str(kind).upper())
+            state_txt = normalize_english_reason(state, state)
+            issues.append(dict(kind=kind, component=component.get("name", ""), state=state_txt, priority="High",
+                               text=f"{comp_name}: state={state_txt}"))
     temp_sensors = list(info.get("asic_temperature_details") or []) + (
         [] if is_sn2201_m else list(info.get("psu_temperature_details") or [])
     )
@@ -1395,7 +1478,7 @@ def device_issues(info: dict, *, ufm: bool) -> list[dict]:
                 component="leakage",
                 state="leak",
                 priority="Critical",
-                text=f"Leakage sensor alert: {detail_txt}",
+                text=f"Leakage sensor alert: {normalize_english_reason(detail_txt, detail_txt)}",
             )
         )
     health = str(info.get("health") or "").casefold()
@@ -1403,9 +1486,31 @@ def device_issues(info: dict, *, ufm: bool) -> list[dict]:
         issue = ufm_health_issue(info, hardware=hardware)
         if issue is not None:
             issues.append(issue)
-    elif health == "not ok" and not (is_sn2201_m and not hardware and not issues and _is_psu_only_health_reason(info)):
-        issues.append(dict(kind="health", component="system", state=health, priority="High",
-                           text="System health: not ok"))
+    else:
+        eff_health = hc.compute_effective_switch_health(
+            info.get("health"),
+            model=info,
+            psu=(
+                "-"
+                if is_sn2201_m
+                else (
+                    "fail"
+                    if any(i["kind"] == "psu" for i in issues) or int(info.get("psu_fail") or 0) > 0
+                    else ("ok" if int(info.get("psu_ok") or 0) > 0 else "-")
+                )
+            ),
+            fan="fail" if any(i["kind"] == "fan" for i in issues) or int(info.get("fan_fail") or 0) > 0 else "ok",
+            temp="crit" if any(i["kind"] == "temperature" for i in issues) else "ok",
+            leaking=(
+                "leak"
+                if any(i["kind"] == "leakage" for i in issues) or str(info.get("leakage_status") or "").casefold() == "leak"
+                else ""
+            ),
+            system_health_reason=str(info.get("system_health_reason") or ""),
+        )
+        if health and health != "ok" and eff_health.health_observed and not eff_health.effective_health_ok:
+            issues.append(dict(kind="health", component="system", state=health, priority="High",
+                               text="System health: not ok"))
     return issues
 
 
@@ -1431,6 +1536,8 @@ def collected(parser, archive: Path, *, ufm: bool, family: str = "") -> tuple[li
                 parsed = parser.parse_info_file(name, text, when, family=family)
             else:
                 parsed = parser.parse_info_file(name, text, when)
+            if not ufm:
+                parsed = _normalize_switch_snapshot_step0(parsed, ufm=False)
             parsed["_source_member"] = f"{name}.info"
             parsed["_mac_hints"] = _extract_snapshot_mac_hints(parser, text)
             if not ufm:
@@ -2089,6 +2196,7 @@ def build_device_history_record(
     prior_id = (prior_record.get("physical_identity") or {}) if (inherited and prior_record) else {}
 
     if info is not None:
+        info = _normalize_switch_snapshot_step0(info, ufm=spec["ufm"])
         success_time = collected_utc or attempt_utc
         first_success_at = prior_first or success_time
         last_success_at = success_time
@@ -2124,11 +2232,12 @@ def build_device_history_record(
         last_success_source = copy.deepcopy(prior_source) if has_prior_success else None
         eff_serial = inv_serial or (normalize_serial(prior_id.get("serial")) if has_prior_success else "")
         eff_mac = inv_mac or (normalize_mgmt_mac(prior_id.get("mgmt_mac")) if has_prior_success else "")
+        norm_fail_reason = normalize_english_reason(failure_reason, "no device information was returned")
         attempt = {
             "timestamp": attempt_utc,
             "archive": archive_name,
             "status": "failed",
-            "failure_reason": failure_reason or "no device information was returned",
+            "failure_reason": norm_fail_reason,
         }
         state = classify_availability_state(collected=False, has_prior_success=has_prior_success)
         five_state = classify_five_state_status(
@@ -2516,7 +2625,7 @@ def build_bundle(
                 if archive is None
                 else "no device information was returned"
             )
-            failure_reason = ambiguity_reason or default_reason
+            failure_reason = normalize_english_reason(ambiguity_reason or default_reason, default_reason)
             issues = [
                 dict(
                     kind="not_collected",
@@ -2568,7 +2677,9 @@ def build_bundle(
             "SN": (info or {}).get("serial", "") or "",
             "Fabric": fabric(entry.get("type", ""), entry.get("template", ""), parser.short_name(host)),   # I-007 rule 8
             "Priority": priority,
-            "Issue Description": "; ".join(issue["text"] for issue in issues),
+            "Issue Description": "; ".join(
+                normalize_english_reason(issue["text"], str(issue["text"])) for issue in issues
+            ),
             "Status": STATUS,
         })
         reports.append((
@@ -2766,7 +2877,7 @@ def verify_bundle_pair_generations(
         raise BundleGenerationMismatchError(
             f"{kind}: status bundle generation mismatch "
             f"(device-status={hist_gen!r}, switch-status={issue_gen!r}); "
-            f"deferring consumption — rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
+            f"deferring consumption -- rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
         )
     return str(hist_gen)
 
@@ -2790,12 +2901,12 @@ def read_coherent_bundle(
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise BundleGenerationMismatchError(
                 f"{kind}: unreadable {label} ({target.name}: {exc}); "
-                f"deferring consumption — rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
+                f"deferring consumption -- rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
             ) from None
         if not isinstance(parsed, dict):
             raise BundleGenerationMismatchError(
                 f"{kind}: invalid {label} root in {target.name}; "
-                f"deferring consumption — rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
+                f"deferring consumption -- rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
             )
         return parsed
 

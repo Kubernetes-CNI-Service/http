@@ -14,11 +14,36 @@ Implements `.17 E2 XLSX` (`R-009` / `#21`):
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+import importlib.util
 import io
 from pathlib import Path
 import re
+import sys
 from typing import Optional
 import zipfile
+
+try:
+    from monitor.tools.health_classifier import (
+        _is_psu_only_reason as _hc_is_psu_only_reason,
+        compute_effective_switch_health,
+        is_sn2201_m_model,
+    )
+except ModuleNotFoundError:
+    _hc_path = Path(__file__).resolve().parent / "health_classifier.py"
+    _hc_spec = importlib.util.spec_from_file_location("monitor.tools.health_classifier", _hc_path)
+    assert _hc_spec is not None and _hc_spec.loader is not None
+    _hc_mod = importlib.util.module_from_spec(_hc_spec)
+    sys.modules.setdefault("monitor.tools.health_classifier", _hc_mod)
+    _hc_spec.loader.exec_module(_hc_mod)
+    _hc_is_psu_only_reason = _hc_mod._is_psu_only_reason
+    compute_effective_switch_health = _hc_mod.compute_effective_switch_health
+    is_sn2201_m_model = _hc_mod.is_sn2201_m_model
+
+
+def _is_psu_only_health_reason(sw: object) -> bool:
+    """Delegate PSU-only reason check to `health_classifier._is_psu_only_reason` (`R25-04`)."""
+    reason = str(sw.get("system_health_reason") or "") if isinstance(sw, dict) else str(sw or "")
+    return _hc_is_psu_only_reason(reason)
 
 SHEET_NAME = "Switch Status"
 
@@ -147,30 +172,162 @@ def _plain_bgp_text(sw: dict) -> str:
     return f"{est}/{total} ({down} down)" if down else f"{est}/{total}"
 
 
+_UNICODE_HEX_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_NON_ASCII_RUN_RE = re.compile(r"[^\x00-\x7f]+")
+_PAGE_RED_WITHOUT_THRESHOLD_C = 85.0
+
+_REASON_ASCII_SUBS: tuple[tuple[str, str], ...] = (
+    ("\uff08\u65e0\u6570\u636e\uff09", "(No Data)"),
+    ("\uff08\u8bfb\u53d6\u5931\u8d25\uff09", "(Read Error)"),
+    ("\uff08\u5f53\u524d\u73af\u5883\u672a\u9009\u62e9\uff09", "(Not Selected)"),
+    ("\u672c\u6279\u6b21\u672a\u8fd4\u56de UFM \u91c7\u96c6\u6587\u4ef6", "No UFM snapshot returned in current batch"),
+    ("\u672c\u6279\u6b21\u672a\u8fd4\u56de\u91c7\u96c6\u6587\u4ef6", "No snapshot returned in current batch"),
+    ("\u672c\u8f6e\u672a\u8fd4\u56de\u91c7\u96c6\u6570\u636e", "No snapshot returned in current round"),
+    ("\u672c\u8f6e\u672a\u9009\u4e2d\u91c7\u96c6\u4e14\u8bb0\u5f55\u671f\u5185\u5c1a\u65e0\u6210\u529f\u91c7\u96c6", "Not selected in current round; no prior successful snapshot"),
+    ("\u672c\u8f6e\u672a\u9009\u4e2d\u91c7\u96c6\uff1b\u4fdd\u7559\u4e0a\u6b21\u79bb\u7ebf\u8bb0\u5f55", "Not selected in current round; keeping last offline state"),
+    ("\u672c\u8f6e\u672a\u9009\u4e2d\u91c7\u96c6", "Not selected in current round"),
+    ("\u6e05\u5355\u91cc\u6ca1\u6709\u8fd9\u7c7b\u8bbe\u5907", "No devices of this type in inventory"),
+    ("bringup \u8fd0\u884c\u4e2d\u4e14\u72b6\u6001\u4e0d\u53ef\u8bfb\uff0c\u6682\u7f13\u672c\u8f6e IB \u91c7\u96c6", "Bringup in progress (state unreadable); IB collection deferred"),
+    ("bringup \u8fd0\u884c\u4e2d\uff0c\u5f53\u524d\u65e0\u53ef\u91c7\u96c6 IB/UFM \u8bbe\u5907", "Bringup in progress; no eligible IB/UFM devices to collect"),
+    ("bringup \u8fd0\u884c\u4e2d\uff0c\u5f53\u524d\u65e0\u53ef\u91c7\u96c6 IB \u8bbe\u5907", "Bringup in progress; no eligible IB devices to collect"),
+    ("bringup \u8fd0\u884c\u4e2d", "Bringup in progress"),
+    ("\u62d3\u6251\u6821\u9a8c\u672a\u901a\u8fc7\u6216\u7f3a\u5c11\u9884\u671f DOT", "Topology check failed or expected DOT is missing"),
+    ("\u5c1a\u672a\u5b8c\u6210 SSH \u8eab\u4efd\u6821\u9a8c", "SSH identity verification pending"),
+    ("\u5c1a\u672a\u53d6\u5f97\u53ef\u9a8c\u8bc1\u7684 SSH \u5730\u5740", "Verified SSH address unavailable"),
+    ("\u5c1a\u672a\u901a\u8fc7 SSH \u8eab\u4efd\u6821\u9a8c\uff0c\u4e0d\u80fd\u4fe1\u4efb\u8fdc\u7aef\u65f6\u95f4", "SSH identity not yet verified; remote clock untrusted"),
+    ("SSH \u8eab\u4efd\u5df2\u9a8c\u8bc1\uff0c\u4f46\u8fdc\u7aef\u672a\u8fd4\u56de\u6709\u6548\u65f6\u95f4\u6233", "SSH identity verified, but remote host returned no valid timestamp"),
+    ("eth0(DHCP\u8fc7\u6e21)", "eth0(DHCP-transit)"),
+    ("(DHCP\u8fc7\u6e21)", "(DHCP-transit)"),
+    ("DHCP\u52a8\u6001", "DHCP-dynamic"),
+    ("IP=\u672a\u5206\u914d", "IP=Unassigned"),
+    ("\u5df2\u6536\u5230 DHCP \u8bf7\u6c42\uff0c\u7b49\u5f85\u5730\u5740\u5206\u914d", "DHCP request received; awaiting IP lease"),
+    ("\u52a8\u6001 DHCP \u5730\u5740 ", "Dynamic DHCP IP "),
+    ("\u6536\u5230 DHCPNAK", "Received DHCPNAK"),
+    ("\u8bbe\u5907\u8eab\u4efd\u6821\u9a8c\u5931\u8d25", "Device identity verification failed"),
+    ("\u5df2\u7531\u4ea4\u6362\u673a ZTP \u65e5\u5fd7\u786e\u8ba4 bootstrap \u6267\u884c", "Bootstrap confirmed via switch ZTP log"),
+    ("ZTP \u7f51\u7edc\u68c0\u67e5\u901a\u8fc7", "ZTP network check passed"),
+    ("ZTP \u65e0\u6cd5\u8bbf\u95ee\u7ba1\u7406\u670d\u52a1\u5668", "ZTP cannot reach management server"),
+    ("\u8fd0\u884c\u7248\u672c\u5339\u914d", "Running OS version matches target"),
+    ("\u7248\u672c\u4e0d\u5339\u914d\uff0c\u5df2\u6309 no-upgrade \u7ee7\u7eed", "OS version mismatch; continuing per no-upgrade"),
+    ("\u6b63\u5728\u5b89\u88c5\u76ee\u6807\u955c\u50cf", "Installing target OS image"),
+    ("\u4ea4\u6362\u673a\u5df2\u4e0b\u8f7d\u4e13\u7528 YAML", "Dedicated YAML fetched"),
+    ("\u4e13\u7528 YAML apply/save \u6210\u529f", "Dedicated YAML applied & saved"),
+    ("\u672a\u5b89\u88c5\u6709\u6548\u516c\u94a5", "No valid SSH public key installed"),
+    ("eth0_mac \u683c\u5f0f\u65e0\u6548", "Invalid eth0_mac format"),
+    ("sn \u683c\u5f0f\u65e0\u6548", "Invalid serial number format"),
+    ("MAC \u4e0d\u7b26", "MAC mismatch"),
+    ("SN \u4e0d\u7b26", "Serial number mismatch"),
+    ("hostname \u4e0d\u7b26", "Hostname mismatch"),
+    ("\u5feb\u7167\u8eab\u4efd\u6838\u9a8c\u5931\u8d25", "Snapshot identity verification failed"),
+    ("\u6ca1\u6709\u53d6\u56de\u4efb\u4f55 UFM \u5feb\u7167", "No UFM snapshot retrieved"),
+    ("\u6ca1\u6709\u751f\u6210 ufm-info \u5feb\u7167", "No ufm-info snapshot generated"),
+    ("\u6ca1\u6709\u751f\u6210 HA \u72b6\u6001", "No UFM HA status generated"),
+    ("\u53d6\u56de HA \u72b6\u6001\u5931\u8d25\u6216\u4e0d\u5b8c\u6574", "Failed to retrieve complete UFM HA status"),
+    ("\u53d6\u56de ufm-info \u5feb\u7167\u5931\u8d25", "Failed to retrieve ufm-info snapshot"),
+    ("\u767b\u5f55 VIP ", "SSH login to VIP "),
+    ("\u767b\u5f55\u5931\u8d25", "SSH login failed"),
+    ("\u8ba4\u8bc1\u5931\u8d25", "Authentication failed"),
+    ("\u8fde\u63a5\u8d85\u65f6", "Connection timed out"),
+    ("\u8d85\u65f6\uff0c\u90e8\u5206\u7ed3\u679c", "timed out, partial output"),
+    ("\u8d85\u65f6", "timed out"),
+    ("\u65e0\u5e94\u7b54", "no response"),
+    ("\u672a\u77e5\u9519\u8bef", "Unknown error"),
+    ("\u4e0d\u5728\u96c6\u7fa4", "Not in Cluster"),
+    ("\u672a\u5c31\u7eea", "Not Ready"),
+    ("\u4e3b \u00b7 \u5728\u7ebf", "Primary | Online"),
+    ("\u5907 \u00b7 \u5728\u7ebf", "Standby | Online"),
+    ("\u79bb\u7ebf", "Offline"),
+    ("\u5728\u7ebf", "Online"),
+    ("\u4e3b", "Primary"),
+    ("\u5907", "Standby"),
+    ("\u5931\u8d25", "failed"),
+    (" \u00b7 ", " | "),
+    ("\u00b7", "|"),
+    ("\u2014", "-"),
+    ("\u2013", "-"),
+    ("\u2193", " down"),
+    ("\u2191", " up"),
+    ("\u2192", "->"),
+    ("\u2190", "<-"),
+    ("\u2194", "<->"),
+    ("\u00d7", "x"),
+    ("\u00b1", "+/-"),
+    ("\u00b0C", "C"),
+    ("\u00b0", " deg"),
+    ("\uff08", " ("),
+    ("\uff09", ")"),
+    ("\uff1a", ": "),
+    ("\uff1b", "; "),
+    ("\uff0c", ", "),
+    ("\u3002", "."),
+    ("\u3001", ", "),
+    ("\u2026", "..."),
+)
+
+
+def normalize_switch_reason_ascii(raw: object, default: str = "") -> str:
+    """Normalize collection/status reason text into clean English ASCII (`R25-05/11`)."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return default
+    if txt.isascii() and "\\u" not in txt:
+        return txt
+    if "\\u" in txt:
+        txt = _UNICODE_HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), txt)
+    for src, dst in _REASON_ASCII_SUBS:
+        if src in txt:
+            txt = txt.replace(src, dst)
+    if not txt.isascii():
+        txt = _NON_ASCII_RUN_RE.sub(" ", txt)
+        txt = re.sub(r"\s+([,;:.)\]])", r"\1", txt)
+        txt = re.sub(r"([(\[])\s+", r"\1", txt)
+        txt = re.sub(r"(?:^[;:,|\-\s]+|[;:,|\-\s]+$)", "", txt)
+    txt = re.sub(r" {2,}", " ", txt).strip()
+    return txt or default
+
+
+def _ascii_cell_text(raw: object, default: str = "-") -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return default
+    if txt.isascii() and "\\u" not in txt:
+        return txt
+    return normalize_switch_reason_ascii(txt, default)
+
+
 def _normalize_ufm_ha_text(raw: object) -> str:
     txt = str(raw or "").strip()
-    if not txt or txt in {"未就绪", "Not Ready", "-"}:
+    if not txt or txt in {"\u672a\u5c31\u7eea", "Not Ready", "-"}:
         return "Not Ready"
-    for zh, en in (("不在集群", "Not in Cluster"), ("离线", "Offline"), ("主", "Primary"), ("备", "Standby"), ("在线", "Online")):
-        txt = txt.replace(zh, en)
-    return txt.replace(" · ", " | ").replace("—", "-")
+    norm = normalize_switch_reason_ascii(txt, "Not Ready")
+    return norm if norm and norm != "-" else "Not Ready"
 
 
-def is_sn2201_m_model(sw: object) -> bool:
-    """Return True when switch model/system_type matches DC-busbar `SN2201_M` (`#10`)."""
-    if isinstance(sw, dict):
-        raw = str(sw.get("model") or sw.get("system_type") or "")
-    else:
-        raw = str(sw or "")
-    return "SN2201_M" in raw.strip().upper()
-
-
-def _is_psu_only_health_reason(sw: dict) -> bool:
-    reason = str(sw.get("system_health_reason") or "").strip()
-    if not reason or reason.casefold() == "no data":
+def _sensor_has_fault(sensor: object) -> bool:
+    if not isinstance(sensor, dict):
         return False
-    parts = [p.strip() for p in reason.split(";") if p.strip()]
-    return bool(parts) and all(re.match(r"^psu\d*(?:[-_/:\s]|$)", p, re.IGNORECASE) for p in parts)
+    state = str(sensor.get("state") or "").strip().casefold()
+    if state and state not in {"ok", "normal"}:
+        return True
+    try:
+        cur = None if sensor.get("current") is None else float(sensor["current"])
+    except (TypeError, ValueError):
+        cur = None
+    try:
+        crit = None if sensor.get("critical") is None else float(sensor["critical"])
+    except (TypeError, ValueError):
+        crit = None
+    try:
+        max_t = None if sensor.get("maximum") is None else float(sensor["maximum"])
+    except (TypeError, ValueError):
+        max_t = None
+    if cur is not None and crit is not None and cur >= crit:
+        return True
+    if cur is not None and max_t is not None and cur >= max_t:
+        return True
+    if cur is not None and max_t is None and crit is None and cur >= _PAGE_RED_WITHOUT_THRESHOLD_C:
+        return True
+    return False
 
 
 def _resolve_nvl_ha_text(sw: dict) -> str:
@@ -182,7 +339,7 @@ def _resolve_nvl_ha_text(sw: dict) -> str:
     nmx_ha = str(sw.get("nmx_ha") or "").strip()
     if nmx_ha in {"nmx-c/nmx-t", "nmx-c", "nmx-t", "-"}:
         return nmx_ha
-    raw_st = str(sw.get("nmx_status") or "-").replace("—", "-").strip()
+    raw_st = str(sw.get("nmx_status") or "-").replace("\u2014", "-").strip()
     if raw_st in {"nmx-c/nmx-t", "nmx-c", "nmx-t"}:
         return raw_st
     if raw_st == "No":
@@ -213,18 +370,8 @@ def _plain_bond_text(sw: dict) -> str:
     return " / ".join(parts) if parts else "-"
 
 
-_BUILTIN_REASON_MAP = {
-    "本批次未返回采集文件": "No snapshot returned in current batch",
-    "本批次未返回 UFM 采集文件": "No UFM snapshot returned in current batch",
-    "本轮未返回采集数据": "No snapshot returned in current round",
-    "本轮未选中采集且记录期内尚无成功采集": "Not selected in current round; no prior successful snapshot",
-    "本轮未选中采集；保留上次离线记录": "Not selected in current round; keeping last offline state",
-}
-
-
 def _norm_reason(raw: object, default: str) -> str:
-    txt = str(raw or "").strip() or default
-    return _BUILTIN_REASON_MAP.get(txt, txt).replace("—", "-").replace("；", "; ").replace("：", ": ")
+    return normalize_switch_reason_ascii(raw, default)
 
 
 def format_switch_xlsx_row(
@@ -242,21 +389,23 @@ def format_switch_xlsx_row(
     )
     h = str(sw.get("health") or "").lower()
     is_missing = h == "missing" and avail != "Offline"
-    hostname = str(sw.get("hostname") or "-").replace("—", "-")
-    serial = str(sw.get("serial") or "-").replace("—", "-")
-    uptime = str(sw.get("uptime") or "-").replace("—", "-")
-    c_time = str(sw.get("collect_time") or sw.get("collection_attempt_time") or "-").replace("—", "-")
+    hostname = _ascii_cell_text(sw.get("hostname"), "-")
+    serial = _ascii_cell_text(sw.get("serial"), "-")
+    uptime = _ascii_cell_text(sw.get("uptime"), "-")
+    c_time = _ascii_cell_text(sw.get("collect_time") or sw.get("collection_attempt_time"), "-")
 
     sn2201_m = sw.get("sw_type") != "UFM" and is_sn2201_m_model(sw)
-    eff_h = (
-        "ok"
-        if (sn2201_m and h == "not ok" and int(sw.get("fan_fail") or 0) == 0 and _is_psu_only_health_reason(sw))
-        else h
+    psu_cell = "-" if sn2201_m else _plain_component_summary(sw, "psu")
+    fan_cell = _plain_component_summary(sw, "fan")
+    temp_sensors = list(sw.get("asic_temperature_details") or []) + (
+        [] if sn2201_m else list(sw.get("psu_temperature_details") or [])
     )
+    has_temp_fault = any(_sensor_has_fault(s) for s in temp_sensors)
+
     if avail == "Offline":
         health_text = "Offline"
-        last_disp = str(sw.get("last_success_display") or sw.get("collect_time") or "-").replace("—", "-")
-        elapsed_raw = str(sw.get("offline_elapsed_text") or "").strip()
+        last_disp = _ascii_cell_text(sw.get("last_success_display") or sw.get("collect_time"), "-")
+        elapsed_raw = _ascii_cell_text(sw.get("offline_elapsed_text"), "")
         elapsed_part = f" ({elapsed_raw} ago)" if elapsed_raw else ""
         reason_disp = _norm_reason(sw.get("collection_error"), "No snapshot returned in current round")
         collect_text = f"Offline | Last OK {last_disp}{elapsed_part} (Cached; missed: {reason_disp})"
@@ -265,16 +414,26 @@ def format_switch_xlsx_row(
         attempted = bool(sw.get("collection_attempted", True))
         reason_disp = _norm_reason(sw.get("collection_error"), "No snapshot returned in current batch")
         collect_text = f"{'Failed' if attempted else 'Not Started'} | {c_time} (MISSING: {reason_disp})"
+    elif sw.get("sw_type") == "UFM":
+        health_text = h.upper() if h else "N/A"
+        collect_text = f"OK | {c_time}"
     else:
-        health_text = (
-            (eff_h.upper() if eff_h else "N/A") if sw.get("sw_type") == "UFM"
-            else ("OK" if eff_h == "ok" else "NOT OK")
+        eff_res = compute_effective_switch_health(
+            sw.get("health"),
+            model=sw,
+            psu=psu_cell,
+            fan=fan_cell,
+            temp="crit" if has_temp_fault else "ok",
+            leaking=str(sw.get("leakage_status") or ""),
+            system_health_reason=str(sw.get("system_health_reason") or ""),
         )
+        eff_ok = eff_res.effective_health_ok and not (not sn2201_m and int(sw.get("psu_fail") or 0) > 0)
+        health_text = "OK" if eff_ok else "NOT OK"
         collect_text = f"OK | {c_time}"
 
     if is_missing:
         return [
-            category_label, hostname, serial,
+            _ascii_cell_text(category_label, "-"), hostname, serial,
             *(["-"] * 16),
             health_text, uptime, collect_text,
         ]
@@ -308,18 +467,18 @@ def format_switch_xlsx_row(
     mem_val = sw.get("mem_use")
     ntp_val = sw.get("ntp_sync")
     return [
-        category_label,
+        _ascii_cell_text(category_label, "-"),
         hostname,
         serial,
-        str(sw.get("model") or sw.get("system_type") or "-").replace("—", "-"),
-        str(sw.get("version") or "-").replace("—", "-"),
-        str(sw.get("bios_version") or "-").replace("—", "-"),
-        str(sw.get("ssd_version") or "-").replace("—", "-").replace("×", "x"),
-        str(sw.get("asic_version") or "-").replace("—", "-").replace("×", "x"),
+        _ascii_cell_text(sw.get("model") or sw.get("system_type"), "-"),
+        _ascii_cell_text(sw.get("version"), "-"),
+        _ascii_cell_text(sw.get("bios_version"), "-"),
+        _ascii_cell_text(sw.get("ssd_version"), "-"),
+        _ascii_cell_text(sw.get("asic_version"), "-"),
         _plain_temperature_text(sw.get("asic_temperature_details", []), sw.get("asic_temperatures", [])),
         "-" if sn2201_m else _plain_temperature_text(sw.get("psu_temperature_details", []), sw.get("psu_temperatures", [])),
-        "-" if sn2201_m else _plain_component_summary(sw, "psu"),
-        _plain_component_summary(sw, "fan"),
+        psu_cell,
+        fan_cell,
         f"{float(cpu_val):.0f}%" if cpu_val is not None else "-",
         _plain_disk_text(sw.get("disk_use", {})),
         f"{float(mem_val):.0f}%" if mem_val is not None else "-",

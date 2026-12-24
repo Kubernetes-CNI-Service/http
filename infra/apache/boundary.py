@@ -21,6 +21,7 @@ from typing import Sequence
 
 BOUNDARY_MARKER = "# HTTP-ZTP-PUBLIC-BOUNDARY-V2"
 DEFAULT_ZTP_URL_PREFIX = "/ztp"
+MONITOR_DATA_URI_REGEX = r"^/monitor/data/(summary\.json|[a-z0-9_]+-[0-9a-f]{16}\.bin)$"
 CONTROL_REALM = "HTTP ZTP Monitor Control"
 AUTH_USER_FILE = "/etc/http-ztp/control-users.htpasswd"
 READONLY_USERS = ("nvis", "admin")
@@ -181,6 +182,7 @@ def published_alias_entries(
     entries.extend((
         ("Alias", "/apps/", f"{root}/apps/"),
         ("Alias", "/monitor/monitor.html", f"{root}/monitor/monitor.html"),
+        ("AliasMatch", MONITOR_DATA_URI_REGEX, f"{root}/monitor/data/$1"),
         ("Alias", "/monitor/99-output-p2p/", f"{root}/monitor/99-output-p2p/"),
     ))
     for endpoint, target in CONTROL_ENDPOINTS:
@@ -224,7 +226,7 @@ def render_apache_public_boundary(
         r"image/(?:cumulus|nvos)/[A-Za-z0-9._+-]+\.(?:bin|img)"
         r")$|"
         r"/apps/ubuntu-(?:22\.04|24\.04|26\.04)/(?:amd64|arm64)/(?:Packages(?:\.gz)?|Release|InRelease|[A-Za-z0-9._+~:-]+\.deb)$|"
-        r"/monitor(?:/|/monitor\.html|/99-output-p2p/[A-Za-z0-9][A-Za-z0-9._-]*(?:-(?:lldpq|air)\.html|-topology-validation\.xlsx))?$|"
+        r"/monitor(?:/|/monitor\.html|/data/(?:summary\.json|[a-z0-9_]+-[0-9a-f]{16}\.bin)|/99-output-p2p/[A-Za-z0-9][A-Za-z0-9._-]*(?:-(?:lldpq|air)\.html|-topology-validation\.xlsx))?$|"
         r"/(?:monitor/control/(?:ztp-monitor|switch-collection|manual-ztp)|cgi-bin/(?:ztp-monitor-control|switch-collection-control|manual-ztp-control))(?:/.*)?$"
         r"))"
     )
@@ -340,8 +342,8 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     </FilesMatch>
 </DirectoryMatch>
 
-# Static Monitor dashboard and authenticated P2P diagrams / topology reports (nvis + read-only admin).
-<LocationMatch "^/monitor/?$">
+# Static Monitor dashboard, read-only domain bundles, and authenticated P2P diagrams / topology reports (nvis + read-only admin).
+<LocationMatch "^(?:/monitor/?|/monitor/data/(summary\\.json|[a-z0-9_]+-[0-9a-f]{16}\\.bin))$">
     AuthType Basic
     AuthName "{CONTROL_REALM}"
     AuthBasicProvider file
@@ -369,6 +371,16 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
         </RequireAll>
         Header always set Cache-Control "no-store"
     </Files>
+</Directory>
+
+<Directory "{root}/monitor/data">
+    Options -Indexes
+    AllowOverride None
+    AcceptPathInfo Off
+    Require all denied
+    <FilesMatch "^(?:summary\\.json|[a-z0-9_]+-[0-9a-f]{16}\\.bin)$">
+        Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
+    </FilesMatch>
 </Directory>
 
 <Directory "{root}/monitor/99-output-p2p">
@@ -445,7 +457,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     Require all denied
 </LocationMatch>
 
-<LocationMatch "(?i)(?:^|/)(?:[^/]*manifest[^/]*|current-release\\.json|\\.setup_manifest|\\.ztp-prefix-publication\\.json|\\.deployment\\.lock|state\\.json|[^/]*-switch-status\\.json)(?:/|$)">
+<LocationMatch "(?i)(?:^|/)(?:[^/]*manifest[^/]*|current-release\\.json|\\.setup_manifest|\\.ztp-prefix-publication\\.json|\\.deployment\\.lock|\\.summary-publish\\.lock|\\.publish-journal\\.json|\\.bundle-generations\\.json|\\.[^/]+|state\\.json|[^/]*-switch-status\\.json)(?:/|$)">
     Require all denied
 </LocationMatch>
 

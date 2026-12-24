@@ -192,6 +192,10 @@ _CONFIRM_PROJECT_SWITCH = False  # --confirm-project-switch：-y/--yes 的跨项
 _LAPTOP_KEY_OPTIONAL = False
 NATIVE_NO_LAPTOP_KEY = "未提供电脑公钥，本次只发布管理服务器公钥"
 _OPERATOR = None  # root 代表项目属主时 _setup_operator 的 Resolution（I-006）；其余 None，load 进程内也是 None
+_IN_MAIN_CLI = False
+_REAL_OS_GETEUID = os.geteuid
+_REAL_OS_LCHOWN = os.lchown
+_SCRIPT_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 MANIFEST_FILE = os.path.join(ZTP, ".setup_manifest")  # setup 创建的链接清单
 MAX_DISCOVERY_METADATA_BYTES = 4 * 1024 * 1024
@@ -5802,6 +5806,7 @@ def _setup_impl(proj_dir, *, server_delegated=False):
     if not _DRY_RUN:
         _write_manifest(proj_dir)
         _finalize_infra_log_migration()
+        _advance_monitor_publication_identity(proj_dir)
 
     errors = _LINK_ERRORS
     print(f"\n── 6/6 完成：链接规格表 {len(results)} 行，新建或改写 {results.count('linked')} 个、"
@@ -5881,6 +5886,51 @@ def _write_manifest(proj_dir):
         if os.path.lexists(temporary):
             os.remove(temporary)
         raise
+
+
+def _advance_monitor_publication_identity(proj_dir):
+    """R25-14: Advance monitor activation_epoch under .summary-publish.lock and purge stale *.bin chunks."""
+    if _DRY_RUN:
+        return
+    mon_dir = Path(HTTP_BASE) / "monitor"
+    if not _IN_MAIN_CLI:
+        if not mon_dir.is_dir() or mon_dir.is_symlink():
+            return
+        try:
+            with os.scandir(mon_dir) as it:
+                if not any(not entry.is_symlink() for entry in it):
+                    return
+        except OSError:
+            return
+    cand_root = HTTP_BASE if (Path(HTTP_BASE) / "monitor/tools/domain_bundle_store.py").is_file() else _SCRIPT_REPO_ROOT
+    if cand_root not in sys.path:
+        sys.path.insert(0, cand_root)
+    from monitor.tools import domain_bundle_store
+
+    project_name = os.path.basename(os.path.normpath(proj_dir))
+    domain_bundle_store.activate_publication_identity(
+        mon_dir,
+        project=project_name,
+        scope="prod",
+    )
+    op = getattr(_OPERATOR, "operator", None) if getattr(_OPERATOR, "action", None) == "represent" else None
+    if op is not None and _REAL_OS_GETEUID() == 0:
+        for rel_p in (
+            Path("."),
+            Path("data"),
+            Path("status"),
+            Path(".summary-publish.lock"),
+            Path(".bundle-generations.json"),
+            Path("data/summary.json"),
+            Path("status/active-identity.json"),
+            Path("monitor.html"),
+        ):
+            cand = mon_dir / rel_p
+            if os.path.lexists(cand):
+                try:
+                    _REAL_OS_LCHOWN(cand, op.uid, op.gid)
+                except OSError:
+                    pass
 
 
 # 文件名关键字 → 说明（用于 size-0 文件提示）
@@ -7099,7 +7149,7 @@ def _main_locked(args):
 
 def main(argv=None):
     global _AUTO_YES, _DRY_RUN, _FORCE, _STRICT, _CONFIRM_PROJECT_SWITCH
-    global _SWITCH_SCOPE, _NO_UPGRADE, _LAPTOP_KEY_OPTIONAL
+    global _SWITCH_SCOPE, _NO_UPGRADE, _LAPTOP_KEY_OPTIONAL, _IN_MAIN_CLI
 
     args = _parse_args(argv)
     try:
@@ -7180,7 +7230,11 @@ def main(argv=None):
     args._server_delegated = delegated
     try:
         with deployment_lock(HTTP_BASE, dry_run=_DRY_RUN):
-            return _main_locked(args)
+            _IN_MAIN_CLI = True
+            try:
+                return _main_locked(args)
+            finally:
+                _IN_MAIN_CLI = False
     except _TargetInvalid as exc:
         print(_c(RED, f"[ERROR] 目标项目校验失败：{exc}"))
         return 2

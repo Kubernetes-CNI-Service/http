@@ -25,6 +25,7 @@ Docker（supervisor 后端）不判身份。
 import argparse
 from contextlib import nullcontext
 import os
+from pathlib import Path
 import glob
 import sys
 
@@ -51,6 +52,9 @@ from ztp_service_runtime import RUNTIME_BACKEND_ENV, RuntimeContractError, stop_
 _AUTO_YES = False
 _DRY_RUN  = False
 _PREFLIGHT_CONFIRMED = False
+_REAL_OS_GETEUID = os.geteuid
+_REAL_OS_LCHOWN = os.lchown
+_SCRIPT_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 RESET  = "\033[0m"
 GREEN  = "\033[32m"
@@ -237,6 +241,40 @@ def _withdraw_project_configuration_authorities(project):
         raise config_sync_authority.AuthorityError("teardown project authority is outside the project scope")
     for relative, method in (("manual-config-sync", False), ("configuration-methods", True)):
         config_sync_authority.withdraw_all(os.path.join(current, "99-output-ztp", relative), method=method)
+
+
+def _unbind_monitor_publication_identity(operator=None):
+    """R25-14: Advance monitor activation_epoch to state='unbound' under .summary-publish.lock and purge *.bin."""
+    if _DRY_RUN:
+        return
+    mon_dir = Path(HTTP_BASE) / "monitor"
+    cand_root = HTTP_BASE if (Path(HTTP_BASE) / "monitor/tools/domain_bundle_store.py").is_file() else _SCRIPT_REPO_ROOT
+    if cand_root not in sys.path:
+        sys.path.insert(0, cand_root)
+    from monitor.tools import domain_bundle_store
+
+    domain_bundle_store.activate_publication_identity(
+        mon_dir,
+        project=None,
+        scope=None,
+    )
+    if operator is not None and hasattr(operator, "uid") and _REAL_OS_GETEUID() == 0:
+        for rel_p in (
+            Path("."),
+            Path("data"),
+            Path("status"),
+            Path(".summary-publish.lock"),
+            Path(".bundle-generations.json"),
+            Path("data/summary.json"),
+            Path("status/active-identity.json"),
+            Path("monitor.html"),
+        ):
+            cand = mon_dir / rel_p
+            if os.path.lexists(cand):
+                try:
+                    _REAL_OS_LCHOWN(cand, operator.uid, operator.gid)
+                except OSError:
+                    pass
 
 
 def _entry_identity():
@@ -429,6 +467,8 @@ def _main_locked_impl(args, entry=None):
         if manifest:
             os.remove(MANIFEST_FILE)
             print(_c(CYAN, f"[INFO] 已删除清单文件：{MANIFEST_FILE}"))
+        if active_project is not None:
+            _unbind_monitor_publication_identity(_operator)
         print(f"\n完成：已删除 {len(deleted)} 个链接")
         return status
     except OSError as exc:
@@ -474,7 +514,7 @@ def main(argv=None):
                     return precheck
                 stop_native_ztp_monitors(HTTP_BASE)
             return _main_locked(args, entry)
-    except (DeploymentLockError, RuntimeContractError, OSError) as exc:
+    except (DeploymentLockError, RuntimeContractError, OSError, ValueError) as exc:
         print(_c(RED, f"[ERROR] 部署/Monitor 写前保护失败：{exc}"))
         return 1
     finally:

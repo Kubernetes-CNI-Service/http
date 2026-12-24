@@ -29,12 +29,15 @@ import sys
 import tarfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+REPO_ROOT = SCRIPT_DIR.parent
+for _p in (str(REPO_ROOT), str(SCRIPT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import _package_common as package_core  # noqa: E402
 import cli_args  # noqa: E402
 import deployment_lock  # noqa: E402
+from monitor.tools import domain_bundle_store  # noqa: E402
 import operator_identity  # noqa: E402
 import pwd  # noqa: E402
 import ztp_service_runtime  # noqa: E402
@@ -388,6 +391,61 @@ def _collect_runtime_tree_files(
     if (http_root / "monitor").is_dir():
         for st_dir in sorted((http_root / "monitor").glob("*-status")):
             walk_runtime_dir(st_dir)
+
+    mon_dir = http_root / "monitor"
+    summary_path = mon_dir / "data" / "summary.json"
+    if os.path.lexists(summary_path):
+        parity = domain_bundle_store.inspect_bundle_generation_parity(mon_dir)
+        if parity.get("status") != "OK":
+            raise ValueError(
+                f"监控分块代次校验未通过 (state={parity.get('parity_state')}, "
+                f"generation={parity.get('bundle_generation_id')}): {parity.get('detail')}；"
+                "请先执行 `python3 -B monitor/generate-monitor-html.py --no-p2p-convert` 恢复后再打包"
+            )
+        record_file(summary_path)
+        data_dir = mon_dir / "data"
+        if data_dir.is_dir() and not data_dir.is_symlink():
+            for bin_item in sorted(data_dir.glob("*.bin")):
+                if not bin_item.name.startswith("."):
+                    record_file(bin_item)
+
+        sum_entry = collected.get("runtime-tree/monitor/data/summary.json")
+        html_entry = collected.get("runtime-tree/monitor/monitor.html")
+        if sum_entry is None or html_entry is None:
+            raise ValueError(
+                "监控运行态缺少可读的 monitor/data/summary.json 或 monitor/monitor.html；"
+                "请先执行 `python3 -B monitor/generate-monitor-html.py --no-p2p-convert`"
+            )
+        try:
+            sum_doc = json.loads(sum_entry[0].decode("utf-8", errors="strict"))
+            html_txt = html_entry[0].decode("utf-8", errors="strict")
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"监控摘要或页面解析失败：{exc}") from exc
+        if not isinstance(sum_doc, Mapping):
+            raise ValueError("monitor/data/summary.json 根结构无效")
+        sum_gen = str(sum_doc.get("bundle_generation_id") or "")
+        m_gen = re.search(r'<meta\s+name="monitor-bundle-generation"\s+content="([^"]+)"\s*/?>', html_txt)
+        html_gen = m_gen.group(1) if m_gen else ""
+        if not sum_gen or sum_gen != html_gen:
+            raise ValueError(
+                f"归档内监控 bundle_generation_id 不一致 (summary.json={sum_gen!r}, monitor.html={html_gen!r})；"
+                "请执行 `python3 -B monitor/generate-monitor-html.py --no-p2p-convert`"
+            )
+        domains_doc = sum_doc.get("domains")
+        if isinstance(domains_doc, Mapping):
+            for dom in domain_bundle_store.CANONICAL_DOMAINS:
+                d_row = domains_doc.get(dom)
+                if not isinstance(d_row, Mapping) or d_row.get("state") != "ready":
+                    continue
+                rel_bundle = str(d_row.get("bundle") or "")
+                exp_sha = str(d_row.get("content_sha256") or "")
+                arc_bundle = f"runtime-tree/monitor/{rel_bundle}"
+                bin_entry = collected.get(arc_bundle)
+                if bin_entry is None:
+                    raise ValueError(
+                        f"监控摘要引用的分块文件缺失或不可读：monitor/{rel_bundle} (domain={dom})"
+                    )
+                domain_bundle_store.decode_mdb1_bytes(bin_entry[0], expected_content_sha256=exp_sha)
 
     return [(arc, data, mode) for arc, (data, mode) in sorted(collected.items())]
 

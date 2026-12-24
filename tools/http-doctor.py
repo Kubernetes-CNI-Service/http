@@ -31,12 +31,14 @@ import deployment_lock  # noqa: E402
 import dhcp_lease_audit  # noqa: E402
 import hotfix as hotfix_mod  # noqa: E402
 import operator_identity  # noqa: E402
+from monitor.tools import domain_bundle_store  # noqa: E402
 import project_contract  # noqa: E402
 import project_loader  # noqa: E402
 import storage_budget  # noqa: E402
 
 DEFAULT_FINISH_STATE_ROOT = Path("/var/lib/http-ztp-finish")
 DEFAULT_LEGACY_WEB_ROOT = Path("/var/www/html")
+MONITOR_RECOVERY_CMD = "python3 -B monitor/generate-monitor-html.py --no-p2p-convert"
 
 HELP_EPILOG = """
 示例：
@@ -719,6 +721,69 @@ def _read_mgmt_feature_flags(project: Path | None) -> tuple[bool, bool]:
         return False, False
 
 
+def _inspect_monitor_bundle_parity(http_root: Path) -> dict[str, object]:
+    """R25-15: 100% read-only generation parity inspection across summary.json, monitor.html, journal & *.bin."""
+    mon_dir = http_root / "monitor"
+    summary_path = mon_dir / "data" / "summary.json"
+    journal_path = mon_dir / ".publish-journal.json"
+
+    try:
+        has_summary = os.path.lexists(summary_path)
+        has_journal = os.path.lexists(journal_path)
+    except PermissionError as exc:
+        return {
+            "status": "UNKNOWN",
+            "parity_state": "permission_denied",
+            "bundle_generation_id": None,
+            "missing_or_corrupt_bins": [],
+            "recovery_command": None,
+            "detail": f"无权限访问监控分块目录：{exc}",
+        }
+
+    # Compatible with legacy environments / unit tests where summary.json has not been generated yet.
+    if not has_summary and not has_journal:
+        return {
+            "status": "OK",
+            "parity_state": "uninitialized",
+            "bundle_generation_id": None,
+            "missing_or_corrupt_bins": [],
+            "recovery_command": None,
+            "detail": "尚未生成 monitor/data/summary.json（兼容旧环境）",
+        }
+
+    for probe_path in (journal_path, summary_path, mon_dir / "monitor.html", mon_dir / "status" / "active-identity.json"):
+        try:
+            if probe_path.is_file():
+                with probe_path.open("rb") as fh:
+                    fh.read(1)
+        except PermissionError as exc:
+            return {
+                "status": "UNKNOWN",
+                "parity_state": "permission_denied",
+                "bundle_generation_id": None,
+                "missing_or_corrupt_bins": [],
+                "recovery_command": None,
+                "detail": f"无权限读取 {probe_path.relative_to(http_root)}：{exc}（建议使用 sudo 运行）",
+            }
+        except OSError:
+            pass
+
+    parity = dict(domain_bundle_store.inspect_bundle_generation_parity(mon_dir))
+    status = str(parity.get("status") or "OK")
+    if status in {"WARN", "ERROR"}:
+        parity["recovery_command"] = MONITOR_RECOVERY_CMD
+        raw_detail = str(parity.get("detail") or "").strip()
+        if MONITOR_RECOVERY_CMD not in raw_detail:
+            parity["detail"] = (
+                f"{raw_detail}；建议执行 `{MONITOR_RECOVERY_CMD}` 恢复一致性"
+                if raw_detail
+                else f"监控摘要与分块代次不一致；建议执行 `{MONITOR_RECOVERY_CMD}` 恢复一致性"
+            )
+    else:
+        parity.setdefault("recovery_command", None)
+    return parity
+
+
 def inspect_health(
     http_root: Path | None = None,
     *,
@@ -899,6 +964,7 @@ def inspect_health(
         }
     lock_info = _inspect_deployment_lock(root, lock_holder_probe=lock_holder_probe)
     deps_info = _inspect_venvs_and_deps(root, venv_roots=venv_roots)
+    bundle_parity_info = _inspect_monitor_bundle_parity(root)
 
     if dhcp_disabled:
         dhcp_pool_status = "OK"
@@ -950,6 +1016,7 @@ def inspect_health(
         str(leg_info["status"]),
         str(hf_info["status"]),
         str(fin_info["status"]),
+        str(bundle_parity_info["status"]),
         str(apache_info["status"]),
         str(dhcp_info["status"]),
         str(lock_info["status"]),
@@ -978,6 +1045,7 @@ def inspect_health(
             "legacy_var_www_html": leg_info,
             "interrupted_hotfix": hf_info,
             "finish_pending": fin_info,
+            "monitor_bundle_parity": bundle_parity_info,
         },
         "services": {
             "apache2": apache_info,
@@ -986,6 +1054,7 @@ def inspect_health(
             "queues": queues,
             "continuous_modes": continuous_modes,
         },
+        "monitor_bundle_parity": bundle_parity_info,
         "deployment_lock": lock_info,
         "dependencies": deps_info,
         "dhcp_pools": dhcp_pools_info,
@@ -1012,6 +1081,7 @@ def _render_human_report(report: dict[str, object]) -> str:
         f"   - 旧目录残留检查  ：[{dep['legacy_var_www_html']['status']}] {dep['legacy_var_www_html']['detail']}",
         f"   - 热修批次完整性  ：[{dep['interrupted_hotfix']['status']}] {dep['interrupted_hotfix']['detail']}",
         f"   - 遗留结项锁标记  ：[{dep['finish_pending']['status']}] {dep['finish_pending']['detail']}",
+        f"   - 监控分块代次校验：[{dep['monitor_bundle_parity']['status']}] {dep['monitor_bundle_parity']['detail']}",
         f"2. 系统服务与后台 Worker：",
         f"   - apache2         ：[{svc['apache2']['status']}] {svc['apache2']['detail']}",
         f"   - isc-dhcp-server ：[{svc['isc_dhcp_server']['status']}] {svc['isc_dhcp_server']['detail']}",
