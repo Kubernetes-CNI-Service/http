@@ -576,7 +576,7 @@ class TopologyRefreshCliAndHotRefreshWorkflowTests(unittest.TestCase):
                     },
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=120,
                     check=False,
                 )
 

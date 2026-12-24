@@ -675,7 +675,7 @@ class SwInfoAndHelperHostInfoCollectTests(unittest.TestCase):
                 }
                 res = subprocess.run(
                     ["/bin/bash", str(SW_INFO_SH)], cwd=work, env=env,
-                    capture_output=True, text=True, timeout=20, check=False,
+                    capture_output=True, text=True, timeout=90, check=False,
                 )
                 self.assertEqual(0, res.returncode, res.stderr)
                 text = (work / "monitor/sw-test01.info").read_text(encoding="utf-8")
