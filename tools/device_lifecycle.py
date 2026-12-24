@@ -62,6 +62,12 @@ for _path_cand in (str(HTTP_ROOT), str(SCRIPT_DIR)):
         sys.path.insert(0, _path_cand)
 
 import cli_args  # noqa: E402
+try:
+    from tools import release_publisher as _release_publisher
+except ModuleNotFoundError:
+    import release_publisher as _release_publisher  # type: ignore[no-redef]
+
+diff_devices_csv_identity_only = _release_publisher.diff_devices_csv_identity_only
 
 JOURNAL_SCHEMA_VERSION = 1
 REPLACEMENTS_SCHEMA_VERSION = 1
@@ -312,6 +318,69 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_replace.add_argument(
+        "--new-mac",
+        dest="new_mac",
+        default=None,
+        metavar="MAC",
+        help=(
+            "指定单台目标交换机的新主管理口 MAC 地址（eth0_mac）。"
+            " 取值格式：6 组十六进制 MAC（如 02:00:00:00:01:99；传空字符串或 NA 表示单独清空该字段）。"
+            " 默认行为：省略时严格保留该设备原有 eth0_mac 不变。"
+            " 约束：仅支持单台目标设备，严禁将全部非空身份清空，且与 --from-csv 互斥。"
+        ),
+    )
+    p_replace.add_argument(
+        "--new-sn",
+        dest="new_sn",
+        default=None,
+        metavar="SN",
+        help=(
+            "指定单台目标交换机的新硬件序列号（sn）。"
+            " 取值格式：合法设备序列号字符串（如 MT2401IB001；传空字符串或 NA 表示单独清空该字段）。"
+            " 默认行为：省略时严格保留该设备原有 sn 不变。"
+            " 约束：仅支持单台目标设备，严禁将全部非空身份清空，且与 --from-csv 互斥。"
+        ),
+    )
+    p_replace.add_argument(
+        "--new-eth1-mac",
+        dest="new_eth1_mac",
+        default=None,
+        metavar="MAC",
+        help=(
+            "指定单台目标交换机的新第二管理口 MAC 地址（eth1_mac）。"
+            " 取值格式：6 组十六进制 MAC（传空字符串或 NA 表示单独清空该字段）。"
+            " 默认行为：省略时严格保留该设备原有 eth1_mac 不变。"
+            " 约束：仅支持单台目标设备，且与 --from-csv 互斥。"
+        ),
+    )
+    p_replace.add_argument(
+        "--from-csv",
+        dest="from_csv",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="CSV_PATH",
+        help=(
+            "从候选 CSV 文件读取目标交换机身份变更并执行 73+ 列全表位置差分校验。"
+            " 取值格式：可选 CSV 文件路径（无参数值时默认读取项目 02-devices_config.csv）。"
+            " 默认行为：未指定 --new-* 参数时默认对照项目 02-devices_config.csv。"
+            " 约束：严禁非身份列或非目标行漂移，且与 --new-mac/--new-sn/--new-eth1-mac 互斥。"
+        ),
+    )
+    p_replace.add_argument(
+        "--intent",
+        dest="intent",
+        choices=("auto", "enroll", "rma"),
+        default="auto",
+        help=(
+            "显式声明本次身份变更意图。"
+            " 合法取值：auto（依据运行历史与实机回执自动判定）、enroll（空值补录或无历史预录入纠错，仅更新身份不清理状态）、"
+            "rma（真整机更换，清理目标机 known_hosts、归档旧开局回执并标记 identity_published_pending_verify）。"
+            " 默认行为：auto。"
+            " 约束：全表重复 MAC/SN 始终硬阻断；有双标识可信回执而单改冲突时未显式指定 --intent rma 则阻断。"
+        ),
+    )
+    p_replace.add_argument(
         "--reset-state",
         action="store_true",
         dest="reset_state",
@@ -340,7 +409,10 @@ def _install_entrypoint_trace(
     project_dir: Path | None = None,
 ) -> Any:
     try:
-        import exec_trace
+        try:
+            from tools import exec_trace
+        except ImportError:
+            import exec_trace  # type: ignore[no-redef]
 
         eff_argv = [__file__, *(sys.argv[1:] if argv is None else list(argv))]
         http_root = _infer_lock_and_trace_root(project_dir) if project_dir is not None else HTTP_ROOT
@@ -643,11 +715,31 @@ def _collect_host_receipts(
                     )
                 )
 
-    # 3) `99-output-ztp/configuration-methods/<run_or_host>`
+    # 3) `99-output-ztp/configuration-methods/<run_or_host>` (including `.authority/*.method.json`)
     cm_root = ztp_dir / "configuration-methods"
     if cm_root.is_dir() and not cm_root.is_symlink():
         for item in sorted(cm_root.iterdir(), key=lambda p: p.name):
-            if item.is_symlink() or item.name.startswith("."):
+            if item.is_symlink():
+                continue
+            if item.name == ".authority" and item.is_dir():
+                for auth_item in sorted(item.iterdir(), key=lambda p: p.name):
+                    if auth_item.is_symlink() or not auth_item.is_file() or auth_item.suffix.lower() != ".json":
+                        continue
+                    r_host, r_mac, r_sn, r_state = _parse_receipt_meta(auth_item)
+                    stem_name = auth_item.name[: -len(".method.json")] if auth_item.name.endswith(".method.json") else auth_item.name
+                    if _matches_target(stem_name, r_host, r_mac, r_sn):
+                        found.append(
+                            _ReceiptEvidence(
+                                path=auth_item,
+                                category="configuration-methods",
+                                archive_rel=Path("configuration-methods/.authority") / auth_item.name,
+                                mac=r_mac,
+                                sn=r_sn,
+                                state=r_state,
+                            )
+                        )
+                continue
+            if item.name.startswith("."):
                 continue
             if item.is_file() and item.suffix.lower() == ".json":
                 r_host, r_mac, r_sn, r_state = _parse_receipt_meta(item)
@@ -774,6 +866,38 @@ def _collect_live_observed_pairs(
                 osn = _normalize_sn_quiet(phys.get("observed_serial"))
                 if omac or osn:
                     pairs.append((omac, osn, str(hist_file)))
+
+    ztp_status_path = project_dir / "99-output-ztp/ztp-status.json"
+    if ztp_status_path.is_file() and not ztp_status_path.is_symlink():
+        try:
+            sdoc = json.loads(ztp_status_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            devs_node = sdoc.get("devices") if isinstance(sdoc, Mapping) else None
+            items = devs_node.values() if isinstance(devs_node, Mapping) else (devs_node if isinstance(devs_node, list) else ())
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                sh = str(item.get("hostname") or "").strip()
+                if not sh:
+                    continue
+                if "." in sh or "." in hostname:
+                    if sh.casefold() != hostname.casefold():
+                        continue
+                elif not short_key_is_unique:
+                    if sh.casefold() != hostname.casefold():
+                        continue
+                else:
+                    from tools import device_identity as _di_mod
+                    if _di_mod.short_key(sh) != _di_mod.short_key(hostname):
+                        continue
+                if str(item.get("status") or "").strip() == "identity_published_pending_verify":
+                    continue
+                smac = _normalize_mac_quiet(item.get("observed_mac") or item.get("eth0_mac") or item.get("mac"))
+                ssn = _normalize_sn_quiet(item.get("observed_sn") or item.get("sn") or item.get("serial"))
+                if smac or ssn:
+                    pairs.append((smac, ssn, str(ztp_status_path)))
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+
     return pairs
 
 
@@ -1014,47 +1138,77 @@ def _classify_identity_change(
     new_sn: str,
     live_pairs: Sequence[tuple[str, str, str]],
     has_history: bool,
+    old_eth1_mac: str = "",
+    new_eth1_mac: str = "",
+    intent: str = "auto",
 ) -> str:
-    """Classify `(old_mac, old_sn) -> (new_mac, new_sn)` into `mode_a | mode_b | mode_c | mode_d` or raise on conflict."""
-    if not new_mac and not new_sn:
+    """Classify `(old_mac, old_sn) -> (new_mac, new_sn)` into `mode_a | mode_b | mode_c | mode_d` under `intent` (`auto | enroll | rma`)."""
+    norm_intent = str(intent or "auto").strip().casefold()
+    if norm_intent not in {"auto", "enroll", "rma"}:
+        raise DeviceLifecycleError(f"{hostname}: --intent 取值无效：{intent!r}（支持 auto / enroll / rma）")
+
+    if not new_mac and not new_sn and not new_eth1_mac:
         raise DeviceLifecycleError(
-            f"{hostname}: 新身份不能为空（02-devices_config.csv 中 eth0_mac 与 sn 不能同时为空）"
+            f"{hostname}: 新身份不能为空（02-devices_config.csv 中 eth0_mac、eth1_mac 与 sn 不能同时为空）"
         )
 
-    # Conflict gate against verified live dual-key hardware receipts / observations:
-    for l_mac, l_sn, l_src in live_pairs:
-        if l_mac and l_sn:
-            # If one key still claims the old live hardware while the other key was changed to a different value,
-            # that is a contradictory partial edit against live hardware!
-            if new_mac and new_sn:
-                mac_same = new_mac == l_mac
-                sn_same = new_sn == l_sn
-                if mac_same != sn_same:
+    # Conflict gate against verified live dual-key hardware receipts / observations (unless explicit `--intent rma`):
+    if norm_intent != "rma":
+        for l_mac, l_sn, l_src in live_pairs:
+            if l_mac and l_sn:
+                if new_mac and new_sn:
+                    mac_same = new_mac == l_mac
+                    sn_same = new_sn == l_sn
+                    if mac_same != sn_same:
+                        raise DeviceLifecycleError(
+                            f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 已绑定同机双标识 "
+                            f"({l_mac}, {l_sn})，但当前仅修改了其中一项为 ({new_mac}, {new_sn})；"
+                            "若确为整机更换请同时更新双标识或显式指定 --intent rma，若误改请恢复原值"
+                        )
+                elif new_mac and not new_sn and old_sn and new_mac != l_mac:
                     raise DeviceLifecycleError(
-                        f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 已绑定同机双标识 "
-                        f"({l_mac}, {l_sn})，但当前 CSV 仅修改了其中一项为 ({new_mac}, {new_sn})；"
-                        "若整机更换请同时更新 eth0_mac 与 sn，若误改请恢复原值"
+                        f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 已绑定 ({l_mac}, {l_sn})，"
+                        f"拒绝在抹除 sn 的同时单独改写 MAC 为 {new_mac}（整机更换请显式传入 --intent rma）"
                     )
-            elif new_mac and not new_sn and old_sn and new_mac != l_mac:
+                elif new_sn and not new_mac and old_mac and new_sn != l_sn:
+                    raise DeviceLifecycleError(
+                        f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 已绑定 ({l_mac}, {l_sn})，"
+                        f"拒绝在抹除 eth0_mac 的同时单独改写 SN 为 {new_sn}（整机更换请显式传入 --intent rma）"
+                    )
+            elif l_mac and not old_mac and old_sn and new_sn == old_sn and new_mac and new_mac != l_mac:
                 raise DeviceLifecycleError(
-                    f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 已绑定 ({l_mac}, {l_sn})，"
-                    f"拒绝在抹除 sn 的同时单独改写 MAC 为 {new_mac}"
-                )
-            elif new_sn and not new_mac and old_mac and new_sn != l_sn:
-                raise DeviceLifecycleError(
-                    f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 已绑定 ({l_mac}, {l_sn})，"
-                    f"拒绝在抹除 eth0_mac 的同时单独改写 SN 为 {new_sn}"
+                    f"{hostname}: 实机回执冲突硬阻断——回执 ({l_src}) 观测 MAC 为 {l_mac}，"
+                    f"与同 SN 补录的 MAC {new_mac} 冲突（若为换机请显式传入 --intent rma）"
                 )
 
-    # Unchanged identity (idempotent re-entry or Mode D `--reset-state`)
-    if old_mac == new_mac and old_sn == new_sn:
+    if norm_intent == "enroll":
+        primary_replaced = (bool(old_mac) and new_mac != old_mac) or (bool(old_sn) and new_sn != old_sn)
+        if has_history and primary_replaced:
+            raise DeviceLifecycleError(
+                f"{hostname}: 已存在运行/SSH/开局历史记录，替换既有硬件身份不可使用 --intent enroll；"
+                "整机更换请使用 --intent rma 或 --intent auto"
+            )
         return "mode_d"
 
-    # Initial identity fill from `identity_pending` (`("", "") -> ...`)
+    if norm_intent == "rma":
+        if old_mac and new_mac and not old_sn and not new_sn and old_mac != new_mac:
+            return "mode_a"
+        if old_sn and new_sn and not old_mac and not new_mac and old_sn != new_sn:
+            return "mode_b"
+        return "mode_c"
+
+    # Unchanged primary identity (idempotent re-entry, eth1_mac enrollment, or Mode D `--reset-state`)
+    if old_mac == new_mac and old_sn == new_sn:
+        if old_eth1_mac and new_eth1_mac and old_eth1_mac != new_eth1_mac and has_history:
+            return "mode_a"
+        return "mode_d"
+
+    # State 1: Initial identity fill from `identity_pending` (`("", "") -> ...`)
     if not old_mac and not old_sn:
         return "mode_d"
 
-    # Mode D: Same-switch second-key enrichment (`SN_A -> MAC_A + SN_A` or `MAC_A -> MAC_A + SN_A`)
+    # State 2: Same-switch second-key enrichment (`SN_A -> MAC_A + SN_A` or `MAC_A -> MAC_A + SN_A`)
+    # Preserves monitor history, bringup state, and SSH `known_hosts` even when `has_history` is True!
     if not old_mac and old_sn and new_mac and new_sn == old_sn:
         return "mode_d"
     if old_mac and not old_sn and new_sn and new_mac == old_mac:
@@ -1073,15 +1227,14 @@ def _classify_identity_change(
         return "mode_c"
 
     # Partial dual-key edit (`(MAC_A, SN_A) -> (MAC_B, SN_A)` or `(MAC_A, SN_B)`):
-    # Note: if a live dual-key receipt existed, the hard-block above already rejected it!
     if old_mac and old_sn and new_mac and new_sn and ((old_mac == new_mac) != (old_sn == new_sn)):
         if not has_history:
             # Zero-history pre-boot typo correction (`§5.2.2`)
             return "mode_d"
         raise DeviceLifecycleError(
             f"{hostname}: 双标识部分变更冲突——原发布身份为 ({old_mac}, {old_sn})，"
-            f"当前 CSV 为 ({new_mac}, {new_sn}) 且已存在运行/SSH/开局记录；"
-            "整机更换请同时更新 eth0_mac 与 sn"
+            f"当前目标身份为 ({new_mac}, {new_sn}) 且已存在运行/SSH/开局记录；"
+            "整机更换请同时更新 eth0_mac 与 sn（或显式指定 --intent rma）"
         )
 
     # Remaining key-drop on same remaining key without live conflict (`(MAC_A, SN_A) -> (MAC_A, "")` / `("", SN_A)`)
@@ -1140,7 +1293,7 @@ class _DeviceReplacePlan:
     dev_row: Any
     family: str  # "cumulus" | "nvos"
     dhcp_family: str  # "eth" | "ib" | "nvl"
-    release_dir: Path
+    release_dir: Path | None
     old_mac: str
     old_eth1_mac: str
     old_sn: str
@@ -1152,6 +1305,7 @@ class _DeviceReplacePlan:
     apply_mode: str  # "replace" | "patch"
     needs_5step: bool
     endpoints: tuple[str, ...]
+    effective_intent: str = "enroll"
     short_key_is_unique: bool = True
     family_short_key_unique: bool = True
     eth0_dhcp_assignment: str = "fixed"
@@ -1167,9 +1321,11 @@ class _DeviceReplacePlan:
 
 def _resolve_child_release_dir(
     project_dir: Path,
-    parent_doc: Mapping[str, Any],
+    parent_doc: Mapping[str, Any] | None,
     family: str,
-) -> tuple[Path, str]:
+) -> tuple[Path | None, str]:
+    if parent_doc is None:
+        return None, ""
     components = parent_doc.get("components")
     comp = components.get(family) if isinstance(components, Mapping) else None
     latest_rel = Path("99-output-eth/latest") if family == "cumulus" else Path("99-output-ib_nvl/latest")
@@ -1181,6 +1337,9 @@ def _resolve_child_release_dir(
             raise DeviceLifecycleError(f"{family} latest 软链接损坏：{latest_link}: {exc}") from exc
     elif isinstance(comp, Mapping) and comp.get("release_dir"):
         resolved = (project_dir / str(comp["release_dir"])).resolve(strict=True)
+    elif comp is None:
+        # Pure-monitor dual-disabled or scoped release without this child component
+        return None, ""
     else:
         raise DeviceLifecycleError(f"未找到已发布的 {family} 配置目录（请先执行 11-load.py）")
 
@@ -1214,6 +1373,8 @@ def _stems_for_identity(eth0_mac: str, eth1_mac: str, sn: str) -> list[str]:
 
 def _verify_sidecar_ownership_precheck(plan: _DeviceReplacePlan) -> None:
     """Verify `<host>.yaml` exists and neither old nor new stems belong to another hostname."""
+    if plan.release_dir is None:
+        return
     from tools import device_identity
 
     host_yaml = plan.release_dir / f"{plan.hostname}.yaml"
@@ -1255,8 +1416,8 @@ def _verify_sidecar_ownership_precheck(plan: _DeviceReplacePlan) -> None:
                         )
 
 
-def _detect_device_apply_mode(release_dir: Path, hostname: str, family: str, old_stems: Sequence[str]) -> str:
-    if family == "nvos":
+def _detect_device_apply_mode(release_dir: Path | None, hostname: str, family: str, old_stems: Sequence[str]) -> str:
+    if release_dir is None or family == "nvos":
         return "replace"
     mf_path = release_dir / "release-manifest.json"
     if mf_path.is_file() and not mf_path.is_symlink():
@@ -1938,72 +2099,92 @@ def _verify_step1_postconditions(
     """Independently verify on disk that Step 1 mappings, `.id` digests, DHCP hosts, and `current-release.json` match."""
     from tools import device_identity
 
+    active_csv = project_dir / "02-devices_config.csv"
+    if not active_csv.is_file() or _sha256_file(active_csv) != target_csv_sha256:
+        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——活动 02-devices_config.csv 摘要未更新")
+
     rel_dir = plan.release_dir
-    host_yaml = rel_dir / f"{plan.hostname}.yaml"
-    if not host_yaml.is_file() or host_yaml.is_symlink():
-        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——缺少 {host_yaml}")
-    actual_yaml_sha = _sha256_file(host_yaml)
+    if rel_dir is not None:
+        # Always verify through active `latest` symlink if present
+        latest_sub = "99-output-eth/latest" if plan.family == "cumulus" else "99-output-ib_nvl/latest"
+        if os.path.lexists(project_dir / latest_sub):
+            rel_dir = (project_dir / latest_sub).resolve(strict=True)
+            plan.release_dir = rel_dir
 
-    rel_id_path = rel_dir / "release.id"
-    if not rel_id_path.is_file() or rel_id_path.is_symlink():
-        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——缺少 {rel_id_path}")
-    rel_id_doc = json.loads(rel_id_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
-    rel_gen = str((rel_id_doc or {}).get("generation") or "").strip()
-    if not rel_gen:
-        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——release.id generation 为空")
+        host_yaml = rel_dir / f"{plan.hostname}.yaml"
+        if not host_yaml.is_file() or host_yaml.is_symlink():
+            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——缺少 {host_yaml}")
+        actual_yaml_sha = _sha256_file(host_yaml)
 
-    old_stems = set(_stems_for_identity(plan.old_mac, plan.old_eth1_mac, plan.old_sn))
-    new_stems = set(_stems_for_identity(plan.new_mac, plan.new_eth1_mac, plan.new_sn))
+        rel_id_path = rel_dir / "release.id"
+        if not rel_id_path.is_file() or rel_id_path.is_symlink():
+            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——缺少 {rel_id_path}")
+        rel_id_doc = json.loads(rel_id_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        rel_gen = str((rel_id_doc or {}).get("generation") or "").strip()
+        if not rel_gen:
+            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——release.id generation 为空")
 
-    for retired in sorted(old_stems - new_stems):
-        for ext in (".yaml", ".id", ".mode", ".spx"):
-            if os.path.lexists(rel_dir / f"{retired}{ext}"):
-                raise DeviceLifecycleError(
-                    f"{plan.hostname}: Step 1 复核失败——旧身份文件未清除：{retired}{ext}"
-                )
+        old_stems = set(_stems_for_identity(plan.old_mac, plan.old_eth1_mac, plan.old_sn))
+        new_stems = set(_stems_for_identity(plan.new_mac, plan.new_eth1_mac, plan.new_sn))
 
-    eth1_stem = plan.new_eth1_mac.replace(":", "").lower() if plan.new_eth1_mac else ""
-    for nst in sorted(new_stems):
-        ylink = rel_dir / f"{nst}.yaml"
-        if not ylink.is_symlink() or os.readlink(ylink) != f"{plan.hostname}.yaml":
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——新软链接无效：{ylink}")
-        id_path = rel_dir / f"{nst}.id"
-        if not id_path.is_file() or id_path.is_symlink():
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——新 .id 缺失：{id_path}")
-        id_doc = json.loads(id_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
-        expected_stem_mac = plan.new_eth1_mac if (eth1_stem and nst == eth1_stem) else plan.new_mac
-        if (
-            not isinstance(id_doc, Mapping)
-            or id_doc.get("generation") != rel_gen
-            or id_doc.get("hostname") != plan.hostname
-            or id_doc.get("expected_mac") != expected_stem_mac
-            or id_doc.get("expected_sn") != plan.new_sn
-            or id_doc.get("yaml_sha256") != actual_yaml_sha
-            or id_doc.get("apply_mode") != plan.apply_mode
-        ):
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{id_path.name} 字段不一致")
-        if plan.family == "cumulus":
-            mpath = rel_dir / f"{nst}.mode"
-            if not mpath.is_file() or mpath.read_text(encoding="ascii").strip() != plan.apply_mode:
-                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{mpath.name} 缺失或不匹配")
-            if plan.dev_row.type in {"eth_spx", "spx"} and not (rel_dir / f"{nst}.spx").is_file():
-                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{nst}.spx 缺失")
+        for retired in sorted(old_stems - new_stems):
+            for ext in (".yaml", ".id", ".mode", ".spx"):
+                if os.path.lexists(rel_dir / f"{retired}{ext}"):
+                    raise DeviceLifecycleError(
+                        f"{plan.hostname}: Step 1 复核失败——旧身份文件未清除：{retired}{ext}"
+                    )
 
-    # Verify EVERY `.id` sidecar in `rel_dir` shares `rel_gen`
-    for entry in rel_dir.iterdir():
-        if entry.name != "release.id" and entry.name.endswith(".id") and entry.is_file():
-            edoc = json.loads(entry.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
-            if isinstance(edoc, Mapping) and edoc.get("generation") != rel_gen:
-                raise DeviceLifecycleError(
-                    f"{plan.hostname}: Step 1 复核失败——邻居侧车 {entry.name} 代次与 release.id 不一致"
-                )
+        eth1_stem = plan.new_eth1_mac.replace(":", "").lower() if plan.new_eth1_mac else ""
+        for nst in sorted(new_stems):
+            ylink = rel_dir / f"{nst}.yaml"
+            if not ylink.is_symlink() or os.readlink(ylink) != f"{plan.hostname}.yaml":
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——新软链接无效：{ylink}")
+            id_path = rel_dir / f"{nst}.id"
+            if not id_path.is_file() or id_path.is_symlink():
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——新 .id 缺失：{id_path}")
+            id_doc = json.loads(id_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            expected_stem_mac = plan.new_eth1_mac if (eth1_stem and nst == eth1_stem) else plan.new_mac
+            if (
+                not isinstance(id_doc, Mapping)
+                or id_doc.get("generation") != rel_gen
+                or id_doc.get("hostname") != plan.hostname
+                or id_doc.get("expected_mac") != expected_stem_mac
+                or id_doc.get("expected_sn") != plan.new_sn
+                or id_doc.get("yaml_sha256") != actual_yaml_sha
+                or id_doc.get("apply_mode") != plan.apply_mode
+            ):
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{id_path.name} 字段不一致")
+            if plan.family == "cumulus":
+                mpath = rel_dir / f"{nst}.mode"
+                if not mpath.is_file() or mpath.read_text(encoding="ascii").strip() != plan.apply_mode:
+                    raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{mpath.name} 缺失或不匹配")
+                if plan.dev_row.type in {"eth_spx", "spx"} and not (rel_dir / f"{nst}.spx").is_file():
+                    raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{nst}.spx 缺失")
+
+        # Verify EVERY `.id` sidecar in `rel_dir` shares `rel_gen`
+        for entry in rel_dir.iterdir():
+            if entry.name not in {"release.id", "fabricstudio_web.id"} and entry.name.endswith(".id") and entry.is_file():
+                edoc = json.loads(entry.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+                if isinstance(edoc, Mapping) and edoc.get("generation") != rel_gen:
+                    raise DeviceLifecycleError(
+                        f"{plan.hostname}: Step 1 复核失败——邻居侧车 {entry.name} 代次与 release.id 不一致"
+                    )
+
+    cur_rel_file = project_dir / "99-output-ztp/current-release.json"
+    if not cur_rel_file.is_file():
+        return
 
     cur_rel = json.loads(
-        (project_dir / "99-output-ztp/current-release.json").read_text(encoding="utf-8"),
+        cur_rel_file.read_text(encoding="utf-8"),
         parse_constant=_reject_json_nan,
     )
     if not isinstance(cur_rel, Mapping) or (cur_rel.get("inputs") or {}).get("devices") != target_csv_sha256:
         raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——current-release.json 输入摘要未同步")
+    cur_rid = str(cur_rel.get("release_id") or "")
+    if not _release_publisher.RELEASE_ID_20_RE.fullmatch(cur_rid):
+        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——release_id 不是标准 20 位格式：{cur_rid!r}")
+    if os.path.lexists(project_dir / "99-output-ztp/generations" / cur_rid / "generation-report.json"):
+        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——generation-report.json 严禁写入 generations/{cur_rid}/ 内部")
 
     pub_dhcp_enabled = str(cur_rel.get("dhcp_status") or "enabled").strip().casefold() != "disabled"
     dhcp_hosts = project_dir / f"99-output-dhcp/dhcpd_{plan.dhcp_family}.hosts"
@@ -2193,8 +2374,11 @@ def _execute_step3_archive_stale_receipts(
     plan: _DeviceReplacePlan,
     *,
     journal_dir: Path,
+    effective_at: str = "",
 ) -> list[str]:
-    """Step 3: Move stale ZTP receipts for `plan.hostname` into `journal_dir/archived-receipts/`, sparing target `C`."""
+    """Step 3: Move stale ZTP receipts for `plan.hostname` into `journal_dir/archived-receipts/`, sparing target `C`, and mark `ztp-status.json` `identity_published_pending_verify`."""
+    from tools import device_identity
+
     receipts = _collect_host_receipts(
         project_dir,
         plan.hostname,
@@ -2214,6 +2398,61 @@ def _execute_step3_archive_stale_receipts(
             dest = archive_root / f"{rec.archive_rel.as_posix().replace('/', '__')}-{secrets.token_hex(3)}"
         shutil.move(os.fspath(rec.path), os.fspath(dest))
         archived_rels.append(rec.archive_rel.as_posix())
+
+    # Update `99-output-ztp/ztp-status.json` target entry if present and not already verified for new target
+    ztp_status_path = project_dir / "99-output-ztp/ztp-status.json"
+    if ztp_status_path.is_file() and not ztp_status_path.is_symlink():
+        try:
+            sdoc = json.loads(ztp_status_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        except (OSError, UnicodeDecodeError, ValueError):
+            sdoc = None
+        if isinstance(sdoc, dict) and isinstance(sdoc.get("devices"), dict):
+            devs_map = sdoc["devices"]
+            target_skey = device_identity.short_key(plan.hostname)
+            mutated_status = False
+            for dk, dv in list(devs_map.items()):
+                if not isinstance(dv, dict):
+                    continue
+                sh = str(dv.get("hostname") or dk).strip()
+                if "." in sh or "." in plan.hostname or not plan.short_key_is_unique:
+                    if sh.casefold() != plan.hostname.casefold():
+                        continue
+                elif device_identity.short_key(sh) != target_skey:
+                    continue
+                smac = _normalize_mac_quiet(dv.get("observed_mac") or dv.get("eth0_mac") or dv.get("mac"))
+                ssn = _normalize_sn_quiet(dv.get("observed_sn") or dv.get("sn") or dv.get("serial"))
+                matches_new = bool(
+                    (smac or ssn)
+                    and (not smac or smac == plan.new_mac)
+                    and (not ssn or ssn == plan.new_sn)
+                    and str(dv.get("status") or "") == "completed"
+                    and (smac == plan.new_mac if plan.new_mac and smac else True)
+                )
+                if matches_new and ((plan.new_mac and smac == plan.new_mac) or (plan.new_sn and ssn == plan.new_sn)):
+                    if (not plan.old_mac or smac != plan.old_mac) and (not plan.old_sn or ssn != plan.old_sn):
+                        continue
+                bak_rel = f"ztp-status/{_safe_host_slug(plan.hostname)}.json"
+                bak_dst = archive_root / bak_rel
+                bak_dst.parent.mkdir(parents=True, exist_ok=True)
+                if not bak_dst.exists():
+                    _atomic_write_json(bak_dst, dv, mode=0o600)
+                    archived_rels.append(bak_rel)
+                upd_dv = dict(dv)
+                upd_dv["completed"] = False
+                upd_dv["status"] = "identity_published_pending_verify"
+                upd_dv["state"] = "identity_published_pending_verify"
+                upd_dv["verification_state"] = "identity_published_pending_verify"
+                upd_dv["eth0_mac"] = plan.new_mac
+                upd_dv["sn"] = plan.new_sn
+                upd_dv.pop("observed_mac", None)
+                upd_dv.pop("observed_sn", None)
+                if effective_at:
+                    upd_dv["replaced_effective_at"] = effective_at
+                devs_map[dk] = upd_dv
+                mutated_status = True
+            if mutated_status:
+                _atomic_write_json(ztp_status_path, sdoc, mode=0o644)
+
     return archived_rels
 
 
@@ -2348,10 +2587,15 @@ def _persist_device_replacement_entry(
             "short_key": target_skey,
             "type": plan.dev_row.type,
             "mode": plan.mode,
+            "intent": plan.effective_intent,
+            "state": "identity_published_pending_verify",
+            "verification_state": "identity_published_pending_verify",
             "old_mac": plan.old_mac,
+            "old_eth1_mac": plan.old_eth1_mac,
             "old_sn": plan.old_sn,
             "new_mac": plan.new_mac,
             "new_eth0_mac": plan.new_mac,
+            "new_eth1_mac": plan.new_eth1_mac,
             "new_sn": plan.new_sn,
             "effective_at": effective_at,
             "replaced_effective_at": effective_at,
@@ -2665,6 +2909,8 @@ def _build_initial_journal_doc(
         "switch_status_reset": False,
         "bringup_state_reset": False,
         "local_completed": False,
+        "intent": plan.effective_intent,
+        "verification_state": "identity_published_pending_verify" if plan.needs_5step else "identity_enrolled",
         "status": "in_progress",
         "created_at": eff_iso,
         "updated_at": eff_iso,
@@ -2675,8 +2921,9 @@ def _build_initial_journal_doc(
 def _render_human_summary(payload: Mapping[str, Any]) -> str:
     action = str(payload.get("action") or "apply")
     proj = str(payload.get("project") or "")
+    rel_suffix = f" release_id={payload.get('release_id')}" if payload.get("release_id") else ""
     lines = [
-        f"=== Device Lifecycle ({action.upper()}) — project={proj} effective_at={payload.get('effective_at')} ==="
+        f"=== Device Lifecycle ({action.upper()}) — project={proj} effective_at={payload.get('effective_at')}{rel_suffix} ==="
     ]
     for item in payload.get("devices") or []:  # type: ignore[union-attr]
         if not isinstance(item, Mapping):
@@ -2686,7 +2933,8 @@ def _render_human_summary(payload: Mapping[str, Any]) -> str:
         old_desc = f"mac={item.get('old_mac') or '-'},sn={item.get('old_sn') or '-'}"
         new_desc = f"mac={item.get('new_mac') or '-'},sn={item.get('new_sn') or '-'}"
         st = item.get("status")
-        lines.append(f"  - {host} [{mode}] ({old_desc}) -> ({new_desc}) status={st}")
+        vst = f" verify={item.get('verification_state')}" if item.get("verification_state") else ""
+        lines.append(f"  - {host} [{mode}] ({old_desc}) -> ({new_desc}) status={st}{vst}")
         if item.get("jump_pending"):
             lines.append(
                 f"    [JUMP-PENDING] {host}: 跳板机 ({item.get('jump_host') or 'eth_jump'}) 暂不可达 "
@@ -2723,7 +2971,13 @@ def _compute_project_input_digest(
     for rel in fixed_rel_names:
         cand = proj_dir / rel
         if cand.is_file():
-            manifest_map[rel] = _sha256_file(cand.resolve())
+            resolved_cand = cand.resolve()
+            if rel in _release_publisher.AUXILIARY_RULE_TABLES:
+                canon_sha = _release_publisher.canonicalize_auxiliary_table_bytes(rel, resolved_cand.read_bytes())
+                if canon_sha is not None:
+                    manifest_map[rel] = canon_sha
+            else:
+                manifest_map[rel] = _sha256_file(resolved_cand)
 
     p2p_cand: Path | None = None
     if p2p_file:
@@ -3227,6 +3481,96 @@ def _verify_csv_preimage_against_published_digest(
     return False
 
 
+def _read_columns_from_bytes(csv_bytes: bytes, *, fallback_path: Path) -> list[Any]:
+    from tools import devices_csv
+
+    if hasattr(devices_csv, "parse_columns_bytes"):
+        return list(devices_csv.parse_columns_bytes(csv_bytes))  # type: ignore[attr-defined]
+    with tempfile.NamedTemporaryFile(mode="wb", suffix=".csv", delete=True) as tf:
+        tf.write(csv_bytes)
+        tf.flush()
+        try:
+            return list(devices_csv.read_columns(Path(tf.name)))
+        except ValueError as exc:
+            raise DeviceLifecycleError(f"{fallback_path}: {exc}") from exc
+
+
+def _resolve_candidate_csv_bytes(
+    project_dir: Path,
+    *,
+    active_csv_bytes: bytes,
+    baseline_csv_bytes: bytes | None,
+    devices_expr: str,
+    new_mac: str | None = None,
+    new_sn: str | None = None,
+    new_eth1_mac: str | None = None,
+    from_csv: str | Path | None = None,
+) -> bytes:
+    has_cli_new = any(v is not None for v in (new_mac, new_sn, new_eth1_mac))
+    if from_csv is not None and has_cli_new:
+        raise DeviceLifecycleError(
+            "--from-csv 与 --new-mac/--new-sn/--new-eth1-mac 互斥，不能同时指定"
+        )
+
+    if has_cli_new:
+        # First verify active CSV has zero unauthorized drift relative to frozen baseline (if available)
+        if baseline_csv_bytes is not None:
+            try:
+                _release_publisher.diff_devices_csv_identity_only(
+                    baseline_csv_bytes,
+                    active_csv_bytes,
+                    devices_expr,
+                )
+            except _release_publisher.ReleasePublishError as exc:
+                raise DeviceLifecycleError(str(exc)) from exc
+        try:
+            cand = _release_publisher.apply_cli_identity_overrides_to_csv_bytes(
+                active_csv_bytes,
+                target_host=devices_expr,
+                new_mac=new_mac,
+                new_sn=new_sn,
+                new_eth1_mac=new_eth1_mac,
+            )
+        except _release_publisher.ReleasePublishError as exc:
+            raise DeviceLifecycleError(str(exc)) from exc
+        eff_base = baseline_csv_bytes if baseline_csv_bytes is not None else active_csv_bytes
+        try:
+            _release_publisher.diff_devices_csv_identity_only(eff_base, cand, devices_expr)
+        except _release_publisher.ReleasePublishError as exc:
+            raise DeviceLifecycleError(str(exc)) from exc
+        return cand
+
+    if from_csv is not None:
+        raw_from = os.fspath(from_csv).strip()
+        if raw_from == "":
+            cand = active_csv_bytes
+        else:
+            src_csv = Path(raw_from).expanduser()
+            if not src_csv.is_absolute() and not src_csv.is_file() and (project_dir / src_csv).is_file():
+                src_csv = project_dir / src_csv
+            if not src_csv.is_file() or src_csv.is_symlink():
+                raise DeviceLifecycleError(f"--from-csv 指定的 CSV 文件不存在或不是普通文件：{src_csv}")
+            cand = src_csv.read_bytes()
+        eff_base = baseline_csv_bytes if baseline_csv_bytes is not None else (active_csv_bytes if raw_from != "" else None)
+        if eff_base is not None:
+            try:
+                _release_publisher.diff_devices_csv_identity_only(eff_base, cand, devices_expr)
+            except _release_publisher.ReleasePublishError as exc:
+                raise DeviceLifecycleError(str(exc)) from exc
+        return cand
+
+    if baseline_csv_bytes is not None:
+        try:
+            _release_publisher.diff_devices_csv_identity_only(
+                baseline_csv_bytes,
+                active_csv_bytes,
+                devices_expr,
+            )
+        except _release_publisher.ReleasePublishError as exc:
+            raise DeviceLifecycleError(str(exc)) from exc
+    return active_csv_bytes
+
+
 def _prepare_and_validate_plans(
     project_dir: Path,
     *,
@@ -3235,32 +3579,71 @@ def _prepare_and_validate_plans(
     local_kh_paths: Sequence[Path],
     deployment_scope: str | None = None,
     switch_scope: str | None = None,
+    new_mac: str | None = None,
+    new_sn: str | None = None,
+    new_eth1_mac: str | None = None,
+    from_csv: str | Path | None = None,
+    intent: str = "auto",
 ) -> tuple[
     list[_DeviceReplacePlan],
-    dict[str, Any],
+    dict[str, Any] | None,
     dict[str, Any],
     str,
+    bytes,
     list[Any],
 ]:
     from tools import bringup_state as bs
     from tools import device_identity
-    from tools import devices_csv
     from tools import hostname_ranges
+
+    norm_intent = str(intent or "auto").strip().casefold()
+    if norm_intent not in {"auto", "enroll", "rma"}:
+        raise DeviceLifecycleError(f"--intent 取值无效：{intent!r}（仅支持 auto / enroll / rma）")
 
     global_doc = _load_global_yaml_doc(project_dir / "01-global.yaml")
     csv_path = project_dir / "02-devices_config.csv"
     if not csv_path.is_file():
         raise DeviceLifecycleError(f"项目缺少设备清单文件：{csv_path}")
 
-    csv_bytes = csv_path.read_bytes()
-    target_csv_sha256 = _sha256_bytes(csv_bytes)
-    all_rows = devices_csv.read_columns(csv_path)
+    active_csv_bytes = csv_path.read_bytes()
 
-    # Global CSV uniqueness check + cross-network short_key counts (`FB13-N1`)
+    cur_rel_path = project_dir / "99-output-ztp/current-release.json"
+    parent_doc: dict[str, Any] | None = None
+    if os.path.lexists(cur_rel_path):
+        if cur_rel_path.is_symlink() or not cur_rel_path.is_file():
+            raise DeviceLifecycleError(f"current-release.json 不是普通文件：{cur_rel_path}")
+        try:
+            loaded_parent = json.loads(cur_rel_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise DeviceLifecycleError(f"current-release.json 解析失败：{exc}") from exc
+        if not isinstance(loaded_parent, dict):
+            raise DeviceLifecycleError("current-release.json 顶层必须是 JSON object")
+        parent_doc = loaded_parent
+
+    baseline_csv_bytes = (
+        _release_publisher.load_baseline_csv_bytes(project_dir, parent_doc)
+        if parent_doc is not None
+        else active_csv_bytes
+    )
+    csv_bytes = _resolve_candidate_csv_bytes(
+        project_dir,
+        active_csv_bytes=active_csv_bytes,
+        baseline_csv_bytes=baseline_csv_bytes,
+        devices_expr=devices_expr,
+        new_mac=new_mac,
+        new_sn=new_sn,
+        new_eth1_mac=new_eth1_mac,
+        from_csv=from_csv,
+    )
+    target_csv_sha256 = _sha256_bytes(csv_bytes)
+    all_rows = _read_columns_from_bytes(csv_bytes, fallback_path=csv_path)
+
+    # Global CSV uniqueness check + cross-network short_key counts (`FB13-N1` + `R25-29`)
     seen_hosts: set[str] = set()
     seen_scoped: dict[tuple[str, str], str] = {}
     prod_mac_owners: dict[str, str] = {}
     air_mac_owners: dict[str, str] = {}
+    global_mac_owners: dict[str, str] = {}
     sn_owners: dict[str, str] = {}
     all_skey_counts: dict[str, int] = {}
     family_skey_counts: dict[tuple[str, str], int] = {}
@@ -3281,16 +3664,21 @@ def _prepare_and_validate_plans(
             )
         seen_scoped.setdefault(skey_pair, r.hostname)
 
+        if r.eth0_mac and r.eth1_mac and r.eth0_mac == r.eth1_mac:
+            raise DeviceLifecycleError(
+                f"MAC 冲突硬阻断：{r.hostname!r} 的 eth0_mac 与 eth1_mac 相同 ({r.eth0_mac})"
+            )
         mac_table = air_mac_owners if r.type == "air" else prod_mac_owners
         for m_attr in ("eth0_mac", "eth1_mac"):
             m_val = getattr(r, m_attr, "")
             if m_val:
-                prev_owner = mac_table.get(m_val)
+                prev_owner = mac_table.get(m_val) or global_mac_owners.get(m_val)
                 if prev_owner is not None and prev_owner.casefold() != hf:
                     raise DeviceLifecycleError(
                         f"MAC 冲突硬阻断：{m_val} 在 02-devices_config.csv 中同时归属 {prev_owner!r} 与 {r.hostname!r}"
                     )
                 mac_table[m_val] = r.hostname
+                global_mac_owners[m_val] = r.hostname
         if r.sn:
             prev_sn_owner = sn_owners.get(r.sn)
             if prev_sn_owner is not None and prev_sn_owner.casefold() != hf:
@@ -3305,6 +3693,10 @@ def _prepare_and_validate_plans(
     selected_names = hostname_ranges.select(selector, list(eligible_by_host.keys()))
     if not selected_names:
         raise DeviceLifecycleError(f"--devices {devices_expr!r} 未匹配任何可换机交换机")
+    if any(v is not None for v in (new_mac, new_sn, new_eth1_mac)) and len(selected_names) != 1:
+        raise DeviceLifecycleError(
+            f"--new-mac/--new-sn/--new-eth1-mac 仅支持单台目标设备，当前匹配 {len(selected_names)} 台：{selected_names!r}"
+        )
 
     # Reject ambiguous bare short-name selectors that match multiple networks (`FB11-L1`)
     for raw_tok in (t.strip() for t in devices_expr.split(",") if t.strip()):
@@ -3338,24 +3730,28 @@ def _prepare_and_validate_plans(
                 f"{sel_h}: 目标设备类型为 {sr.type!r}，与请求的设备族范围 --switch={eff_sw_scope} 冲突；已拒绝换机"
             )
 
-    cur_rel_path = project_dir / "99-output-ztp/current-release.json"
-    if not cur_rel_path.is_file() or cur_rel_path.is_symlink():
-        raise DeviceLifecycleError(f"缺少已发布清单 {cur_rel_path}（请先运行 DAY0-Prepare/11-load.py）")
-    try:
-        parent_doc = json.loads(cur_rel_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise DeviceLifecycleError(f"current-release.json 解析失败：{exc}") from exc
-    if not isinstance(parent_doc, dict):
-        raise DeviceLifecycleError("current-release.json 顶层必须是 JSON object")
-
     # `FB13-N4`: Validate published `dhcp_status` vs candidate `01-global.yaml` before any write!
-    pub_dhcp_enabled = _resolve_published_dhcp_status_and_validate_global(project_dir, parent_doc, global_doc)
+    if parent_doc is not None:
+        pub_dhcp_enabled = _resolve_published_dhcp_status_and_validate_global(project_dir, parent_doc, global_doc)
+    else:
+        pub_dhcp_enabled = False
 
     old_inv_by_scoped: dict[tuple[str, str, str], Mapping[str, Any]] = {}
-    for item in parent_doc.get("inventory") or []:
-        if isinstance(item, Mapping) and item.get("hostname"):
-            itype = str(item.get("type") or "eth").strip().casefold()
-            old_inv_by_scoped[_scoped_device_key(itype, str(item["hostname"]))] = item
+    if parent_doc is not None:
+        for item in parent_doc.get("inventory") or []:
+            if isinstance(item, Mapping) and item.get("hostname"):
+                itype = str(item.get("type") or "eth").strip().casefold()
+                old_inv_by_scoped[_scoped_device_key(itype, str(item["hostname"]))] = item
+    else:
+        active_rows_for_pre = _read_columns_from_bytes(active_csv_bytes, fallback_path=csv_path)
+        for ar in active_rows_for_pre:
+            old_inv_by_scoped[_scoped_device_key(ar.type, ar.hostname)] = {
+                "hostname": ar.hostname,
+                "type": ar.type,
+                "eth0_mac": ar.eth0_mac or None,
+                "eth1_mac": ar.eth1_mac or None,
+                **({"sn": ar.sn} if ar.sn else {}),
+            }
 
     aliases = device_identity.read_device_aliases(
         project_dir / device_identity.DEVICE_ALIASES_FILENAME,
@@ -3394,7 +3790,7 @@ def _prepare_and_validate_plans(
     dhcp_subnets = _load_project_dhcp_subnets(project_dir, dhcp_mf_doc) if pub_dhcp_enabled else []
 
     # `FB11-L6` + `FB13-N3`: Reject partial `--replace-device` when unselected rows or non-identity fields drifted!
-    baseline_rows_snap = _load_published_baseline_rows(project_dir, parent_doc)
+    baseline_rows_snap = _load_published_baseline_rows(project_dir, parent_doc) if parent_doc is not None else None
     if baseline_rows_snap is not None:
         base_by_scoped = {
             _scoped_device_key(b["type"], b["hostname"]): b
@@ -3559,7 +3955,11 @@ def _prepare_and_validate_plans(
         if cur_ip1.casefold() in {"na", "n/a", "-"}:
             cur_ip1 = ""
 
-        y_ip0, y_pfx0, y_gw0 = _extract_eth0_from_published_yaml(rel_dir / f"{host}.yaml")
+        y_ip0, y_pfx0, y_gw0 = (
+            _extract_eth0_from_published_yaml(rel_dir / f"{host}.yaml")
+            if rel_dir is not None
+            else ("", "", "")
+        )
         if y_ip0 and cur_ip0 and y_ip0 != cur_ip0:
             raise DeviceLifecycleError(
                 f"{host}: 检测到管理地址 eth0_ip 变更 ({y_ip0} -> {cur_ip0})；"
@@ -3738,6 +4138,9 @@ def _prepare_and_validate_plans(
                 new_sn=new_sn,
                 live_pairs=live_pairs,
                 has_history=has_hist,
+                old_eth1_mac=eff_old_eth1_mac,
+                new_eth1_mac=new_eth1_mac,
+                intent=norm_intent,
             )
             mode = str(resume_jdoc["mode"])
         else:
@@ -3749,11 +4152,15 @@ def _prepare_and_validate_plans(
                 new_sn=new_sn,
                 live_pairs=live_pairs,
                 has_history=has_hist,
+                old_eth1_mac=eff_old_eth1_mac,
+                new_eth1_mac=new_eth1_mac,
+                intent=norm_intent,
             )
 
-        needs_5step = (mode in {"mode_a", "mode_b", "mode_c"}) or bool(reset_state)
+        needs_5step = (mode in {"mode_a", "mode_b", "mode_c"}) or bool(reset_state) or (norm_intent == "rma")
         if resume_jdoc is not None and bool(resume_jdoc.get("reset_state")):
             needs_5step = True
+        eff_intent_label = "rma" if needs_5step else "enroll"
 
         old_stems = _stems_for_identity(eff_old_mac, eff_old_eth1_mac, eff_old_sn)
         apply_mode = _detect_device_apply_mode(rel_dir, host, family, old_stems)
@@ -3775,6 +4182,7 @@ def _prepare_and_validate_plans(
             apply_mode=apply_mode,
             needs_5step=needs_5step,
             endpoints=endpoints,
+            effective_intent=eff_intent_label,
             short_key_is_unique=skey_unique,
             family_short_key_unique=fam_skey_unique,
             eth0_dhcp_assignment=eth0_assign,
@@ -3799,7 +4207,7 @@ def _prepare_and_validate_plans(
             )
         plans.append(plan_item)
 
-    if baseline_rows_snap is None:
+    if parent_doc is not None and baseline_rows_snap is None and baseline_csv_bytes is None:
         expected_old_csv_sha = str((parent_doc.get("inputs") or {}).get("devices") or "").strip()
         if not _verify_csv_preimage_against_published_digest(
             csv_bytes,
@@ -3811,7 +4219,7 @@ def _prepare_and_validate_plans(
                 "局部 --replace-device 仅允许更新选中设备的硬件身份，请执行完整 DAY0-Prepare/11-load.py"
             )
 
-    return plans, parent_doc, global_doc, target_csv_sha256, jump_rows
+    return plans, parent_doc, global_doc, target_csv_sha256, csv_bytes, jump_rows
 
 
 def _confirm_apply_interactive(plans: Sequence[_DeviceReplacePlan], *, as_json: bool) -> bool:
@@ -3832,7 +4240,9 @@ def _confirm_apply_interactive(plans: Sequence[_DeviceReplacePlan], *, as_json: 
     return ans in {"y", "yes"}
 
 
-def _dhcp_enabled_in_global(global_doc: Mapping[str, Any], parent_doc: Mapping[str, Any]) -> bool:
+def _dhcp_enabled_in_global(global_doc: Mapping[str, Any], parent_doc: Mapping[str, Any] | None) -> bool:
+    if parent_doc is None:
+        return False
     _ = global_doc
     return str(parent_doc.get("dhcp_status") or "enabled").strip().casefold() != "disabled"
 
@@ -3841,7 +4251,8 @@ def _enforce_replace_dhcp_lease_gate(
     project_dir: Path,
     *,
     global_doc: Mapping[str, Any],
-    parent_doc: Mapping[str, Any],
+    parent_doc: Mapping[str, Any] | None,
+    candidate_csv_bytes: bytes | None = None,
     leases_path: str | Path | None = None,
 ) -> None:
     """Run authoritative `dhcp_lease_audit` inside `deployment_lock` BEFORE any replace mutation (`FB11-L3`)."""
@@ -3859,13 +4270,25 @@ def _enforce_replace_dhcp_lease_gate(
         else Path(env_leases if env_leases else "/var/lib/dhcp/dhcpd.leases")
     )
     is_auth = bool(leases_path is not None or env_leases or sys.platform.startswith("linux"))
-    report = dhcp_lease_audit.audit_project_dhcp_leases(
-        project_dir=project_dir,
-        subnet_file=project_dir / "02-dhcp-subnet_config.csv",
-        devices_file=project_dir / "02-devices_config.csv",
-        leases_path=eff_leases,
-        authoritative=is_auth,
-    )
+    tmp_csv: tempfile.NamedTemporaryFile[bytes] | None = None
+    try:
+        if candidate_csv_bytes is not None:
+            tmp_csv = tempfile.NamedTemporaryFile(mode="wb", suffix=".csv", delete=True)
+            tmp_csv.write(candidate_csv_bytes)
+            tmp_csv.flush()
+            devices_csv_for_audit = Path(tmp_csv.name)
+        else:
+            devices_csv_for_audit = project_dir / "02-devices_config.csv"
+        report = dhcp_lease_audit.audit_project_dhcp_leases(
+            project_dir=project_dir,
+            subnet_file=project_dir / "02-dhcp-subnet_config.csv",
+            devices_file=devices_csv_for_audit,
+            leases_path=eff_leases,
+            authoritative=is_auth,
+        )
+    finally:
+        if tmp_csv is not None:
+            tmp_csv.close()
     state = str(report.get("verification_state") or "")
     if state in dhcp_lease_audit.BLOCKING_LEASE_STATES or report.get("blocking"):
         conflict_lines: list[str] = []
@@ -3884,6 +4307,37 @@ def _enforce_replace_dhcp_lease_gate(
         )
 
 
+def _plans_are_zero_change_noop(
+    project_dir: Path,
+    plans: Sequence[_DeviceReplacePlan],
+    *,
+    candidate_csv_bytes: bytes,
+    reset_state: bool,
+    intent: str,
+) -> bool:
+    if reset_state or str(intent or "auto").strip().casefold() == "rma":
+        return False
+    if _release_publisher.read_incomplete_replace_journal(project_dir) is not None:
+        return False
+    active_csv = project_dir / "02-devices_config.csv"
+    if not active_csv.is_file() or active_csv.read_bytes() != candidate_csv_bytes:
+        return False
+    cur_rel_file = project_dir / "99-output-ztp/current-release.json"
+    if cur_rel_file.is_file():
+        try:
+            cdoc = json.loads(cur_rel_file.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            if isinstance(cdoc, Mapping) and (cdoc.get("inputs") or {}).get("devices") != _sha256_bytes(candidate_csv_bytes):
+                return False
+        except Exception:
+            return False
+    for p in plans:
+        if p.resume_journal_path is not None or p.supersede_journals:
+            return False
+        if (p.new_mac != p.old_mac) or (p.new_eth1_mac != p.old_eth1_mac) or (p.new_sn != p.old_sn):
+            return False
+    return True
+
+
 def run_replace_device(
     *,
     devices: str,
@@ -3892,16 +4346,25 @@ def run_replace_device(
     auto_yes: bool = False,
     reset_state: bool = False,
     as_json: bool = False,
+    new_mac: str | None = None,
+    new_sn: str | None = None,
+    new_eth1_mac: str | None = None,
+    from_csv: str | Path | None = None,
+    intent: str = "auto",
     operator_known_hosts: str | Path | None = None,
     jump_runner: Callable[..., tuple[bool, str]] | None = None,
     leases_path: str | Path | None = None,
+    etc_dhcp_dir: str | Path | None = None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None = None,
+    dhcp_service_reloader: Callable[..., Any] | None = None,
+    pre_cutover_hook: Callable[[dict[str, Any]], None] | None = None,
     now: str | datetime | None = None,
     expected_input_digest: str | None = None,
     p2p_file: str | None = None,
     deployment_scope: str | None = None,
     switch_scope: str | None = None,
 ) -> int:
-    """Execute or preview (`plan_only=True`) single/multi-device replacement & remediation (`DYN-3` / `FB10-D4`)."""
+    """Execute or preview (`plan_only=True`) single/multi-device replacement & remediation (`DYN-3` / `FB10-D4` / `R25-29`)."""
     from tools import bringup_state as bs
     from tools import deployment_lock
     from tools import hostname_ranges
@@ -3911,6 +4374,9 @@ def run_replace_device(
         cleaned_devices = str(devices or "").strip()
         if not cleaned_devices:
             raise DeviceLifecycleError("--devices 不能为空字符串")
+        eff_intent = str(intent or "auto").strip().casefold()
+        if eff_intent not in {"auto", "enroll", "rma"}:
+            raise DeviceLifecycleError(f"--intent 取值无效：{intent!r}")
 
         eff_dt = _parse_iso_utc(now)
         eff_iso = _format_iso_utc(eff_dt)
@@ -3938,15 +4404,30 @@ def run_replace_device(
         if proj_kh not in local_kh_paths:
             local_kh_paths.append(proj_kh)
 
+        incomplete_pre = _release_publisher.read_incomplete_replace_journal(project_dir)
+
         with _trace_stage("precheck_and_classify", devices=cleaned_devices):
-            plans, _pre_parent, _pre_global, pre_csv_sha, _pre_jumps = _prepare_and_validate_plans(
+            plans, _pre_parent, _pre_global, pre_csv_sha, pre_csv_bytes, _pre_jumps = _prepare_and_validate_plans(
                 project_dir,
                 devices_expr=cleaned_devices,
                 reset_state=bool(reset_state),
                 local_kh_paths=local_kh_paths,
                 deployment_scope=deployment_scope,
                 switch_scope=switch_scope,
+                new_mac=new_mac,
+                new_sn=new_sn,
+                new_eth1_mac=new_eth1_mac,
+                from_csv=from_csv,
+                intent=eff_intent,
             )
+
+        is_noop = _plans_are_zero_change_noop(
+            project_dir,
+            plans,
+            candidate_csv_bytes=pre_csv_bytes,
+            reset_state=bool(reset_state),
+            intent=eff_intent,
+        )
 
         if plan_only:
             has_bstate = os.path.lexists(bs.device_state_path(project_dir))
@@ -3958,6 +4439,9 @@ def run_replace_device(
                 "project_dir": os.fspath(project_dir),
                 "effective_at": eff_iso,
                 "reset_state": bool(reset_state),
+                "intent": eff_intent,
+                "noop": is_noop,
+                "resuming_transaction_journal": os.fspath(incomplete_pre[0]) if incomplete_pre else None,
                 "status": "planned",
                 "jump_pending": False,
                 "devices": [
@@ -3965,11 +4449,19 @@ def run_replace_device(
                         "hostname": p.hostname,
                         "type": p.dev_row.type,
                         "mode": p.mode,
+                        "intent": p.effective_intent,
                         "hardware_replacement": p.mode in {"mode_a", "mode_b", "mode_c"},
-                        "state_reset_planned": p.needs_5step,
+                        "state_reset_planned": p.needs_5step and not is_noop,
+                        "verification_state": (
+                            "unchanged"
+                            if is_noop
+                            else ("identity_published_pending_verify" if p.needs_5step else "identity_enrolled")
+                        ),
                         "old_mac": p.old_mac,
+                        "old_eth1_mac": p.old_eth1_mac,
                         "old_sn": p.old_sn,
                         "new_mac": p.new_mac,
+                        "new_eth1_mac": p.new_eth1_mac,
                         "new_sn": p.new_sn,
                         "effective_at": eff_iso,
                         "status": "planned",
@@ -3987,6 +4479,53 @@ def run_replace_device(
                 sys.stdout.write(_render_human_summary(plan_payload))
             return 0
 
+        # Idempotent zero-change fast path when there is no open/incomplete journal!
+        if is_noop:
+            has_bstate = os.path.lexists(bs.device_state_path(project_dir))
+            cur_rid = str((_pre_parent or {}).get("release_id") or "") or None
+            noop_payload = {
+                "schema": LIFECYCLE_REPORT_SCHEMA,
+                "schema_version": 1,
+                "action": "apply",
+                "project": project_dir.name,
+                "project_dir": os.fspath(project_dir),
+                "release_id": cur_rid,
+                "effective_at": eff_iso,
+                "reset_state": bool(reset_state),
+                "intent": eff_intent,
+                "noop": True,
+                "status": "completed",
+                "jump_pending": False,
+                "devices": [
+                    {
+                        "hostname": p.hostname,
+                        "type": p.dev_row.type,
+                        "mode": p.mode,
+                        "intent": "noop",
+                        "hardware_replacement": False,
+                        "state_reset_applied": False,
+                        "verification_state": "unchanged",
+                        "old_mac": p.old_mac,
+                        "old_eth1_mac": p.old_eth1_mac,
+                        "old_sn": p.old_sn,
+                        "new_mac": p.new_mac,
+                        "new_eth1_mac": p.new_eth1_mac,
+                        "new_sn": p.new_sn,
+                        "effective_at": eff_iso,
+                        "status": "completed",
+                        "jump_pending": False,
+                        "journal_path": None,
+                        "next_command": _next_step_command(project_dir, p, in_bringup_state=has_bstate),
+                    }
+                    for p in plans
+                ],
+            }
+            if as_json:
+                sys.stdout.write(json.dumps(noop_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(_render_human_summary(noop_payload))
+            return 0
+
         if not auto_yes:
             if not _confirm_apply_interactive(plans, as_json=as_json):
                 sys.stderr.write("已取消执行（零写入）。\n")
@@ -3994,21 +4533,37 @@ def run_replace_device(
 
         lock_root = _infer_lock_and_trace_root(project_dir)
         with _trace_stage("deployment_lock_apply"), deployment_lock.deployment_lock(lock_root, dry_run=False):
+            # Resume any interrupted `.replace-journal.json` cutover first inside lock
+            inc_in_lock = _release_publisher.read_incomplete_replace_journal(project_dir)
+            resumed_rel_id: str | None = None
+            if inc_in_lock is not None:
+                resumed_rel_id = _release_publisher.resume_incomplete_cutover_if_needed(
+                    project_dir,
+                    inc_in_lock[1],
+                    eff_iso=eff_iso,
+                )
+
             # Re-verify expected input digest & full semantic plan inside `deployment_lock` BEFORE any write (`FB13-M10`)
-            _verify_expected_input_digest_gate(
-                project_dir,
-                expected_input_digest,
-                p2p_file=p2p_file,
-            )
-            plans, parent_doc, global_doc, target_csv_sha256, jump_rows = _prepare_and_validate_plans(
+            if inc_in_lock is None:
+                _verify_expected_input_digest_gate(
+                    project_dir,
+                    expected_input_digest,
+                    p2p_file=p2p_file,
+                )
+            plans, parent_doc, global_doc, target_csv_sha256, candidate_csv_bytes, jump_rows = _prepare_and_validate_plans(
                 project_dir,
                 devices_expr=cleaned_devices,
                 reset_state=bool(reset_state),
                 local_kh_paths=local_kh_paths,
                 deployment_scope=deployment_scope,
                 switch_scope=switch_scope,
+                new_mac=new_mac,
+                new_sn=new_sn,
+                new_eth1_mac=new_eth1_mac,
+                from_csv=from_csv,
+                intent=eff_intent,
             )
-            if target_csv_sha256 != pre_csv_sha and not auto_yes:
+            if target_csv_sha256 != pre_csv_sha and not auto_yes and inc_in_lock is None:
                 raise DeviceLifecycleError(
                     "02-devices_config.csv 在确认后发生变化，已中止本次换机操作（请重新核对后重试）"
                 )
@@ -4018,13 +4573,15 @@ def run_replace_device(
                     project_dir,
                     global_doc=global_doc,
                     parent_doc=parent_doc,
+                    candidate_csv_bytes=candidate_csv_bytes,
                     leases_path=leases_path,
                 )
 
-            old_parent_rel_id = str(parent_doc.get("release_id") or "")
-            target_release_id = (
-                hashlib.sha256(f"{old_parent_rel_id}:{target_csv_sha256}:{eff_iso}".encode("utf-8")).hexdigest()[:40]
+            target_release_id = resumed_rel_id or (
+                str(parent_doc.get("release_id") or "") if parent_doc is not None else ""
             )
+            if target_release_id and not _release_publisher.RELEASE_ID_20_RE.fullmatch(target_release_id):
+                target_release_id = hashlib.sha256(target_release_id.encode("utf-8")).hexdigest()[:20]
 
             # 0a) Mark any target-changed prior open journals as `"superseded_by_new_target"` (`FB10-D4`)
             for p in plans:
@@ -4053,7 +4610,9 @@ def run_replace_device(
                     jdoc.pop("last_error", None)
                     if jdoc.get("status") == "failed_retryable":
                         jdoc["status"] = "in_progress"
-                    target_release_id = str(jdoc.get("target_release_id") or target_release_id)
+                    prev_trid = str(jdoc.get("target_release_id") or "")
+                    if _release_publisher.RELEASE_ID_20_RE.fullmatch(prev_trid):
+                        target_release_id = prev_trid
                 else:
                     jpath = _allocate_journal_path(project_dir, compact_ts, p.hostname)
                     jdoc = _build_initial_journal_doc(
@@ -4068,7 +4627,7 @@ def run_replace_device(
 
             current_active_host: str | None = None
             try:
-                # Step 1: Publish mappings + DHCP + `current-release.json` & verify independently per device
+                # Step 1: Publish standard 20-char release generation + DHCP + `current-release.json`
                 with _trace_stage("step1_publish_mappings"):
                     plans_needing_step1: list[_DeviceReplacePlan] = []
                     for p in plans:
@@ -4087,19 +4646,71 @@ def run_replace_device(
                                 continue
                             except DeviceLifecycleError:
                                 pass
+                        elif (
+                            p.new_mac == p.old_mac
+                            and p.new_eth1_mac == p.old_eth1_mac
+                            and p.new_sn == p.old_sn
+                            and (project_dir / "02-devices_config.csv").read_bytes() == candidate_csv_bytes
+                        ):
+                            try:
+                                _verify_step1_postconditions(
+                                    project_dir,
+                                    p,
+                                    target_csv_sha256=target_csv_sha256,
+                                )
+                                continue
+                            except DeviceLifecycleError:
+                                pass
                         plans_needing_step1.append(p)
 
                     if plans_needing_step1:
-                        _execute_step1_publish_mappings(
-                            project_dir,
-                            plans_needing_step1,
-                            parent_doc=parent_doc,
-                            global_doc=global_doc,
-                            target_csv_sha256=target_csv_sha256,
-                            target_release_id=target_release_id,
-                            compact_ts=compact_ts,
-                            eff_iso=eff_iso,
-                        )
+                        if parent_doc is not None:
+                            nvos_boot_url = _extract_nvos_bootfile_url(global_doc)
+                            try:
+                                pub_res = _release_publisher.stage_and_publish_identity_release(
+                                    project_dir,
+                                    plans=plans_needing_step1,
+                                    parent_doc=parent_doc,
+                                    global_doc=global_doc,
+                                    candidate_csv_bytes=candidate_csv_bytes,
+                                    compact_ts=compact_ts,
+                                    eff_iso=eff_iso,
+                                    update_dhcp_hosts_fn=_update_dhcp_hosts_file_for_plan,
+                                    refresh_dhcp_manifest_fn=_refresh_dhcp_manifest,
+                                    nvos_bootfile_url=nvos_boot_url,
+                                    etc_dhcp_dir=Path(etc_dhcp_dir) if etc_dhcp_dir is not None else None,
+                                    dhcp_syntax_checker=dhcp_syntax_checker,
+                                    dhcp_service_reloader=dhcp_service_reloader,
+                                    pre_cutover_hook=pre_cutover_hook,
+                                )
+                            except _release_publisher.ReleasePublishError as pub_exc:
+                                raise DeviceLifecycleError(str(pub_exc)) from pub_exc
+                            target_release_id = pub_res.release_id
+                        else:
+                            # Pre-load project without `current-release.json`: journal + atomic CSV update
+                            txn_pre = {
+                                "schema_version": 1,
+                                "project": project_dir.name,
+                                "old_release_id": None,
+                                "target_release_id": None,
+                                "sealed_generation": False,
+                                "dhcp_enabled": False,
+                                "dhcp_bindings_changed": False,
+                                "target_csv_sha256": target_csv_sha256,
+                                "effective_at": eff_iso,
+                                "status": "in_progress",
+                                "created_at": eff_iso,
+                                "updated_at": eff_iso,
+                            }
+                            _release_publisher.write_replace_transaction_journal(project_dir, txn_pre)
+                            if pre_cutover_hook is not None:
+                                pre_cutover_hook(txn_pre)
+                            _atomic_write_bytes(project_dir / "02-devices_config.csv", candidate_csv_bytes, mode=0o644)
+                            if not any(p.needs_5step for p in plans):
+                                txn_pre["status"] = "completed"
+                                txn_pre["completed_at"] = eff_iso
+                                _release_publisher.write_replace_transaction_journal(project_dir, txn_pre)
+
                     for p in plans:
                         current_active_host = p.hostname
                         _verify_step1_postconditions(
@@ -4110,6 +4721,10 @@ def run_replace_device(
                         if p.hostname in active_journals:
                             jpath, jdoc = active_journals[p.hostname]
                             jdoc["published_mapping"] = True
+                            if target_release_id:
+                                jdoc["target_release_id"] = target_release_id
+                                if isinstance(jdoc.get("target"), dict):
+                                    jdoc["target"]["target_release_id"] = target_release_id
                             jdoc["updated_at"] = eff_iso
                             _atomic_write_json(jpath, jdoc, mode=0o600)
 
@@ -4125,11 +4740,16 @@ def run_replace_device(
                                 "hostname": p.hostname,
                                 "type": p.dev_row.type,
                                 "mode": p.mode,
+                                "intent": p.effective_intent,
                                 "hardware_replacement": False,
                                 "state_reset_applied": False,
+                                "verification_state": "identity_enrolled",
+                                "release_id": target_release_id or None,
                                 "old_mac": p.old_mac,
+                                "old_eth1_mac": p.old_eth1_mac,
                                 "old_sn": p.old_sn,
                                 "new_mac": p.new_mac,
+                                "new_eth1_mac": p.new_eth1_mac,
                                 "new_sn": p.new_sn,
                                 "effective_at": eff_iso,
                                 "status": "completed",
@@ -4164,12 +4784,13 @@ def run_replace_device(
                         jdoc["updated_at"] = eff_iso
                         _atomic_write_json(jpath, jdoc, mode=0o600)
 
-                    # Step 3: Archive stale ZTP receipts (never wiping target `C`'s new receipts!)
+                    # Step 3: Archive stale ZTP receipts & mark `identity_published_pending_verify`
                     with _trace_stage("step3_archive_receipts", host=p.hostname):
                         newly_archived = _execute_step3_archive_stale_receipts(
                             project_dir,
                             p,
                             journal_dir=jdir,
+                            effective_at=dev_eff_iso,
                         )
                         _verify_step3_postconditions(project_dir, p)
                         prev_arch = list(jdoc.get("archived_receipts") or [])
@@ -4178,6 +4799,7 @@ def run_replace_device(
                                 prev_arch.append(rel_arc)
                         jdoc["archived_receipts"] = prev_arch
                         jdoc["receipts_archived"] = True
+                        jdoc["verification_state"] = "identity_published_pending_verify"
                         jdoc["updated_at"] = eff_iso
                         _atomic_write_json(jpath, jdoc, mode=0o600)
 
@@ -4232,6 +4854,7 @@ def run_replace_device(
                         raise DeviceLifecycleError(f"{p.hostname}: 内部一致性错误——本地五步状态位未全部核验通过")
 
                     jdoc["local_completed"] = True
+                    jdoc["verification_state"] = "identity_published_pending_verify"
                     if jdoc.get("jump_pending"):
                         jdoc["status"] = "jump_pending"
                         any_jump_pending = True
@@ -4250,11 +4873,16 @@ def run_replace_device(
                             "hostname": p.hostname,
                             "type": p.dev_row.type,
                             "mode": p.mode,
+                            "intent": p.effective_intent,
                             "hardware_replacement": p.mode in {"mode_a", "mode_b", "mode_c"},
                             "state_reset_applied": True,
+                            "verification_state": "identity_published_pending_verify",
+                            "release_id": target_release_id or None,
                             "old_mac": p.old_mac,
+                            "old_eth1_mac": p.old_eth1_mac,
                             "old_sn": p.old_sn,
                             "new_mac": p.new_mac,
+                            "new_eth1_mac": p.new_eth1_mac,
                             "new_sn": p.new_sn,
                             "effective_at": dev_eff_iso,
                             "status": jdoc["status"],
@@ -4267,6 +4895,19 @@ def run_replace_device(
                         }
                     )
 
+                # Mark transaction `.replace-journal.json` completed (or `jump_pending`)
+                open_txn_after = _release_publisher.read_incomplete_replace_journal(project_dir)
+                if open_txn_after is not None:
+                    tdoc = dict(open_txn_after[1])
+                    tdoc.setdefault("steps", {})["post_cutover_cleanup_completed"] = True
+                    tdoc["updated_at"] = eff_iso
+                    if any_jump_pending:
+                        tdoc["status"] = "jump_pending"
+                    else:
+                        tdoc["status"] = "completed"
+                        tdoc["completed_at"] = eff_iso
+                    _release_publisher.write_replace_transaction_journal(project_dir, tdoc)
+
             except BaseException as step_exc:
                 if current_active_host and current_active_host in active_journals:
                     jpath, jdoc = active_journals[current_active_host]
@@ -4275,6 +4916,16 @@ def run_replace_device(
                     jdoc["updated_at"] = eff_iso
                     try:
                         _atomic_write_json(jpath, jdoc, mode=0o600)
+                    except OSError:
+                        pass
+                open_txn_err = _release_publisher.read_incomplete_replace_journal(project_dir)
+                if open_txn_err is not None:
+                    tdoc_err = dict(open_txn_err[1])
+                    tdoc_err["status"] = "failed_retryable"
+                    tdoc_err["last_error"] = str(step_exc)
+                    tdoc_err["updated_at"] = eff_iso
+                    try:
+                        _release_publisher.write_replace_transaction_journal(project_dir, tdoc_err)
                     except OSError:
                         pass
                 if isinstance(step_exc, DeviceLifecycleError):
@@ -4290,8 +4941,11 @@ def run_replace_device(
             "action": "apply",
             "project": project_dir.name,
             "project_dir": os.fspath(project_dir),
+            "release_id": target_release_id or None,
             "effective_at": eff_iso,
             "reset_state": bool(reset_state),
+            "intent": eff_intent,
+            "noop": False,
             "status": overall_status,
             "jump_pending": any_jump_pending,
             "devices": device_results,
@@ -4309,6 +4963,7 @@ def run_replace_device(
         return 2
     except (
         DeviceLifecycleError,
+        _release_publisher.ReleasePublishError,
         deployment_lock.DeploymentLockError,
         project_loader.ProjectResolutionError,
         FileNotFoundError,
@@ -4320,9 +4975,30 @@ def run_replace_device(
         return 1
 
 
+def _record_lifecycle_trace_exit(rc: object) -> int:
+    norm_rc = int(rc) if isinstance(rc, int) and not isinstance(rc, bool) else (0 if rc is None else 1)
+    try:
+        try:
+            from tools import exec_trace
+        except ImportError:
+            import exec_trace  # type: ignore[no-redef]
+
+        res = exec_trace.record_exit_code(rc)
+        other_et = sys.modules.get("exec_trace") if exec_trace.__name__ == "tools.exec_trace" else sys.modules.get("tools.exec_trace")
+        if other_et is not None and hasattr(other_et, "record_exit_code"):
+            other_et.record_exit_code(rc)
+        return res
+    except Exception:
+        return norm_rc
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_raw_argv = list(sys.argv[1:] if argv is None else argv)
-    args = build_parser().parse_args(effective_raw_argv)
+    try:
+        args = build_parser().parse_args(effective_raw_argv)
+    except SystemExit as exc:
+        _record_lifecycle_trace_exit(exc.code)
+        raise
 
     resolved_proj_hint: Path | None = None
     try:
@@ -4344,7 +5020,13 @@ def main(argv: list[str] | None = None) -> int:
         auto_yes=bool(args.yes),
         reset_state=bool(args.reset_state),
         as_json=bool(args.json),
+        new_mac=args.new_mac,
+        new_sn=args.new_sn,
+        new_eth1_mac=args.new_eth1_mac,
+        from_csv=args.from_csv,
+        intent=args.intent,
     )
+    _record_lifecycle_trace_exit(rc)
     if sess is not None:
         try:
             sess.rc = int(rc)
@@ -4354,4 +5036,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        _main_rc = main()
+    except SystemExit as _sys_exc:
+        _record_lifecycle_trace_exit(_sys_exc.code)
+        raise
+    _record_lifecycle_trace_exit(_main_rc)
+    sys.exit(_main_rc)

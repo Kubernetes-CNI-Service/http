@@ -14849,16 +14849,84 @@ def update_passwords_before_load(
     return result
 
 
-def _install_load_exec_trace(argv: list[str] | None = None) -> None:
+def _get_exec_trace_module():
     try:
-        import exec_trace as _exec_trace
+        from tools import exec_trace as _et
+        return _et
+    except ImportError:
+        import exec_trace as _et  # type: ignore[no-redef]
+        return _et
+
+
+def _install_load_exec_trace(argv: list[str] | None = None) -> None:
+    eff = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in eff or "--help" in eff:
+        return
+    try:
+        _exec_trace = _get_exec_trace_module()
         _exec_trace.install_entrypoint_trace(
             __file__,
-            [__file__, *(sys.argv[1:] if argv is None else argv)],
+            [__file__, *eff],
             http_root=HTTP_ROOT,
         )
     except Exception:
         pass
+
+
+def _record_load_exec_trace_exit(rc: object) -> int:
+    norm_rc = int(rc) if isinstance(rc, int) and not isinstance(rc, bool) else (0 if rc is None else 1)
+    try:
+        _exec_trace = _get_exec_trace_module()
+        res = _exec_trace.record_exit_code(rc)
+        other_et = sys.modules.get("exec_trace") if _exec_trace.__name__ == "tools.exec_trace" else sys.modules.get("tools.exec_trace")
+        if other_et is not None and hasattr(other_et, "record_exit_code"):
+            other_et.record_exit_code(rc)
+        return res
+    except Exception:
+        return norm_rc
+
+
+def _advance_shared_monitor_publication_identity(
+    monitor_dir: Path,
+    *,
+    project_name: str,
+    scope: str,
+    identity: operator_identity.Resolution | None = None,
+) -> None:
+    repo_root_str = str(Path(__file__).resolve().parents[1])
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+    from monitor.tools import domain_bundle_store
+
+    eff_scope = scope if scope in {"prod", "air", "all"} else "all"
+    domain_bundle_store.activate_publication_identity(
+        monitor_dir,
+        project=project_name,
+        scope=eff_scope,
+    )
+    if (
+        identity is not None
+        and identity.action == "represent"
+        and identity.operator is not None
+        and os.geteuid() == 0
+    ):
+        uid, gid = identity.operator.uid, identity.operator.gid
+        for rel_p in (
+            Path("."),
+            Path("data"),
+            Path("status"),
+            Path(".summary-publish.lock"),
+            Path(".bundle-generations.json"),
+            Path("data/summary.json"),
+            Path("status/active-identity.json"),
+            Path("monitor.html"),
+        ):
+            cand = monitor_dir / rel_p
+            if os.path.lexists(cand):
+                try:
+                    os.lchown(cand, uid, gid)
+                except OSError:
+                    pass
 
 
 def compute_project_input_digest(
@@ -14866,7 +14934,11 @@ def compute_project_input_digest(
     *,
     p2p_file: str | None = None,
 ) -> str:
-    """Compute a deterministic read-only SHA-256 over customer project inputs (`DYN-2`)."""
+    """Compute a deterministic read-only SHA-256 over customer project inputs (`DYN-2` + `R25-30`)."""
+    if str(HERE.parent) not in sys.path:
+        sys.path.insert(0, str(HERE.parent))
+    from tools import release_publisher as _rel_pub
+
     proj_dir = Path(project).resolve()
     manifest_map: dict[str, str] = {}
 
@@ -14887,7 +14959,13 @@ def compute_project_input_digest(
     for rel in fixed_rel_names:
         cand = proj_dir / rel
         if cand.is_file():
-            manifest_map[rel] = _sha256_path(cand.resolve())
+            resolved_cand = cand.resolve()
+            if rel in _rel_pub.AUXILIARY_RULE_TABLES:
+                canon_sha = _rel_pub.canonicalize_auxiliary_table_bytes(rel, resolved_cand.read_bytes())
+                if canon_sha is not None:
+                    manifest_map[rel] = canon_sha
+            else:
+                manifest_map[rel] = _sha256_path(resolved_cand)
 
     # Selected P2P workbook (without migrating/mutating anything)
     p2p_cand: Path | None = None
@@ -15282,19 +15360,105 @@ def _collect_provisioned_host_evidence(
     return scoped_prov if known_devices is not None else legacy_prov
 
 
-def _copy_project_inputs_into_diff_sandbox(src_proj: Path, dst_proj: Path) -> None:
+def _copy_project_inputs_into_diff_sandbox(
+    src_proj: Path,
+    dst_proj: Path,
+    *,
+    p2p_file: str | None = None,
+) -> None:
     dst_proj.mkdir(parents=True, exist_ok=True)
+    ext_backing = dst_proj.parent.parent / ".ext-p2p-targets"
+    ext_backing.mkdir(parents=True, exist_ok=True)
+    src_proj_resolved = src_proj.resolve()
     skip_prefixes = ("99-output-", ".load-inventory-")
-    for entry in sorted(src_proj.iterdir()):
+
+    def _copy_entry_preserving_symlink(src_entry: Path, dst_entry: Path) -> None:
+        if src_entry.is_symlink():
+            raw_link = os.readlink(src_entry)
+            try:
+                resolved_target = src_entry.resolve(strict=True)
+            except OSError:
+                return
+            if resolved_target.is_dir():
+                dst_entry.mkdir(parents=True, exist_ok=True)
+                for sub_e in sorted(resolved_target.iterdir(), key=lambda x: x.name):
+                    if sub_e.suffix.lower() not in {".bin", ".iso"}:
+                        _copy_entry_preserving_symlink(sub_e, dst_entry / sub_e.name)
+                return
+            if not resolved_target.is_file():
+                return
+            try:
+                rel_inside = resolved_target.relative_to(src_proj_resolved)
+                target_in_sbx = dst_proj / rel_inside
+                target_in_sbx.parent.mkdir(parents=True, exist_ok=True)
+                if not os.path.lexists(target_in_sbx):
+                    shutil.copy2(resolved_target, target_in_sbx)
+                rel_link_str = os.path.relpath(target_in_sbx, start=dst_entry.parent)
+                if os.path.lexists(dst_entry):
+                    dst_entry.unlink()
+                os.symlink(rel_link_str, dst_entry)
+            except ValueError:
+                # Symlink points outside `src_proj`: copy real target into sandbox backing dir & preserve symlink!
+                backed_file = ext_backing / f"{secrets.token_hex(4)}-{resolved_target.name}"
+                shutil.copy2(resolved_target, backed_file)
+                rel_link_str = os.path.relpath(backed_file, start=dst_entry.parent)
+                if os.path.lexists(dst_entry):
+                    dst_entry.unlink()
+                os.symlink(rel_link_str, dst_entry)
+            return
+
+        if src_entry.is_dir():
+            dst_entry.mkdir(parents=True, exist_ok=True)
+            for child in sorted(src_entry.iterdir(), key=lambda x: x.name):
+                if child.suffix.lower() in {".bin", ".iso"}:
+                    continue
+                _copy_entry_preserving_symlink(child, dst_entry / child.name)
+        elif src_entry.is_file():
+            dst_entry.parent.mkdir(parents=True, exist_ok=True)
+            if not os.path.lexists(dst_entry):
+                shutil.copy2(src_entry, dst_entry)
+
+    for entry in sorted(src_proj.iterdir(), key=lambda x: x.name):
         if any(entry.name.startswith(pfx) for pfx in skip_prefixes):
             continue
         if entry.suffix.lower() in {".bin", ".iso"}:
             continue
-        dst = dst_proj / entry.name
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.copytree(entry, dst, symlinks=True)
-        elif entry.is_file():
-            shutil.copy2(entry.resolve(), dst)
+        _copy_entry_preserving_symlink(entry, dst_proj / entry.name)
+
+    # Ensure explicit `--p2p-file` (or auto-selected P2P source) is materialized & linked at `dst_proj / p2p.xlsx`
+    selected_p2p: Path | None = None
+    if p2p_file:
+        selected_p2p = select_project_p2p_source(src_proj, p2p_file)
+    elif not os.path.lexists(dst_proj / "p2p.xlsx"):
+        try:
+            selected_p2p = select_project_p2p_source(src_proj, None)
+        except Exception:
+            selected_p2p = None
+
+    if selected_p2p is not None:
+        real_p2p = selected_p2p.resolve(strict=True)
+        try:
+            rel_sel = selected_p2p.relative_to(src_proj)
+        except ValueError:
+            try:
+                rel_sel = real_p2p.relative_to(src_proj_resolved)
+            except ValueError:
+                rel_sel = Path(p2p_file) if p2p_file else Path("p2p") / real_p2p.name
+
+        sbx_sel_path = dst_proj / rel_sel
+        sbx_sel_path.parent.mkdir(parents=True, exist_ok=True)
+        if not os.path.lexists(sbx_sel_path):
+            shutil.copy2(real_p2p, sbx_sel_path)
+        elif sbx_sel_path.is_symlink() and not sbx_sel_path.exists():
+            sbx_sel_path.unlink()
+            shutil.copy2(real_p2p, sbx_sel_path)
+
+        sbx_root_p2p = dst_proj / "p2p.xlsx"
+        if rel_sel != Path("p2p.xlsx"):
+            if os.path.lexists(sbx_root_p2p):
+                sbx_root_p2p.unlink()
+            os.symlink(rel_sel.as_posix(), sbx_root_p2p)
+
     (dst_proj / "99-output-p2p").mkdir(parents=True, exist_ok=True)
     p2p_rules_dst = dst_proj / "p2p-rules"
     p2p_rules_dst.mkdir(parents=True, exist_ok=True)
@@ -15373,10 +15537,11 @@ def _render_candidate_yamls_readonly(
     *,
     deployment_scope: str,
     switch_scope: str,
+    p2p_file: str | None = None,
     p2p_legacy_columns: bool = False,
 ) -> dict[str, Path]:
     """Render candidate `<hostname>.yaml` files inside a private `0700` temp sandbox (zero repo/project writes)."""
-    if _diff_inputs_unchanged_for_project(project):
+    if _diff_inputs_unchanged_for_project(project, p2p_file=p2p_file):
         return {}
     base_tmp = Path(os.environ.get("HTTP_TEST_OWNED_ROOT") or tempfile.gettempdir()).resolve()
     sbx_dir = Path(tempfile.mkdtemp(prefix="http-load-diff-", dir=str(base_tmp))).resolve()
@@ -15384,7 +15549,7 @@ def _render_candidate_yamls_readonly(
     rendered_files: dict[str, Path] = {}
     try:
         sbx_proj = sbx_dir / "DAY0-Prepare" / project.name
-        _copy_project_inputs_into_diff_sandbox(project, sbx_proj)
+        _copy_project_inputs_into_diff_sandbox(project, sbx_proj, p2p_file=p2p_file)
         (sbx_dir / "DAY0-Prepare/activate-project").symlink_to(project.name)
         _sbx_ignore = shutil.ignore_patterns("project-files", "__pycache__", "*.pyc")
         shutil.copytree((HTTP_ROOT / "tools").resolve(), sbx_dir / "tools", symlinks=True, ignore=_sbx_ignore)
@@ -15627,8 +15792,61 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         project,
         deployment_scope=deployment_scope,
         switch_scope=switch_scope,
+        p2p_file=getattr(args, "p2p_file", None),
         p2p_legacy_columns=bool(getattr(args, "p2p_legacy_columns", False)),
     )
+
+    try:
+        proj_cli_arg = (
+            project.name
+            if project.resolve().parent == HERE.resolve()
+            else str(project)
+        )
+    except OSError:
+        proj_cli_arg = project.name
+
+    preserved_scope_flags: list[str] = list(getattr(args, "_explicit_scope_tokens", None) or ())
+    mini_opt = getattr(args, "mini", None)
+    if mini_opt is not None:
+        if mini_opt == MINI_AIR_DEVICES_NAME:
+            preserved_scope_flags = ["--mini"]
+        else:
+            preserved_scope_flags = ["--mini", shlex_quote(str(mini_opt))]
+    elif not preserved_scope_flags:
+        if deployment_scope == "prod":
+            preserved_scope_flags = ["--prod"]
+        elif deployment_scope == "air":
+            preserved_scope_flags = ["--air"]
+
+    common_tail_flags: list[str] = []
+    if getattr(args, "host_role", None):
+        common_tail_flags.extend(["--host-role", shlex_quote(str(args.host_role))])
+    common_tail_flags.extend(preserved_scope_flags)
+    explicit_sw = getattr(args, "switch_scope", None)
+    if explicit_sw in {"eth", "ib", "nvl"} or (
+        switch_scope in {"eth", "ib", "nvl"}
+        and not (deployment_scope == "air" and explicit_sw is None)
+    ):
+        common_tail_flags.extend(["--switch", switch_scope])
+    if getattr(args, "p2p_file", None):
+        common_tail_flags.extend(["--p2p-file", shlex_quote(str(args.p2p_file))])
+    if bool(getattr(args, "p2p_legacy_columns", False)):
+        common_tail_flags.append("--p2p-legacy-columns")
+    common_tail_flags.extend(["--expected-input-digest", input_digest])
+
+    replace_tail_flags: list[str] = []
+    if getattr(args, "host_role", None):
+        replace_tail_flags.extend(["--host-role", shlex_quote(str(args.host_role))])
+    if mini_opt is None:
+        replace_tail_flags.extend(preserved_scope_flags)
+    if explicit_sw in {"eth", "ib", "nvl"} or (
+        switch_scope in {"eth", "ib", "nvl"}
+        and not (deployment_scope == "air" and explicit_sw is None)
+    ):
+        replace_tail_flags.extend(["--switch", switch_scope])
+    if getattr(args, "p2p_file", None):
+        replace_tail_flags.extend(["--p2p-file", shlex_quote(str(args.p2p_file))])
+    replace_tail_flags.extend(["--expected-input-digest", input_digest])
 
     all_known_devices: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in csv_rows:
@@ -15671,6 +15889,48 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 continue
             baseline_by_key[_diff_scoped_key(dtype, hn)] = item
 
+    # Load frozen baseline CSV bytes & rows if sealed generation exists
+    frozen_base_bytes: bytes | None = None
+    frozen_base_rows_by_key: dict[tuple[str, str, str], _dev_csv_mod.DeviceCsvRow] = {}
+    has_sealed_gen = False
+    if rel_doc is not None:
+        rel_id_lookup = str(rel_doc.get("release_id") or "").strip()
+        for f_cand in (
+            ([project / "99-output-ztp/generations" / rel_id_lookup / "inputs/devices"] if rel_id_lookup else [])
+            + [project / "99-output-ztp/current/inputs/devices"]
+        ):
+            if f_cand.is_file():
+                has_sealed_gen = True
+                try:
+                    resolved_fc = f_cand.resolve(strict=True)
+                    frozen_base_bytes = resolved_fc.read_bytes()
+                    for fr in _dev_csv_mod.read_columns(resolved_fc):
+                        fdtype = str(fr["type"]).casefold()
+                        if fdtype in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+                            frozen_base_rows_by_key[_diff_scoped_key(fdtype, str(fr["hostname"]))] = fr
+                    break
+                except Exception:
+                    frozen_base_bytes = None
+
+    # Load baseline DHCP manifest IPs if present
+    base_dhcp_ips: dict[tuple[str, str, str, str], str] = {}
+    dhcp_mf_cand = project / "99-output-dhcp/dhcp-release-manifest.json"
+    if dhcp_mf_cand.is_file():
+        try:
+            dmf_doc = json.loads(dhcp_mf_cand.read_text(encoding="utf-8"))
+            if isinstance(dmf_doc, dict) and isinstance(dmf_doc.get("devices"), list):
+                for ditem in dmf_doc["devices"]:
+                    if isinstance(ditem, dict) and ditem.get("hostname"):
+                        dt_s = str(ditem.get("type") or "eth").casefold()
+                        if dt_s in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+                            dsk = _diff_scoped_key(dt_s, str(ditem["hostname"]))
+                            dif = str(ditem.get("interface") or "eth0").casefold()
+                            dip = str(ditem.get("planned_ip") or ditem.get("ip") or "").strip()
+                            if dip:
+                                base_dhcp_ips[(*dsk, dif)] = dip
+        except Exception:
+            pass
+
     provisioned_evidence: dict[tuple[str, str, str], str] | None = None
 
     added_devices: list[dict[str, object]] = []
@@ -15686,10 +15946,16 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 "type": row["type"],
                 "eth0_ip": row["eth0_ip"],
                 "eth0_mac": row["eth0_mac"] or None,
+                "eth1_mac": row["eth1_mac"] or None,
                 "sn": row["sn"] or None,
                 "identity_mode": row["identity_mode"],
             })
     else:
+        cur_csv_bytes_for_diff = (project / "02-devices_config.csv").read_bytes()
+        if str(HERE.parent) not in sys.path:
+            sys.path.insert(0, str(HERE.parent))
+        from tools import release_publisher as _diff_rel_pub
+
         for dkey, row in sorted(cand_by_key.items()):
             old_item = baseline_by_key.get(dkey)
             if old_item is None:
@@ -15698,47 +15964,170 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                     "type": row["type"],
                     "eth0_ip": row["eth0_ip"],
                     "eth0_mac": row["eth0_mac"] or None,
+                    "eth1_mac": row["eth1_mac"] or None,
                     "sn": row["sn"] or None,
                     "identity_mode": row["identity_mode"],
                 })
                 continue
 
             old_mac = _normalized_mac(old_item.get("eth0_mac"))
+            old_eth1_mac = _normalized_mac(old_item.get("eth1_mac"))
             old_sn = str(old_item.get("sn") or "").strip().upper()
             new_mac = str(row["eth0_mac"] or "").strip().lower()
+            new_eth1_mac = str(row["eth1_mac"] or "").strip().lower()
             new_sn = str(row["sn"] or "").strip().upper()
 
-            if old_mac != new_mac or old_sn != new_sn:
+            has_id_change = (old_mac != new_mac) or (old_eth1_mac != new_eth1_mac) or (old_sn != new_sn)
+
+            base_yaml_pair = _locate_baseline_yaml(project, str(row["hostname"]), str(row["type"]))
+            cand_yaml_pair = rendered_map.get(str(row["hostname"]).casefold())
+
+            # Detect management / DHCP network parameter change (`eth0_ip`, `eth1_ip`, `netmask`, `eth0_gw`)
+            dhcp_net_changed = False
+            f_row = frozen_base_rows_by_key.get(dkey)
+            if f_row is not None:
+                for net_fld in ("eth0_ip", "eth0_netmask", "eth0_gw", "eth1_ip", "eth1_netmask", "eth1_gw"):
+                    if str(row[net_fld] or "").strip() != str(f_row[net_fld] or "").strip():
+                        dhcp_net_changed = True
+                        break
+            else:
+                b_ip0 = base_dhcp_ips.get((*dkey, "eth0"))
+                b_ip1 = base_dhcp_ips.get((*dkey, "eth1"))
+                c_ip0 = str(row["eth0_ip"] or "").split("/", 1)[0].strip()
+                c_ip1 = str(row["eth1_ip"] or "").split("/", 1)[0].strip()
+                if c_ip1.casefold() in {"na", "n/a", "-"}:
+                    c_ip1 = ""
+                if (b_ip0 and c_ip0 and b_ip0 != c_ip0) or (b_ip1 and c_ip1 and b_ip1 != c_ip1):
+                    dhcp_net_changed = True
+                elif base_yaml_pair is not None and isinstance(base_yaml_pair[1], (list, Mapping)):
+                    b_set = _extract_merged_nvue_set_tree(base_yaml_pair[1])
+                    b_eth0 = ((b_set.get("interface") or {}) if isinstance(b_set.get("interface"), Mapping) else {}).get("eth0")
+                    if isinstance(b_eth0, Mapping):
+                        ip_blk = b_eth0.get("ipv4") if isinstance(b_eth0.get("ipv4"), Mapping) else b_eth0.get("ip")
+                        if isinstance(ip_blk, Mapping):
+                            addr_d = ip_blk.get("address")
+                            if isinstance(addr_d, Mapping) and addr_d:
+                                first_cidr = str(next(iter(addr_d.keys()))).strip()
+                                b_y_ip = first_cidr.split("/", 1)[0]
+                                b_y_pfx = first_cidr.split("/", 1)[1] if "/" in first_cidr else ""
+                                if (b_y_ip and c_ip0 and b_y_ip != c_ip0) or (
+                                    b_y_pfx and str(row["eth0_netmask"] or "").isdigit() and b_y_pfx != str(row["eth0_netmask"])
+                                ):
+                                    dhcp_net_changed = True
+                            gw_d = ip_blk.get("gateway")
+                            if isinstance(gw_d, Mapping) and gw_d:
+                                b_y_gw = str(next(iter(gw_d.keys()))).strip()
+                                c_gw0 = str(row["eth0_gw"] or "").strip()
+                                if b_y_gw and c_gw0 and c_gw0.casefold() not in {"na", "n/a", "-"} and b_y_gw != c_gw0:
+                                    dhcp_net_changed = True
+
+            # Evaluate config YAML diff (never prematurely `continue` when `has_id_change` is True!)
+            changed_sections: list[str] = []
+            vxlan_impact = False
+            if cand_yaml_pair is not None and base_yaml_pair is not None:
+                if not (cand_yaml_pair[0] and base_yaml_pair[0] and cand_yaml_pair[0] == base_yaml_pair[0]):
+                    old_set_tree = _extract_merged_nvue_set_tree(base_yaml_pair[1])
+                    new_set_tree = _extract_merged_nvue_set_tree(cand_yaml_pair[1])
+                    sys_old = old_set_tree.get("system") if isinstance(old_set_tree.get("system"), Mapping) else {}
+                    is_synthetic_stub = (
+                        not has_sealed_gen
+                        and has_id_change
+                        and "aaa" not in (sys_old or {})
+                        and "service" not in old_set_tree
+                    )
+                    if is_synthetic_stub:
+                        # Compare only sections authored in the synthetic stub + DHCP network drift
+                        if dhcp_net_changed:
+                            changed_sections.append("interface")
+                        old_rtr = old_set_tree.get("router") if isinstance(old_set_tree.get("router"), Mapping) else {}
+                        new_rtr = new_set_tree.get("router") if isinstance(new_set_tree.get("router"), Mapping) else {}
+                        if old_rtr:
+                            old_bgp_asn = ((old_rtr.get("bgp") or {}) if isinstance(old_rtr.get("bgp"), Mapping) else {}).get("autonomous-system")
+                            row_asn_raw = str(row["bgp_asn"] or "").strip()
+                            if row_asn_raw and row_asn_raw.casefold() not in {"na", "n/a", "-"}:
+                                if str(old_bgp_asn) != row_asn_raw:
+                                    changed_sections.append("router.bgp")
+                            elif old_rtr != new_rtr:
+                                changed_sections.append("router.bgp")
+                        old_vx = _extract_vxlan_bond_mac_markers(old_set_tree)
+                        new_vx = _extract_vxlan_bond_mac_markers(new_set_tree)
+                        if old_vx != new_vx:
+                            vxlan_impact = True
+                            if "mlag" not in changed_sections:
+                                changed_sections.append("mlag")
+                    else:
+                        changed_sections, vxlan_impact = _diff_nvue_yaml_sections(base_yaml_pair[1], cand_yaml_pair[1])
+            elif frozen_base_bytes is not None and len(cand_by_key) == len(frozen_base_rows_by_key):
+                # Fallback positional non-identity column check when candidate rendering was skipped/mocked
+                try:
+                    _diff_rel_pub.diff_devices_csv_identity_only(
+                        frozen_base_bytes,
+                        cur_csv_bytes_for_diff,
+                        [str(row["hostname"])],
+                    )
+                except _diff_rel_pub.IdentityCsvDiffError as csv_diff_exc:
+                    msg_s = str(csv_diff_exc)
+                    if f"{row['hostname']}:" in msg_s:
+                        changed_sections = ["csv_config"]
+
+            has_cfg_change = bool(changed_sections)
+            has_dhcp_change = bool(settings.dhcp_enabled and (has_id_change or dhcp_net_changed))
+            is_compound = bool(has_id_change and (has_cfg_change or dhcp_net_changed))
+            dims: list[str] = []
+            if has_id_change:
+                dims.append("identity")
+            if has_cfg_change:
+                dims.append("config")
+            if has_dhcp_change or dhcp_net_changed:
+                dims.append("dhcp")
+
+            if has_id_change:
                 stale_list: list[str] = []
-                if old_mac and old_mac != new_mac:
+                active_new_macs = {m for m in (new_mac, new_eth1_mac) if m}
+                if old_mac and old_mac not in active_new_macs:
                     stale_list.extend(_stale_artifact_names_for_identity(old_mac, "", str(row["type"])))
+                if old_eth1_mac and old_eth1_mac not in active_new_macs and old_eth1_mac != old_mac:
+                    stale_list.extend(_stale_artifact_names_for_identity(old_eth1_mac, "", str(row["type"])))
                 if old_sn and old_sn != new_sn:
                     stale_list.extend(_stale_artifact_names_for_identity("", old_sn, str(row["type"])))
+
+                if is_compound:
+                    rep_hint = (
+                        "禁止走 --replace-device（同台设备存在 "
+                        + "+".join(dims)
+                        + " 复合变更，请执行完整 DAY0-Prepare/11-load.py）"
+                    )
+                else:
+                    rep_parts = [
+                        "sudo", "python3", "DAY0-Prepare/11-load.py",
+                        "--replace-device", shlex_quote(str(row["hostname"])),
+                        "-p", shlex_quote(proj_cli_arg),
+                        *replace_tail_flags,
+                    ]
+                    rep_hint = " ".join(rep_parts)
+
                 identity_changed.append({
                     "hostname": row["hostname"],
                     "type": row["type"],
                     "eth0_ip": row["eth0_ip"],
                     "old_eth0_mac": old_mac or None,
                     "new_eth0_mac": new_mac or None,
+                    "old_eth1_mac": old_eth1_mac or None,
+                    "new_eth1_mac": new_eth1_mac or None,
                     "old_sn": old_sn or None,
                     "new_sn": new_sn or None,
                     "identity_mode": row["identity_mode"],
                     "stale_artifacts": stale_list,
-                    "replace_hint": f"sudo python3 DAY0-Prepare/11-load.py --replace-device {row['hostname']} -p {project.name}",
+                    "dhcp_changed": has_dhcp_change,
+                    "config_changed": has_cfg_change,
+                    "compound_change": is_compound,
+                    "change_dimensions": dims,
+                    "replace_device_allowed": not is_compound,
+                    "forbid_replace_device": is_compound,
+                    "replace_hint": rep_hint,
                 })
-                continue
 
-            cand_yaml_pair = rendered_map.get(str(row["hostname"]).casefold())
-            if cand_yaml_pair is None:
-                continue
-            base_yaml_pair = _locate_baseline_yaml(project, str(row["hostname"]), str(row["type"]))
-            if base_yaml_pair is None:
-                continue
-            if cand_yaml_pair[0] and base_yaml_pair[0] and cand_yaml_pair[0] == base_yaml_pair[0]:
-                continue
-
-            changed_sections, vxlan_impact = _diff_nvue_yaml_sections(base_yaml_pair[1], cand_yaml_pair[1])
-            if not changed_sections:
+            if not has_cfg_change:
                 continue
 
             if provisioned_evidence is None:
@@ -15752,6 +16141,10 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                     "provision_evidence": prov_src,
                     "changed_sections": changed_sections,
                     "bond_mac_vxlan_impact": vxlan_impact,
+                    "identity_changed": has_id_change,
+                    "dhcp_changed": has_dhcp_change,
+                    "compound_change": is_compound,
+                    "replace_device_allowed": False,
                     "remediation": "11-load 仅更新服务器待刷库；现网运行态需人工确认后通过 manual-ztp 补推",
                 }
                 if vxlan_impact:
@@ -15767,6 +16160,10 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                     "eth0_ip": row["eth0_ip"],
                     "changed_sections": changed_sections,
                     "bond_mac_vxlan_impact": vxlan_impact,
+                    "identity_changed": has_id_change,
+                    "dhcp_changed": has_dhcp_change,
+                    "compound_change": is_compound,
+                    "replace_device_allowed": False,
                 })
 
         baseline_raw_air_keys: set[tuple[str, str, str]] | None = None
@@ -15913,41 +16310,11 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         authoritative=is_auth_lease,
     )
 
-    try:
-        proj_cli_arg = (
-            project.name
-            if project.resolve().parent == HERE.resolve()
-            else str(project)
-        )
-    except OSError:
-        proj_cli_arg = project.name
     next_cmd_parts = [
         "sudo", "python3", "DAY0-Prepare/11-load.py",
         "-p", shlex_quote(proj_cli_arg),
+        *common_tail_flags,
     ]
-    mini_opt = getattr(args, "mini", None)
-    if mini_opt is not None:
-        if mini_opt == MINI_AIR_DEVICES_NAME:
-            next_cmd_parts.append("--mini")
-        else:
-            next_cmd_parts.extend(["--mini", shlex_quote(str(mini_opt))])
-    elif deployment_scope == "prod":
-        next_cmd_parts.append("--prod")
-    elif deployment_scope == "air":
-        next_cmd_parts.append("--air")
-
-    explicit_sw = getattr(args, "switch_scope", None)
-    if explicit_sw in {"eth", "ib", "nvl"} or (
-        switch_scope in {"eth", "ib", "nvl"}
-        and not (deployment_scope == "air" and explicit_sw is None)
-    ):
-        next_cmd_parts.extend(["--switch", switch_scope])
-
-    if getattr(args, "p2p_file", None):
-        next_cmd_parts.extend(["--p2p-file", shlex_quote(str(args.p2p_file))])
-    if bool(getattr(args, "p2p_legacy_columns", False)):
-        next_cmd_parts.append("--p2p-legacy-columns")
-    next_cmd_parts.extend(["--expected-input-digest", input_digest])
 
     return {
         "mode": "diff",
@@ -15985,9 +16352,14 @@ def _render_load_diff_human(report: Mapping[str, object]) -> str:
     ]
     for item in report.get("identity_changed", []):  # type: ignore[attr-defined]
         if isinstance(item, dict):
+            e1_note = (
+                f", eth1_mac {item.get('old_eth1_mac')} -> {item.get('new_eth1_mac')}"
+                if item.get("old_eth1_mac") != item.get("new_eth1_mac")
+                else ""
+            )
             lines.append(
-                f"     [IDENTITY] {item['hostname']}: mac {item['old_eth0_mac']} -> {item['new_eth0_mac']}, "
-                f"sn {item['old_sn']} -> {item['new_sn']} | 推荐：{item['replace_hint']}"
+                f"     [IDENTITY] {item['hostname']}: mac {item['old_eth0_mac']} -> {item['new_eth0_mac']}"
+                f"{e1_note}, sn {item['old_sn']} -> {item['new_sn']} | 推荐：{item['replace_hint']}"
             )
     for item in report.get("provisioned_config_drifted", []):  # type: ignore[attr-defined]
         if isinstance(item, dict):
@@ -16176,6 +16548,55 @@ def _build_parser() -> argparse.ArgumentParser:
         help="单机或多机 DOA/RMA 换机与纠错清障（委派 tools/device_lifecycle.py，支持 MAC/SN/MAC+SN）",
     )
     parser.add_argument(
+        "--new-mac",
+        dest="new_mac",
+        default=None,
+        metavar="MAC",
+        help="配合 --replace-device 指定单台目标设备的新 eth0_mac（省略时保留原值，严禁清空全部身份）",
+    )
+    parser.add_argument(
+        "--new-sn",
+        dest="new_sn",
+        default=None,
+        metavar="SN",
+        help="配合 --replace-device 指定单台目标设备的新序列号 sn（省略时保留原值，严禁清空全部身份）",
+    )
+    parser.add_argument(
+        "--new-eth1-mac",
+        dest="new_eth1_mac",
+        default=None,
+        metavar="MAC",
+        help="配合 --replace-device 指定单台目标设备的新第二管理口 eth1_mac（省略时保留原值）",
+    )
+    parser.add_argument(
+        "--from-csv",
+        dest="from_csv",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="CSV_PATH",
+        help="配合 --replace-device 从候选 CSV（省略路径时读取 02-devices_config.csv）执行 73+ 列位置差分校验与换机",
+    )
+    parser.add_argument(
+        "--intent",
+        dest="intent",
+        choices=("auto", "enroll", "rma"),
+        default=None,
+        help="配合 --replace-device 声明身份变更意图（auto 自动判定 / enroll 补录纠偏 / rma 整机更换清障）",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        dest="plan",
+        help="配合 --replace-device 执行零写盘只读预览（不改动活动 02-devices_config.csv）",
+    )
+    parser.add_argument(
+        "--reset-state",
+        action="store_true",
+        dest="reset_state",
+        help="配合 --replace-device 在补录形态下显式强制清理 known_hosts 并重置开局状态",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="json",
@@ -16193,8 +16614,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw_tokens = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
     args = parser.parse_args(argv)
+    explicit_scope_tokens: list[str] = []
+    idx_t = 0
+    while idx_t < len(raw_tokens):
+        tok = raw_tokens[idx_t]
+        if tok == "--":
+            break
+        if tok in {"--prod", "--air"}:
+            explicit_scope_tokens = [tok]
+        elif tok in {"--scope", "--deployment-scope"} and idx_t + 1 < len(raw_tokens):
+            explicit_scope_tokens = [tok, raw_tokens[idx_t + 1]]
+            idx_t += 1
+        elif tok.startswith("--scope="):
+            explicit_scope_tokens = ["--scope", tok.split("=", 1)[1]]
+        elif tok.startswith("--deployment-scope="):
+            explicit_scope_tokens = ["--deployment-scope", tok.split("=", 1)[1]]
+        idx_t += 1
+    args._explicit_scope_tokens = tuple(explicit_scope_tokens)
     pos_proj = getattr(args, "project", None)
     opt_proj = getattr(args, "project_opt", None)
     if pos_proj is not None and opt_proj is not None:
@@ -16221,6 +16660,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"{' 与 '.join(special_modes)} 不能同时使用")
     if getattr(args, "replace_device", None) is not None and not str(args.replace_device).strip():
         parser.error("--replace-device 不能为空字符串")
+    if getattr(args, "replace_device", None) is None:
+        for rep_only_flag, rep_only_used in (
+            ("--new-mac", getattr(args, "new_mac", None) is not None),
+            ("--new-sn", getattr(args, "new_sn", None) is not None),
+            ("--new-eth1-mac", getattr(args, "new_eth1_mac", None) is not None),
+            ("--from-csv", getattr(args, "from_csv", None) is not None),
+            ("--intent", getattr(args, "intent", None) is not None),
+            ("--plan", bool(getattr(args, "plan", False))),
+            ("--reset-state", bool(getattr(args, "reset_state", False))),
+        ):
+            if rep_only_used:
+                parser.error(f"{rep_only_flag} 仅支持配合 --replace-device 使用")
+    elif getattr(args, "from_csv", None) is not None and any(
+        getattr(args, f_attr, None) is not None for f_attr in ("new_mac", "new_sn", "new_eth1_mac")
+    ):
+        parser.error("--from-csv 与 --new-mac/--new-sn/--new-eth1-mac 互斥，不能同时指定")
     if getattr(args, "json", False) and not special_modes:
         parser.error("--json 仅支持配合 --diff、--refresh-topology 或 --replace-device 使用")
     exp_digest = getattr(args, "expected_input_digest", None)
@@ -16430,6 +16885,18 @@ def _dispatch_delegated_or_diff(args: argparse.Namespace) -> int:
             extra_kwargs["deployment_scope"] = delegated_scope
         if delegated_switch != "all" or getattr(args, "switch_scope", None) is not None:
             extra_kwargs["switch_scope"] = delegated_switch
+        if getattr(args, "new_mac", None) is not None:
+            extra_kwargs["new_mac"] = args.new_mac
+        if getattr(args, "new_sn", None) is not None:
+            extra_kwargs["new_sn"] = args.new_sn
+        if getattr(args, "new_eth1_mac", None) is not None:
+            extra_kwargs["new_eth1_mac"] = args.new_eth1_mac
+        if getattr(args, "from_csv", None) is not None:
+            extra_kwargs["from_csv"] = args.from_csv
+        if getattr(args, "intent", None) is not None:
+            extra_kwargs["intent"] = args.intent
+        if bool(getattr(args, "reset_state", False)):
+            extra_kwargs["reset_state"] = True
 
         sig_params = _inspect.signature(device_lifecycle.run_replace_device).parameters
         has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
@@ -16442,7 +16909,7 @@ def _dispatch_delegated_or_diff(args: argparse.Namespace) -> int:
             device_lifecycle.run_replace_device(
                 devices=str(args.replace_device).strip(),
                 project=args.project,
-                plan_only=bool(getattr(args, "dry_run", False)),
+                plan_only=bool(getattr(args, "dry_run", False) or getattr(args, "plan", False)),
                 auto_yes=bool(getattr(args, "auto_yes", False) or getattr(args, "yes", False)),
                 as_json=bool(getattr(args, "json", False)),
                 **filtered_extra,
@@ -16467,8 +16934,12 @@ def main(
     _h4_fixture_root: Path | None = None,
 ) -> int:
     requested_argv = list(sys.argv[1:] if argv is None else argv)
-    args = parse_args(argv)
     _install_load_exec_trace(requested_argv)
+    try:
+        args = parse_args(argv)
+    except SystemExit as _parse_exc:
+        _record_load_exec_trace_exit(_parse_exc.code)
+        raise
     import_selector = getattr(args, "import_configs", None)
     import_output_timestamp = (
         (import_started_at or datetime.now().astimezone()).strftime("%Y%m%d_%H%M%S")
@@ -17330,6 +17801,13 @@ def main(
             write_active_scope_record(
                 project, deployment_scope, identity=load_identity,
             )
+            failure_phase = "推进共享监控根发布身份纪元 activation_epoch"
+            _advance_shared_monitor_publication_identity(
+                HTTP_ROOT / "monitor",
+                project_name=project.name,
+                scope=deployment_scope,
+                identity=load_identity,
+            )
 
         if dhcp_candidate_dir is not None and release_committed and not args.dry_run:
             # Only after the commit: TEST's runtime rollback receipts bind the flat DHCP
@@ -17471,6 +17949,7 @@ def main(
                 _native_receipt_hint(load_invocation, "Native dry-run；本次未写回执")
 
         completed_successfully = True
+        _record_load_exec_trace_exit(0)
         return 0
     except BaseException as exc:
         primary_failure = True
@@ -17593,11 +18072,16 @@ def main(
             # After the primary error and every secondary one, in place of the [SAFE]/[STATE] claims.
             print(f"[HOLD] 无法确认受管服务已停止：{stop_cleanup_error}", file=sys.stderr)
         if isinstance(exc, KeyboardInterrupt):
+            _record_load_exec_trace_exit(130)
             # Preserve shell semantics (normally exit 130) after cleanup.
+            raise
+        if isinstance(exc, SystemExit):
+            _record_load_exec_trace_exit(exc.code)
             raise
         if isinstance(exc, Exception):
             # Input/library ValueError and similar recoverable failures now
             # follow the same rollback path as LoadError.
+            _record_load_exec_trace_exit(1)
             return 1
         raise
     finally:
@@ -17707,15 +18191,17 @@ def cli(argv: list[str] | None = None) -> int:
     from load_invocation import accepted_argv, capture
     invocation = capture(invocation_started_at)
     try:
-        args = parse_args(requested_argv)
         _install_load_exec_trace(requested_argv)
+        args = parse_args(requested_argv)
         is_delegated_or_diff = bool(
             getattr(args, "diff", False)
             or getattr(args, "refresh_topology", False)
             or getattr(args, "replace_device", None) is not None
         )
         if is_delegated_or_diff:
-            return _dispatch_delegated_or_diff(args)
+            rc_del = _dispatch_delegated_or_diff(args)
+            _record_load_exec_trace_exit(rc_del)
+            return rc_del
         deployment_scope = validate_deployment_scope_options(args)
         switch_scope = validate_switch_scope_options(args, deployment_scope)
         validation_only = getattr(args, "validation_only", False)
@@ -17742,7 +18228,11 @@ def cli(argv: list[str] | None = None) -> int:
         result = main(requested_argv, **call_options)
         if result == 0 and local_formal_load:
             verify_local_full_test_attestation(**({"validation_only": True} if validation_only else {}))
+        _record_load_exec_trace_exit(result)
         return result
+    except SystemExit as sys_exc:
+        _record_load_exec_trace_exit(sys_exc.code)
+        raise
     except (LoadError, OSError, ValueError, RuntimeError) as exc:
         if (
             "--replace-device" in requested_argv
@@ -17750,8 +18240,15 @@ def cli(argv: list[str] | None = None) -> int:
         ):
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         print(f"[ERROR] {exc}", file=sys.stderr)
+        _record_load_exec_trace_exit(1)
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(cli())
+    try:
+        _cli_rc = cli()
+    except SystemExit as _top_sys_exc:
+        _record_load_exec_trace_exit(_top_sys_exc.code)
+        raise
+    _record_load_exec_trace_exit(_cli_rc)
+    raise SystemExit(_cli_rc)
