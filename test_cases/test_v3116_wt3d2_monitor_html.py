@@ -186,18 +186,20 @@ def _write_info_tar(tar_path: Path, batch_name: str, members: dict[str, str]) ->
 
 
 class _TableHTMLParser(HTMLParser):
-    """Extract rendered topology sections, headers, and row cells from HTML."""
+    """Extract rendered unified topology environment tables, category bars, headers, and row cells."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.env_banners: list[tuple[str, str]] = []
+        self.tables: list[dict[str, object]] = []
         self.sections: list[dict[str, object]] = []
         self._in_env: Optional[str] = None
         self._env_buf: list[str] = []
-        self._cur_section: Optional[dict[str, object]] = None
+        self._cur_table: Optional[dict[str, object]] = None
+        self._cur_cat_map: dict[str, dict[str, object]] = {}
         self._in_thead = False
         self._in_tbody = False
-        self._cur_tr_class = ""
+        self._cur_tr_cat = ""
         self._cur_row: Optional[list[str]] = None
         self._cur_cell: Optional[list[str]] = None
 
@@ -208,21 +210,36 @@ class _TableHTMLParser(HTMLParser):
             self._in_env = attr_map.get("data-environment", "")
             self._env_buf = []
         elif tag == "section" and "topo-section" in cls.split():
-            self._cur_section = {
-                "category": attr_map.get("data-category", ""),
+            self._cur_table = {
+                "environment": attr_map.get("data-environment", ""),
                 "headers": [],
-                "rows": [],
+                "cat_bars": [],
             }
-            self.sections.append(self._cur_section)
-        elif tag == "thead" and self._cur_section is not None:
+            self.tables.append(self._cur_table)
+            self._cur_cat_map = {}
+        elif tag == "thead" and self._cur_table is not None:
             self._in_thead = True
-        elif tag == "tbody" and self._cur_section is not None:
+        elif tag == "tbody" and self._cur_table is not None:
             self._in_tbody = True
-        elif tag == "tr" and self._cur_section is not None:
-            self._cur_tr_class = cls
+        elif tag == "tr" and self._cur_table is not None:
             if self._in_thead and "topo-filter-row" not in cls.split():
                 self._cur_row = []
+                self._cur_tr_cat = "__thead__"
+            elif self._in_tbody and "lst-cat" in cls.split():
+                cat = attr_map.get("data-category", "")
+                sec = {
+                    "environment": self._cur_table["environment"],
+                    "category": cat,
+                    "collapsed": "collapsed" in cls.split(),
+                    "headers": self._cur_table["headers"],
+                    "rows": [],
+                }
+                self._cur_table["cat_bars"].append(cat)  # type: ignore[union-attr]
+                self._cur_cat_map[cat] = sec
+                self.sections.append(sec)
+                self._cur_row = None
             elif self._in_tbody and "topo-row" in cls.split():
+                self._cur_tr_cat = attr_map.get("data-category", "")
                 self._cur_row = []
             else:
                 self._cur_row = None
@@ -242,18 +259,22 @@ class _TableHTMLParser(HTMLParser):
         elif tag in ("th", "td") and self._cur_cell is not None and self._cur_row is not None:
             self._cur_row.append("".join(self._cur_cell))
             self._cur_cell = None
-        elif tag == "tr" and self._cur_row is not None and self._cur_section is not None:
-            if self._in_thead:
-                self._cur_section["headers"] = self._cur_row
+        elif tag == "tr" and self._cur_row is not None and self._cur_table is not None:
+            if self._in_thead and self._cur_tr_cat == "__thead__":
+                self._cur_table["headers"] = self._cur_row
             elif self._in_tbody:
-                self._cur_section["rows"].append(self._cur_row)  # type: ignore[union-attr]
+                sec = self._cur_cat_map.get(self._cur_tr_cat)
+                if sec is not None:
+                    sec["headers"] = self._cur_table["headers"]
+                    sec["rows"].append(self._cur_row)  # type: ignore[union-attr]
             self._cur_row = None
         elif tag == "thead":
             self._in_thead = False
         elif tag == "tbody":
             self._in_tbody = False
         elif tag == "section":
-            self._cur_section = None
+            self._cur_table = None
+            self._cur_cat_map = {}
 
 
 class WT3D2Bug04AndBug08Tests(unittest.TestCase):
@@ -1130,42 +1151,59 @@ class WT3D2TopologyStitchingAndLocationSortTests(unittest.TestCase):
                 self.assertEqual(new_undef_headers, undef_sec["headers"])
                 self.assertNotIn("Expected_DstDevice_Alias", undef_sec["headers"])
 
-                # Parse rendered HTML tables and check cell-for-cell alignment
+                # R25-33: Rendered HTML projects all 5 categories into ONE unified 19-col ETH single table per env
+                expected_eth_19 = [
+                    "ID", "Category", "SU/POD", "Link_Type",
+                    "SrcDevice", "SrcPort", "SrcOper",
+                    "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort",
+                    "Actual_DstDevice", "Actual_DstPort",
+                    "B_Oper", "B_Remote_Host", "B_Remote_Port",
+                    "Detail", "Fix_Group", "Suggested_Action", "Source-Ref",
+                ]
                 dom = _TableHTMLParser()
                 dom.feed(panel_html)
+                self.assertEqual(2, len(dom.tables))
+                for t_blk in dom.tables:
+                    self.assertEqual(expected_eth_19, t_blk["headers"])
+                    self.assertEqual(
+                        ["matching", "loose_matching", "miswired", "down", "undefined"],
+                        t_blk["cat_bars"],
+                    )
+
                 matching_tables = [s for s in dom.sections if s["category"] == "matching"]
                 self.assertEqual(2, len(matching_tables))  # AIR block + Production block
                 air_tbl, prod_tbl = matching_tables[0], matching_tables[1]
-                self.assertEqual(new_eth_headers, air_tbl["headers"])
-                self.assertEqual(new_eth_headers, prod_tbl["headers"])
+                self.assertTrue(air_tbl["collapsed"])
+                self.assertTrue(prod_tbl["collapsed"])
+                hidx = {h: i for i, h in enumerate(expected_eth_19)}
 
                 if air_is_new:
-                    # AIR row is new (has SU2 and AIR-SP1-ALT); Prod row is historical ("" for both!)
-                    self.assertEqual("SU2", air_tbl["rows"][0][0])
-                    self.assertEqual("AIR-SP1-ALT", air_tbl["rows"][0][9])
-                    self.assertEqual("DOT:10", air_tbl["rows"][0][15])
+                    # AIR row is new (has SU2 and AIR-SP1-ALT); Prod row is historical ("-" for both, NEVER backfilled!)
+                    self.assertEqual("SU2", air_tbl["rows"][0][hidx["SU/POD"]])
+                    self.assertEqual("AIR-SP1-ALT", air_tbl["rows"][0][hidx["Expected_DstDevice_Alias"]])
+                    self.assertEqual("DOT:10", air_tbl["rows"][0][hidx["Source-Ref"]])
 
-                    self.assertEqual("", prod_tbl["rows"][0][0])            # SU/POD empty!
-                    self.assertEqual("SW-SW", prod_tbl["rows"][0][1])       # Link Type aligned!
-                    self.assertEqual("spine01", prod_tbl["rows"][0][8])     # Expected Device B aligned!
-                    self.assertEqual("", prod_tbl["rows"][0][9])            # Expected_DstDevice_Alias empty!
-                    self.assertEqual("swp1", prod_tbl["rows"][0][10])       # Expected Interface B aligned!
-                    self.assertEqual("legacy-ok", prod_tbl["rows"][0][14])  # Detail aligned!
-                    self.assertEqual("DOT:20", prod_tbl["rows"][0][15])     # Source Ref aligned!
+                    self.assertEqual("-", prod_tbl["rows"][0][hidx["SU/POD"]])
+                    self.assertEqual("SW-SW", prod_tbl["rows"][0][hidx["Link_Type"]])
+                    self.assertEqual("spine01", prod_tbl["rows"][0][hidx["Expected_DstDevice"]])
+                    self.assertEqual("-", prod_tbl["rows"][0][hidx["Expected_DstDevice_Alias"]])
+                    self.assertEqual("swp1", prod_tbl["rows"][0][hidx["Expected_DstPort"]])
+                    self.assertEqual("legacy-ok", prod_tbl["rows"][0][hidx["Detail"]])
+                    self.assertEqual("DOT:20", prod_tbl["rows"][0][hidx["Source-Ref"]])
                 else:
-                    # AIR row is historical ("" for SU/POD and Expected_DstDevice_Alias); Prod row is new!
-                    self.assertEqual("", air_tbl["rows"][0][0])
-                    self.assertEqual("SW-SW", air_tbl["rows"][0][1])
-                    self.assertEqual("air-spine01", air_tbl["rows"][0][8])
-                    self.assertEqual("", air_tbl["rows"][0][9])
-                    self.assertEqual("swp1", air_tbl["rows"][0][10])
-                    self.assertEqual("DOT:11", air_tbl["rows"][0][15])
+                    # AIR row is historical ("-" for SU/POD and Expected_DstDevice_Alias); Prod row is new!
+                    self.assertEqual("-", air_tbl["rows"][0][hidx["SU/POD"]])
+                    self.assertEqual("SW-SW", air_tbl["rows"][0][hidx["Link_Type"]])
+                    self.assertEqual("air-spine01", air_tbl["rows"][0][hidx["Expected_DstDevice"]])
+                    self.assertEqual("-", air_tbl["rows"][0][hidx["Expected_DstDevice_Alias"]])
+                    self.assertEqual("swp1", air_tbl["rows"][0][hidx["Expected_DstPort"]])
+                    self.assertEqual("DOT:11", air_tbl["rows"][0][hidx["Source-Ref"]])
 
-                    self.assertEqual("SU2", prod_tbl["rows"][0][0])
-                    self.assertEqual("PROD-SP1-ALT", prod_tbl["rows"][0][9])
-                    self.assertEqual("DOT:22", prod_tbl["rows"][0][15])
+                    self.assertEqual("SU2", prod_tbl["rows"][0][hidx["SU/POD"]])
+                    self.assertEqual("PROD-SP1-ALT", prod_tbl["rows"][0][hidx["Expected_DstDevice_Alias"]])
+                    self.assertEqual("DOT:22", prod_tbl["rows"][0][hidx["Source-Ref"]])
 
-        # Also verify InfiniBand (DstDevice / Expected_DstDevice) header-aligned stitching
+        # Also verify InfiniBand (DstDevice / Expected_DstDevice) unified 17-col single-table projection
         old_ib_match = ["Status", "SrcDevice", "SrcPort", "DstDevice", "DstPort", "Detail"]
         new_ib_match = [
             "SU/POD", "Status", "SrcDevice", "SrcPort",
@@ -1178,6 +1216,13 @@ class WT3D2TopologyStitchingAndLocationSortTests(unittest.TestCase):
         new_ib_miswired = [
             "SU/POD", "Status", "SrcDevice", "SrcPort", "Expected_DstDevice",
             "Expected_DstDevice_Alias", "Expected_DstPort", "Actual_DstDevice", "Actual_DstPort", "Detail",
+        ]
+        expected_ib_17 = [
+            "ID", "Category", "SU/POD",
+            "SrcDevice", "SrcPort_Alias", "SrcPort", "SrcOper",
+            "Expected_DstDevice", "Expected_DstDevice_Alias", "Expected_DstPort_Alias", "Expected_DstPort",
+            "Actual_DstDevice", "Actual_DstPort",
+            "Detail", "Fix_Group", "Suggested_Action", "Source-Ref",
         ]
         with tempfile.TemporaryDirectory(prefix="wt3d2-ib-topo-") as tmp:
             root = Path(tmp)
@@ -1213,11 +1258,16 @@ class WT3D2TopologyStitchingAndLocationSortTests(unittest.TestCase):
             self.assertNotIn("FORBIDDEN_IB_BACKFILL", ib_html)
             ib_dom = _TableHTMLParser()
             ib_dom.feed(ib_html)
+            for t_blk in ib_dom.tables:
+                self.assertEqual(expected_ib_17, t_blk["headers"])
             ib_match_tbls = [s for s in ib_dom.sections if s["category"] == "matching"]
-            self.assertEqual(["", "OK", "ib-l1", "P1", "ib-sp01", "", "P1", "legacy-ib-ok"], ib_match_tbls[1]["rows"][0])
+            self.assertEqual(
+                ["-", "Matching", "-", "ib-l1", "-", "P1", "-", "ib-sp01", "-", "-", "P1", "ib-sp01", "P1", "legacy-ib-ok", "-", "-", "-"],
+                ib_match_tbls[1]["rows"][0],
+            )
             ib_mis_tbls = [s for s in ib_dom.sections if s["category"] == "miswired"]
             self.assertEqual(
-                ["", "MISWIRED", "ib-l1", "P2", "ib-sp01", "", "P2", "ib-sp02", "P2", "legacy-wrong"],
+                ["-", "Miswired", "-", "ib-l1", "-", "P2", "-", "ib-sp01", "-", "-", "P2", "ib-sp02", "P2", "legacy-wrong", "-", "-", "-"],
                 ib_mis_tbls[1]["rows"][0],
             )
 
@@ -1239,7 +1289,24 @@ class WT3D2TopologyStitchingAndLocationSortTests(unittest.TestCase):
             ["SU10", "SW-SW", "DOWN", "air-su10-leaf01", "swp1", "air-spine01", "", "swp10"],
             ["SU2", "SW-SW", "DOWN", "air-su2-leaf01", "swp1", "air-spine01", "", "swp2"],
         ]
-        with tempfile.TemporaryDirectory(prefix="wt3d2-sort-") as tmp:
+        expected_pairs = [
+            # AIR partition first (is_air=True -> air_rank=0 in natural_location_sort_key)
+            ("SU2", "air-su2-leaf01"),
+            ("SU10", "air-su10-leaf01"),
+            ("Core", "air-core01"),
+            # Production partition: SU1 < SU2 < SU10 < POD1 < POD2 < POD10 < Core < AIR (tail)
+            ("SU1", "su1-leaf01"),
+            ("SU2", "su2-leaf01"),
+            ("SU10", "su10-leaf01"),
+            ("POD1", "pod1-leaf01"),
+            ("POD2", "pod2-leaf01"),
+            ("POD10", "pod10-leaf01"),
+            ("Core", "core-sw01"),
+            ("AIR", "oob-sw01"),
+        ]
+
+        # 1) Legacy workbook (`Missing_Links`) maps compatibly to logical `Down` with identical natural sort:
+        with tempfile.TemporaryDirectory(prefix="wt3d2-sort-legacy-") as tmp:
             xlsx_path = Path(tmp) / "20261217-0900-ethernet-topology-validation.xlsx"
             _write_minimal_xlsx(
                 xlsx_path,
@@ -1252,47 +1319,85 @@ class WT3D2TopologyStitchingAndLocationSortTests(unittest.TestCase):
                 ],
             )
             loaded = self.page.load_topology_report(xlsx_path, network="ethernet")
-            missing_sec = next(s for s in loaded["sections"] if s["label"] == "Missing")
-            actual_pairs = [(r[0], r[3]) for r in missing_sec["rows"]]
-            expected_pairs = [
-                # AIR partition first (is_air=True -> air_rank=0 in natural_location_sort_key)
-                ("SU2", "air-su2-leaf01"),
-                ("SU10", "air-su10-leaf01"),
-                ("Core", "air-core01"),
-                # Production partition: SU1 < SU2 < SU10 < POD1 < POD2 < POD10 < Core < AIR (tail)
-                ("SU1", "su1-leaf01"),
-                ("SU2", "su2-leaf01"),
-                ("SU10", "su10-leaf01"),
-                ("POD1", "pod1-leaf01"),
-                ("POD2", "pod2-leaf01"),
-                ("POD10", "pod10-leaf01"),
-                ("Core", "core-sw01"),
-                ("AIR", "oob-sw01"),
-            ]
+            self.assertTrue(loaded["legacy_unsplit_loose"])
+            self.assertTrue(loaded["legacy_missing_sheet"])
+            down_sec = next(s for s in loaded["sections"] if s["label"] == "Down")
+            actual_pairs = [(r[0], r[3]) for r in down_sec["rows"]]
             self.assertEqual(expected_pairs, actual_pairs)
 
-            # Verify agreement with ztp.tools.p2p_standardize.natural_location_sort_key
             prod_locations = [loc for loc, dev in actual_pairs if not dev.startswith("air-")]
             self.assertEqual(
                 sorted(prod_locations, key=lambda loc: P2P_STD.natural_location_sort_key(loc)),
                 prod_locations,
             )
 
-            # Also verify rendered panel preserves exact natural order in Production section
             val = self.page.load_topology_validation(Path(tmp), "ethernet", scope="all")
             panel_html = self.page.render_topology_panel(val, "etop", "Ethernet")
             dom = _TableHTMLParser()
             dom.feed(panel_html)
-            missing_tables = [s for s in dom.sections if s["category"] == "missing"]
-            self.assertEqual(2, len(missing_tables))
-            self.assertEqual(
-                ["SU2", "SU10", "Core"],
-                [r[0] for r in missing_tables[0]["rows"]],
-            )
+            down_tables = [s for s in dom.sections if s["category"] == "down"]
+            self.assertEqual(2, len(down_tables))
+            su_col = dom.tables[0]["headers"].index("SU/POD")  # type: ignore[union-attr]
+            self.assertEqual(["SU2", "SU10", "Core"], [r[su_col] for r in down_tables[0]["rows"]])
             self.assertEqual(
                 ["SU1", "SU2", "SU10", "POD1", "POD2", "POD10", "Core", "AIR"],
-                [r[0] for r in missing_tables[1]["rows"]],
+                [r[su_col] for r in down_tables[1]["rows"]],
             )
+
+        # 2) New v3.1.25 workbook (`Down_Links` + `Loose_Matching_Links`) preserves fixed 5-category order,
+        #    raw `scout` placeholder in `Actual_DstDevice`, and 100% link ID & row count conservation:
+        with tempfile.TemporaryDirectory(prefix="wt3d2-sort-v3125-") as tmp_new:
+            new_headers = [
+                "ID", "SU/POD", "Link Type", "Status", "Device A", "Interface A", "A Oper",
+                "Expected Device B", "Expected_DstDevice_Alias", "Expected Interface B",
+                "A Remote Host", "A Remote Port", "B Oper", "B Remote Host", "B Remote Port",
+                "Detail", "Source Ref",
+            ]
+            xlsx_new = Path(tmp_new) / "20261225-0900-ethernet-topology-validation.xlsx"
+            down_with_id = [
+                [f"1000{idx:02d}", r[0], r[1], r[2], r[3], r[4], "down", r[5], r[6], r[7], "", "", "", "", "", "CONFIRMED_DOWN", f"DOT:{idx}"]
+                for idx, r in enumerate(unsorted_rows, 1)
+            ]
+            _write_minimal_xlsx(
+                xlsx_new,
+                [
+                    ("Summary", [["Metric", "Value"], ["Validation Result", "FAIL"]]),
+                    ("Matching_Links", [new_headers]),
+                    (
+                        "Loose_Matching_Links",
+                        [
+                            new_headers,
+                            [
+                                "100901", "SU1", "SW-HOST", "LOOSE_HOST_MAC", "oob-leaf01", "swp1", "up",
+                                "gpu-node01", "R01-N01", "lom", "scout", "eth0", "", "", "",
+                                "LOOSE_HOST_MAC(oem:aa:bb:cc:dd:ee:01->lom)", "DOT:901",
+                            ],
+                        ],
+                    ),
+                    ("Miswired_Links", [new_headers]),
+                    ("Down_Links", [new_headers, *down_with_id]),
+                    ("Undefined_Links", [["ID", "SU/POD", "Device", "Interface"]]),
+                ],
+            )
+            loaded_new = self.page.load_topology_report(xlsx_new, network="ethernet")
+            self.assertFalse(loaded_new["legacy_unsplit_loose"])
+            self.assertEqual(
+                ["Matching", "Loose_Matching", "Miswired", "Down", "Undefined"],
+                [s["label"] for s in loaded_new["sections"]],
+            )
+            self.assertEqual(1, loaded_new["counts"]["Loose_Matching"])
+            self.assertEqual(len(unsorted_rows), loaded_new["counts"]["Down"])
+            val_new = self.page.load_topology_validation(Path(tmp_new), "ethernet", scope="all")
+            panel_new = self.page.render_topology_panel(val_new, "etop", "Ethernet")
+            self.assertIn("Loose Match (1)", panel_new)
+            dom_new = _TableHTMLParser()
+            dom_new.feed(panel_new)
+            prod_loose = [s for s in dom_new.sections if s["environment"] == "production" and s["category"] == "loose_matching"][0]
+            self.assertTrue(prod_loose["collapsed"])
+            hmap_n = {h: i for i, h in enumerate(prod_loose["headers"])}  # type: ignore[arg-type]
+            self.assertEqual("100901", prod_loose["rows"][0][hmap_n["ID"]])
+            self.assertEqual("gpu-node01", prod_loose["rows"][0][hmap_n["Expected_DstDevice"]])
+            self.assertEqual("scout", prod_loose["rows"][0][hmap_n["Actual_DstDevice"]])
 
 
 class WT3D2FrontendControlErrorTests(unittest.TestCase):

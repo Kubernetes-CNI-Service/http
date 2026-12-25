@@ -31,6 +31,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -73,6 +74,11 @@ except ImportError:
 HTTP_ROOT = Path(__file__).resolve().parents[1]
 if str(HTTP_ROOT) not in sys.path:
     sys.path.insert(0, str(HTTP_ROOT))
+try:
+    from monitor.tools import domain_bundle_store, health_classifier
+except ImportError:
+    import domain_bundle_store  # type: ignore[no-redef]
+    import health_classifier  # type: ignore[no-redef]
 TOOLS_ROOT = HTTP_ROOT / "tools"
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
@@ -152,6 +158,7 @@ _DEFAULT_STATUS_DIRS = {
     "ufm": UFM_STATUS_DIR,
     "nvl": NV_STATUS_DIR,
 }
+MONITOR_DIR  = BASE_DIR
 OUTPUT       = BASE_DIR / "monitor.html"
 LOG_FILE     = BASE_DIR / "generate-monitor.log"
 GENERATION_LOCK = BASE_DIR / ".generate-monitor-html.lock"
@@ -1910,11 +1917,8 @@ def group_switches_by_role(switches: list[dict]) -> list[tuple[str, list[dict]]]
 # TOPOLOGY VALIDATION XLSX 解析
 # ══════════════════════════════════════════════════════════════════════════════
 
-_XLSX_NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-_REL_NS = {"r": "http://schemas.openxmlformats.org/package/2006/relationships"}
-_DOC_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_TOPOLOGY_SHEETS = (("Matching", "Matching_Links"), ("Miswired", "Miswired_Links"), ("Missing", "Missing_Links"), ("Undefined", "Undefined_Links"))
-_IB_UNCHECKED_SHEET = ("Unchecked", "Unchecked_Links")
+_TOPOLOGY_SHEETS = domain_bundle_store.TOPOLOGY_FIVE_CATEGORIES
+_IB_UNCHECKED_SHEET = domain_bundle_store.IB_UNCHECKED_CATEGORY
 _TOPOLOGY_FILTER_MODES = (("contains", "Contains"), ("not_contains", "Not Contains"), ("equals", "Equals"), ("not_equals", "Not Equals"), ("starts_with", "Starts With"), ("ends_with", "Ends With"), ("regex", "Regex Pattern"))
 
 
@@ -1976,186 +1980,23 @@ def preferred_p2p_stem() -> str:
     return ""
 
 
-def _xlsx_col_index(cell_ref: str) -> int:
-    letters = re.match(r"[A-Z]+", cell_ref.upper())
-    if not letters:
-        return 0
-    value = 0
-    for char in letters.group(0):
-        value = value * 26 + ord(char) - 64
-    return value - 1
-
-
-def _xlsx_cell_value(cell: ET.Element, shared_strings: list[str]) -> object:
-    cell_type = cell.get("t", "")
-    if cell_type == "inlineStr":
-        return "".join(node.text or "" for node in cell.findall(".//x:t", _XLSX_NS))
-    value_node = cell.find("x:v", _XLSX_NS)
-    if value_node is None or value_node.text is None:
-        return ""
-    raw = value_node.text
-    if cell_type == "s":
-        try:
-            return shared_strings[int(raw)]
-        except (ValueError, IndexError):
-            return raw
-    if cell_type in {"str", "e"}:
-        return raw
-    if cell_type == "b":
-        return "Yes" if raw == "1" else "No"
-    try:
-        number = float(raw)
-        return int(number) if number.is_integer() else number
-    except ValueError:
-        return raw
-
-
 def read_xlsx_tables(path: Path, *, only_sheets: Optional[set[str]] = None) -> dict[str, list[list[object]]]:
-    """Read XLSX worksheet cells and cached formula values using Python stdlib."""
-    with zipfile.ZipFile(path) as archive:
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in archive.namelist():
-            shared_root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
-            shared_strings = [
-                "".join(node.text or "" for node in item.findall(".//x:t", _XLSX_NS))
-                for item in shared_root.findall("x:si", _XLSX_NS)
-            ]
-        workbook = ET.fromstring(archive.read("xl/workbook.xml"))
-        relationships = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-        targets = {rel.get("Id", ""): rel.get("Target", "") for rel in relationships.findall("r:Relationship", _REL_NS)}
-        tables: dict[str, list[list[object]]] = {}
-        for sheet in workbook.findall("x:sheets/x:sheet", _XLSX_NS):
-            name = sheet.get("name", "")
-            if only_sheets is not None and name not in only_sheets:
-                continue
-            target = targets.get(sheet.get(f"{{{_DOC_REL}}}id", ""), "")
-            if not target:
-                continue
-            member = target.lstrip("/")
-            root = ET.fromstring(archive.read(member if member.startswith("xl/") else f"xl/{member}"))
-            rows: list[list[object]] = []
-            for row in root.findall("x:sheetData/x:row", _XLSX_NS):
-                values = {_xlsx_col_index(c.get("r", "A1")): _xlsx_cell_value(c, shared_strings) for c in row.findall("x:c", _XLSX_NS)}
-                if values:
-                    rows.append([values.get(index, "") for index in range(max(values) + 1)])
-            tables[name] = rows
-        return tables
+    return domain_bundle_store.read_xlsx_tables_stdlib(path, only_sheets=only_sheets)
 
 
 def _merge_topology_headers(header_lists: list[list[str]]) -> list[str]:
-    """Merge topology sheet header lists preserving column order without inventing absent columns."""
-    non_empty = [[str(col) for col in hdrs] for hdrs in header_lists if hdrs]
-    if not non_empty:
-        return []
-    primary = max(non_empty, key=len)
-    merged = list(primary)
-    for hdrs in non_empty:
-        for idx, col in enumerate(hdrs):
-            norm = col.strip().casefold()
-            if not norm or any(existing.strip().casefold() == norm for existing in merged):
-                continue
-            if norm == "su/pod":
-                merged.insert(0, col)
-                continue
-            inserted = False
-            if idx > 0:
-                prev_norm = hdrs[idx - 1].strip().casefold()
-                for pos, existing in enumerate(merged):
-                    if existing.strip().casefold() == prev_norm:
-                        merged.insert(pos + 1, col)
-                        inserted = True
-                        break
-            if not inserted and idx + 1 < len(hdrs):
-                next_norm = hdrs[idx + 1].strip().casefold()
-                for pos, existing in enumerate(merged):
-                    if existing.strip().casefold() == next_norm:
-                        merged.insert(pos, col)
-                        inserted = True
-                        break
-            if not inserted:
-                merged.append(col)
-    trailing_map = {h.strip().casefold(): h for h in merged if h.strip().casefold() in {"fix_group", "suggested_action"}}
-    if trailing_map:
-        merged = [h for h in merged if h.strip().casefold() not in {"fix_group", "suggested_action"}]
-        for canonical_key in ("fix_group", "suggested_action"):
-            if canonical_key in trailing_map:
-                merged.append(trailing_map[canonical_key])
-    return merged
+    return domain_bundle_store.merge_topology_headers(header_lists)
 
 
-def _align_topology_row(
-    row: list[object],
-    source_headers: list[str],
-    target_headers: list[str],
-) -> list[object]:
-    """Align a topology row to `target_headers` by column name; missing columns become `""`."""
-    if not target_headers:
-        return list(row)
-    src_norms = [str(h).strip().casefold() for h in source_headers]
-    tgt_norms = [str(h).strip().casefold() for h in target_headers]
-    if src_norms == tgt_norms:
-        return [row[i] if i < len(row) else "" for i in range(len(target_headers))]
-    buckets: dict[str, list[object]] = {}
-    for col_idx, norm in enumerate(src_norms):
-        val = row[col_idx] if col_idx < len(row) else ""
-        buckets.setdefault(norm, []).append(val)
-    used: dict[str, int] = {}
-    aligned: list[object] = []
-    for norm in tgt_norms:
-        vals = buckets.get(norm)
-        pos = used.get(norm, 0)
-        if vals is not None and pos < len(vals):
-            aligned.append(vals[pos])
-            used[norm] = pos + 1
-        else:
-            aligned.append("")
-    return aligned
+def _align_topology_row(row: list[object], source_headers: list[str], target_headers: list[str]) -> list[object]:
+    return domain_bundle_store.align_topology_row(row, source_headers, target_headers)
 
 
 def load_topology_report(path: Path, *, network: str = "") -> dict:
-    """读取单个拓扑验证工作簿。"""
-    tables = read_xlsx_tables(path)
-    summary_rows = tables.get("Summary", [])
-    summary = {
-        str(row[0]).strip(): row[1] if len(row) > 1 else ""
-        for row in summary_rows[1:] if row and str(row[0]).strip()
-    }
-    sections = []
-    counts = {}
-    sheets = _TOPOLOGY_SHEETS
-    if network == "infiniband" and _IB_UNCHECKED_SHEET[1] in tables:
-        sheets += (_IB_UNCHECKED_SHEET,)
-    for label, sheet_name in sheets:
-        rows = tables.get(sheet_name, [])
-        headers = [str(value) for value in rows[0]] if rows else []
-        data_rows = sorted(
-            rows[1:] if rows else [],
-            key=lambda row, hdrs=headers: air_first_row_key(row, hdrs),
-        )
-        counts[label] = len(data_rows)
-        sections.append({
-            "label": label, "sheet": sheet_name,
-            "headers": headers, "rows": data_rows,
-        })
-    result = str(summary.get("Validation Result") or "").strip().upper()
-    if not result:
-        result = (
-            "PASS"
-            if all(counts.get(label, 0) == 0 for label in ("Miswired", "Missing", "Undefined"))
-            else "FAIL"
-        )
-    if result == "PASS" and counts.get("Unchecked"):
-        result = "INCOMPLETE"
-    return {
-        "path": path,
-        "source": path.name,
-        "href": "99-output-p2p/" + quote(path.name),
-        "generated": _ascii_ui(summary.get("Generated Local") or summary.get("Generated UTC") or "-"),
-        "result": result,
-        "summary": summary,
-        "sections": sections,
-        "counts": counts,
-    }
+    """读取单个拓扑验证工作簿（同时兼容 Down_Links / Missing_Links 及 Loose_Matching_Links）。"""
+    return domain_bundle_store.load_topology_report_impl(
+        path, network=network, row_sort_key_fn=air_first_row_key, ascii_fn=_ascii_ui
+    )
 
 
 def topology_row_environment(row: list[object]) -> str:
@@ -2172,20 +2013,14 @@ def topology_report_environments(report: dict) -> set[str]:
         for section in report.get("sections", [])
         for row in section.get("rows", [])
     }
-    if environments:
-        return environments
-    return {"production"}
+    return environments or {"production"}
 
 
-# I-065: shown after the collection text when the UFM run timed out but its output was usable.
 UFM_PARTIAL_SUFFIX = " (Timed out, partial output)"
-UFM_PARTIAL_HTML = f'<span class="i-warn">{UFM_PARTIAL_SUFFIX}</span>'   # the existing warning colour
+UFM_PARTIAL_HTML = f'<span class="i-warn">{UFM_PARTIAL_SUFFIX}</span>'
 
 
 def ufm_report_collection(report_path: Path) -> str:
-    """The UFM run behind an IB report, from the receipt infiniband/monitor/post-collect.py writes beside
-    it (owner 2026-10-22: which run, which UFM, whether iblinkinfo stood in). Only a receipt naming this
-    report's bytes counts; anything else shows nothing."""
     receipt_path = report_path.with_name(report_path.name[:-len(".xlsx")] + ".receipt.json")
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -2195,7 +2030,6 @@ def ufm_report_collection(report_path: Path) -> str:
             return ""
         kind = ("iblinkinfo (degraded: repeated ibdiagnet failures)" if receipt.get("degraded")
                 else str(receipt.get("kind", "")))
-        # I-065: the collector's .done (kept in the receipt) names a timed-out run with usable output
         collector = receipt.get("collector") or {}
         partial = collector.get("rc") in ("124", "137") and bool(collector.get("reason"))
         return (f"UFM {receipt['node']} | {kind} | run-id {receipt['run_id']}"
@@ -2205,294 +2039,39 @@ def ufm_report_collection(report_path: Path) -> str:
 
 
 def load_topology_validation(directory: Path, network: str, scope: str = "all") -> dict:
-    """Select latest AIR/Production validation reports and merge results by environment."""
-    paths = find_topology_reports(directory, network)
-    if not paths:
-        return {"path": None, "source": "(No Data)", "generated": "-", "result": "NO DATA", "summary": {}, "sections": [], "counts": {}, "sources": {}, "downloads": []}
-    environments = selected_environments(scope)
-    selected: dict[str, dict] = {}
-    for path in paths:
-        report = load_topology_report(path, network=network)
-        for environment in topology_report_environments(report):
-            if environment in environments:
-                selected.setdefault(environment, report)
-        if len(selected) == len(environments):
-            break
-    sections, counts = [], {}
-    sheets = _TOPOLOGY_SHEETS + ((_IB_UNCHECKED_SHEET,) if any("Unchecked" in report["counts"] for report in selected.values()) else ())
-    for label, sheet_name in sheets:
-        env_entries: list[tuple[str, list[str], list[list[object]]]] = []
-        for environment in environments:
-            report = selected.get(environment)
-            section = next((item for item in report["sections"] if item["label"] == label), None) if report is not None else None
-            if report is None or section is None:
-                continue
-            report_environments = topology_report_environments(report)
-            selected_rows = [row for row in section["rows"] if report_environments == {environment} or topology_row_environment(row) == environment]
-            env_entries.append((environment, list(section["headers"]), selected_rows))
-        headers = _merge_topology_headers([sec_hdrs for _, sec_hdrs, _ in env_entries])
-        rows: list[list[object]] = []
-        environment_rows: dict[str, list[list[object]]] = {"air": [], "production": []}
-        for environment, sec_hdrs, selected_rows in env_entries:
-            aligned_rows = sorted([_align_topology_row(row, sec_hdrs, headers) for row in selected_rows], key=lambda row, hdrs=headers: air_first_row_key(row, hdrs))
-            environment_rows[environment].extend(aligned_rows)
-            rows.extend(aligned_rows)
-        rows.sort(key=lambda row, hdrs=headers: air_first_row_key(row, hdrs))
-        counts[label] = len(rows)
-        sections.append({"label": label, "sheet": sheet_name, "headers": headers, "rows": rows, "environment_rows": environment_rows})
-    unique_reports, seen_sources = [], set()
-    for environment in environments:
-        report = selected.get(environment)
-        if report and report["source"] not in seen_sources:
-            unique_reports.append(report)
-            seen_sources.add(report["source"])
-    results = {report["result"] for report in unique_reports}
-    result = "FAIL" if "FAIL" in results else ("ERROR" if "ERROR" in results else ("INCOMPLETE" if "Unchecked" in counts and (counts["Unchecked"] or "INCOMPLETE" in results) else ("PASS" if results and results == {"PASS"} else "NO DATA")))
-    source_labels = {environment: report["source"] for environment, report in selected.items()}
-    generated_labels = {environment: report["generated"] for environment, report in selected.items()}
-    source = "; ".join(f'{"AIR" if environment == "air" else "Production"}: {source_labels[environment]}' for environment in environments if environment in source_labels)
-    generated = "; ".join(f'{"AIR" if environment == "air" else "Production"}: {generated_labels[environment]}' for environment in environments if environment in generated_labels)
-    downloads = [{"label": "/".join("AIR" if environment == "air" else "Production" for environment, selected_report in selected.items() if selected_report is report), "href": report["href"]} for report in unique_reports]
-    first_report = unique_reports[0] if unique_reports else None
-    collection = "; ".join(filter(None, (ufm_report_collection(Path(report["path"])) for report in unique_reports if report.get("path"))))
-    return {"path": first_report["path"] if first_report else None, "collection": collection, "source": source or "(No Data)", "generated": generated or "-", "result": result, "summary": {}, "sections": sections, "counts": counts, "sources": source_labels, "downloads": downloads}
+    """Select latest AIR/Production validation reports and merge 5 canonical categories."""
+    return domain_bundle_store.load_topology_validation_impl(
+        directory, network, scope,
+        find_reports_fn=find_topology_reports, selected_envs_fn=selected_environments,
+        load_report_fn=lambda p: load_topology_report(p, network=network),
+        report_envs_fn=topology_report_environments, row_env_fn=topology_row_environment,
+        row_sort_key_fn=air_first_row_key, ufm_collection_fn=ufm_report_collection,
+    )
 
 
-def _topology_th_class(header: str, label: str) -> str:
-    h, cat = header.strip().casefold(), label.strip().casefold()
-    if h in {"id", "link id", "fault id", "su/pod"}:
-        return "th-val-su"
-    if h.startswith("src") or h in {"link type", "status", "device a", "interface a", "a oper", "device", "interface", "oper status"}:
-        return "th-val-src"
-    if h.startswith("expected") or (cat == "matching" and h.startswith("dst")):
-        return "th-val-exp"
-    if h.startswith("actual") or h in {"a remote host", "a remote port", "b oper", "b remote host", "b remote port", "lldp remote host", "lldp remote port"} or (cat != "matching" and h.startswith("dst")):
-        return "th-val-act"
-    if h in {"detail", "reason", "fix_group", "suggested_action", "source-ref", "source ref"}:
-        return "th-val-fix"
-    return ""
+def _topology_th_class(header: str, label: str = "") -> str:
+    return domain_bundle_store.topology_th_class(header, label)
 
 
 def render_topology_tables(
-    topology: dict,
-    prefix: str,
-    hidden_headers: tuple[str, ...] = (),
-    *,
-    network: str = "",
+    topology: dict, prefix: str, hidden_headers: tuple[str, ...] = (), *, network: str = "",
 ) -> tuple[str, list[str]]:
-    """Render topology validation tables and return filterable status values."""
-    blocks: list[str] = []
-    statuses: set[str] = set()
-    hidden = {header.strip().casefold() for header in hidden_headers} | {"operator action"}
-    source_sections = topology.get("sections", [])
-    topo_path = topology.get("path")
-    real_topo_path = Path(topo_path) if topo_path else None
-    fault_map: dict[str, dict[str, str]] = {"by_pair": {}, "by_local": {}}
-    alias_map: Optional[Mapping[str, str]] = None
-    if _link_id_ledger is not None and real_topo_path is not None and real_topo_path.is_file():
-        eff_net = network or ("eth" if prefix.strip().casefold().startswith(("etop", "eth")) or "ethernet" in str(real_topo_path).casefold() else "ib")
-        mon_dir = _link_id_ledger.resolve_project_monitor_dir(real_topo_path)
-        fault_map = _link_id_ledger.load_fault_id_map(mon_dir, eff_net)
-        if not (fault_map["by_pair"] or fault_map["by_local"]) and real_topo_path.parent.name == "99-output-p2p":
-            fault_map = _link_id_ledger.load_fault_id_map(real_topo_path.parent.parent, eff_net)
-        if (fault_map["by_pair"] or fault_map["by_local"]) and mon_dir is not None:
-            try:
-                snap = read_device_aliases(mon_dir.parent / "04-device-aliases.csv", allow_missing=True)
-                if snap.state != "missing":
-                    alias_map = snap.alias_to_canonical
-            except (OSError, ValueError):
-                pass
-    has_fault_map = bool(fault_map["by_pair"] or fault_map["by_local"])
-    expanded_sections = []
-    for environment, environment_label in (("air", "AIR"), ("production", "Production")):
-        env_rows_of = lambda sec, env=environment: sec.get("environment_rows", {}).get(env, []) if "environment_rows" in sec else [r for r in sec.get("rows", []) if topology_row_environment(r) == env]
-        environment_count = sum(len(env_rows_of(section)) for section in source_sections)
-        expanded_sections.append({"_environment": environment, "_environment_label": environment_label, "_environment_count": environment_count})
-        if environment_count == 0:
-            continue
-        for section in source_sections:
-            expanded_sections.append({**section, "rows": env_rows_of(section)})
-
-    for section in expanded_sections:
-        if "_environment" in section:
-            blocks.append(f'<div class="topo-environment" data-environment="{section["_environment"]}">{section["_environment_label"]} ({section["_environment_count"]} rows)</div>')
-            continue
-        headers = [_ascii_ui(h) for h in section["headers"]]
-        hnorms = [h.strip().casefold() for h in headers]
-        hmap = {hn: idx for idx, hn in enumerate(hnorms)}
-        rows = sorted(section["rows"], key=lambda row, hdrs=headers: air_first_row_key(row, hdrs))
-        label = section["label"]
-        visible_indices = [idx for idx, hn in enumerate(hnorms) if hn not in hidden]
-        if any(hn in {"fix_group", "suggested_action"} for hn in hnorms):
-            sref_idxs = [idx for idx in visible_indices if hnorms[idx] in {"source-ref", "source ref"}]
-            if sref_idxs and visible_indices[-len(sref_idxs):] != sref_idxs:
-                visible_indices = [idx for idx in visible_indices if idx not in sref_idxs] + sref_idxs
-        visible_headers = [headers[index] for index in visible_indices]
-        id_vis_pos = next((pos for pos, hdr in enumerate(visible_headers) if hdr.strip().casefold() == "id"), None)
-        status_index = hmap.get("status")
-        head_html = "".join(
-            f'<th class="{th_cls}">{escape(header)}</th>' if (th_cls := _topology_th_class(header, label)) else f"<th>{escape(header)}</th>"
-            for header in visible_headers
-        )
-        mode_options = _topology_filter_options()
-        filter_html = "".join(
-            f'<th><div class="topo-col-filter-wrap">'
-            f'<select class="topo-col-mode" data-col="{index}" '
-            f'aria-label="{escape(header, quote=True)} filter mode" '
-            f'onchange="filterTopology(\'{escape(prefix, quote=True)}\')">'
-            f'{mode_options}</select>'
-            f'<input class="topo-col-filter" data-col="{index}" type="text" '
-            f'aria-label="Filter {escape(header, quote=True)}" placeholder="Filter; !exclude..." '
-            f'oninput="filterTopology(\'{escape(prefix, quote=True)}\')"></div></th>'
-            for index, header in enumerate(visible_headers)
-        )
-        body_rows = []
-        for row in rows:
-            padded = list(row) + [""] * (len(headers) - len(row))
-            status = _ascii_ui(padded[status_index]).strip() if status_index is not None else ""
-            if status:
-                statuses.add(status)
-            visible_values = [_ascii_ui(padded[index]) for index in visible_indices]
-            if has_fault_map and id_vis_pos is not None and _link_id_ledger is not None:
-                pick = lambda *ks: next((str(padded[hmap[k]]).strip() for k in ks if k in hmap and str(padded[hmap[k]]).strip()), "")
-                a_n, a_p = pick("device a", "srcdevice", "src", "device", "a-node"), pick("interface a", "srcport", "interface", "port", "a-port")
-                z_n, z_p = pick("expected device b", "expected_dstdevice", "dstdevice", "dst", "actual_dstdevice", "a remote host", "lldp remote host", "z-node"), pick("expected interface b", "expected_dstport", "dstport", "actual_dstport", "a remote port", "lldp remote port", "z-port")
-                fid = _link_id_ledger.lookup_fault_id(fault_map, a_n, a_p, z_n, z_p, alias_map=alias_map)
-                if not fid:
-                    az_n, az_p = pick("actual_dstdevice", "a remote host", "lldp remote host"), pick("actual_dstport", "a remote port", "lldp remote port")
-                    if (az_n or az_p) and (az_n, az_p) != (z_n, z_p):
-                        fid = _link_id_ledger.lookup_fault_id(fault_map, a_n, a_p, az_n, az_p, alias_map=alias_map)
-                if fid:
-                    cur_id = visible_values[id_vis_pos].strip()
-                    m_base = re.match(r"^[A-Za-z]+\d+\s*\(([^()]+)\)$", cur_id)
-                    base_id = m_base.group(1).strip() if m_base else cur_id
-                    visible_values[id_vis_pos] = _ascii_ui(_link_id_ledger.format_display_id(base_id, fid))
-            search_text = " ".join(visible_values).casefold()
-            cell_parts = []
-            for hdr, vtxt in zip(visible_headers, visible_values):
-                hnorm = hdr.strip().casefold()
-                if hnorm == "fix_group":
-                    inner = f'<span class="fix-grp-badge">{escape(vtxt.strip())}</span>' if vtxt.strip() else ""
-                    cell_parts.append(f'<td class="topo-fix-group">{inner}</td>')
-                elif hnorm == "suggested_action":
-                    cell_parts.append(f'<td class="topo-suggested-action">{escape(vtxt)}</td>')
-                elif hnorm == "detail":
-                    cell_parts.append(f'<td class="topo-detail">{escape(vtxt)}</td>')
-                else:
-                    cell_parts.append(f"<td>{escape(vtxt)}</td>")
-            cells = "".join(cell_parts)
-            body_rows.append(f'<tr class="topo-row" data-category="{label.casefold()}" data-status="{escape(status.casefold(), quote=True)}" data-search="{escape(search_text, quote=True)}">{cells}</tr>')
-        colspan = max(1, len(visible_headers))
-        body_rows.append(
-            f'<tr class="topo-no-match hidden"><td colspan="{colspan}">No records match the current filters.</td></tr>'
-            if body_rows else f'<tr class="topo-empty"><td colspan="{colspan}">No {escape(label)} links.</td></tr>'
-        )
-        defer_matching = label.casefold() == "matching" and len(rows) >= 1000
-        raw_body = "".join(body_rows)
-        if defer_matching:
-            safe_body = raw_body.replace("</script", "<\\/script").replace("</SCRIPT", "<\\/SCRIPT")
-            raw_body = f'<script type="text/template" class="deferred-rows" data-row-count="{len(rows)}">{safe_body}</script>'
-        sec_cls = "topo-section collapsed" if defer_matching else "topo-section"
-        exp_attr = "false" if defer_matching else "true"
-        blocks.append(
-            f'<section class="{sec_cls}" data-category="{label.casefold()}">'
-            f'<h3 role="button" tabindex="0" aria-expanded="{exp_attr}" '
-            f'onclick="toggleTopologySection(this)" '
-            f'onkeydown="handleTopologySectionKey(event, this)">'
-            f'<span class="topo-collapse-icon">v</span>'
-            f'<span class="topo-section-title">{escape(_ascii_ui(section["sheet"]))}</span>'
-            f'<span class="topo-section-count" data-total="{len(rows)}">{len(rows)}</span></h3>'
-            f'<div class="topo-table-wrap"><table class="topo-tbl">'
-            f'<thead><tr>{head_html}</tr><tr class="topo-filter-row">{filter_html}</tr></thead>'
-            f'<tbody>{raw_body}</tbody>'
-            f'</table></div></section>'
-        )
-    return "".join(blocks), sorted(statuses, key=str.casefold)
+    """Render unified single-table topology validation HTML (`R25-33`, `OCP-25-03/04`)."""
+    return domain_bundle_store.render_unified_topology_tables(
+        topology, prefix, hidden_headers, network=network,
+        row_env_fn=topology_row_environment, row_sort_key_fn=air_first_row_key,
+        ascii_fn=_ascii_ui, link_id_ledger_mod=_link_id_ledger, read_aliases_fn=read_device_aliases,
+    )
 
 
 def render_topology_panel(
-    topology: dict,
-    panel_name: str,
-    title: str,
-    hidden_headers: tuple[str, ...] = (),
+    topology: dict, panel_name: str, title: str, hidden_headers: tuple[str, ...] = (),
 ) -> str:
     """Render one fabric topology validation tab."""
-    prefix = f"{panel_name}-topo"
-    net_hint = "eth" if ("eth" in title.casefold() or panel_name.casefold().startswith("e")) else "ib"
-    tables, statuses = render_topology_tables(topology, prefix, hidden_headers, network=net_hint)
-    counts = topology.get("counts", {})
-    result = _ascii_ui(topology.get("result", "NO DATA"))
-    result_cls = (
-        "topo-pass" if result == "PASS"
-        else "topo-fail" if result == "FAIL"
-        else "topo-unknown"
+    return domain_bundle_store.render_unified_topology_panel(
+        topology, panel_name, title, hidden_headers,
+        render_tables_fn=render_topology_tables, ascii_fn=_ascii_ui,
     )
-    status_options = "".join(
-        f'<option value="{escape(status.casefold(), quote=True)}">{escape(status)}</option>'
-        for status in statuses
-    )
-    downloads = topology.get("downloads") or (
-        [{"label": "", "href": topology.get("href", "")}]
-        if topology.get("path") else []
-    )
-    download = "".join(
-        f'<a class="dl-btn topo-download" href="{escape(item["href"], quote=True)}" '
-        f'download>Download{(" " + escape(_ascii_ui(item.get("label", "")))) if item.get("label") else ""} XLSX</a>'
-        for item in downloads
-    )
-    if not tables:
-        tables = (
-            f'<div class="topo-no-data">No {escape(title)} '
-            'topology-validation.xlsx found under 99-output-p2p/.</div>'
-        )
-    coll_txt = _ascii_ui(topology.get("collection", ""))
-    return f'''<!-- {escape(title)} Topology Validation -->
-<div id="panel-{panel_name}" class="panel topo-panel">
-  <div class="topo-summary">
-    <span class="topo-source">
-      <strong>{escape(title)}</strong>
-      &nbsp;|&nbsp; Latest Report: <strong>{escape(_ascii_ui(topology.get('source', '(No Data)')))}</strong>
-      &nbsp;|&nbsp; Generated: <strong>{escape(_ascii_ui(topology.get('generated', '-')))}</strong>
-      {f"&nbsp;|&nbsp; Collection: <strong>{escape(coll_txt).replace(UFM_PARTIAL_SUFFIX, UFM_PARTIAL_HTML)}</strong>" if coll_txt else ""}
-    </span>
-    <span class="topo-result {result_cls}">{escape(result)}</span>
-    <span class="topo-count topo-matching">Matching {counts.get('Matching', 0)}</span>
-    <span class="topo-count topo-miswired">Miswired {counts.get('Miswired', 0)}</span>
-    <span class="topo-count topo-missing">Missing {counts.get('Missing', 0)}</span>
-    <span class="topo-count topo-undefined">Undefined {counts.get('Undefined', 0)}</span>
-    {f'<span class="topo-count topo-unknown">Unchecked {counts["Unchecked"]}</span>' if "Unchecked" in counts else ""}
-    {download}
-  </div>
-  <div class="topo-toolbar">
-    <label>Search:
-      <select id="{prefix}-search-mode" onchange="filterTopology('{prefix}')">
-        {_topology_filter_options()}
-      </select>
-      <input id="{prefix}-search" class="link-search" type="text"
-             placeholder="Device / Port / Peer; !exclude..." oninput="filterTopology('{prefix}')">
-    </label>
-    <label>Category:
-      <select id="{prefix}-category" onchange="filterTopology('{prefix}')">
-        <option value="all">All</option>
-        <option value="matching">Matching</option>
-        <option value="miswired">Miswired</option>
-        <option value="missing">Missing</option>
-        <option value="undefined">Undefined</option>
-        {'<option value="unchecked">Unchecked</option>' if "Unchecked" in counts else ""}
-      </select>
-    </label>
-    <label>Status:
-      <select id="{prefix}-status" onchange="filterTopology('{prefix}')">
-        <option value="all">All</option>
-        {status_options}
-      </select>
-    </label>
-    <button id="{prefix}-clear" class="topo-clear-btn" type="button"
-            onclick="resetTopologyFilters('{prefix}')" disabled>Clear Filters</button>
-    <span id="{prefix}-row-info" class="row-info"></span>
-  </div>
-  <div class="topo-content">{tables}</div>
-</div>'''
 
 
 def render_diagram_panel(
@@ -2687,317 +2266,47 @@ def _parse_dash_columns(
 
 
 def parse_evpn_multihoming_bonds(text: str) -> list[dict[str, object]]:
-    """Parse local bond rows from ``nv show evpn multihoming esi``.
-
-    A local EVPN multihoming bond is UP only when it has at least one remote
-    VTEP and its flags contain the ordered health sequence ``lr*bsA``.  FRR
-    may insert the designated-forwarder flag ``f`` between ``r`` and ``*``;
-    consequently ``lrf*bsA`` is healthy as well.  Remote-only ESI rows and
-    continuation rows for additional VTEPs are intentionally ignored.
-    """
-    lines = text.splitlines()
-    header_index = next((
-        index for index, line in enumerate(lines)
-        if "ESInterface" in line and "RemoteVTEPs" in line and "Flags" in line
-    ), None)
-    if header_index is None:
-        return []
-    columns = _fixed_width_columns(
-        lines[header_index],
-        ("ESI", "ESInterface", "NHG", "RemoteVTEPs", "Flags"),
-    )
-    if not columns:
-        return []
-
-    records: list[dict[str, object]] = []
-    current_local: Optional[dict[str, object]] = None
-    for line in lines[header_index + 1:]:
-        if not line.strip() or re.fullmatch(r"[-\s]+", line):
-            continue
-        esi = _fixed_width_value(line, columns, "ESI")
-        interface = _fixed_width_value(line, columns, "ESInterface")
-        remote_value = _fixed_width_value(line, columns, "RemoteVTEPs")
-        remote_vteps = [
-            value for value in re.split(r"[,\s]+", remote_value)
-            if value and value not in {"-", "—"}
-        ]
-        if not re.fullmatch(r"(?:[0-9a-f]{2}:){9}[0-9a-f]{2}", esi, re.IGNORECASE):
-            if current_local is not None and not interface and remote_vteps:
-                current_local["remote_vteps"].extend(remote_vteps)
-            continue
-        current_local = None
-        if not interface.casefold().startswith("bond"):
-            continue
-        flags = _fixed_width_value(line, columns, "Flags")
-        current_local = {
-            "interface": interface,
-            "remote_vteps": remote_vteps,
-            "flags": flags,
-        }
-        records.append(current_local)
-    required_flags = {"l", "r", "*", "b", "s", "A"}
-    for record in records:
-        record["up"] = bool(record["remote_vteps"]) and required_flags.issubset(
-            set(str(record["flags"]))
-        )
-    return records
+    return domain_bundle_store.parse_evpn_multihoming_bonds_impl(text, fixed_cols_fn=_fixed_width_columns, fixed_val_fn=_fixed_width_value)
 
 
 def parse_clag_bonds(text: str) -> list[dict[str, object]]:
-    """Parse the ``CLAG Interfaces`` fixed-width table from ``clagctl``."""
-    lines = text.splitlines()
-    header_index = next((
-        index for index, line in enumerate(lines)
-        if "Our Interface" in line and "Peer Interface" in line and "CLAG Id" in line
-    ), None)
-    if header_index is None:
-        return []
-    labels = ("Our Interface", "Peer Interface", "CLAG Id", "Conflicts", "Proto-Down Reason")
-    columns = _fixed_width_columns(lines[header_index], labels)
-    if not columns:
-        # Older clagctl versions can omit the two diagnostic columns.
-        labels = ("Our Interface", "Peer Interface", "CLAG Id")
-        columns = _fixed_width_columns(lines[header_index], labels)
-    if not columns:
-        return []
-
-    records: list[dict[str, object]] = []
-    invalid = {"", "-", "—", "none", "n/a"}
-    for line in lines[header_index + 1:]:
-        if not line.strip() or re.fullmatch(r"[-\s]+", line):
-            continue
-        interface = _fixed_width_value(line, columns, "Our Interface")
-        if not interface.casefold().startswith("bond"):
-            continue
-        peer_interface = _fixed_width_value(line, columns, "Peer Interface")
-        clag_id = _fixed_width_value(line, columns, "CLAG Id")
-        peer_valid = peer_interface.casefold() not in invalid
-        id_valid = clag_id.casefold() not in invalid
-        records.append({
-            "interface": interface,
-            "peer_interface": peer_interface,
-            "clag_id": clag_id,
-            "conflicts": _fixed_width_value(line, columns, "Conflicts")
-            if "Conflicts" in columns else "",
-            "proto_down_reason": _fixed_width_value(line, columns, "Proto-Down Reason")
-            if "Proto-Down Reason" in columns else "",
-            "up": peer_valid and id_valid,
-        })
-    return records
+    return domain_bundle_store.parse_clag_bonds_impl(text, fixed_cols_fn=_fixed_width_columns, fixed_val_fn=_fixed_width_value)
 
 
 def parse_nv_kv(text: str) -> dict[str, str]:
-    """
-    解析 'nv show' 输出的表格格式：
-      - 键从列 0 开始，无前导空格
-      - 键与值之间用 2 个以上空格分隔
-      - 以空格或短横线开头的行（表头/分隔行）跳过
-    实际格式示例：
-      serial-number  VN052MJMFCBNV613602H
-      asic-model     Spectrum-4
-      system-type    SN5610
-    """
     d: dict[str, str] = {}
     for line in text.splitlines():
-        if not line or line[0] in (" ", "\t"):  # 跳过表头（前导空格）
+        if not line or line[0] in (" ", "\t"):
             continue
         s = line.rstrip()
-        if re.match(r"^[-\s]+$", s):           # 跳过分隔行
+        if re.match(r"^[-\s]+$", s):
             continue
         parts = re.split(r"\s{2,}", s, maxsplit=1)
-        if len(parts) == 2:
-            key = parts[0].strip().lower()
-            val = parts[1].strip()
-            if key and val:
-                d[key] = val
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            d[parts[0].strip().lower()] = parts[1].strip()
     return d
 
 
 def parse_temp_table_details(text: str) -> list[dict]:
-    """
-    解析温度表格，保留设备返回的 Max/Crit 阈值与 State。
-    表格格式：
-      Name                       Cur Temp (°C)  Crit Temp  Max Temp  Min Temp  State
-      -------------------------  -------------  ...
-      Asic-Temp-Sensor           64.0           120.0      ...
-    """
-    lines = text.splitlines()
-    header_index = next(
-        (
-            idx for idx, raw in enumerate(lines)
-            if "Cur Temp" in raw or ("Name" in raw and "State" in raw)
-        ),
-        None,
-    )
-    if header_index is None:
-        return []
-
-    def _cell_float(raw_cell: str) -> Optional[float]:
-        cleaned = raw_cell.strip()
-        if not cleaned or cleaned.casefold() in {"n/a", "na", "none", "-"}:
-            return None
-        try:
-            return float(cleaned)
-        except ValueError:
-            return None
-
-    dash_headers, dash_rows = _parse_dash_columns(lines[header_index:])
-    if len(dash_headers) >= 2 and dash_rows:
-        lower_hdrs = [h.casefold() for h in dash_headers]
-        cur_col = next((i for i, h in enumerate(lower_hdrs) if "cur" in h), 1)
-        crit_col = next((i for i, h in enumerate(lower_hdrs) if "crit" in h), 2 if len(dash_headers) > 2 else None)
-        max_col = next((i for i, h in enumerate(lower_hdrs) if "max" in h), 3 if len(dash_headers) > 3 else None)
-        min_col = next((i for i, h in enumerate(lower_hdrs) if "min" in h), 4 if len(dash_headers) > 4 else None)
-        state_col = next((i for i, h in enumerate(lower_hdrs) if "state" in h), 5 if len(dash_headers) > 5 else None)
-        dash_results: list[dict] = []
-        valid_dash = True
-        for cells in dash_rows:
-            if not cells[0]:
-                continue
-            cur_val = _cell_float(cells[cur_col]) if cur_col < len(cells) else None
-            if cur_val is None:
-                valid_dash = False
-                break
-            dash_results.append({
-                "name": cells[0],
-                "current": cur_val,
-                "critical": _cell_float(cells[crit_col]) if crit_col is not None and crit_col < len(cells) else None,
-                "maximum": _cell_float(cells[max_col]) if max_col is not None and max_col < len(cells) else None,
-                "minimum": _cell_float(cells[min_col]) if min_col is not None and min_col < len(cells) else None,
-                "state": cells[state_col].strip().casefold() if state_col is not None and state_col < len(cells) else "",
-            })
-        if valid_dash:
-            return dash_results
-
-    results = []
-    for line in lines[header_index + 1:]:
-        s = line.strip()
-        if not s or re.match(r"^[-\s]+$", s):
-            continue
-        parts = re.split(r"\s{2,}", s)
-        if len(parts) < 2:
-            continue
-        current = _cell_float(parts[1])
-        if current is None:
-            continue
-        results.append({
-            "name": parts[0].strip(),
-            "current": current,
-            "critical": _cell_float(parts[2]) if len(parts) > 2 else None,
-            "maximum": _cell_float(parts[3]) if len(parts) > 3 else None,
-            "minimum": _cell_float(parts[4]) if len(parts) > 4 else None,
-            "state": parts[5].strip().casefold() if len(parts) > 5 else "",
-        })
-    return results
+    return domain_bundle_store.parse_temp_table_details_impl(text, dash_cols_fn=_parse_dash_columns)
 
 
 def parse_temp_table(text: str) -> list:
-    """Compatibility view returning ``(sensor_name, current_temp)`` tuples."""
-    return [
-        (sensor["name"], sensor["current"])
-        for sensor in parse_temp_table_details(text)
-    ]
+    return [(s["name"], s["current"]) for s in parse_temp_table_details(text)]
 
 
 def parse_firmware_versions(text: str) -> tuple[str, str, str]:
-    """从每张表的 Actual FW 整列提取 BIOS、SSD 和 ASIC 版本。"""
-    bios = ""
-    ssd = ""
-    asic = ""
-    actual_start = None
-    actual_end = None
-    for line in text.splitlines():
-        actual_header = re.search(r"\bActual\s+FW\b", line)
-        part_header = re.search(r"\bPart\s+Number\b", line)
-        if actual_header and part_header and actual_header.start() < part_header.start():
-            actual_start, actual_end = actual_header.start(), part_header.start()
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        component = parts[0].upper()
-        version = (line[actual_start:actual_end].strip()
-                   if actual_start is not None else parts[1])
-        if component == "BIOS":
-            bios = "NA" if version.casefold() == "not specified" else version
-        elif component == "SSD":
-            ssd = version
-        elif component == "ASIC" or component.startswith(("SPECTRUM", "QUANTUM")):
-            asic = version
-    return bios, ssd, asic
+    return domain_bundle_store.parse_firmware_versions_impl(text)
 
 
 def parse_nvl_firmware_components(text: str) -> dict[str, object]:
-    bmc, fpga, erot_slots, actual_span = "", "", [], None
-    na_words = {"", "n/a", "na", "not specified", "-"}
-    for line in text.splitlines():
-        actual, part = re.search(r"\bActual\s+FW\b", line), re.search(r"\bPart\s+Number\b", line)
-        if actual and part:
-            actual_span = (actual.start(), part.start()) if actual.start() < part.start() else None
-            continue
-        if not line.strip() or re.fullmatch(r"[-\s]+", line):
-            continue
-        if actual_span is not None:
-            comp_raw, ver_raw = line[:actual_span[0]].strip(), line[actual_span[0]:actual_span[1]].strip()
-        else:
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            comp_raw, ver_raw = parts[0].strip(), parts[1].strip()
-        comp_up = comp_raw.upper()
-        if comp_up == "BMC":
-            bmc = "" if ver_raw.casefold() in na_words else ver_raw
-        elif re.fullmatch(r"FPGA\d*", comp_up):
-            fpga = "" if ver_raw.casefold() in na_words else ver_raw
-        elif comp_up == "EROT" or comp_up.startswith(("EROT-", "EROT_")):
-            erot_slots.append({"name": comp_raw, "actual": ver_raw})
-    distinct_erot = list(dict.fromkeys(s["actual"] for s in erot_slots if s["actual"].casefold() not in na_words))
-    has_erot_na = any(s["actual"].casefold() in na_words for s in erot_slots)
-    erot_diverged = bool(erot_slots and (len(distinct_erot) > 1 or (distinct_erot and has_erot_na)))
-    erot_ver = distinct_erot[0] if (len(distinct_erot) == 1 and not has_erot_na) else " / ".join(distinct_erot)
-    return {"bmc_version": bmc, "fpga_version": fpga, "erot_version": erot_ver, "erot_slots": erot_slots, "erot_diverged": erot_diverged}
+    return domain_bundle_store.parse_nvl_firmware_components_impl(text)
 
 
 def parse_ib_devices(text: str) -> list[dict[str, object]]:
-    lines = text.splitlines()
-    header_idx = next((i for i, raw in enumerate(lines) if re.search(r"\bDevice\b", raw) and re.search(r"\bLID\b", raw)), None)
-    raw_rows: list[tuple[str, str, str, str, str]] = []
-    if header_idx is not None:
-        dash_hdrs, dash_rows = _parse_dash_columns(lines[header_idx:])
-        lh = [h.casefold() for h in dash_hdrs]
-        if "device" in lh and "lid" in lh and dash_rows:
-            d_i, t_i, g_i, l_i = lh.index("device"), (lh.index("type") if "type" in lh else -1), (lh.index("guid") if "guid" in lh else -1), lh.index("lid")
-            s_i = next((i for i, h in enumerate(lh) if "subnet" in h), -1)
-            for c in dash_rows:
-                raw_rows.append((c[d_i] if d_i < len(c) else "", c[t_i] if 0 <= t_i < len(c) else "", c[s_i] if 0 <= s_i < len(c) else "", c[g_i] if 0 <= g_i < len(c) else "", c[l_i] if l_i < len(c) else ""))
-        else:
-            cols = _fixed_width_columns(lines[header_idx], ("Device", "Type", "IB Subnet", "GUID", "LID"))
-            if cols:
-                raw_rows = [(_fixed_width_value(ln, cols, "Device"), _fixed_width_value(ln, cols, "Type"), _fixed_width_value(ln, cols, "IB Subnet"), _fixed_width_value(ln, cols, "GUID"), _fixed_width_value(ln, cols, "LID")) for ln in lines[header_idx + 1:] if ln.strip() and not re.fullmatch(r"[-\s]+", ln)]
-    if not raw_rows:
-        for line in lines[header_idx + 1 if header_idx is not None else 0:]:
-            s = line.strip()
-            if not s or re.fullmatch(r"[-\s]+", s):
-                continue
-            m_full = re.match(r"^(ASIC\d+)\s+(.+?)\s+(\S+)\s+([0-9A-Fa-f:]{11,}|0x[0-9A-Fa-f]+)(?:\s+(\S+))?$", s, re.IGNORECASE)
-            if m_full:
-                raw_rows.append((m_full.group(1), m_full.group(2).strip(), m_full.group(3), m_full.group(4), m_full.group(5) or ""))
-            elif m_min := re.match(r"^(ASIC\d+)\s+(\S+)", s, re.IGNORECASE):
-                raw_rows.append((m_min.group(1), m_min.group(2), "", "", ""))
-    devices: list[tuple[int, dict[str, object]]] = []
-    for dev, dtype, subnet, guid, lid_raw in raw_rows:
-        m_asic = re.fullmatch(r"ASIC(\d+)", dev.strip(), re.IGNORECASE)
-        if not m_asic:
-            continue
-        lid_clean = lid_raw.strip()
-        lid_val: Optional[int | str] = None
-        if lid_clean and lid_clean.casefold() not in {"n/a", "na", "-", "none"}:
-            try:
-                lid_val = int(lid_clean, 0)
-            except ValueError:
-                lid_val = lid_clean
-        devices.append((int(m_asic.group(1)), {"device": f"ASIC{int(m_asic.group(1))}", "type": dtype.strip(), "subnet": subnet.strip(), "guid": guid.strip(), "lid": lid_val}))
-    return [item[1] for item in sorted(devices, key=lambda item: item[0])]
+    return domain_bundle_store.parse_ib_devices_impl(
+        text, dash_cols_fn=_parse_dash_columns, fixed_cols_fn=_fixed_width_columns, fixed_val_fn=_fixed_width_value,
+    )
 
 
 def parse_system_health_reason(text: str) -> str:
@@ -3016,108 +2325,15 @@ def parse_system_health_reason(text: str) -> str:
 
 
 def parse_leakage_sensors(text: Optional[str]) -> tuple[str, list[dict[str, str]]]:
-    if text is None or not text.strip() or re.search(r"^(?:Error|Invalid)\b|is not one of", text.strip(), re.IGNORECASE | re.MULTILINE):
-        return "uncollected", []
-    if re.search(r"^\s*No\s+Data\s*$", text.strip(), re.IGNORECASE | re.MULTILINE):
-        return "na", []
-    lines = text.splitlines()
-    hdr_idx = next((i for i, raw in enumerate(lines) if re.search(r"\bName\b", raw) and re.search(r"\bState\b", raw)), None)
-    if hdr_idx is None:
-        return "uncollected", []
-    sensors: list[dict[str, str]] = []
-    dash_hdrs, dash_rows = _parse_dash_columns(lines[hdr_idx:])
-    lh = [h.casefold() for h in dash_hdrs]
-    if "name" in lh and "state" in lh and dash_rows:
-        n_i, s_i = lh.index("name"), lh.index("state")
-        sensors = [{"name": c[n_i].strip(), "state": c[s_i].strip().casefold()} for c in dash_rows if n_i < len(c) and s_i < len(c) and c[n_i].strip() and c[s_i].strip()]
-    else:
-        for raw in lines[hdr_idx + 1:]:
-            s = raw.strip()
-            if not s or re.fullmatch(r"[-\s]+", s):
-                continue
-            parts = re.split(r"\s{2,}|\t+", s, maxsplit=1)
-            parts = s.split(None, 1) if len(parts) < 2 else parts
-            if len(parts) == 2 and parts[0].strip() and parts[1].strip():
-                sensors.append({"name": parts[0].strip(), "state": parts[1].strip().casefold()})
-    return (("leak" if any(item["state"] != "ok" for item in sensors) else "ok"), sensors) if sensors else ("na", [])
+    return domain_bundle_store.parse_leakage_sensors_impl(text, dash_cols_fn=_parse_dash_columns)
 
 
 def parse_nmx_status(config_text: Optional[str], apps_text: Optional[str]) -> dict[str, object]:
-    cluster_state: Optional[str] = None
-    if config_text is not None and str(config_text).strip():
-        if cmd_m := re.search(r"^\s*nv\s+set\s+cluster\s+state\s+(enabled|disabled)\b", config_text, re.IGNORECASE | re.MULTILINE):
-            cluster_state = cmd_m.group(1).casefold()
-        else:
-            in_cluster, cluster_indent = False, 0
-            for raw in config_text.splitlines():
-                if not raw.strip() or raw.lstrip().startswith("#"):
-                    continue
-                if m_cl := re.match(r"^(\s*)cluster\s*:\s*$", raw):
-                    in_cluster, cluster_indent = True, len(m_cl.group(1))
-                elif in_cluster and len(raw) - len(raw.lstrip(" ")) <= cluster_indent:
-                    in_cluster = False
-                elif in_cluster and (m_st := re.match(r"^\s*state\s*:\s*(enabled|disabled)\b", raw, re.IGNORECASE)):
-                    cluster_state = m_st.group(1).casefold()
-                    break
-            if cluster_state is None and re.search(r"(?:^\s*-\s*(?:header|set)\s*:|^\s*nv\s+set\s+)", config_text, re.MULTILINE):
-                cluster_state = "unset"
-    apps_state, app_notes, nmx_c_active, nmx_t_active = None, [], False, False
-    if apps_text is not None and str(apps_text).strip() and not re.search(r"^(?:Error|Invalid)\b|is not one of", apps_text.strip(), re.IGNORECASE | re.MULTILINE):
-        if re.search(r"^\s*No\s+Data\s*$", apps_text, re.IGNORECASE | re.MULTILINE):
-            apps_state = "none"
-        else:
-            lines = apps_text.splitlines()
-            hdr_idx = next((i for i, r in enumerate(lines) if re.search(r"\bName\b", r) and re.search(r"\bStatus\b", r)), None)
-            if hdr_idx is not None:
-                nmx_rows: list[tuple[str, str, str]] = []
-                dash_hdrs, dash_rows = _parse_dash_columns(lines[hdr_idx:])
-                lh = [h.casefold() for h in dash_hdrs]
-                if "name" in lh and "status" in lh and dash_rows:
-                    ni, si, ai = lh.index("name"), lh.index("status"), next((i for i, h in enumerate(lh) if "additional" in h or "info" in h), -1)
-                    nmx_rows = [(c[ni].strip(), c[si].strip().casefold(), c[ai].strip() if 0 <= ai < len(c) else "") for c in dash_rows if ni < len(c) and si < len(c) and c[ni].strip().casefold().startswith("nmx")]
-                else:
-                    for raw in lines[hdr_idx + 1:]:
-                        parts = raw.strip().split() if raw.strip() and not re.fullmatch(r"[-\s]+", raw.strip()) else []
-                        if len(parts) >= 2 and parts[0].casefold().startswith("nmx"):
-                            nmx_rows.append((parts[0], parts[1].casefold(), " ".join(parts[2:])))
-                app_notes = [f"{n}={st}" + (f" ({ad})" if ad else "") for n, st, ad in nmx_rows]
-                nmx_c_active = any(n.casefold() in {"nmx-controller", "nmx_controller", "nmx-c"} and st in {"ok", "running", "active"} and "control_plane_state_unconfigured" not in ad.casefold() for n, st, ad in nmx_rows)
-                nmx_t_active = any(n.casefold() in {"nmx-telemetry", "nmx_telemetry", "nmx-t"} and st in {"ok", "running", "active"} for n, st, _ in nmx_rows)
-                apps_state = "none" if not nmx_rows else ("running" if all(st in {"ok", "running", "active"} for _, st, _ in nmx_rows) else "degraded")
-    ha_display = "nmx-c/nmx-t" if (nmx_c_active and nmx_t_active) else ("nmx-c" if nmx_c_active else ("nmx-t" if nmx_t_active else "-"))
-    display = "Yes" if (cluster_state == "enabled" and apps_state == "running") else ("No" if (cluster_state in {"disabled", "unset"} and apps_state == "none") else "-")
-    detail = f"cluster.state={cluster_state or 'missing'}; apps={', '.join(app_notes) if app_notes else (apps_state or 'missing')}"
-    return {"display": display, "ha": ha_display, "nmx_c": nmx_c_active, "nmx_t": nmx_t_active, "cluster_state": cluster_state or "", "apps_state": apps_state or "", "detail": detail}
+    return domain_bundle_store.parse_nmx_status_impl(config_text, apps_text, dash_cols_fn=_parse_dash_columns)
 
 
 def parse_cpld_slots(text: str) -> list[dict[str, object]]:
-    """逐槽读取固件表的 CPLD<n> 行（R-028 V3，只读旁路，不改 BIOS/SSD/ASIC 三元组）。
-
-    只认同一行里 ``Actual FW`` 在 ``Part Number`` 之前的表头，按这段列宽取整列原值
-    （多词值完整保留，N/A 原样保留）；没有这样的表头就不读，不按首个空格截取。
-    升级器的严格入口（tools/ibsw_upgrade_contract.py）不受影响。
-    """
-    slots: list[dict[str, object]] = []
-    columns = None
-    for line in text.splitlines():
-        actual = re.search(r"\bActual\s+FW\b", line)
-        part = re.search(r"\bPart\s+Number\b", line)
-        if actual and part:
-            columns = (actual.start(), part.start()) if actual.start() < part.start() else None
-            source = re.search(r"\bFW\s+Source\b", line)
-            source_start = source.start() if source and part and source.start() > part.start() else None
-            continue
-        match = re.match(r"^(CPLD(\d+))\s", line)
-        if columns is None or not match:
-            continue
-        slots.append({
-            "slot": int(match.group(2)),
-            "name": match.group(1),
-            "actual": line[columns[0]:columns[1]].strip(),
-            "part": line[columns[1]:source_start].strip() if source_start else line[columns[1]:].strip(),
-            "source": line[source_start:].strip() if source_start else "",
-        })
-    return sorted(slots, key=lambda slot: int(slot["slot"]))
+    return domain_bundle_store.parse_cpld_slots_impl(text)
 
 
 def cpld_slot_label(slot: dict) -> str:
@@ -3983,406 +3199,26 @@ def parse_info_file(
 # UFM-INFO 解析（infiniband/monitor/ufm-info.sh；列对照见 UFM-MONITOR.md 第 8 节）
 # ══════════════════════════════════════════════════════════════════════════════
 
-# 只统计承载业务地址的以太网口；容器网桥、带外 idrac 虚拟口不计入 Interfaces。
-_UFM_HIDDEN_INTERFACES = re.compile(r"^(?:lo|docker\d*|br-\S+|veth\S+|virbr\S+|idrac|ib\d+|ipmi\d*|bmc\d*)$", re.IGNORECASE)
-
-
-def _ufm_section(secs: dict[str, str], command: str) -> str:
-    """Extract a single command section, stripping any trailing Collect complete footer."""
-    return re.split(r"\n={10,}\n", secs.get(command, ""), maxsplit=1)[0].strip()
-
-
-def _ufm_count_label(values: list[str]) -> str:
-    """Collapse repeated identical values as `value xN`."""
-    values = [value for value in values if value]
-    distinct = list(dict.fromkeys(values))
-    return " / ".join(
-        f"{value} x{values.count(value)}" if values.count(value) > 1 else value
-        for value in distinct
-    )
-
-
-def _ufm_sdr_rows(text: str) -> list[tuple[str, str, str, str]]:
-    """``ipmitool sdr type …`` 行 → (名称, 状态, entity, 读数)。"""
-    rows = []
-    for line in text.splitlines():
-        parts = [part.strip() for part in line.split("|")]
-        if len(parts) == 5 and parts[0]:
-            rows.append((parts[0], parts[2].casefold(), parts[3], parts[4]))
-    return rows
-
-
-def _ufm_ibstat(text: str) -> tuple[list[dict], list[dict]]:
-    """解析 ibstat 的 HCA 与端口；smi* 是同一 HCA 的管理视图，不重复统计。"""
-    hcas: list[dict] = []
-    ports: list[dict] = []
-    hca: Optional[dict] = None
-    port: Optional[dict] = None
-    for line in text.splitlines():
-        match = re.match(r"^CA '([^']+)'", line)
-        if match:
-            name = match.group(1)
-            hca = None if name.startswith("smi") else {"name": name, "type": "", "firmware": ""}
-            if hca is not None:
-                hcas.append(hca)
-            port = None
-            continue
-        if hca is None:
-            continue
-        stripped = line.strip()
-        match = re.match(r"^Port (\d+):$", stripped)
-        if match:
-            port = {"name": f'{hca["name"]}/{match.group(1)}', "state": "", "physical": "", "sm_lid": ""}
-            ports.append(port)
-            continue
-        key, separator, value = stripped.partition(":")
-        if not separator:
-            continue
-        value = value.strip()
-        if port is None and key == "CA type":
-            hca["type"] = value
-        elif port is None and key == "Firmware version":
-            hca["firmware"] = value
-        elif port is not None and key == "State":
-            port["state"] = value
-        elif port is not None and key == "Physical state":
-            port["physical"] = value
-        elif port is not None and key == "SM lid":
-            port["sm_lid"] = value
-    return hcas, ports
-
-
-def _ufm_disk_revisions(text: str) -> list[str]:
-    """``lsblk -d -o NAME,MODEL,SERIAL,REV,SIZE,TYPE`` 中每块 disk 的固件 REV。
-
-    MODEL 含空格，按表头 REV 的起始列取值（lsblk 文本列左对齐）。
-    """
-    lines = [line for line in text.splitlines() if line.strip()]
-    if not lines or "REV" not in lines[0].split():
-        return []
-    column = re.search(r"(?<!\S)REV(?!\S)", lines[0]).start()
-    revisions = []
-    for line in lines[1:]:
-        parts = line.split()
-        if not parts or parts[-1] != "disk":
-            continue
-        starts_here = len(line) > column and not line[column].isspace() and (
-            column == 0 or line[column - 1].isspace()
-        )
-        revisions.append(line[column:].split()[0] if starts_here else "")
-    return revisions
-
-
-def _ufm_with_hardware(info: dict, health: str) -> str:
-    """电源/风扇故障把 OK 降为 WARNING。"""
-    return "warning" if health == "ok" and (info["psu_fail"] or info["fan_fail"]) else health
-
-
 def parse_ufm_ha_status(content: str) -> dict:
-    """解析主机经 VIP 采集的 ``ufm_ha_cluster status`` 与 ``ufm_enterprise_sanity.sh``。"""
-    secs = split_sections(content)
-    text = _ufm_section(secs, "ufm_ha_cluster status")
-    sanity = _ufm_section(secs, "ufm_enterprise_sanity.sh")
-
-    def names(*labels: str) -> list[str]:
-        for label in labels:
-            match = re.search(rf"^[\s*]*{label}:\s*\[([^\]]*)\]", text, re.MULTILINE)
-            if match:
-                return match.group(1).split()
-        return []
-
-    status: dict = {
-        "online": names("Online"), "offline": names("OFFLINE"),
-        "masters": names("Masters", "Promoted"), "slaves": names("Slaves", "Unpromoted"),
-        "nodes": 0, "dc": "", "quorum": None, "resources": [], "daemons": {}, "drbd": {},
-        "sanity": None, "sanity_text": sanity,
-    }
-    configured = re.search(r"^[\s*]*(\d+) nodes? configured", text, re.MULTILINE)
-    status["nodes"] = max(int(configured.group(1)) if configured else 0,
-                          len(status["online"]) + len(status["offline"]))
-    dc = re.search(r"^[\s*]*Current DC:\s*(\S+).*partition (with|WITHOUT) quorum", text, re.MULTILINE)
-    if dc:
-        status["dc"], status["quorum"] = dc.group(1), dc.group(2) == "with"
-    for match in re.finditer(r"^\s+(?:\*\s+)?(\S+)\s+\(([^)]*)\):\s+(\S+)(?:\s+(\S+))?\s*$",
-                             text, re.MULTILINE):
-        status["resources"].append(
-            {"name": match.group(1), "state": match.group(3), "node": match.group(4) or ""}
-        )
-    for match in re.finditer(r"^\s+(corosync|pacemaker|pcsd):\s+(\S+)", text, re.MULTILINE):
-        status["daemons"][match.group(1)] = match.group(2)
-    # Older UFM prints `DRBD_CONNECTIVITY: Connected` at the line start; the Pacemaker 2 release on
-    # ufm01 (owner 2026-10-22) indents these lines and brackets the value: `  DRBD_CONNECTIVITY: [Connected]`.
-    for match in re.finditer(
-            r"^[ \t]*(DRBD_CONNECTIVITY|DISK_STATE|DRBD_ROLE|PEER_DISK_STATE|PEER_DRBD_ROLE|VIRTUAL_IP):"
-            r"[ \t]*\[?[ \t]*([^\]\s]+)",
-            text, re.MULTILINE):
-        status["drbd"][match.group(1)] = match.group(2)
-    if sanity:
-        status["sanity"] = bool(re.search(r"Sanity tests completed successfully", sanity))
-    return status
+    return domain_bundle_store.parse_ufm_ha_status_impl(content, split_sections_fn=split_sections)
 
 
 def apply_ufm_ha_status(servers: list[dict], content: str) -> None:
-    """Assign HA role and health to each UFM server from VIP-collected cluster status."""
-    status = parse_ufm_ha_status(content)
-    online = {short_key(str(name)) for name in status["online"]}
-    offline = {short_key(str(name)) for name in status["offline"]}
-    masters = {short_key(str(name)) for name in status["masters"]}
-    slaves = {short_key(str(name)) for name in status["slaves"]}
-    drbd = status["drbd"]
-    cluster_issues: list[str] = []
-    primary_errors: list[str] = []
-    if status["quorum"] is False:
-        cluster_issues.append("Cluster has no quorum")
-    if len(online) < status["nodes"]:
-        cluster_issues.append(f'Online {len(online)}/{status["nodes"]}')
-    for name, state in status["daemons"].items():
-        if not state.startswith("active"):
-            cluster_issues.append(f"{name} {state}")
-    if drbd.get("DRBD_CONNECTIVITY", "Connected") != "Connected":
-        cluster_issues.append(f'DRBD {drbd["DRBD_CONNECTIVITY"]}')
-    for key, label in (("DISK_STATE", "primary"), ("PEER_DISK_STATE", "peer")):
-        if drbd.get(key, "UpToDate") != "UpToDate":
-            cluster_issues.append(f"DRBD {label} disk {drbd[key]}")
-    for resource in status["resources"]:
-        if resource["state"] != "Started":
-            primary_errors.append(f'{resource["name"]} {resource["state"]}')
-    sanity_note = {False: "Note: ufm_enterprise_sanity failed",
-                   None: "Note: ufm_enterprise_sanity produced no output"}.get(status["sanity"], "")
-
-    sanity_lines = status["sanity_text"].splitlines()
-    details = [
-        f'Current DC: {status["dc"] or "-"}'
-        + {True: " (with quorum)", False: " (WITHOUT quorum)"}.get(status["quorum"], ""),
-        f'Online: {" ".join(status["online"]) or "-"}'
-        + (f'; OFFLINE: {" ".join(status["offline"])}' if status["offline"] else ""),
-        f'Masters: {" ".join(status["masters"]) or "-"}; Slaves: {" ".join(status["slaves"]) or "-"}',
-        *(f'{item["name"]}: {item["state"]} {item["node"]}'.rstrip() for item in status["resources"]),
-        "Daemons: " + (", ".join(f"{name} {state}" for name, state in status["daemons"].items()) or "-"),
-        "DRBD: " + (", ".join(f"{key}={value}" for key, value in drbd.items() if key != "VIRTUAL_IP") or "-"),
-        f'VIRTUAL_IP: {drbd.get("VIRTUAL_IP", "-")}',
-        f'sanity: {sanity_lines[-1] if sanity_lines else "-"}',
-    ]
-    for server in servers:
-        if server.get("device_kind") != "ufm" or server.get("health") == "missing":
-            continue
-        node = short_key(str(server.get("os_hostname") or server["hostname"]))
-        problems = list(cluster_issues)
-        if node in offline:
-            role, health = "Offline", "error"
-        elif node in masters:
-            role = "Primary"
-            errors = list(primary_errors)
-            for resource in status["resources"]:
-                if (resource["name"] == "ufm-enterprise" and resource["state"] == "Started"
-                        and short_key(str(resource["node"])) != node):
-                    errors.append(f'ufm-enterprise running on {resource["node"]}')
-            problems = errors + problems
-            health = "error" if errors else ("warning" if problems else "ok")
-        elif node in slaves:
-            role, health = "Standby", "warning" if problems else "ok"
-        elif node in online:
-            role, health = "Online", "warning"
-            problems.append("Online but neither DRBD primary nor standby")
-        else:
-            role, health = "Not in Cluster", "warning"
-        server["ha_role"] = role.lower()
-        server["ha_summary"] = f'{role} | Online {len(online)}/{status["nodes"]}'
-        server["ha_ok"] = health == "ok"
-        server["ha_detail"] = "\n".join(details + (["Issues: " + "; ".join(problems)] if problems else [])
-                                        + ([sanity_note] if sanity_note and role == "Primary" else []))
-        server["health"] = _ufm_with_hardware(server, health)
+    domain_bundle_store.apply_ufm_ha_status_impl(
+        servers, content, split_sections_fn=split_sections, short_key_fn=short_key,
+    )
 
 
 def parse_ufm_info_file(
-    hostname: str,
-    content: str,
-    expected_collect_utc: Optional[datetime] = None,
+    hostname: str, content: str, expected_collect_utc: Optional[datetime] = None,
 ) -> dict:
-    """Parse one UFM `.info` snapshot into the shared Switch Status dictionary."""
-    info = make_missing_switch(hostname, "UFM")
-    info.update({
-        "device_kind": "ufm", "health": "unknown", "collection_error": "",
-        "collection_attempt_time": "", "inventory_components": [],
-        "ha_summary": "Not Ready", "ufm_release": "",
-    })
-    secs = split_sections(content)
-    device_tz = parse_timedate_timezone(_ufm_section(secs, "timedatectl"))
-    match = re.search(r"Collect Time:\s+(.+)", content)
-    if match:
-        info["collect_time"] = convert_collect_time(match.group(1), expected_collect_utc, device_tz)
-
-    manufacturer = _ufm_section(secs, "dmidecode -s system-manufacturer")
-    product = _ufm_section(secs, "dmidecode -s system-product-name")
-    info["system_type"] = product
-    info["model"] = " ".join(value for value in (manufacturer, product) if value)
-    info["serial"] = _ufm_section(secs, "dmidecode -s system-serial-number")
-    info["bios_version"] = _ufm_section(secs, "dmidecode -s bios-version")
-    release = _ufm_section(secs, "cat /etc/ufm-release")
-    info["ufm_release"] = release
-    release_kv = {
-        key.strip(): val.strip().strip('"').strip("'")
-        for key, val in (
-            line.split("=", 1) for line in release.splitlines() if "=" in line
-        )
-    }
-    info["version"] = release_kv.get("UFM_APPLIANCE") or release_kv.get("UFM_ENTERPRISE", "")
-    # R-029 V4: only an UFM_APPLIANCE version takes part in the target comparison.
-    info["version_source"] = (
-        "UFM_APPLIANCE" if release_kv.get("UFM_APPLIANCE")
-        else ("UFM_ENTERPRISE" if release_kv.get("UFM_ENTERPRISE") else "")
+    return domain_bundle_store.parse_ufm_info_file_impl(
+        hostname, content, expected_collect_utc,
+        make_missing_fn=make_missing_switch, split_sections_fn=split_sections,
+        parse_tz_fn=parse_timedate_timezone, convert_time_fn=convert_collect_time,
+        parse_cpu_fn=parse_cpu_use, parse_disk_fn=parse_disk_filesystems,
+        parse_mem_fn=parse_memory_use, parse_ntp_fn=parse_ntp_sync,
     )
-    info["ssd_version"] = _ufm_count_label(
-        _ufm_disk_revisions(_ufm_section(secs, "lsblk -d -o NAME,MODEL,SERIAL,REV,SIZE,TYPE"))
-    )
-
-    hcas, ports = _ufm_ibstat(_ufm_section(secs, "ibstat"))
-    info["asic"] = hcas[0]["type"] if hcas else ""
-    info["asic_version"] = _ufm_count_label(
-        [f'{hca["type"]} {hca["firmware"]}'.strip() for hca in hcas]
-    )
-    info["ib_asic_count"] = len(hcas)
-    info["ib_asic_type"] = info["asic"]
-
-    # HCA 温度（mget_temp）列入 ASIC Temp；BMC 温度传感器只进卡片的 Temperature。
-    for command in secs:
-        match = re.fullmatch(r"mget_temp -d (mlx5_\d+)", command)
-        reading = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*$", _ufm_section(secs, command))
-        if match and reading:
-            sensor = {"name": match.group(1), "current": float(reading.group(1)),
-                      "critical": None, "maximum": None, "state": ""}
-            info["asic_temperature_details"].append(sensor)
-            info["asic_temperatures"].append(sensor["current"])
-    bmc_sensors = []
-    for name, status, _entity, reading in _ufm_sdr_rows(
-            _ufm_section(secs, "ipmitool sdr type Temperature")):
-        value = re.match(r"(-?\d+(?:\.\d+)?) degrees C", reading)
-        if value and status != "ns":
-            bmc_sensors.append({"name": name, "current": float(value.group(1)),
-                                "critical": None, "maximum": None, "state": status})
-    info["psu_temperature_details"] = [
-        sensor for sensor in bmc_sensors if re.search(r"\bPSU?\d*\b", sensor["name"], re.IGNORECASE)
-    ]
-    info["psu_temperatures"] = [sensor["current"] for sensor in info["psu_temperature_details"]]
-    info["temperature_details"] = info["asic_temperature_details"] + bmc_sensors
-    info["temperature"] = [(sensor["name"], sensor["current"]) for sensor in info["temperature_details"]]
-    if info["temperature"]:
-        info["temp_max"] = max(value for _name, value in info["temperature"])
-
-    # entity 10.N 是第 N 个电源（Dell UFM 同一物理电源可能有多行 IPMI SDR 传感器，按 entity 去重聚合）；
-    # Fan 只统计有转速读数的风扇（不含 Redundancy 汇总行）。
-    psu_by_entity: dict[str, list[tuple[str, str]]] = {}
-    for _name, status, entity, reading in _ufm_sdr_rows(
-            _ufm_section(secs, "ipmitool sdr type 'Power Supply'")):
-        if not entity.startswith("10."):
-            continue
-        psu_by_entity.setdefault(entity, []).append((status, reading))
-    for entity, sensor_rows in psu_by_entity.items():
-        fault_reason = ""
-        failed = False
-        for status, reading in sensor_rows:
-            row_bad = status != "ok" or bool(re.search(r"fail|lost|error|absent", reading, re.IGNORECASE))
-            if row_bad:
-                failed = True
-                if not fault_reason or re.search(r"fail|lost|error|absent", reading, re.IGNORECASE):
-                    fault_reason = reading or status
-        info["psu_fail" if failed else "psu_ok"] += 1
-        info["inventory_components"].append({
-            "type": "psu", "name": f'PSU{entity.split(".", 1)[1]}',
-            "state": "ok" if not failed else fault_reason,
-        })
-    for name, status, _entity, reading in _ufm_sdr_rows(_ufm_section(secs, "ipmitool sdr type Fan")):
-        if not reading.endswith("RPM"):
-            continue
-        info["fan_ok" if status == "ok" else "fan_fail"] += 1
-        info["inventory_components"].append({"type": "fan", "name": name, "state": status})
-
-    info["cpu_use"] = parse_cpu_use(_ufm_section(secs, "top -bn2 -d 1"))
-    info["disk_use"] = {
-        path: use for path, use in parse_disk_filesystems(_ufm_section(secs, "df -PT")).items()
-        if not path.startswith(("/var/lib/docker/", "/run/"))
-    }
-    info["mem_use"] = parse_memory_use(_ufm_section(secs, "free -b"))
-    info["ntp_sync"] = parse_ntp_sync(_ufm_section(secs, "timedatectl"))
-    uptime = _ufm_section(secs, "uptime -p")
-    info["uptime"] = uptime.splitlines()[0] if uptime else ""
-
-    # Interfaces: physical ETH NICs (excluding virtual/BMC/IPoIB duplicates) + physical IB HCA ports.
-    up = 0
-    total = 0
-    downs: list[str] = []
-    if_details: list[str] = []
-    addr_map: dict[str, tuple[str, list[str]]] = {}
-    ipoib_ips: dict[str, list[str]] = {}
-    for line in _ufm_section(secs, "ip -br addr").splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        ifname = parts[0].split("@", 1)[0]
-        v4s = [p for p in parts[2:] if re.fullmatch(r"\d+\.\d+\.\d+\.\d+/\d+", p)]
-        if re.fullmatch(r"ib\d+", ifname, re.IGNORECASE):
-            ipoib_ips[ifname.lower()] = v4s
-            continue
-        if _UFM_HIDDEN_INTERFACES.match(ifname):
-            continue
-        addr_map[ifname] = (parts[1], v4s)
-    link_order: list[tuple[str, str]] = []
-    for line in _ufm_section(secs, "ip -br link").splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            ifname = parts[0].split("@", 1)[0]
-            if not _UFM_HIDDEN_INTERFACES.match(ifname) and ifname not in {k for k, _ in link_order}:
-                link_order.append((ifname, parts[1]))
-    if not link_order:
-        link_order = [(ifname, st) for ifname, (st, v4s) in addr_map.items() if v4s]
-    for ifname, link_st in link_order:
-        st, v4s = addr_map.get(ifname, (link_st, []))
-        total += 1
-        if st in {"UP", "UNKNOWN"} and (v4s or link_st in {"UP", "UNKNOWN"}):
-            if v4s:
-                up += 1
-                if_details.append(f"{ifname}: {st} ({', '.join(v4s)})")
-            else:
-                up += 1
-                if_details.append(f"{ifname}: {st}")
-        else:
-            if v4s:
-                downs.append(f"{ifname} ({st})")
-                if_details.append(f"{ifname}: {st} ({', '.join(v4s)})")
-            else:
-                if_details.append(f"{ifname}: {st} (unconfigured)")
-    for idx, port in enumerate(ports):
-        total += 1
-        ib_ip_note = f" [{', '.join(ipoib_ips[f'ib{idx}'])}]" if ipoib_ips.get(f"ib{idx}") else ""
-        if port["state"] == "Active":
-            up += 1
-            if_details.append(f'{port["name"]}: Active / {port["physical"] or "LinkUp"}{ib_ip_note}')
-        elif port["physical"] == "LinkUp":
-            note = ", SM has not assigned LID" if port["sm_lid"] == "0" else ""
-            downs.append(f'{port["name"]} ({port["state"]} / LinkUp{note})')
-            if_details.append(f'{port["name"]}: {port["state"]} / LinkUp{note}{ib_ip_note}')
-        elif port["physical"] != "Disabled":
-            downs.append(f'{port["name"]} ({port["physical"] or port["state"]})')
-            if_details.append(f'{port["name"]}: {port["state"]} / {port["physical"] or "-"}')
-        else:
-            if_details.append(f'{port["name"]}: {port["state"]} / Disabled')
-    info["interfaces_up"] = up
-    info["interfaces_total"] = total
-    info["interfaces_down_count"] = len(downs)
-    info["interfaces_down"] = downs[:20]
-    info["ufm_interface_details"] = if_details
-
-    hostname_lines = _ufm_section(secs, "hostname").splitlines()
-    info["os_hostname"] = hostname_lines[0].strip() if hostname_lines else ""
-    info["ha_summary"] = "Not Ready"
-    info["ha_ok"] = False
-    info["ha_detail"] = "VIP did not respond or HA status not collected (HA Not Ready)"
-    service = _ufm_section(secs, "systemctl is-active ufm-enterprise").split()
-    state = service[0].casefold() if service else ""
-    info["health"] = _ufm_with_hardware(
-        info, {"active": "ok", "failed": "error"}.get(state, "warning" if state else "unknown")
-    )
-    return info
 
 
 def load_ufm_status(archive_dir: Path) -> tuple[list[dict], str]:
@@ -4416,495 +3252,43 @@ def load_ufm_status(archive_dir: Path) -> tuple[list[dict], str]:
     return servers, tar_path.name
 
 
-_GUID_NULL_WORDS = frozenset({"", "0", "0x0", "na", "n/a", "none", "null", "unknown", "-"})
-_SINGLE_PORT_IB_SW_RE = re.compile(r"(?:^|[^A-Za-z0-9])(?:M?QM87\d*|M?SB78\d*|M?SX60\d*|M?IS50\d*|CS[78]5\d*|1X[-_]?CAGE|SINGLE[-_]?CAGE)(?:[^A-Za-z0-9]|$)", re.IGNORECASE)
-_QUAD_PORT_IB_SW_RE = re.compile(r"(?:4X[-_]?SPLIT|SPLIT[-_]?4|QUAD[-_]?CAGE|1TO4)", re.IGNORECASE)
+_GUID_NULL_WORDS = domain_bundle_store._GUID_NULL_WORDS
 
 
 def _loads_strict_json(raw: str) -> object:
-    def _no_dup(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        out: dict[str, object] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"duplicate JSON key: {k}")
-            out[k] = v
-        return out
-    return json.loads(raw, object_pairs_hook=_no_dup, parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(f"non-finite JSON constant: {tok}")))
+    return domain_bundle_store._loads_strict_json(raw)
 
 
 def normalize_ib_guid(raw: object) -> str:
-    """Normalize a 64-bit IB GUID to lowercase `0x%016x`; return `""` for null/invalid inputs."""
-    text = str(raw or "").strip()
-    if not text or text.casefold() in _GUID_NULL_WORDS:
-        return ""
-    if ":" in text:
-        parts = text.split(":")
-        if len(parts) == 8 and all(re.fullmatch(r"[0-9a-fA-F]{1,2}", p) for p in parts):
-            hex_str = "".join(f"{int(p, 16):02x}" for p in parts)
-        elif len(parts) == 4 and all(re.fullmatch(r"[0-9a-fA-F]{1,4}", p) for p in parts):
-            hex_str = "".join(f"{int(p, 16):04x}" for p in parts)
-        else:
-            return ""
-    elif m_ox := re.fullmatch(r"0[xX]([0-9a-fA-F]{1,16})", text):
-        hex_str = m_ox.group(1)
-    elif re.fullmatch(r"[0-9a-fA-F]{16}", text):
-        hex_str = text
-    else:
-        return ""
-    val = int(hex_str, 16)
-    return f"0x{val:016x}" if 0 < val <= 0xFFFFFFFFFFFFFFFF else ""
+    return domain_bundle_store.normalize_ib_guid_impl(raw)
 
 
 def extract_ib_switch_guids(ib_dev_text: str, ibstat_text: str = "") -> list[str]:
-    seen: dict[str, None] = {}
-    for tok in re.findall(r"(?:0[xX][0-9a-fA-F]{1,16}|(?:[0-9a-fA-F]{1,2}:){7}[0-9a-fA-F]{1,2}|(?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4})", ib_dev_text or ""):
-        if g := normalize_ib_guid(tok):
-            seen.setdefault(g, None)
-    for m in re.finditer(r"(?:Node|System\s+image|Port)\s+GUID:\s*(\S+)", ibstat_text or "", re.IGNORECASE):
-        if g := normalize_ib_guid(m.group(1)):
-            seen.setdefault(g, None)
-    return list(seen)
+    return domain_bundle_store.extract_ib_switch_guids_impl(ib_dev_text, ibstat_text)
 
 
 def normalize_ufm_switch_port(
     raw_port: object, *, port_label: object = "", port_dname: object = "", port_number: object = None,
     switch_model: str = "", known_ports: Iterable[str] = (), iblinkinfo_port_map: Optional[Mapping[int, str]] = None,
 ) -> tuple[str, str]:
-    """Return `(display_port, normalized_sw_port)` mapping UFM port labels/numbers to NVOS `swNpM`."""
-    _clean = lambda v: "" if (s := str(v or "").strip()).casefold() in _GUID_NULL_WORDS else s
-
-    def _try_sw(tok: str) -> str:
-        s = tok.strip().strip("[]()")
-        if not s:
-            return ""
-        if m_sw := re.fullmatch(r"sw([a-z]?\d+)p(\d+)(?:pl\d+)?", s, re.IGNORECASE):
-            cr = m_sw.group(1)
-            return f"sw{cr[0].upper() + str(int(cr[1:])) if cr[0].isalpha() else str(int(cr))}p{int(m_sw.group(2))}"
-        if m4 := re.fullmatch(r"(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", s):
-            cg, pn, sp = int(m4.group(2)), int(m4.group(3)), int(m4.group(4))
-            return f"sw{cg}p{(pn - 1) * 2 + sp if sp > 1 else pn}"
-        if m3 := re.fullmatch(r"(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", s):
-            return f"sw{int(m3.group(2))}p{int(m3.group(3))}"
-        if m2 := re.fullmatch(r"(\d+)\s*/\s*(\d+)", s):
-            return f"sw{int(m2.group(1))}p{int(m2.group(2))}"
-        return _try_sw(m_br.group(1)) if (m_br := re.search(r"\[(sw[a-z]?\d+p\d+|\d+/\d+(?:/\d+){0,2})\]", s, re.IGNORECASE)) else ""
-
-    lbl_s, raw_s, dn_s = _clean(port_label), _clean(raw_port), _clean(port_dname)
-    disp = lbl_s or raw_s or dn_s
-    if disp and re.fullmatch(r"sw[a-z]?\d+p\d+(?:pl\d+)?", disp, re.IGNORECASE):
-        disp = _try_sw(disp) or disp
-    for cand in (lbl_s, raw_s, dn_s):
-        if sw_p := _try_sw(cand):
-            return (disp or sw_p, sw_p)
-    p_num = 0
-    if port_number is not None and not isinstance(port_number, bool):
-        try:
-            p_num = int(str(port_number).strip())
-        except ValueError:
-            p_num = 0
-    if p_num <= 0 and raw_s and (m_num := re.fullmatch(r"(?:port\s+)?(\d+)", raw_s, re.IGNORECASE)):
-        p_num = int(m_num.group(1))
-    if 0 < p_num <= 65535:
-        if iblinkinfo_port_map and p_num in iblinkinfo_port_map:
-            return (disp or str(p_num), iblinkinfo_port_map[p_num])
-        kp_list = [str(x).strip().lower() for x in known_ports if str(x).strip()]
-        k = 4 if (_QUAD_PORT_IB_SW_RE.search(switch_model or "") or any(re.search(r"p[34]$", x) for x in kp_list)) else (1 if (_SINGLE_PORT_IB_SW_RE.search(switch_model or "") or (kp_list and all(re.fullmatch(r"sw\d+p1", x) for x in kp_list))) else 2)
-        return (disp or str(p_num), f"sw{(p_num - 1) // k + 1}p{(p_num - 1) % k + 1}")
-    return (disp, "")
-
-
-def _node_type_bucket(raw_type: object) -> str:
-    folded = str(raw_type or "").strip().casefold()
-    return "switch" if folded in {"switch", "sw"} else ("host" if folded in {"host", "hca", "ca", "server"} else "unknown")
-
-
-def _normalize_obs_status(raw_status: object) -> str:
-    s = str(raw_status or "").strip().casefold()
-    for canon, words in (("complete", {"complete", "ok", "success"}), ("unavailable", {"unavailable", "uncollected", "not_configured", "disabled"}), ("incomplete", {"incomplete", "partial", "truncated"}), ("failed", {"failed", "error", "timeout"})):
-        if s in words:
-            return canon
-    return ""
+    return domain_bundle_store.normalize_ufm_switch_port_impl(
+        raw_port, port_label=port_label, port_dname=port_dname, port_number=port_number,
+        switch_model=switch_model, known_ports=known_ports, iblinkinfo_port_map=iblinkinfo_port_map,
+    )
 
 
 def load_ufm_obs_unhealthy_ports(ufm_source: Optional[Path]) -> dict[str, object]:
-    """Load `ufm-obs/unhealthy_ports.json` (+ `obs-manifest.json`) from UFM archive or directory (`OBS-1` + `FB10-D1`)."""
-    empty_legacy = {"present": False, "status": "legacy_absent", "records": [], "identity_sufficient": True, "error": ""}
-    if ufm_source is None:
-        return dict(empty_legacy)
-    tar_path = find_latest_tar(ufm_source) if ufm_source.is_dir() else (ufm_source if ufm_source.is_file() else None)
-    if tar_path is None:
-        return dict(empty_legacy)
-    raw_unh: Optional[str] = None
-    raw_man: Optional[str] = None
-    try:
-        with tarfile.open(tar_path, "r:gz") as tf:
-            for member in tf.getmembers():
-                if not member.isfile():
-                    continue
-                norm_name = member.name.lstrip("./")
-                if norm_name == "ufm-obs/unhealthy_ports.json" or norm_name.endswith("/ufm-obs/unhealthy_ports.json"):
-                    fh = tf.extractfile(member) if member.size <= 256 * 1024 * 1024 else None
-                    raw_b = fh.read(256 * 1024 * 1024 + 1) if fh is not None else None
-                    if raw_b is None or len(raw_b) > 256 * 1024 * 1024:
-                        return {"present": True, "status": "incomplete", "records": [], "identity_sufficient": False, "error": "unhealthy_ports.json exceeds 256 MiB"}
-                    raw_unh = raw_b.decode("utf-8")
-                elif norm_name == "ufm-obs/obs-manifest.json" or norm_name.endswith("/ufm-obs/obs-manifest.json"):
-                    if member.size <= 4 * 1024 * 1024:
-                        fh = tf.extractfile(member)
-                        raw_man = fh.read().decode("utf-8") if fh is not None else ""
-    except (OSError, tarfile.TarError, UnicodeDecodeError) as exc:
-        return {"present": True, "status": "failed", "records": [], "identity_sufficient": False, "error": str(exc)}
-    if raw_unh is None and raw_man is None:
-        return dict(empty_legacy)
-
-    man_status, man_id_ok, man_err = "", True, ""
-    if raw_man is not None:
-        try:
-            man_doc = _loads_strict_json(raw_man)
-            if not isinstance(man_doc, dict):
-                raise ValueError("obs-manifest root must be object")
-            ep = ((man_doc.get("endpoints") or {}).get("unhealthy_ports") if isinstance(man_doc.get("endpoints"), dict) else None) or man_doc.get("unhealthy_ports")
-            if isinstance(ep, dict):
-                man_status = _normalize_obs_status(ep.get("status"))
-                man_err = str(ep.get("error") or "")
-                if ep.get("identity_sufficient") is False or str(ep.get("identity_mapping_status") or "").casefold() in {"insufficient", "failed", "incomplete", "conflict"}:
-                    man_id_ok = False
-        except ValueError as exc:
-            return {"present": True, "status": "failed", "records": [], "identity_sufficient": False, "error": f"invalid obs-manifest.json: {exc}"}
-
-    if raw_unh is None:
-        eff = man_status or "incomplete"
-        return {"present": True, "status": eff if eff != "complete" else "incomplete", "records": [], "identity_sufficient": False, "error": man_err or "missing unhealthy_ports.json"}
-
-    try:
-        parsed = _loads_strict_json(raw_unh)
-    except ValueError as exc:
-        return {"present": True, "status": "failed", "records": [], "identity_sufficient": False, "error": f"invalid unhealthy_ports.json: {exc}"}
-
-    env_status, id_ok, err_msg = "", man_id_ok, man_err
-    if isinstance(parsed, dict):
-        if parsed.get("truncated") or parsed.get("has_more") or parsed.get("next_page"):
-            return {"present": True, "status": "incomplete", "records": [], "identity_sufficient": False, "error": "paginated or truncated response"}
-        env_status = _normalize_obs_status(parsed.get("status")) or "incomplete"
-        if parsed.get("identity_sufficient") is False:
-            id_ok = False
-        err_msg = str(parsed.get("error") or err_msg)
-        raw_list = parsed.get("records")
-        if not isinstance(raw_list, list):
-            return {"present": True, "status": env_status if env_status in {"failed", "unavailable"} else "incomplete", "records": [], "identity_sufficient": False, "error": err_msg or "missing records array"}
-    elif isinstance(parsed, list):
-        env_status = man_status or "complete"
-        raw_list = parsed
-    else:
-        return {"present": True, "status": "failed", "records": [], "identity_sufficient": False, "error": "unsupported unhealthy_ports root"}
-
-    if "failed" in {man_status, env_status}:
-        final_status = "failed"
-    elif "incomplete" in {man_status, env_status}:
-        final_status = "incomplete"
-    elif "unavailable" in {man_status, env_status}:
-        final_status = "unavailable"
-    else:
-        final_status = "complete"
-    if final_status != "complete":
-        return {"present": True, "status": final_status, "records": [], "identity_sufficient": False, "error": err_msg}
-
-    def _opt_pnum(v: object) -> Optional[int]:
-        if v is None or v == "" or isinstance(v, bool):
-            return None
-        if isinstance(v, int) or (isinstance(v, str) and re.fullmatch(r"\d{1,5}", v.strip())):
-            n = int(v)
-            if 0 <= n <= 65535:
-                return n
-        raise ValueError(f"invalid port_number: {v!r}")
-
-    records: list[dict[str, object]] = []
-    try:
-        for item in raw_list:
-            if not isinstance(item, dict):
-                raise ValueError("record is not an object")
-            is_raw_shape = "UnhealthyGUID" in item or "UnhealthyNode" in item or "PeerGUID" in item
-            if is_raw_shape and ("State" not in item and "state" not in item):
-                raise ValueError("missing State in raw UFM record")
-            u_guid_raw = str(item.get("unhealthy_guid") or item.get("local_guid") or item.get("UnhealthyGUID") or "")
-            p_guid_raw = str(item.get("peer_guid") or item.get("PeerGUID") or "")
-            u_guid, p_guid = normalize_ib_guid(u_guid_raw), normalize_ib_guid(p_guid_raw)
-            u_node = str(item.get("unhealthy_node") or item.get("local_name") or item.get("UnhealthyNode") or item.get("UnhealthyPortNodeDesc") or "").strip()
-            p_node = str(item.get("peer_node") or item.get("peer_name") or item.get("PeerNode") or item.get("UnhealthyPortPeerNodeDesc") or "").strip()
-            u_type = str(item.get("unhealthy_node_type") if item.get("unhealthy_node_type") is not None else (item.get("UnhealthyNodeType") or "Unknown")).strip() or "Unknown"
-            p_type = str(item.get("peer_node_type") if item.get("peer_node_type") is not None else (item.get("PeerNodeType") or "Unknown")).strip() or "Unknown"
-            u_port = str(item.get("unhealthy_port") if item.get("unhealthy_port") is not None else (item.get("UnhealthyPort") or "")).strip()
-            u_lbl = str(item.get("unhealthy_port_label") or item.get("UnhealthyPortLabel") or "").strip()
-            u_dn = str(item.get("unhealthy_port_dname") or item.get("UnhealthyPortDname") or "").strip()
-            u_num = _opt_pnum(item.get("unhealthy_port_number") if "unhealthy_port_number" in item else (item.get("local_port_number") if "local_port_number" in item else item.get("UnhealthyPortNumber")))
-            p_port = str(item.get("peer_port") if item.get("peer_port") is not None else (item.get("PeerPort") or "")).strip()
-            p_lbl = str(item.get("peer_port_label") or item.get("PeerPortLabel") or "").strip()
-            p_dn = str(item.get("peer_port_dname") or item.get("PeerPortDname") or "").strip()
-            p_num = _opt_pnum(item.get("peer_port_number") if "peer_port_number" in item else item.get("PeerPortNumber"))
-            raw_conds = item.get("conditions") if "conditions" in item else item.get("Condition")
-            if raw_conds is None:
-                conds: list[str] = []
-            elif isinstance(raw_conds, list) and all(isinstance(c, str) for c in raw_conds):
-                conds = list(dict.fromkeys(c.strip() for c in raw_conds if c.strip()))
-            elif isinstance(raw_conds, str) and not is_raw_shape:
-                conds = [raw_conds.strip()] if raw_conds.strip() else []
-            else:
-                raise ValueError("invalid conditions field")
-            state_val = str(item.get("state") or item.get("reported_state") or item.get("State") or "").strip()
-            stime_val = str(item.get("status_time") or item.get("source_at") or item.get("StatusTime") or "").strip()
-            id_st = str(item.get("identity_status") or "").strip()
-            u_has_p = bool((u_num and u_num > 0) or (u_lbl and u_lbl.casefold() not in _GUID_NULL_WORDS) or (u_port and u_port.casefold() not in _GUID_NULL_WORDS))
-            p_has_p = bool((p_num and p_num > 0) or (p_lbl and p_lbl.casefold() not in _GUID_NULL_WORDS) or (p_port and p_port.casefold() not in _GUID_NULL_WORDS))
-            qualified = bool(u_guid and u_has_p and p_guid and p_has_p)
-            records.append({
-                "unhealthy_guid": u_guid, "unhealthy_guid_raw": u_guid_raw, "unhealthy_node": u_node,
-                "unhealthy_node_type": u_type, "unhealthy_node_type_bucket": _node_type_bucket(u_type),
-                "unhealthy_port": u_port, "unhealthy_port_label": u_lbl, "unhealthy_port_dname": u_dn, "unhealthy_port_number": u_num,
-                "peer_guid": p_guid, "peer_guid_raw": p_guid_raw, "peer_node": p_node,
-                "peer_node_type": p_type, "peer_node_type_bucket": _node_type_bucket(p_type),
-                "peer_port": p_port, "peer_port_label": p_lbl, "peer_port_dname": p_dn, "peer_port_number": p_num,
-                "conditions": conds, "state": state_val, "status_time": stime_val,
-                "identity_status": id_st, "qualified": qualified,
-            })
-    except ValueError as exc:
-        return {"present": True, "status": "incomplete", "records": [], "identity_sufficient": False, "error": str(exc)}
-    return {"present": True, "status": "complete", "records": records, "identity_sufficient": id_ok, "error": err_msg}
-
-
-def _ufm_node_host_candidates(raw_node: str) -> list[str]:
-    txt = str(raw_node or "").strip()
-    if not txt or txt.casefold() in _GUID_NULL_WORDS:
-        return []
-    cands: list[str] = []
-    if m_mf := re.match(r"^MF0;([^:;]+)", txt, re.IGNORECASE):
-        cands.append(m_mf.group(1).strip())
-    head = re.split(r"[\s/:;]+", txt, maxsplit=1)[0].strip()
-    if head:
-        cands.append(head)
-    cands.append(txt)
-    return list(dict.fromkeys(c for c in cands if c))
-
-
-def _load_iblinkinfo_guid_hints(iblinkinfo_dir: Optional[Path]) -> tuple[dict[str, str], dict[tuple[str, int], str]]:
-    guid_desc: dict[str, str] = {}
-    port_map: dict[tuple[str, int], str] = {}
-    if iblinkinfo_dir is None or not iblinkinfo_dir.is_dir():
-        return guid_desc, port_map
-    logs = sorted(iblinkinfo_dir.glob("*_iblinkinfo.log"), key=lambda p: p.name, reverse=True)
-    if not logs:
-        return guid_desc, port_map
-    cur_guid, cur_desc = "", ""
-    try:
-        for line in logs[0].read_text(encoding="utf-8", errors="replace").splitlines():
-            if m_hdr := re.match(r"^Switch:\s+(0x[0-9a-fA-F]+)\s+(.+?):\s*$", line):
-                cur_guid, cur_desc = normalize_ib_guid(m_hdr.group(1)), m_hdr.group(2).strip()
-                if cur_guid and cur_desc:
-                    guid_desc.setdefault(cur_guid, cur_desc)
-            elif cur_guid and (m_p := re.match(r"^\s*\d+\s+(\d+)\[([^\]]*)\]", line)):
-                _, sw_p = normalize_ufm_switch_port(m_p.group(1), port_label=m_p.group(2), port_number=int(m_p.group(1)), switch_model=cur_desc)
-                if sw_p:
-                    port_map.setdefault((cur_guid, int(m_p.group(1))), sw_p)
-    except OSError:
-        pass
-    return guid_desc, port_map
+    return domain_bundle_store.load_ufm_obs_unhealthy_ports_impl(ufm_source, find_latest_tar_fn=find_latest_tar)
 
 
 def correlate_ufm_unhealthy_ports(
     obs_snapshot: Mapping[str, object], *, ufm_servers: Iterable[dict] = (),
     ib_switches: Iterable[dict] = (), iblinkinfo_dir: Optional[Path] = None,
 ) -> dict[str, object]:
-    """Correlate `ufm-obs/unhealthy_ports` with UFM servers, IB switches, and IB Link ports (`OBS-1` + `FB10-D1`)."""
-    ufm_list = list(ufm_servers or [])
-    sw_list = [sw for sw in (ib_switches or []) if sw.get("device_kind") != "ufm"]
-    present = bool(obs_snapshot.get("present"))
-    status = str(obs_snapshot.get("status") or ("legacy_absent" if not present else "incomplete"))
-    raw_records = list(obs_snapshot.get("records") or []) if status == "complete" else []
-    guid_desc_hints, ibl_port_hints = _load_iblinkinfo_guid_hints(iblinkinfo_dir)
-
-    sw_by_host: dict[str, dict] = {}
-    exact_map: dict[str, list[str]] = {}
-    skey_map: dict[str, list[str]] = {}
-    guid_to_hosts: dict[str, list[str]] = {}
-    sw_has_guids: dict[str, bool] = {}
-
-    for sw in sw_list:
-        host = str(sw.get("hostname") or "").strip()
-        if not host:
-            continue
-        sw_by_host[host] = sw
-        exact_map.setdefault(host.casefold(), []).append(host)
-        if sk := short_key(host):
-            if host not in skey_map.setdefault(sk, []):
-                skey_map[sk].append(host)
-        guids = set()
-        for g_raw in list(sw.get("ib_guids") or []) + [d.get("guid") for d in (sw.get("ib_devices") or []) if isinstance(d, dict)] + [sw.get("node_guid"), sw.get("system_guid")]:
-            if g := normalize_ib_guid(g_raw):
-                guids.add(g)
-        sw_has_guids[host] = bool(guids)
-        for g in guids:
-            if host not in guid_to_hosts.setdefault(g, []):
-                guid_to_hosts[g].append(host)
-
-    for g_hint, desc_hint in guid_desc_hints.items():
-        if g_hint in guid_to_hosts:
-            continue
-        for cand in _ufm_node_host_candidates(desc_hint):
-            hits = exact_map.get(cand.casefold()) or skey_map.get(short_key(cand), [])
-            if len(hits) == 1:
-                guid_to_hosts[g_hint] = [hits[0]]
-                sw_has_guids[hits[0]] = True
-                break
-
-    inv_guid_conflicts = {g for g, hosts in guid_to_hosts.items() if len(hosts) > 1}
-    conflict_hosts = {h for g in inv_guid_conflicts for h in guid_to_hosts[g]}
-    id_sufficient = bool(status == "complete" and obs_snapshot.get("identity_sufficient", True) is not False and not inv_guid_conflicts)
-
-    def _match_sw(guid_norm: str, node_raw: str) -> tuple[Optional[str], str]:
-        g_hits = guid_to_hosts.get(guid_norm, []) if guid_norm else []
-        if len(g_hits) > 1:
-            return None, "guid_conflict"
-        n_hits: list[str] = []
-        for cand in _ufm_node_host_candidates(node_raw):
-            eh = exact_map.get(cand.casefold(), [])
-            if eh:
-                n_hits = eh
-                break
-            sh = skey_map.get(short_key(cand), [])
-            if sh:
-                n_hits = sh
-                break
-        if len(n_hits) > 1:
-            return None, "multi_host_match"
-        if len(g_hits) == 1 and len(n_hits) == 1 and g_hits[0] != n_hits[0]:
-            return None, "guid_conflict"
-        if len(g_hits) == 1:
-            return g_hits[0], "resolved"
-        if len(n_hits) == 1:
-            return n_hits[0], "resolved"
-        return None, ("unresolved_guid" if not guid_norm else "unresolved")
-
-    by_type = {"switch": 0, "host": 0, "unknown": 0}
-    dedup_keys: set[str] = set()
-    qualified_cnt = 0
-    enriched_records: list[dict[str, object]] = []
-    per_sw_hits: dict[str, dict[str, dict[str, object]]] = {h: {} for h in sw_by_host}
-    link_by_host: dict[str, dict[str, dict[str, object]]] = {}
-    has_unmatched_sw_guid = False
-
-    for idx, rec in enumerate(raw_records):
-        rcopy = dict(rec)
-        ub = str(rcopy.get("unhealthy_node_type_bucket") or _node_type_bucket(rcopy.get("unhealthy_node_type")))
-        pb = str(rcopy.get("peer_node_type_bucket") or _node_type_bucket(rcopy.get("peer_node_type")))
-        by_type[ub if ub in by_type else "unknown"] += 1
-        u_guid = normalize_ib_guid(rcopy.get("unhealthy_guid"))
-        p_guid = normalize_ib_guid(rcopy.get("peer_guid"))
-        u_disp, _ = normalize_ufm_switch_port(rcopy.get("unhealthy_port"), port_label=rcopy.get("unhealthy_port_label"), port_dname=rcopy.get("unhealthy_port_dname"), port_number=rcopy.get("unhealthy_port_number"))
-        p_disp, _ = normalize_ufm_switch_port(rcopy.get("peer_port"), port_label=rcopy.get("peer_port_label"), port_dname=rcopy.get("peer_port_dname"), port_number=rcopy.get("peer_port_number"))
-        rcopy["display_port"], rcopy["display_peer_port"] = u_disp or "-", p_disp or "-"
-        if rcopy.get("qualified"):
-            qualified_cnt += 1
-            dedup_keys.add(f"{u_guid}:{u_disp or rcopy.get('unhealthy_port_number')}")
-        else:
-            dedup_keys.add(f"unq:{idx}:{u_guid}:{u_disp}")
-
-        u_host, u_st = _match_sw(u_guid, str(rcopy.get("unhealthy_node") or "")) if (ub == "switch" or u_guid in guid_to_hosts) else (None, "")
-        p_host, p_st = _match_sw(p_guid, str(rcopy.get("peer_node") or "")) if (pb == "switch" or p_guid in guid_to_hosts) else (None, "")
-        if ub == "switch" and u_host is None and u_guid:
-            has_unmatched_sw_guid = True
-
-        up_id = str(rcopy.get("identity_status") or "").strip()
-        if up_id in {"guid_conflict", "multi_host_match", "unresolved_guid", "unknown_type"}:
-            fin_id = up_id
-        elif "guid_conflict" in {u_st, p_st}:
-            fin_id = "guid_conflict"
-        elif "multi_host_match" in {u_st, p_st}:
-            fin_id = "multi_host_match"
-        elif ub == "unknown":
-            fin_id = "unknown_type" if u_guid else "unresolved_guid"
-        elif not rcopy.get("qualified") or u_st == "unresolved_guid":
-            fin_id = "unresolved_guid"
-        else:
-            fin_id = "resolved"
-        rcopy["identity_status"] = fin_id
-        enriched_records.append(rcopy)
-
-        conds = list(rcopy.get("conditions") or [])
-        st_txt = str(rcopy.get("state") or "")
-        tm_txt = str(rcopy.get("status_time") or "")
-
-        for hit_host, side, raw_p, lbl_p, dn_p, num_p, hit_guid, other_node, other_type_b in (
-            (u_host, "self", rcopy.get("unhealthy_port"), rcopy.get("unhealthy_port_label"), rcopy.get("unhealthy_port_dname"), rcopy.get("unhealthy_port_number"), u_guid, rcopy.get("peer_node"), pb),
-            (p_host, "peer", rcopy.get("peer_port"), rcopy.get("peer_port_label"), rcopy.get("peer_port_dname"), rcopy.get("peer_port_number"), p_guid, rcopy.get("unhealthy_node"), ub),
-        ):
-            if not hit_host or hit_host not in sw_by_host:
-                continue
-            sw_obj = sw_by_host[hit_host]
-            pmap_hint = {pn: sp for (gg, pn), sp in ibl_port_hints.items() if gg == hit_guid} if hit_guid else None
-            d_port, norm_p = normalize_ufm_switch_port(raw_p, port_label=lbl_p, port_dname=dn_p, port_number=num_p, switch_model=str(sw_obj.get("model") or sw_obj.get("system_type") or ""), iblinkinfo_port_map=pmap_hint)
-            slot = per_sw_hits[hit_host].setdefault(norm_p or d_port or f"rec-{idx}", {"display_port": d_port or norm_p or "-", "sw_port": norm_p, "has_self": False, "has_peer": False, "peer_buckets": [], "conditions": [], "states": [], "times": [], "peers": []})
-            if d_port and "/" in d_port and "/" not in str(slot["display_port"]):
-                slot["display_port"] = d_port
-            targets = [slot]
-            if norm_p:
-                targets.append(link_by_host.setdefault(hit_host, {}).setdefault(norm_p.lower(), {"sw_port": norm_p, "display_port": d_port or norm_p, "has_self": False, "has_peer": False, "peer_buckets": [], "conditions": [], "state": st_txt, "status_time": tm_txt}))
-            for tgt in targets:
-                if side == "self":
-                    tgt["has_self"] = True
-                else:
-                    tgt["has_peer"] = True
-                    if other_type_b not in tgt["peer_buckets"]:
-                        tgt["peer_buckets"].append(other_type_b)
-                for c in conds:
-                    if c not in tgt["conditions"]:
-                        tgt["conditions"].append(c)
-            if st_txt and st_txt not in slot["states"]:
-                slot["states"].append(st_txt)
-            if tm_txt and tm_txt not in slot["times"]:
-                slot["times"].append(tm_txt)
-            if other_node and str(other_node) not in slot["peers"]:
-                slot["peers"].append(str(other_node))
-            if norm_p:
-                if st_txt:
-                    targets[1]["state"] = st_txt
-                if tm_txt:
-                    targets[1]["status_time"] = tm_txt
-
-    for h_map in link_by_host.values():
-        for lslot in h_map.values():
-            role = "self+peer" if (lslot["has_self"] and lslot["has_peer"]) else ("self" if lslot["has_self"] else f"peer-{lslot['peer_buckets'][0] if lslot['peer_buckets'] else 'unknown'}")
-            lslot["role"] = role
-            cond_str = ", ".join(lslot["conditions"]) or "UNHEALTHY"
-            lslot["tooltip"] = f"UFM Unhealthy ({role}): Condition={cond_str}; State={lslot['state'] or '-'}; StatusTime={lslot['status_time'] or '-'}"
-
-    resolved_link_ports = sum(len(m) for m in link_by_host.values())
-    total_rec = len(enriched_records)
-    ufm_summary = {
-        "present": present, "status": status, "identity_sufficient": id_sufficient,
-        "error": str(obs_snapshot.get("error") or ""),
-        "total_records": total_rec, "by_node_type": by_type,
-        "dedup_unhealthy_ports": len(dedup_keys),
-        "qualified_records": qualified_cnt, "unresolved_records": max(0, total_rec - qualified_cnt),
-        "resolved_link_ports": resolved_link_ports, "records": enriched_records,
-    }
-    for srv in ufm_list:
-        srv["ufm_unhealthy_view"] = ufm_summary
-
-    for host, sw in sw_by_host.items():
-        sw_id_ok = id_sufficient and (host not in conflict_hosts) and not (has_unmatched_sw_guid and not sw_has_guids.get(host, False))
-        hits = list(per_sw_hits.get(host, {}).values())
-        self_hits = [h for h in hits if h["has_self"]]
-        peer_only = [h for h in hits if not h["has_self"]]
-        p_host_n = sum(1 for h in peer_only if "host" in h["peer_buckets"])
-        p_unk_n = sum(1 for h in peer_only if "host" not in h["peer_buckets"] and "unknown" in h["peer_buckets"])
-        p_sw_n = sum(1 for h in peer_only if "host" not in h["peer_buckets"] and "unknown" not in h["peer_buckets"])
-        sw["ib_unhealthy_view"] = {
-            "present": present, "status": status, "identity_sufficient": sw_id_ok,
-            "error": str(obs_snapshot.get("error") or ""),
-            "self_count": len(self_hits), "peer_host_count": p_host_n,
-            "peer_unknown_count": p_unk_n, "peer_sw_count": p_sw_n,
-            "hits": self_hits + peer_only,
-        }
-    return {**ufm_summary, "ib_link_unhealthy_by_host": link_by_host}
+    return domain_bundle_store.correlate_ufm_unhealthy_ports_impl(
+        obs_snapshot, ufm_servers=ufm_servers, ib_switches=ib_switches,
+        iblinkinfo_dir=iblinkinfo_dir, short_key_fn=short_key,
+    )
 
 
 def render_bond_multihoming_summary(sw: dict, *, compact: bool = False) -> str:
@@ -6928,164 +5312,22 @@ def _expected_project_name_for_inventory(path: Path) -> str:
 
 
 def validate_switch_status_document(document: object, *, kind: str, environment: str, expected_project: str = "") -> dict:
-    if not isinstance(document, dict) or document.get("schema") != _HISTORY_SCHEMA:
-        raise ValueError(f"unsupported status schema: {(document.get('schema') if isinstance(document, dict) else type(document).__name__)!r}")
-    spec, expected_env = _STATUS_KIND_META[kind], ("air" if environment == "air" else "prod")
-    if document.get("network") != spec["network"] or document.get("device_type") != kind or document.get("environment") != expected_env:
-        raise ValueError("status document metadata (network/device_type/environment) mismatch")
-    if expected_project and document.get("project") != expected_project:
-        raise ValueError(f"status project {document.get('project')!r} != {expected_project!r}")
-    if not isinstance(document.get("devices"), list) or not isinstance(document.get("source"), dict):
-        raise ValueError("status document missing devices list or source object")
-    return document
+    return domain_bundle_store.validate_switch_status_document_impl(document, kind=kind, environment=environment, expected_project=expected_project)
 
 
 def _hydrate_snapshot_dict(raw_snap: dict, *, hostname: str, sw_type: str, is_ufm: bool) -> dict:
-    base = make_missing_switch(hostname, sw_type)
-    if is_ufm:
-        base.update({"device_kind": "ufm", "ha_summary": "Not Ready", "ufm_release": ""})
-    base.update(raw_snap)
-    base["hostname"], base["sw_type"] = hostname, sw_type
-    if is_ufm:
-        base["device_kind"] = "ufm"
-    raw_tt = base.get("transceiver_temps")
-    if isinstance(raw_tt, dict):
-        norm_tt: dict[str, tuple[float, Optional[float]]] = {}
-        for mod_name, pair in raw_tt.items():
-            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] is not None:
-                try:
-                    norm_tt[str(mod_name).lower()] = (float(pair[0]), float(pair[1]) if pair[1] is not None else None)
-                except (TypeError, ValueError):
-                    continue
-        base["transceiver_temps"] = norm_tt
-    raw_ts = base.get("transceiver_signals")
-    if isinstance(raw_ts, dict):
-        norm_ts: dict[str, dict[str, object]] = {}
-        for mod_name, mod_rec in raw_ts.items():
-            if not isinstance(mod_rec, dict):
-                continue
-            mcopy = dict(mod_rec)
-            raw_chs = mcopy.get("channels")
-            if isinstance(raw_chs, dict):
-                norm_chs: dict[int, dict[str, object]] = {}
-                for ch_k, ch_v in raw_chs.items():
-                    if isinstance(ch_v, dict):
-                        try:
-                            norm_chs[int(ch_k)] = dict(ch_v)
-                        except (TypeError, ValueError):
-                            continue
-                mcopy["channels"] = norm_chs
-            norm_ts[str(mod_name).lower()] = mcopy
-        base["transceiver_signals"] = norm_ts
-    return base
+    return domain_bundle_store.hydrate_snapshot_dict_impl(raw_snap, hostname=hostname, sw_type=sw_type, is_ufm=is_ufm, make_missing_fn=make_missing_switch)
 
 
 def project_status_document_devices(
     status_doc: Optional[dict], inventory_rows: list[dict], *, kind: str, environment: str = "production",
 ) -> list[dict]:
-    """Project `*-device-status.json` onto current inventory via the shared 5-state table."""
-    spec, is_ufm = _STATUS_KIND_META[kind], (kind == "ufm")
-    sw_type, env_norm = str(spec["sw_type"]), ("air" if environment == "air" else "production")
-    allowed_types = spec["air_types"] if env_norm == "air" else spec["prod_types"]
-    scoped_rows, seen_hosts, short_counts = [], set(), {}
-    for row in inventory_rows:
-        host, rtype = str(row.get("hostname") or "").strip(), str(row.get("type") or "").strip().casefold()
-        if host and rtype in allowed_types and host.casefold() not in seen_hosts:
-            seen_hosts.add(host.casefold())
-            scoped_rows.append(row)
-            sk = short_key(host)
-            if sk:
-                short_counts[sk] = short_counts.get(sk, 0) + 1
-
-    rec_by_exact: dict[str, list[dict]] = {}
-    rec_by_short: dict[str, list[dict]] = {}
-    for item in ((status_doc.get("devices") or []) if isinstance(status_doc, dict) else []):
-        if isinstance(item, dict) and str(item.get("hostname") or "").strip():
-            rhost = str(item["hostname"]).strip()
-            rec_by_exact.setdefault(rhost.casefold(), []).append(item)
-            rsk = str(item.get("short_key") or short_key(rhost))
-            if rsk:
-                rec_by_short.setdefault(rsk, []).append(item)
-
-    generated_at = status_doc.get("generated_at") if isinstance(status_doc, dict) else None
-    projected: list[dict] = []
-    for entry in scoped_rows:
-        host, folded, sk = entry["hostname"], entry["hostname"].casefold(), short_key(entry["hostname"])
-        exact_hits, short_hits = rec_by_exact.get(folded, []), rec_by_short.get(sk, [])
-        rec = exact_hits[0] if len(exact_hits) == 1 else (short_hits[0] if short_counts.get(sk, 0) == 1 and len(short_hits) == 1 else None)
-        inv_sn = _norm_serial(entry.get("serial") or entry.get("sn") or "")
-        inv_mac = _norm_mgmt_mac(entry.get("eth0_mac") or entry.get("mac") or "")
-        if rec is not None:
-            pid = rec.get("physical_identity") if isinstance(rec.get("physical_identity"), dict) else {}
-            prev_sn, prev_mac = _norm_serial(pid.get("serial")), _norm_mgmt_mac(pid.get("mgmt_mac"))
-            if (inv_sn and prev_sn and inv_sn.casefold() != prev_sn.casefold()) or (inv_mac and prev_mac and inv_mac != prev_mac):
-                rec = None
-
-        attempt = (rec.get("current_attempt") or {}) if isinstance(rec, dict) and isinstance(rec.get("current_attempt"), dict) else {}
-        selected_now = bool(rec is not None and not rec.get("carried") and str(attempt.get("status") or "") != "skipped_unplanned")
-        last_success_at = rec.get("last_success_at") if isinstance(rec, dict) else None
-        raw_snap = rec.get("last_known_snapshot") if isinstance(rec, dict) and isinstance(rec.get("last_known_snapshot"), dict) else None
-        has_prior_history = bool(last_success_at and raw_snap is not None)
-        collected_ok = bool(rec is not None and rec.get("collected") is True and raw_snap is not None)
-        prior_avail = str(rec.get("availability_state") or "") if isinstance(rec, dict) else ""
-
-        if not selected_now:
-            if has_prior_history:
-                preserved_state = "Offline" if prior_avail == "Offline" else "Online"
-                sw = _hydrate_snapshot_dict(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm)
-                sw["availability_state"] = preserved_state
-                last_disp = _format_iso_display_time(last_success_at)
-                if not sw.get("collect_time") and last_disp:
-                    sw["collect_time"] = last_disp
-                if preserved_state == "Offline":
-                    sw.update({
-                        "last_success_at": last_success_at, "last_success_display": last_disp,
-                        "offline_elapsed_text": _format_elapsed_between(last_success_at, attempt.get("timestamp") or generated_at),
-                        "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp")),
-                        "collection_error": _ascii_ui(attempt.get("failure_reason") or "Not selected in current round; keeping last offline state"),
-                    })
-            else:
-                sw = make_missing_switch(host, sw_type)
-                if is_ufm:
-                    sw["device_kind"] = "ufm"
-                sw.update({
-                    "availability_state": "MISSING", "collection_attempted": False,
-                    "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp") or generated_at),
-                    "collection_error": "Not selected in current round; no prior successful snapshot",
-                })
-                if inv_sn:
-                    sw["serial"] = inv_sn
-        elif collected_ok:
-            sw = _hydrate_snapshot_dict(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm)
-            sw["availability_state"] = "Online"
-            last_disp = _format_iso_display_time(last_success_at)
-            if not sw.get("collect_time") and last_disp:
-                sw["collect_time"] = last_disp
-            sw["collection_attempt_time"] = _format_iso_display_time(attempt.get("timestamp"))
-        elif has_prior_history:
-            sw = _hydrate_snapshot_dict(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm)
-            sw.update({
-                "availability_state": "Offline", "last_success_at": last_success_at,
-                "last_success_display": _format_iso_display_time(last_success_at),
-                "offline_elapsed_text": _format_elapsed_between(last_success_at, attempt.get("timestamp") or generated_at),
-                "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp")),
-                "collection_error": _ascii_ui(attempt.get("failure_reason") or "No snapshot returned in current round"),
-            })
-        else:
-            sw = make_missing_switch(host, sw_type)
-            if is_ufm:
-                sw["device_kind"] = "ufm"
-            sw.update({
-                "availability_state": "MISSING", "collection_attempted": True,
-                "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp") or generated_at),
-                "collection_error": _ascii_ui(attempt.get("failure_reason") or ("No UFM snapshot returned in current batch" if is_ufm else "No snapshot returned in current batch")),
-            })
-            if inv_sn:
-                sw["serial"] = inv_sn
-        sw.update({"environment": env_norm, "template": str(entry.get("template") or ""), "csv_type": str(entry.get("type") or "")})
-        projected.append(sw)
-    projected.sort(key=lambda item: air_first_hostname_key(item["hostname"]))
-    return projected
+    return domain_bundle_store.project_status_document_devices_impl(
+        status_doc, inventory_rows, kind=kind, environment=environment,
+        short_key_fn=short_key, norm_serial_fn=_norm_serial, norm_mac_fn=_norm_mgmt_mac,
+        make_missing_fn=make_missing_switch, fmt_iso_fn=_format_iso_display_time,
+        fmt_elapsed_fn=_format_elapsed_between, ascii_fn=_ascii_ui, host_sort_key_fn=air_first_hostname_key,
+    )
 
 
 def build_switch_xlsx_payload(
@@ -7320,33 +5562,47 @@ def is_down_link_state(raw_state: object, *, alive: bool = True) -> bool:
     return str(raw_state or "").strip().casefold() != "up"
 
 
-def load_ber_threshold(path: Optional[Path] = None) -> Decimal:
-    """Load `common.switch.ber-threshold` from `01-global.yaml` via `normalize_ber_threshold` (default `1.5e-12`)."""
-    target, doc = path or GLOBAL_FILE, None
+_ACTIVE_L1_CACHE: Optional[domain_bundle_store.VerifiedSnapshotHtmlCache] = None
+
+
+def load_ber_threshold(
+    path: Optional[Path] = None,
+    *,
+    config_warnings: Optional[list[dict[str, str]]] = None,
+) -> Decimal:
+    """Load `common.switch.ber-threshold` from `01-global.yaml` via `health_classifier.resolve_ber_threshold`."""
+    target, raw_val = path or GLOBAL_FILE, None
     if target is not None and target.is_file():
+        raw_txt = ""
         try:
+            raw_txt = target.read_text(encoding="utf-8")
             import yaml
-            doc = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+            doc = yaml.safe_load(raw_txt) or {}
+            if isinstance(doc, Mapping):
+                sw_cfg = (doc.get("common") or {}).get("switch") if isinstance(doc.get("common"), Mapping) else None
+                raw_val = sw_cfg.get("ber-threshold") if isinstance(sw_cfg, Mapping) and "ber-threshold" in sw_cfg else doc.get("ber-threshold")
         except ImportError:
-            try:
-                m = re.search(r"(?m)^\s*ber-threshold\s*:\s*['\"]?([^\s#'\"]+)", target.read_text(encoding="utf-8"))
-                doc = {"ber-threshold": m.group(1)} if m else {}
-            except OSError:
-                doc = {}
+            m = re.search(r"(?m)^\s*ber-threshold\s*:\s*['\"]?([^\s#'\"]+)", raw_txt)
+            raw_val = m.group(1) if m else None
         except Exception as exc:
             log(f"[BER-THRESHOLD] Failed to parse {target}: {exc}; using default {DEFAULT_BER_THRESHOLD}")
-            doc = {}
-    try:
-        return Decimal(str(normalize_ber_threshold(doc)))
-    except ValueError as exc:
-        log(f"[BER-THRESHOLD] Invalid ber-threshold in {target}: {exc}; using default {DEFAULT_BER_THRESHOLD}")
-        return Decimal(str(DEFAULT_BER_THRESHOLD))
+            m = re.search(r"(?m)^\s*ber-threshold\s*:\s*['\"]?([^\s#'\"]+)", raw_txt)
+            raw_val = m.group(1) if m else f"<yaml_parse_error:{exc}>"
+    prev_len = len(config_warnings) if config_warnings is not None else 0
+    resolved = health_classifier.resolve_ber_threshold(raw_val, config_warnings=config_warnings)
+    if config_warnings is not None and len(config_warnings) > prev_len:
+        log(f"[BER-THRESHOLD] {config_warnings[-1]['message']}")
+    return resolved
 
 
-def _coerce_ber_threshold_decimal(ber_threshold: object = None) -> Decimal:
+def _coerce_ber_threshold_decimal(
+    ber_threshold: object = None,
+    *,
+    config_warnings: Optional[list[dict[str, str]]] = None,
+) -> Decimal:
     if ber_threshold is None:
-        return load_ber_threshold(GLOBAL_FILE)
-    return ber_threshold if isinstance(ber_threshold, Decimal) else Decimal(str(normalize_ber_threshold({"ber-threshold": ber_threshold})))
+        return load_ber_threshold(GLOBAL_FILE, config_warnings=config_warnings)
+    return health_classifier.resolve_ber_threshold(ber_threshold, config_warnings=config_warnings)
 
 
 def _parse_finite_decimal(raw_value: object) -> Optional[Decimal]:
@@ -7361,271 +5617,62 @@ def _parse_finite_decimal(raw_value: object) -> Optional[Decimal]:
 
 
 def classify_ber_value(raw_value: object, ber_threshold: object = None) -> str:
-    """Classify `Effective-BER` into `'bad'` (`>= ber_threshold`), `'warn'` (`> 15e-255`), or `'ok'` (`#14`)."""
-    val = _parse_finite_decimal(raw_value)
-    if val is None:
-        return "ok"
-    return "bad" if val >= _coerce_ber_threshold_decimal(ber_threshold) else ("warn" if val > BAD_BER_THRESHOLD else "ok")
+    """Classify `Effective-BER` via `health_classifier.parse_ber_value`."""
+    res = health_classifier.parse_ber_value(raw_value, oper_status="up", ber_applicable=True, ber_threshold=_coerce_ber_threshold_decimal(ber_threshold))
+    return "bad" if res.level == "high" else ("warn" if res.level in {"warn", "invalid"} else "ok")
 
 
 def is_nonzero_effective_error(raw_value: object) -> bool:
-    """Return True when numeric `Effective-Error` is finite and `!= 0` (`#12`)."""
     val = _parse_finite_decimal(raw_value)
     return val is not None and val != 0
 
 
 def is_bad_ber(raw_value: object) -> bool:
-    """Bad BER: numeric Effective-BER strictly > 15E-255 (exact Decimal, zero float underflow)."""
     val = _parse_finite_decimal(raw_value)
     return val is not None and val > BAD_BER_THRESHOLD
 
 
 def compute_flapping_events(cur_raw: object, old_raw: object, *, multiplier: int = 1) -> int:
-    """Compute link down/transition events from 24h earliest baseline (counter reset -> cur_val)."""
-    if multiplier <= 0:
-        return 0
-    cur_text = str(cur_raw or "").strip()
-    old_text = str(old_raw or "").strip()
-    if not cur_text or not old_text:
-        return 0
-    try:
-        cur_val = Decimal(cur_text)
-        old_val = Decimal(old_text)
-    except InvalidOperation:
-        return 0
-    if not cur_val.is_finite() or not old_val.is_finite() or cur_val < 0 or old_val < 0:
-        return 0
-    delta = cur_val if cur_val < old_val else (cur_val - old_val)
-    return int(delta // Decimal(multiplier))
+    return domain_bundle_store.compute_flapping_events_impl(cur_raw, old_raw, multiplier=multiplier)
 
 
 def _format_flap_span(span: Optional[timedelta]) -> str:
-    if span is None:
-        return ""
-    total_minutes = max(0, int(span.total_seconds() // 60))
-    hours, minutes = divmod(total_minutes, 60)
-    return f"{hours}h{minutes}m" if (hours and minutes) else (f"{hours}h" if hours else f"{minutes}m")
+    return domain_bundle_store._fmt_flap_span(span)
 
 
 def parse_uptime_days(raw_uptime: object) -> Optional[float]:
-    """Parse Linux/NVOS/Cumulus uptime strings into fractional days (`> 0`), failing closed on unknown units."""
-    txt = str(raw_uptime or "").strip().lower()
-    if not txt or txt in {"-", "n/a", "na"}:
-        return None
-    total_days, matched = 0.0, False
-    unit_scales = {
-        "year": 365.0, "years": 365.0, "yr": 365.0, "yrs": 365.0,
-        "month": 30.0, "months": 30.0, "mon": 30.0, "mons": 30.0,
-        "week": 7.0, "weeks": 7.0, "wk": 7.0, "wks": 7.0,
-        "day": 1.0, "days": 1.0, "d": 1.0,
-        "hour": 1.0 / 24.0, "hours": 1.0 / 24.0, "hr": 1.0 / 24.0, "hrs": 1.0 / 24.0, "h": 1.0 / 24.0,
-        "minute": 1.0 / 1440.0, "minutes": 1.0 / 1440.0, "min": 1.0 / 1440.0, "mins": 1.0 / 1440.0, "m": 1.0 / 1440.0,
-        "second": 1.0 / 86400.0, "seconds": 1.0 / 86400.0, "sec": 1.0 / 86400.0, "secs": 1.0 / 86400.0, "s": 1.0 / 86400.0,
-    }
-    for num_s, unit in re.findall(r"(\d+)\s*([a-z]+)\b", txt):
-        if unit in {"load", "average", "user", "users"}:
-            continue
-        if unit not in unit_scales:
-            return None
-        matched = True
-        total_days += float(num_s) * unit_scales[unit]
-    if hm := re.search(r"(?:^|,\s*|\s|up\s+)(\d{1,2}):(\d{2})(?::\d{2})?(?:\s|,|$)", txt):
-        matched = True
-        total_days += int(hm.group(1)) / 24.0 + int(hm.group(2)) / 1440.0
-    return total_days if (matched and total_days > 0.0) else None
+    return domain_bundle_store.parse_uptime_days_impl(raw_uptime)
 
 
 def evaluate_port_flapping(
-    key: tuple,
-    cur_raw: object,
-    *,
-    flap_idx: int,
-    multiplier: int,
-    latest_ts: Optional[datetime],
-    in_24h: list[tuple[datetime, object, dict]],
-    prior_valid: list[tuple[datetime, object, dict]],
+    key: tuple, cur_raw: object, *, flap_idx: int, multiplier: int, latest_ts: Optional[datetime],
+    in_24h: list[tuple[datetime, object, dict]], prior_valid: list[tuple[datetime, object, dict]],
     uptime_days: Optional[float] = None,
 ) -> tuple[bool, str]:
-    """Unified 3-rule Flapping detector across SPX, IB, and NVLink with per-port window filtering."""
-    if multiplier <= 0:
-        return False, ""
-    cur_text = str(cur_raw or "").strip()
-    if not cur_text:
-        return False, ""
-    try:
-        cur_val = Decimal(cur_text)
-    except InvalidOperation:
-        return False, ""
-    if not cur_val.is_finite() or cur_val < 0:
-        return False, ""
-    total_downs = int(cur_val // Decimal(multiplier))
-
-    def _port_pts(snaps_seq: list[tuple[datetime, object, dict]]) -> list[tuple[datetime, str, Decimal]]:
-        pts: list[tuple[datetime, str, Decimal]] = []
-        for s_ts, _, s_map in snaps_seq:
-            row = s_map.get(key)
-            if row is None or flap_idx >= len(row):
-                continue
-            vt = str(row[flap_idx] or "").strip()
-            if not vt:
-                continue
-            try:
-                vd = Decimal(vt)
-            except InvalidOperation:
-                continue
-            if vd.is_finite() and vd >= 0:
-                pts.append((s_ts, vt, vd))
-        return pts
-
-    all_prior_pts = _port_pts(prior_valid) if prior_valid else _port_pts(in_24h)
-    port_in_24h = [pt for pt in all_prior_pts if latest_ts is None or pt[0] >= latest_ts - FLAPPING_WINDOW]
-    port_older = [pt for pt in all_prior_pts if latest_ts is not None and pt[0] < latest_ts - FLAPPING_WINDOW]
-
-    if port_in_24h:
-        chron = list(reversed(port_in_24h)) + [(latest_ts or port_in_24h[0][0], cur_text, cur_val)]
-        osc_intervals = sum(1 for a, b in zip(chron, chron[1:]) if compute_flapping_events(b[1], a[1], multiplier=multiplier) >= 1)
-        raw_steps = [(b[2] - a[2] if b[2] >= a[2] else b[2]) for a, b in zip(chron, chron[1:])]
-        raw_active = sum(1 for rs in raw_steps if rs >= 1)
-        if osc_intervals >= FLAPPING_MIN_EVENTS or (
-            multiplier > 1 and raw_active >= FLAPPING_MIN_EVENTS and int(sum(raw_steps, Decimal(0)) // Decimal(multiplier)) >= FLAPPING_MIN_EVENTS
-        ):
-            eff_n = max(osc_intervals, raw_active)
-            return True, f"Flapping: oscillated in {eff_n} intervals within 24h (total {total_downs})"
-        win_delta = compute_flapping_events(cur_text, port_in_24h[-1][1], multiplier=multiplier)
-        if win_delta >= FLAPPING_BURST_EVENTS:
-            span_s = _format_flap_span(latest_ts - port_in_24h[-1][0]) if latest_ts is not None else "24h"
-            return True, f"Flapping: +{win_delta} down events in {span_s} (total {total_downs})"
-    elif port_older and latest_ts is not None:
-        p_ts, p_txt, _ = port_older[0]
-        span = latest_ts - p_ts
-        gap_days = max(1.0, span.total_seconds() / 86400.0)
-        win_delta = compute_flapping_events(cur_text, p_txt, multiplier=multiplier)
-        if win_delta >= FLAPPING_FALLBACK_BURST_EVENTS or (win_delta >= FLAPPING_BURST_EVENTS and win_delta / gap_days >= 2.0):
-            return True, f"Flapping: +{win_delta} down events over {_format_flap_span(span)} (total {total_downs})"
-
-    if uptime_days is not None and uptime_days > 0 and total_downs >= FLAPPING_UPTIME_MIN_EVENTS:
-        daily_rate = total_downs / max(uptime_days, 1.0)
-        if daily_rate >= FLAPPING_UPTIME_DAILY_RATE:
-            return True, f"Flapping: {total_downs} down events over {uptime_days:.1f}d uptime ({daily_rate:.1f}/d)"
-    if total_downs >= FLAPPING_SEVERE_TOTAL_EVENTS:
-        return True, f"Flapping: severe cumulative {total_downs} down events"
-    return False, ""
+    return domain_bundle_store.evaluate_port_flapping_impl(
+        key, cur_raw, flap_idx=flap_idx, multiplier=multiplier, latest_ts=latest_ts,
+        in_24h=in_24h, prior_valid=prior_valid, uptime_days=uptime_days,
+        flapping_window=FLAPPING_WINDOW, min_events=FLAPPING_MIN_EVENTS,
+        burst_events=FLAPPING_BURST_EVENTS, fallback_burst_events=FLAPPING_FALLBACK_BURST_EVENTS,
+        severe_total_events=FLAPPING_SEVERE_TOTAL_EVENTS, uptime_min_events=FLAPPING_UPTIME_MIN_EVENTS,
+        uptime_daily_rate=FLAPPING_UPTIME_DAILY_RATE,
+    )
 
 
 def normalize_link_row(headers: list[str], row: list[str]) -> Optional[list[str]]:
-    """校验并按表头恢复旧采集器产生的短行，拒绝拼接超长行与列错乱码。"""
-    if len(row) < 3 or len(row) > len(headers):
-        return None
-    if not valid_link_interface(row[1]):
-        return None
-
-    header_keys = [h.casefold() for h in headers]
-    header_set = set(header_keys)
-
-    # SPX数据包含日期、时间和peer，字段缺失后无法可靠判断错位位置；
-    # 新旧有效快照本身均为完整列数，允许普通字母/-/_状态词及空状态，拒绝数字/乱码。
-    if "oper-status" in header_set:
-        status_index = header_keys.index("oper-status")
-        return row if (
-            len(row) == len(headers)
-            and _valid_link_state_word(row[status_index], allow_empty=True)
-        ) else None
-
-    if not _valid_link_state_word(row[-1], allow_empty=(len(row) == len(headers))):
-        return None
-
-    middle = row[2:-1]
-
-    if "carrier-down-count" in header_set:  # InfiniBand
-        values = ["", "", "", "", ""]
-        if middle and _looks_like_ber(middle[0]):
-            values[0] = middle.pop(0)
-            if middle:
-                values[1] = middle.pop(0)
-        elif len(middle) >= 2 and middle[0] == "0":
-            # BER缺失但Effective-Error仍存在。
-            values[1] = middle.pop(0)
-
-        if middle:
-            values[2] = middle.pop(0)  # Carrier-Down-Count
-        if middle:
-            values[3] = middle.pop(0)  # QP1-Drops-Receive
-        if middle:
-            values[4] = middle.pop(0)  # QP1-Drops-Transmit
-        if middle:
-            return None
-        if any(not _looks_numeric(value) for value in values[1:]):
-            return None
-        return row[:2] + values + [row[-1]]
-
-    if "link-downed" in header_set:  # NVLink
-        values = ["", "", "", ""]
-        if middle and _looks_like_ber(middle[0]):
-            values[0] = middle.pop(0)
-            if middle:
-                values[1] = middle.pop(0)
-        elif len(middle) >= 3 and middle[0] == "0":
-            values[1] = middle.pop(0)
-
-        if middle:
-            values[2] = middle.pop(0)  # Link-Downed
-        if middle:
-            values[3] = middle.pop(0)  # QP1-Drops
-        if middle:
-            return None
-        if any(not _looks_numeric(value) for value in values[1:]):
-            return None
-        return row[:2] + values + [row[-1]]
-
-    return row if len(row) == len(headers) else None
+    return domain_bundle_store.normalize_link_row_impl(headers, row)
 
 
 def split_concatenated_link_row(headers: list[str], row: list[str]) -> list[list[str]]:
-    """从超长损坏行中提取仍可识别的 ``Hostname,Interface,...`` 片段。"""
-    if len(row) <= len(headers):
-        return [row]
-    starts = [
-        i for i in range(len(row) - 1)
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]*", row[i])
-        and valid_link_interface(row[i + 1])
-    ]
-    return [row[start:end] for start, end in zip(starts, starts[1:] + [len(row)])]
+    return domain_bundle_store.split_concatenated_link_row_impl(headers, row)
 
 
 def load_csv_snap(path: Path) -> tuple[list[str], dict[tuple, list[str]]]:
-    headers: list[str] = []
-    data: dict[tuple, list[str]] = {}
-    first = True
-    with open(path, newline="", encoding="utf-8", errors="replace") as f:
-        # 部分采集文件包含NUL或多个设备输出拼接产生的残缺行。清除NUL，
-        # 再由接口名校验过滤错位字段，避免它们被渲染成表格顶部的设备组。
-        for row in csv.reader((line.replace("\0", "") for line in f)):
-            row = [c.strip() for c in row]
-            if not row or all(c == "" for c in row) or row[0].startswith("#"):
-                continue
-            if first:
-                headers = row
-                first = False
-                continue
-            key_cols = SPX_KEY_COLS  # always 2 for both SPX and IB
-            candidates = split_concatenated_link_row(headers, row) if headers else []
-            for candidate in candidates:
-                normalized = normalize_link_row(headers, candidate)
-                if normalized is None:
-                    continue
-                row_is_air = is_air_hostname(normalized[0] if normalized else "")
-                if ENVIRONMENT_SCOPE == "air" and not row_is_air:
-                    continue
-                if ENVIRONMENT_SCOPE == "prod" and row_is_air:
-                    continue
-                key = tuple(normalized[:key_cols])
-                previous = data.get(key)
-                # 损坏快照可能重复同一端口；保留字段最完整的一条，避免后续
-                # 残缺行覆盖前面已经取得的BER和计数器数据。
-                if previous is None or sum(bool(v) for v in normalized[2:]) > sum(
-                    bool(v) for v in previous[2:]
-                ):
-                    data[key] = normalized
+    cache = _ACTIVE_L1_CACHE or domain_bundle_store.VerifiedSnapshotHtmlCache(None)
+    headers, data, _sha = cache.load_or_parse_csv_snap(
+        path, scope=ENVIRONMENT_SCOPE, is_air_fn=is_air_hostname,
+        split_fn=split_concatenated_link_row, normalize_fn=normalize_link_row,
+    )
     return headers, data
 
 
@@ -7683,8 +5730,21 @@ def _infer_link_domain(headers: list[str], show_transceiver_temp: bool) -> str:
     return "spx" if show_transceiver_temp else "nvl"
 
 
-def export_link_csv_text(link_meta: dict, *, problems_only: bool = False) -> str:
-    """Serialize Link Monitor rows in fixed generation order (1 header per data column)."""
+LINK_ATTENTION_CSV_HEADERS: tuple[str, ...] = (
+    "Record_Type", "Severity", "Port_Plan", "Attention_Reasons", "Optical_Evidence", "Hostname", "Interface",
+)
+
+
+def export_link_attention_csv_text(link_meta: Mapping[str, object], *, include_bom: bool = True) -> str:
+    """Serialize Link Monitor Attention CSV (`Record_Type` in `{"port_attention", "device_unverified"}`) safely."""
+    attn_rows = list(link_meta.get("attention_export_rows") or [])  # type: ignore[arg-type]
+    return health_classifier.serialize_safe_csv(attn_rows, LINK_ATTENTION_CSV_HEADERS, include_bom=include_bom)
+
+
+def export_link_csv_text(link_meta: dict, *, problems_only: bool = False, attention_mode: bool = False) -> str:
+    """Serialize Link Monitor rows in fixed generation order (or `Record_Type` Attention CSV when `attention_mode=True`)."""
+    if attention_mode:
+        return export_link_attention_csv_text(link_meta, include_bom=True)
     headers = list(link_meta.get("export_headers") or [])
     if not headers:
         return ""
@@ -7707,27 +5767,168 @@ def export_link_csv_text(link_meta: dict, *, problems_only: bool = False) -> str
     return "\r\n".join(lines)
 
 
+def _extract_interface_optical_channels(
+    hostname: str,
+    interface: str,
+    signals_by_host: Optional[dict[str, dict[str, dict[str, object]]]],
+    *,
+    sibling_ports=(),
+    resolved_host_key: Optional[str] = None,
+) -> list[dict[str, object]]:
+    if not signals_by_host:
+        return []
+    host_key = resolved_host_key if resolved_host_key is not None else _resolve_host_dict_key(hostname, signals_by_host, "optical DOM")
+    if not host_key:
+        return []
+    host_map = signals_by_host.get(host_key) or {}
+    if_low = interface.strip().lower()
+    exact_hit = if_low in host_map or interface.strip() in host_map
+    mod = host_map.get(if_low) or host_map.get(interface.strip()) or host_map.get(transceiver_module_for_interface(interface))
+    if not isinstance(mod, Mapping) or mod.get("present") is False:
+        return []
+    raw_chs = mod.get("channels")
+    out_chs: list[dict[str, object]] = []
+    if isinstance(raw_chs, list):
+        if exact_hit:
+            out_chs.extend(dict(ch_item) for ch_item in raw_chs if isinstance(ch_item, Mapping))
+        else:
+            by_num: dict[int, list[dict[str, object]]] = {}
+            for ch_item in raw_chs:
+                if not isinstance(ch_item, Mapping):
+                    continue
+                c_num = int(ch_item.get("channel") or 1) if str(ch_item.get("channel") or "").isdigit() else 1
+                by_num.setdefault(c_num, []).append(dict(ch_item))
+            sel_nums = {cn for cn, _ in _select_interface_channels(interface, {k: {} for k in by_num}, sibling_ports)} if by_num else set()
+            for cn, ch_list in sorted(by_num.items()):
+                if not sel_nums or cn in sel_nums:
+                    out_chs.extend(ch_list)
+    elif isinstance(raw_chs, dict):
+        for cn, ch_rec in _select_interface_channels(interface, raw_chs, sibling_ports):
+            if isinstance(ch_rec, Mapping) and (ch_rec.get("native_flags") or ch_rec.get("alarm") or ch_rec.get("warning")):
+                out_chs.append({"channel": cn, "lane": f"CH{cn}", **dict(ch_rec)})
+    if not out_chs and isinstance(mod.get("native_flags"), Mapping):
+        nf = mod["native_flags"]  # type: ignore[assignment]
+        if nf.get("alarm") or nf.get("warning"):
+            out_chs.append({"channel": 1, "lane": "CH1", "direction": "rx", "native_flags": dict(nf)})
+    return out_chs
+
+
+def _infer_counter_wrap_bits(old_raw: object, explicit_bits: Optional[int]) -> Optional[int]:
+    if explicit_bits in (32, 64):
+        return explicit_bits
+    old_i = health_classifier._parse_exact_nonneg_int(old_raw)
+    if old_i is None:
+        return None
+    if (1 << 31) <= old_i < (1 << 32):
+        return 32
+    if (1 << 63) <= old_i < (1 << 64):
+        return 64
+    return None
+
+
+def _build_missing_only_link_meta(domain: str, expected_inventory_hosts: Iterable[str]) -> dict[str, object]:
+    cats = LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])
+    inv_hosts = list(dict.fromkeys(str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()))
+    dev_rollups: list[health_classifier.DeviceRollup] = []
+    unverified_devs: list[dict[str, object]] = []
+    bundle_devs: list[dict[str, object]] = []
+    for h in inv_hosts:
+        dr = health_classifier.rollup_device_health(
+            hostname=h,
+            disposition="due_but_missing",
+            dev_qual_bits=health_classifier.DEV_QUAL_UNVERIFIED_ZERO_PORT,
+            link_applicable=True,
+            measured_ports=0,
+            problem_ports=0,
+            warning_ports=0,
+        )
+        dev_rollups.append(dr)
+        unverified_devs.append({
+            "hostname": h,
+            "disposition": dr.disposition,
+            "dev_qual_bits": dr.dev_qual_bits,
+            "verdict": dr.verdict,
+            "quality_codes": list(dr.quality_codes),
+        })
+        bundle_devs.append({
+            "hostname": h,
+            "environment": "air" if is_air_hostname(h) else "production",
+            "su_rack": "-",
+            "uptime": "-",
+            "disposition": dr.disposition,
+            "dev_qual_bits": dr.dev_qual_bits,
+            "verdict": dr.verdict,
+            "problem_ports": 0,
+            "warning_ports": 0,
+            "good_up_ports": 0,
+            "unused_down_ports": 0,
+            "port_offset": 0,
+            "port_count": 0,
+            "link_group_all_good": False,
+        })
+    attn_csv_rows = health_classifier.build_link_attention_export_rows([(dr, ()) for dr in dev_rollups])
+    return {
+        "domain": domain,
+        "front_headers": [],
+        "cong_headers": [],
+        "diff_headers": [],
+        "export_headers": [],
+        "export_rows": [],
+        "problem_counts": {k: 0 for k, _ in cats},
+        "problem_union_count": 0,
+        "problem_port_count": 0,
+        "warning_port_count": 0,
+        "attention_port_count": 0,
+        "unused_count": 0,
+        "good_device_count": 0,
+        "unverified_device_count": len(unverified_devs),
+        "unverified_devices": unverified_devs,
+        "device_rollups": dev_rollups,
+        "attention_export_rows": attn_csv_rows,
+        "bundle_device_records": bundle_devs,
+        "bundle_port_records": [],
+        "inventory_match": {
+            "planned_devices": len(inv_hosts),
+            "matched_csv_devices": 0,
+            "unmatched_csv_devices": 0,
+            "verified": False,
+        },
+        "total_ports": 0,
+        "flap_span_text": "",
+        "snapshot_lineage_sha256": "empty",
+    }
+
+
 def build_link_content(
     snaps, headers, latest, latest_ts, diff_hours, watch_fields,
     transceiver_temps=None, show_transceiver_temp=True, *,
     transceiver_signals=None, unhealthy_ports_by_host=None, domain: str = "", meta_out: Optional[dict] = None,
     planned_port_map: Optional[Mapping[str, set[str]]] = None,
     switch_uptimes: Optional[Mapping[str, object]] = None,
+    switch_obs_times: Optional[Mapping[str, object]] = None,
+    expected_inventory_hosts: Iterable[str] = (),
     ber_threshold: object = None,
+    counter_bits: Optional[int] = None,
+    omit_tbody_over: Optional[int] = None,
+    config_warnings: Optional[list[dict[str, str]]] = None,
 ):
-    """Build `(thead_html, tbody_html, stats, hist)` for SPX / IB / NVL Link Monitor."""
+    """Build `(thead_html, tbody_html, stats, hist)` + authoritative `health_classifier` metadata."""
     transceiver_temps = transceiver_temps or {}
     transceiver_signals = transceiver_signals or {}
     unhealthy_ports_by_host = unhealthy_ports_by_host or {}
     eff_domain = domain or _infer_link_domain(headers, show_transceiver_temp)
-    eff_ber_threshold = _coerce_ber_threshold_decimal(ber_threshold)
+    eff_ber_threshold = _coerce_ber_threshold_decimal(ber_threshold, config_warnings=config_warnings)
     if len(headers) < 2:
         empty_tbody = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">Latest snapshot is empty; unable to parse headers.</td></tr>'
+        if meta_out is not None:
+            meta_out.clear()
+            meta_out.update(_build_missing_only_link_meta(eff_domain, expected_inventory_hosts))
         return "<tr><th>(Empty Snapshot)</th></tr>", empty_tbody, {"changed": 0, "new": 0, "removed": 0, "same": 0}, []
     key_cols = 2
 
     valid_snaps = sorted([(ts, p, d) for ts, p, d in snaps if ts is not None and d], key=lambda item: item[0], reverse=True)
     prior_valid = [(ts, p, d) for ts, p, d in valid_snaps if latest_ts is not None and ts < latest_ts]
+    prev_snap_ts = prior_valid[0][0] if prior_valid else None
     prev_snap_data = prior_valid[0][2] if prior_valid else None
     in_24h = [(ts, p, d) for ts, p, d in prior_valid if latest_ts is not None and ts >= latest_ts - FLAPPING_WINDOW]
     flap_base_ts = in_24h[-1][0] if in_24h else (prior_valid[0][0] if prior_valid else None)
@@ -7753,20 +5954,38 @@ def build_link_content(
         if len(cands) != 1:
             return None
         cand_name, cand_ports = cands[0]
-        if "." in dn and "." in cand_name and dn != cand_name:
-            return None
-        return cand_ports
+        return None if ("." in dn and "." in cand_name and dn != cand_name) else cand_ports
 
     uptime_exact: dict[str, float] = {}
     uptime_skey_entries: dict[str, list[tuple[str, float]]] = {}
+    uptime_text_map: dict[str, str] = {}
+    obs_epoch_exact: dict[str, float] = {}
     if isinstance(switch_uptimes, Mapping):
         for dev_k, up_raw in switch_uptimes.items():
             dk = str(dev_k or "").strip().rstrip(".").casefold()
-            up_d = up_raw if isinstance(up_raw, (int, float)) and not isinstance(up_raw, bool) else parse_uptime_days(up_raw)
+            if isinstance(up_raw, Mapping):
+                u_val = up_raw.get("uptime") if "uptime" in up_raw else up_raw.get("uptime_seconds")
+                if up_raw.get("observed_at_epoch") is not None:
+                    try:
+                        obs_epoch_exact[dk] = float(up_raw["observed_at_epoch"])  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        pass
+                up_d = (float(up_raw["uptime_seconds"]) / 86400.0) if isinstance(up_raw.get("uptime_seconds"), (int, float)) else parse_uptime_days(u_val)  # type: ignore[arg-type]
+                uptime_text_map[dk] = str(u_val or "-")
+            else:
+                up_d = up_raw if isinstance(up_raw, (int, float)) and not isinstance(up_raw, bool) else parse_uptime_days(up_raw)
+                uptime_text_map[dk] = str(up_raw or "-")
             if dk and up_d and up_d > 0:
                 uptime_exact[dk] = float(up_d)
                 if sk := short_key(dk):
                     uptime_skey_entries.setdefault(sk, []).append((dk, float(up_d)))
+    if isinstance(switch_obs_times, Mapping):
+        for dev_k, obs_raw in switch_obs_times.items():
+            dk = str(dev_k or "").strip().rstrip(".").casefold()
+            if isinstance(obs_raw, datetime):
+                obs_epoch_exact[dk] = obs_raw.timestamp()
+            elif isinstance(obs_raw, (int, float)) and not isinstance(obs_raw, bool):
+                obs_epoch_exact[dk] = float(obs_raw)
 
     def _lookup_uptime_days(dev_name: str) -> Optional[float]:
         dn = dev_name.strip().rstrip(".").casefold()
@@ -7777,9 +5996,19 @@ def build_link_content(
         if len(cands) != 1:
             return None
         cand_name, cand_up = cands[0]
-        if "." in dn and "." in cand_name and dn != cand_name:
-            return None
-        return cand_up
+        return None if ("." in dn and "." in cand_name and dn != cand_name) else cand_up
+
+    def _is_verified_reset_between(dev_name: str, t_prev_dt: Optional[datetime], t_cur_dt: Optional[datetime]) -> bool:
+        if t_prev_dt is None or t_cur_dt is None:
+            return False
+        dn = dev_name.strip().rstrip(".").casefold()
+        up_days = _lookup_uptime_days(dev_name)
+        obs_ep = obs_epoch_exact.get(dn)
+        if up_days is None or obs_ep is None:
+            return False
+        return health_classifier.is_boot_within_observation_window(
+            t_prev_dt.timestamp(), t_cur_dt.timestamp(), obs_ep, up_days * 86400.0
+        )
 
     hist = [(h, *(find_closest(valid_snaps, latest_ts - timedelta(hours=h), tol=_diff_window_tolerance(h), latest_ts=latest_ts) if latest_ts is not None else (None, None))) for h in diff_hours]
 
@@ -7787,6 +6016,7 @@ def build_link_content(
     for _, _, d in valid_snaps:
         all_keys.update(d.keys())
     sorted_keys = sorted(all_keys, key=lambda key: (0 if is_air_hostname(key[0]) else 1, nat_key(key)))
+    emit_tbody_html = omit_tbody_over is None or len(sorted_keys) <= omit_tbody_over
 
     header_fold_map = {h.casefold(): idx for idx, h in enumerate(headers)}
     wf_present = [f for f in watch_fields if f in headers]
@@ -7810,7 +6040,8 @@ def build_link_content(
         return out
 
     g1_raw = _claim_raw(("oper-status", "state"))
-    g2_raw = _claim_raw(("peer", "peer-interface"))
+    # R25-32: Claim `"peer"` and `"peer-interface"` so they never fall into `g4_raw`, and omit from `front_cols` (50 -> 48 cols)!
+    _claim_raw(("peer", "peer-interface"))
     g3_raw = _claim_raw(("effective-ber", "effective-error", "carrier-transitions", "carrier-down-count", "link-downed", "rx-physical-errors", "tx-physical-errors"))
     g5_raw = _claim_raw(("ecn-marked", "pfc-receive", "pfc-send", "qp1-drops-receive", "qp1-drops-transmit", "qp1-drops"))
     g4_raw = _claim_raw(("date", "time")) + [i for i in range(key_cols, len(headers)) if i not in claimed_raw]
@@ -7820,11 +6051,14 @@ def build_link_content(
         *([("temp", None, "Transceiver Temp", "th-lm-basic")] if show_transceiver_temp else []),
         ("port", 1, _ascii_ui(headers[1]), "th-lm-basic"),
         *[("data", i, _ascii_ui(headers[i]), "th-lm-basic") for i in g1_raw],
-        *[("data", i, _ascii_ui(headers[i]), "th-lm-peer") for i in g2_raw],
         ("sig", None, "Signal", "th-lm-ber"),
         *[("data", i, _ascii_ui(headers[i]), "th-lm-ber") for i in g3_raw],
         *[("data", i, _ascii_ui(headers[i]), "th-lm-time") for i in g4_raw],
         *[("data", i, _ascii_ui(headers[i]), "th-lm-qos") for i in g5_raw],
+    ]
+    cong_raw_indices = [
+        i for i in (*g3_raw, *g4_raw, *g5_raw)
+        if i not in {ber_idx, eff_err_idx, flap_idx}
     ]
     front_ths_parts: list[str] = []
     for col_pos, (ckind, r_idx, clbl, gcls) in enumerate(front_cols):
@@ -7862,10 +6096,12 @@ def build_link_content(
     )
     thead_html = f"<tr>{front_ths}{time_ths}</tr><tr>{sub_ths}</tr>"
 
+    front_headers_list = [clbl for _, _, clbl, _ in front_cols]
+    diff_headers_list = [f"{_diff_label(h)} {short.get(wf, _ascii_ui(wf))}" for h, _, _ in hist for wf in wf_present]
     export_headers = [
-        *(clbl for _, _, clbl, _ in front_cols),
+        *front_headers_list,
         *(["UFM_Unhealthy", "UFM_Condition"] if eff_domain == "ibl" else []),
-        *(f"{_diff_label(h)} {short.get(wf, _ascii_ui(wf))}" for h, _, _ in hist for wf in wf_present),
+        *diff_headers_list,
     ]
     unh_exact = {str(h).casefold(): pmap for h, pmap in unhealthy_ports_by_host.items() if isinstance(pmap, dict)} if eff_domain == "ibl" else {}
     unh_skey: dict[str, list[dict]] = {}
@@ -7875,19 +6111,24 @@ def build_link_content(
     allowed_probs = [k for k, _ in LINK_PROBLEM_CATEGORIES.get(eff_domain, LINK_PROBLEM_CATEGORIES["nvl"])]
     problem_counts: dict[str, int] = {k: 0 for k in allowed_probs}
     problem_union_count = 0
+    warning_port_count = 0
     unused_count = 0
-    dev_non_unused_counts: dict[str, int] = {}
-    dev_prob_counts: dict[str, int] = {}
     export_rows: list[dict[str, object]] = []
 
     dev_alive_counts: dict[str, int] = {}
     ports_by_dev: dict[str, list[str]] = {}
+    dev_order_seen: list[str] = []
+    dev_port_cls_map: dict[str, list[tuple[str, bool, health_classifier.PortClassification]]] = {}
+    bundle_port_records: list[dict[str, object]] = []
+
     for k in sorted_keys:
         if k[0] not in dev_alive_counts:
             dev_alive_counts[k[0]] = 0
+            dev_order_seen.append(k[0])
         ports_by_dev.setdefault(k[0], []).append(k[1])
         if latest.get(k) is not None:
             dev_alive_counts[k[0]] += 1
+    dev_idx_map = {d_name: idx for idx, d_name in enumerate(dev_order_seen)}
 
     rows: list[str] = []
     stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
@@ -7898,14 +6139,14 @@ def build_link_content(
         for env in ("air", "production")
     }
     environment_colspan = len(front_cols) + len(diff_hours) * n_wf
-    if environment_device_counts["air"] == 0:
+    if emit_tbody_html and environment_device_counts["air"] == 0:
         rows.append(f'<tr class="link-env" data-environment="air"><td colspan="{environment_colspan}">AIR (0 devices)</td></tr>')
 
     temp_host_cache: dict[str, str] = {}
     sig_host_cache: dict[str, str] = {}
 
     for orig_idx, key in enumerate(sorted_keys):
-        cur   = latest.get(key)
+        cur = latest.get(key)
         alive = cur is not None
         dev, port = key[0], key[1]
         dev_skey = short_key(dev)
@@ -7920,7 +6161,7 @@ def build_link_content(
                 is_unused = True
                 unused_count += 1
 
-        if environment != prev_environment:
+        if emit_tbody_html and environment != prev_environment:
             rows.append(
                 f'<tr class="link-env" data-environment="{environment}">'
                 f'<td colspan="{environment_colspan}">'
@@ -7930,7 +6171,7 @@ def build_link_content(
             prev_environment = environment
             prev_dev = None
 
-        if dev != prev_dev:
+        if emit_tbody_html and dev != prev_dev:
             alive_n = dev_alive_counts.get(dev, 0)
             rows.append(
                 f'<tr class="grp" data-environment="{environment}" '
@@ -7941,38 +6182,29 @@ def build_link_content(
             )
             prev_dev = dev
 
-        temp_td = ""
-        temp_plain = ""
         reading = None
+        temp_plain = "-"
         if show_transceiver_temp:
             if dev not in temp_host_cache:
                 temp_host_cache[dev] = _resolve_host_dict_key(dev, transceiver_temps, "temperature data") if transceiver_temps else ""
             reading = transceiver_reading_for_interface(dev, port, transceiver_temps, resolved_host_key=temp_host_cache[dev])
-            if reading is None:
-                temp_plain = "-"
-                temp_td = '<td class="c-temp temp-na" data-sort-kind="number" data-sort-value="" data-sort-missing="true">-</td>'
-            else:
-                module_temp, high_threshold = reading
-                temp_text = temp_plain = f"{module_temp:.0f}C"
-                temp_sort = _sort_attributes("number", module_temp)
-                if high_threshold is None:
-                    temp_td = f'<td class="c-temp temp-no-threshold" {temp_sort} title="High alarm threshold unavailable">{temp_text}</td>'
-                else:
-                    temp_class = "temp-alarm" if module_temp >= high_threshold else "temp-ok"
-                    temp_td = f'<td class="c-temp {temp_class}" {temp_sort} title="High alarm threshold: {high_threshold:.0f}C">{temp_text}</td>'
+            if reading is not None:
+                temp_plain = f"{reading[0]:.0f}C"
+        temp_high_flag = bool(alive and show_transceiver_temp and reading is not None and reading[1] is not None and reading[0] >= reading[1])
+
         raw_state_val = cur[state_idx].strip() if (alive and state_idx is not None and state_idx < len(cur)) else ""
         if dev not in sig_host_cache:
             sig_host_cache[dev] = _resolve_host_dict_key(dev, transceiver_signals, "optical DOM") if transceiver_signals else ""
-        sig_label, sig_cls, sig_tip = evaluate_interface_signal(
+        sig_label, sig_cls_raw, sig_tip = evaluate_interface_signal(
             dev, port, transceiver_signals,
             raw_state=raw_state_val, alive=alive, sibling_ports=ports_by_dev.get(dev, ()),
             resolved_host_key=sig_host_cache[dev],
         )
+        opt_channels = _extract_interface_optical_channels(
+            dev, port, transceiver_signals,
+            sibling_ports=ports_by_dev.get(dev, ()), resolved_host_key=sig_host_cache[dev],
+        ) if alive else []
         sig_plain = sig_label
-        sig_rank = _SIGNAL_SORT_RANK.get(sig_label)
-        sig_sort = _sort_attributes("status", sig_rank if sig_rank is not None else "", missing=sig_rank is None)
-        sig_tip_attr = f' title="{escape(sig_tip, quote=True)}"' if sig_tip else ""
-        sig_td = f'<td class="c-sig {sig_cls}" {sig_sort}{sig_tip_attr}>{escape(sig_label)}</td>'
 
         unh_hit: Optional[dict] = None
         if eff_domain == "ibl" and (unh_exact or unh_skey):
@@ -7989,17 +6221,7 @@ def build_link_content(
             u_cls = "unh-link-self" if unh_hit.get("has_self") else "unh-link-peer"
             u_tip = escape(_ascii_ui(unh_hit.get("tooltip") or "UFM Unhealthy"), quote=True)
             unh_badge_html = f' <span class="ufm-unhealthy-tag {u_cls}" title="{u_tip}">UFM-Unhealthy</span>'
-        is_down = is_down_link_state(raw_state_val, alive=alive)
-        unused_up = bool(alive and is_unused and not is_down)
-        unused_tag_cls = "unused-port-tag cell-warn" if unused_up else "unused-port-tag"
-        unused_badge_html = f' <span class="{unused_tag_cls}" title="Port is absent from P2P topology table">Unused</span>' if is_unused else ""
-        ber_level = (
-            classify_ber_value(cur[ber_idx], eff_ber_threshold)
-            if (alive and ber_idx is not None and ber_idx < len(cur))
-            else "ok"
-        )
-        is_high_ber = ber_level == "bad"
-        is_warn_ber = ber_level == "warn"
+
         is_flap, flap_reason = (False, "")
         if alive and flap_idx is not None and flap_idx < len(cur):
             is_flap, flap_reason = evaluate_port_flapping(
@@ -8009,47 +6231,101 @@ def build_link_content(
                 uptime_days=_lookup_uptime_days(dev),
             )
 
+        cur_ber_raw = cur[ber_idx] if (alive and ber_idx is not None and ber_idx < len(cur)) else None
+        cur_err_raw = cur[eff_err_idx] if (alive and eff_err_idx is not None and eff_err_idx < len(cur)) else "0"
+        prev_row_latest = prev_snap_data.get(key) if (alive and prev_snap_data is not None) else None
+        prev_err_raw = (
+            prev_row_latest[eff_err_idx]
+            if (prev_row_latest is not None and eff_err_idx is not None and eff_err_idx < len(prev_row_latest))
+            else None
+        )
+        err_bits = _infer_counter_wrap_bits(prev_err_raw, counter_bits)
+        err_reset_ok = _is_verified_reset_between(dev, prev_snap_ts, latest_ts)
+
+        p_cls = health_classifier.classify_port_record(
+            oper_status=(raw_state_val if state_idx is not None else "up") if alive else "",
+            is_unused=is_unused,
+            evidence_valid=alive,
+            effective_ber=cur_ber_raw,
+            ber_applicable=(ber_idx is not None),
+            ber_threshold=eff_ber_threshold,
+            effective_error=cur_err_raw,
+            prev_effective_error=prev_err_raw,
+            counter_bits=err_bits,
+            verified_reset_in_window=err_reset_ok,
+            flap_count_24h=(2 if is_flap else 0),
+            signal_bad=bool(alive and sig_label in {"H", "L", "H/L"}),
+            temp_high=temp_high_flag,
+            ufm_unhealthy=(unh_hit is not None),
+            optical_channels=opt_channels,
+        )
+        tones = p_cls.cell_tones
+        if alive:
+            dev_port_cls_map.setdefault(dev, []).append((port, is_unused, p_cls))
+
+        unused_tag_cls = "unused-port-tag cell-warn" if tones["oper"] == "warn" else "unused-port-tag"
+        unused_badge_html = f' <span class="{unused_tag_cls}" title="Port is absent from P2P topology table">Unused</span>' if is_unused else ""
         port_badge_tail = (unh_badge_html if (unh_badge_html and state_idx is None) else "") + unused_badge_html
+
         front_td_parts: list[str] = []
         front_plain: list[str] = []
         for ckind, r_idx, _, _ in front_cols:
             if ckind == "host":
-                front_td_parts.append(f'<td class="c-dev" {_link_sort_attributes(headers[0], dev)}>{escape(_ascii_ui(dev))}</td>')
                 front_plain.append(_ascii_ui(dev))
+                if emit_tbody_html:
+                    front_td_parts.append(f'<td class="c-dev" {_link_sort_attributes(headers[0], dev)}>{escape(_ascii_ui(dev))}</td>')
             elif ckind == "temp":
-                front_td_parts.append(temp_td)
                 front_plain.append(temp_plain)
+                if emit_tbody_html:
+                    if reading is None:
+                        front_td_parts.append('<td class="c-temp temp-na" data-sort-kind="number" data-sort-value="" data-sort-missing="true">-</td>')
+                    else:
+                        module_temp, high_threshold = reading
+                        temp_sort = _sort_attributes("number", module_temp)
+                        if high_threshold is None:
+                            front_td_parts.append(f'<td class="c-temp temp-no-threshold" {temp_sort} title="High alarm threshold unavailable">{temp_plain}</td>')
+                        else:
+                            t_cls = "temp-alarm" if tones["temp"] == "bad" else "temp-ok"
+                            front_td_parts.append(f'<td class="c-temp {t_cls}" {temp_sort} title="High alarm threshold: {high_threshold:.0f}C">{temp_plain}</td>')
             elif ckind == "port":
-                front_td_parts.append(f'<td class="c-port" {_link_sort_attributes(headers[1], port)}>{escape(_ascii_ui(port))}{port_badge_tail}</td>')
                 front_plain.append(_ascii_ui(port))
+                if emit_tbody_html:
+                    front_td_parts.append(f'<td class="c-port" {_link_sort_attributes(headers[1], port)}>{escape(_ascii_ui(port))}{port_badge_tail}</td>')
             elif ckind == "sig":
-                front_td_parts.append(sig_td)
                 front_plain.append(sig_plain)
+                if emit_tbody_html:
+                    sig_tone_cls = (
+                        "sig-bad" if tones["signal"] == "bad"
+                        else ("cell-warn" if tones["signal"] == "warn" else (sig_cls_raw if sig_cls_raw != "sig-bad" else "sig-na"))
+                    )
+                    eff_sig_tip = f"{sig_tip}; {p_cls.optical_evidence}".strip("; ") if p_cls.optical_evidence else sig_tip
+                    sig_rank = _SIGNAL_SORT_RANK.get(sig_label)
+                    sig_sort = _sort_attributes("status", sig_rank if sig_rank is not None else "", missing=sig_rank is None)
+                    sig_tip_attr = f' title="{escape(eff_sig_tip, quote=True)}"' if eff_sig_tip else ""
+                    front_td_parts.append(f'<td class="c-sig {sig_tone_cls}" {sig_sort}{sig_tip_attr}>{escape(sig_label)}</td>')
             elif alive:
                 i = r_idx  # type: ignore[assignment]
                 raw_cell = cur[i] if i < len(cur) else ""
                 val = _ascii_ui(format_link_value(headers[i], raw_cell))
                 front_plain.append(val)
-                alert_cls = tip_attr = ""
-                if i == state_idx and is_down and not is_unused:
-                    alert_cls = ' class="sig-bad"'
-                elif i == state_idx and unused_up:
-                    alert_cls = ' class="cell-warn"'
-                elif i == ber_idx and is_high_ber:
-                    alert_cls = ' class="sig-bad"'
-                elif i == ber_idx and is_warn_ber:
-                    alert_cls = ' class="cell-warn"'
-                elif i == flap_idx and is_flap:
-                    alert_cls = ' class="sig-bad"'
-                    tip_attr = f' title="{escape(flap_reason, quote=True)}"'
-                elif i == eff_err_idx and is_nonzero_effective_error(raw_cell):
-                    alert_cls = ' class="cell-warn"'
-                front_td_parts.append(f'<td{alert_cls} {_link_sort_attributes(headers[i], raw_cell)}{tip_attr}>{escape(val)}{unh_badge_html if i == state_idx else ""}</td>')
+                if emit_tbody_html:
+                    alert_cls = tip_attr = ""
+                    if i == state_idx:
+                        alert_cls = ' class="sig-bad"' if tones["oper"] == "bad" else (' class="cell-warn"' if tones["oper"] == "warn" else "")
+                    elif i == ber_idx:
+                        alert_cls = ' class="sig-bad"' if tones["ber"] == "bad" else (' class="cell-warn"' if tones["ber"] == "warn" else "")
+                    elif i == flap_idx and tones["flap"] == "bad":
+                        alert_cls = ' class="sig-bad"'
+                        tip_attr = f' title="{escape(flap_reason, quote=True)}"' if flap_reason else ""
+                    elif i == eff_err_idx and tones["err"] == "warn":
+                        alert_cls = ' class="cell-warn"'
+                    front_td_parts.append(f'<td{alert_cls} {_link_sort_attributes(headers[i], raw_cell)}{tip_attr}>{escape(val)}{unh_badge_html if i == state_idx else ""}</td>')
             else:
                 i = r_idx  # type: ignore[assignment]
                 front_plain.append("-")
-                front_td_parts.append(f'<td class="{"sig-bad" if (i == state_idx and not is_unused) else "na"}" {_sort_attributes(link_sort_kind(headers[i]), "", missing=True)}>-{unh_badge_html if i == state_idx else ""}</td>')
-        front_tds = "".join(front_td_parts)
+                if emit_tbody_html:
+                    miss_cls = "sig-bad" if (i == state_idx and tones["oper"] == "bad") else ("cell-warn" if (i == state_idx and tones["oper"] == "warn") else "na")
+                    front_td_parts.append(f'<td class="{miss_cls}" {_sort_attributes(link_sort_kind(headers[i]), "", missing=True)}>-{unh_badge_html if i == state_idx else ""}</td>')
 
         diff_tds: list[str] = []
         diff_plain: list[str] = []
@@ -8059,73 +6335,114 @@ def build_link_content(
             old = h_data.get(key) if h_data is not None else None
             for wf in wf_present:
                 if h_data is None:
-                    diff_tds.append('<td class="inc-na">n/a</td>')
                     diff_plain.append("n/a")
+                    if emit_tbody_html:
+                        diff_tds.append('<td class="inc-na">n/a</td>')
                     continue
                 if not alive:
                     if old is not None:
-                        diff_tds.append('<td class="inc-rm">DEL</td>')
                         diff_plain.append("DEL")
                         row_changed = True
+                        if emit_tbody_html:
+                            diff_tds.append('<td class="inc-rm">DEL</td>')
                     else:
-                        diff_tds.append('<td class="inc-zero">-</td>')
                         diff_plain.append("-")
+                        if emit_tbody_html:
+                            diff_tds.append('<td class="inc-zero">-</td>')
                     continue
                 if old is None:
-                    diff_tds.append('<td class="inc-new">NEW</td>')
                     diff_plain.append("NEW")
                     row_changed = True
+                    if emit_tbody_html:
+                        diff_tds.append('<td class="inc-new">NEW</td>')
                     continue
-                inc = get_inc(old, cur, wf_idx[wf], numeric=(link_sort_kind(wf) == "number"))
+                col_i = wf_idx[wf]
+                is_num_wf = link_sort_kind(wf) == "number"
+                cur_wf_v = cur[col_i] if col_i < len(cur) else ""
+                old_wf_v = old[col_i] if col_i < len(old) else ""
+                cur_int = health_classifier._parse_exact_nonneg_int(cur_wf_v) if is_num_wf else None
+                old_int = health_classifier._parse_exact_nonneg_int(old_wf_v) if is_num_wf else None
+                if is_num_wf and cur_int is not None and old_int is not None and cur_int < old_int:
+                    cdelta = health_classifier.compute_counter_delta(
+                        cur_wf_v,
+                        old_wf_v,
+                        counter_bits=_infer_counter_wrap_bits(old_wf_v, counter_bits),
+                        verified_reset_in_window=_is_verified_reset_between(dev, h_ts, latest_ts),
+                    )
+                    row_changed = True
+                    if cdelta.state == health_classifier.DELTA_POSITIVE:
+                        disp = f"+{cdelta.display}"
+                        diff_plain.append(disp)
+                        if emit_tbody_html:
+                            w_cls = " cell-warn" if col_i == eff_err_idx else ""
+                            diff_tds.append(f'<td class="inc-pos{w_cls}">{escape(disp)}</td>')
+                    elif cdelta.state == health_classifier.DELTA_VERIFIED_RESET:
+                        diff_plain.append(cdelta.display)
+                        if emit_tbody_html:
+                            w_cls = " cell-warn" if (col_i == eff_err_idx and (cdelta.delta_int or 0) > 0) else ""
+                            diff_tds.append(f'<td class="inc-txt{w_cls}">{escape(cdelta.display)}</td>')
+                    else:
+                        diff_plain.append("N/C")
+                        if emit_tbody_html:
+                            w_cls = " cell-warn" if col_i == eff_err_idx else ""
+                            diff_tds.append(f'<td class="inc-neg{w_cls}">N/C</td>')
+                    continue
+
+                inc = get_inc(old, cur, col_i, numeric=is_num_wf)
                 if inc is None:
-                    diff_tds.append('<td class="inc-zero">-</td>')
                     diff_plain.append("-")
+                    if emit_tbody_html:
+                        diff_tds.append('<td class="inc-zero">-</td>')
                 elif inc == 0:
-                    diff_tds.append('<td class="inc-zero">0</td>')
                     diff_plain.append("0")
+                    if emit_tbody_html:
+                        diff_tds.append('<td class="inc-zero">0</td>')
                 elif isinstance(inc, str):
-                    diff_tds.append(f'<td class="inc-txt">{escape(inc)}</td>')
                     diff_plain.append(inc)
                     row_changed = True
+                    if emit_tbody_html:
+                        diff_tds.append(f'<td class="inc-txt">{escape(inc)}</td>')
                 elif inc > 0:
                     disp = f"+{int(inc)}" if inc == int(inc) else f"+{inc:.4g}"
-                    diff_tds.append(f'<td class="inc-pos">{disp}</td>')
                     diff_plain.append(disp)
                     row_changed = True
+                    if emit_tbody_html:
+                        w_cls = " cell-warn" if (col_i == eff_err_idx and tones["err_delta"] == "warn") else ""
+                        diff_tds.append(f'<td class="inc-pos{w_cls}">{disp}</td>')
                 else:
                     disp = f"{int(inc)}" if inc == int(inc) else f"{inc:.4g}"
-                    diff_tds.append(f'<td class="inc-neg">{disp}</td>')
                     diff_plain.append(disp)
                     row_changed = True
+                    if emit_tbody_html:
+                        diff_tds.append(f'<td class="inc-neg">{disp}</td>')
 
+        # Derive red `row_probs` strictly from `p_cls.reason_bits` so `bool(row_probs) <=> severity == SEVERITY_PROBLEM`:
+        rb = p_cls.reason_bits
         row_probs: list[str] = []
-        if not is_unused:
-            if "down" in problem_counts and is_down:
-                row_probs.append("down")
-                problem_counts["down"] += 1
-            if "ber" in problem_counts and is_high_ber:
-                row_probs.append("ber")
-                problem_counts["ber"] += 1
-            if "signal" in problem_counts and alive and sig_label in {"H", "L", "H/L"}:
-                row_probs.append("signal")
-                problem_counts["signal"] += 1
-            if "flap" in problem_counts and is_flap:
-                row_probs.append("flap")
-                problem_counts["flap"] += 1
-            if "temp" in problem_counts and alive and show_transceiver_temp and reading is not None and reading[1] is not None and reading[0] >= reading[1]:
-                row_probs.append("temp")
-                problem_counts["temp"] += 1
-            if "unhealthy" in problem_counts and unh_hit is not None:
-                row_probs.append("unhealthy")
-                problem_counts["unhealthy"] += 1
+        if "down" in problem_counts and (rb & health_classifier.REASON_DOWN):
+            row_probs.append("down")
+            problem_counts["down"] += 1
+        if "ber" in problem_counts and (rb & health_classifier.REASON_BER_HIGH):
+            row_probs.append("ber")
+            problem_counts["ber"] += 1
+        if "signal" in problem_counts and (rb & (health_classifier.REASON_SIGNAL_BAD | health_classifier.REASON_NATIVE_OPTICAL_ALARM)):
+            row_probs.append("signal")
+            problem_counts["signal"] += 1
+        if "flap" in problem_counts and (rb & health_classifier.REASON_FLAP):
+            row_probs.append("flap")
+            problem_counts["flap"] += 1
+        if "temp" in problem_counts and (rb & health_classifier.REASON_TEMP_HIGH):
+            row_probs.append("temp")
+            problem_counts["temp"] += 1
+        if "unhealthy" in problem_counts and (rb & health_classifier.REASON_UFM_UNHEALTHY):
+            row_probs.append("unhealthy")
+            problem_counts["unhealthy"] += 1
 
-        has_prob = bool(row_probs)
+        has_prob = p_cls.severity == health_classifier.SEVERITY_PROBLEM
         if has_prob:
             problem_union_count += 1
-        if not is_unused:
-            dev_non_unused_counts[dev] = dev_non_unused_counts.get(dev, 0) + 1
-            if has_prob:
-                dev_prob_counts[dev] = dev_prob_counts.get(dev, 0) + 1
+        elif p_cls.severity == health_classifier.SEVERITY_WARNING:
+            warning_port_count += 1
 
         is_new_port = bool(alive and prev_snap_data is not None and key not in prev_snap_data)
         if not alive:
@@ -8141,30 +6458,228 @@ def build_link_content(
             row_cls = ""
             stats["same"] += 1
 
-        unh_csv_pair = (["1", "; ".join(_ascii_ui(c) for c in (unh_hit.get("conditions") or []))] if unh_hit is not None else ["0", ""]) if eff_domain == "ibl" else []
+        unh_cond_txt = "; ".join(_ascii_ui(c) for c in (unh_hit.get("conditions") or [])) if unh_hit is not None else ""
+        unh_csv_pair = (["1", unh_cond_txt] if unh_hit is not None else ["0", ""]) if eff_domain == "ibl" else []
         export_cells = [*front_plain, *unh_csv_pair, *diff_plain]
-        export_rows.append({"orig_idx": orig_idx, "has_problem": has_prob, "problems": row_probs, "cells": export_cells})
-        unh_row_attr = ' data-unhealthy="1"' if unh_hit is not None else ""
-        unused_row_attr = ' data-unused="1"' if is_unused else ""
+        export_rows.append({
+            "orig_idx": orig_idx,
+            "has_problem": has_prob,
+            "has_attention": p_cls.severity in (health_classifier.SEVERITY_PROBLEM, health_classifier.SEVERITY_WARNING),
+            "severity": p_cls.severity,
+            "reason_bits": rb,
+            "problems": row_probs,
+            "cells": export_cells,
+        })
 
-        rows.append(
-            f'<tr class="{row_cls}" data-environment="{environment}" '
-            f'data-orig-idx="{orig_idx}" data-problems="{" ".join(row_probs)}" '
-            f'data-has-problem="{1 if has_prob else 0}"{unh_row_attr}{unused_row_attr} '
-            f'data-dev="{escape(_ascii_ui(dev))}" data-port="{escape(_ascii_ui(port))}" '
-            f'data-state="{escape(_ascii_ui(raw_state_val).lower())}">'
-            f"{front_tds}{''.join(diff_tds)}</tr>"
-        )
+        cong_vals = [
+            _ascii_ui(format_link_value(headers[ci], cur[ci] if (alive and ci < len(cur)) else "-"))
+            for ci in cong_raw_indices
+        ]
+        bundle_port_records.append({
+            "dev_idx": dev_idx_map[dev],
+            "orig_idx": orig_idx,
+            "port": _ascii_ui(port),
+            "oper": _ascii_ui(raw_state_val) if alive else "-",
+            "is_unused": is_unused,
+            "signal": sig_plain,
+            "optical_evidence": p_cls.optical_evidence,
+            "ber": _ascii_ui(str(cur_ber_raw or "-")) if alive else "-",
+            "ber_state": p_cls.ber_state,
+            "err": _ascii_ui(str(cur_err_raw)) if alive else "-",
+            "flap": _ascii_ui(cur[flap_idx] if (alive and flap_idx is not None and flap_idx < len(cur)) else "0"),
+            "temp": temp_plain,
+            "obs_override": "",
+            "cong_cols": cong_vals,
+            "delta_cols": diff_plain,
+            "ufm_unhealthy": unh_hit is not None,
+            "ufm_cond": unh_cond_txt,
+            "severity": p_cls.severity,
+            "reason_bits": rb,
+            "tone_bits": p_cls.tone_bits,
+            "is_new": is_new_port,
+        })
 
-    if environment_device_counts["production"] == 0:
+        if emit_tbody_html:
+            unh_row_attr = ' data-unhealthy="1"' if unh_hit is not None else ""
+            unused_row_attr = ' data-unused="1"' if is_unused else ""
+            rows.append(
+                f'<tr class="{row_cls}" data-environment="{environment}" '
+                f'data-orig-idx="{orig_idx}" data-problems="{" ".join(row_probs)}" '
+                f'data-has-problem="{1 if has_prob else 0}" '
+                f'data-severity="{p_cls.severity}" data-reason-bits="{rb}" '
+                f'data-has-attention="{1 if p_cls.severity in (1, 2) else 0}"{unh_row_attr}{unused_row_attr} '
+                f'data-dev="{escape(_ascii_ui(dev))}" data-port="{escape(_ascii_ui(port))}" '
+                f'data-state="{escape(_ascii_ui(raw_state_val).lower())}">'
+                f"{''.join(front_td_parts)}{''.join(diff_tds)}</tr>"
+            )
+
+    if emit_tbody_html and environment_device_counts["production"] == 0:
         rows.append(
             f'<tr class="link-env" data-environment="production">'
             f'<td colspan="{environment_colspan}">Production (0 devices)</td></tr>'
         )
 
-    good_device_count = sum(1 for dev_k, cnt in dev_non_unused_counts.items() if cnt > 0 and dev_prob_counts.get(dev_k, 0) == 0)
-    tbody_html = "".join(rows)
-    computed_meta = {"domain": eff_domain, "export_headers": export_headers, "export_rows": export_rows, "problem_counts": problem_counts, "problem_union_count": problem_union_count, "unused_count": unused_count, "good_device_count": good_device_count, "total_ports": len(sorted_keys), "flap_span_text": flap_span_text}
+    # Device-level rollup + due_but_missing UNVERIFIED conservation (`R25-02/04/11`):
+    device_entries_for_export: list[tuple[health_classifier.DeviceRollup, list[tuple[str, bool, health_classifier.PortClassification]]]] = []
+    device_rollups: list[health_classifier.DeviceRollup] = []
+    unverified_devices: list[dict[str, object]] = []
+    bundle_device_records: list[dict[str, object]] = []
+    running_port_offset = 0
+    total_port_counts_by_dev: dict[str, int] = {}
+    for pr in bundle_port_records:
+        d_nm = dev_order_seen[int(pr["dev_idx"])]
+        total_port_counts_by_dev[d_nm] = total_port_counts_by_dev.get(d_nm, 0) + 1
+
+    for dev_k in dev_order_seen:
+        p_items = dev_port_cls_map.get(dev_k, [])
+        p_cls_only = [it[2] for it in p_items]
+        disp_k = "ok" if len(p_cls_only) > 0 else "due_but_missing"
+        init_qual = health_classifier.DEV_QUAL_OK if disp_k == "ok" else health_classifier.DEV_QUAL_UNVERIFIED_ZERO_PORT
+        dr = health_classifier.rollup_device_health(
+            hostname=dev_k,
+            disposition=disp_k,
+            dev_qual_bits=init_qual,
+            link_applicable=True,
+            port_classifications=p_cls_only,
+        )
+        device_rollups.append(dr)
+        device_entries_for_export.append((dr, p_items))
+        if dr.verdict == health_classifier.SEVERITY_UNVERIFIED:
+            unverified_devices.append({
+                "hostname": dev_k,
+                "disposition": dr.disposition,
+                "dev_qual_bits": dr.dev_qual_bits,
+                "verdict": dr.verdict,
+                "quality_codes": list(dr.quality_codes),
+            })
+        p_cnt = total_port_counts_by_dev.get(dev_k, 0)
+        nv_grp = extract_nvlink_group(dev_k)
+        su_rack = nv_grp[1] if nv_grp else "-"
+        bundle_device_records.append({
+            "hostname": dev_k,
+            "environment": "air" if is_air_hostname(dev_k) else "production",
+            "su_rack": su_rack,
+            "uptime": uptime_text_map.get(dev_k.strip().rstrip(".").casefold(), "-"),
+            "disposition": dr.disposition,
+            "dev_qual_bits": dr.dev_qual_bits,
+            "verdict": dr.verdict,
+            "problem_ports": dr.problem_ports,
+            "warning_ports": dr.warning_ports,
+            "good_up_ports": dr.good_up_ports,
+            "unused_down_ports": dr.unused_down_ports,
+            "port_offset": running_port_offset,
+            "port_count": p_cnt,
+            "link_group_all_good": dr.link_group_all_good,
+        })
+        running_port_offset += p_cnt
+
+    # Check expected_inventory_hosts for due_but_missing switches absent from CSV (ZERO fake port rows!):
+    inv_hosts = list(dict.fromkeys(str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()))
+    csv_alive_devs = [d for d in dev_order_seen if dev_alive_counts.get(d, 0) > 0]
+    matched_csv_set: set[str] = set()
+    if inv_hosts:
+        csv_exact = {d.rstrip(".").casefold(): d for d in csv_alive_devs}
+        csv_by_skey: dict[str, list[str]] = {}
+        for d in csv_alive_devs:
+            if sk := short_key(d):
+                csv_by_skey.setdefault(sk, []).append(d)
+        inv_skey_counts: dict[str, int] = {}
+        for ih in inv_hosts:
+            if isk := short_key(ih):
+                inv_skey_counts[isk] = inv_skey_counts.get(isk, 0) + 1
+
+        for ih in inv_hosts:
+            ih_fold = ih.rstrip(".").casefold()
+            isk = short_key(ih)
+            hit_csv = csv_exact.get(ih_fold)
+            if hit_csv is None and isk and inv_skey_counts.get(isk, 0) == 1:
+                cands_d = csv_by_skey.get(isk, [])
+                if len(cands_d) == 1 and not ("." in ih and "." in cands_d[0] and ih_fold != cands_d[0].rstrip(".").casefold()):
+                    hit_csv = cands_d[0]
+            if hit_csv is not None:
+                matched_csv_set.add(hit_csv)
+                continue
+            # Missing switch -> UNVERIFIED record (`due_but_missing`, `DEV_QUAL_UNVERIFIED_ZERO_PORT`, `verdict=3`, 0 ports):
+            dr_miss = health_classifier.rollup_device_health(
+                hostname=ih,
+                disposition="due_but_missing",
+                dev_qual_bits=health_classifier.DEV_QUAL_UNVERIFIED_ZERO_PORT,
+                link_applicable=True,
+                measured_ports=0,
+                problem_ports=0,
+                warning_ports=0,
+            )
+            device_rollups.append(dr_miss)
+            device_entries_for_export.append((dr_miss, []))
+            unverified_devices.append({
+                "hostname": ih,
+                "disposition": dr_miss.disposition,
+                "dev_qual_bits": dr_miss.dev_qual_bits,
+                "verdict": dr_miss.verdict,
+                "quality_codes": list(dr_miss.quality_codes),
+            })
+            nv_grp_m = extract_nvlink_group(ih)
+            bundle_device_records.append({
+                "hostname": ih,
+                "environment": "air" if is_air_hostname(ih) else "production",
+                "su_rack": nv_grp_m[1] if nv_grp_m else "-",
+                "uptime": "-",
+                "disposition": dr_miss.disposition,
+                "dev_qual_bits": dr_miss.dev_qual_bits,
+                "verdict": dr_miss.verdict,
+                "problem_ports": 0,
+                "warning_ports": 0,
+                "good_up_ports": 0,
+                "unused_down_ports": 0,
+                "port_offset": running_port_offset,
+                "port_count": 0,
+                "link_group_all_good": False,
+            })
+
+    good_device_count = sum(1 for dr in device_rollups if dr.link_group_all_good)
+    attention_export_rows = health_classifier.build_link_attention_export_rows(device_entries_for_export)
+    tbody_html = "".join(rows) if emit_tbody_html else ""
+
+    inv_match_meta = (
+        {
+            "planned_devices": len(inv_hosts),
+            "matched_csv_devices": len(matched_csv_set),
+            "unmatched_csv_devices": max(0, len(csv_alive_devs) - len(matched_csv_set)),
+            "verified": len(matched_csv_set) > 0,
+        }
+        if inv_hosts
+        else {
+            "planned_devices": len(csv_alive_devs),
+            "matched_csv_devices": len(csv_alive_devs),
+            "unmatched_csv_devices": 0,
+            "verified": len(csv_alive_devs) > 0,
+        }
+    )
+
+    computed_meta = {
+        "domain": eff_domain,
+        "front_headers": front_headers_list,
+        "cong_headers": [_ascii_ui(headers[ci]) for ci in cong_raw_indices],
+        "diff_headers": diff_headers_list,
+        "export_headers": export_headers,
+        "export_rows": export_rows,
+        "problem_counts": problem_counts,
+        "problem_union_count": problem_union_count,
+        "problem_port_count": problem_union_count,
+        "warning_port_count": warning_port_count,
+        "attention_port_count": problem_union_count + warning_port_count,
+        "unused_count": unused_count,
+        "good_device_count": good_device_count,
+        "unverified_device_count": len(unverified_devices),
+        "unverified_devices": unverified_devices,
+        "device_rollups": device_rollups,
+        "attention_export_rows": attention_export_rows,
+        "bundle_device_records": bundle_device_records,
+        "bundle_port_records": bundle_port_records,
+        "inventory_match": inv_match_meta,
+        "total_ports": len(sorted_keys),
+        "flap_span_text": flap_span_text,
+    }
     if meta_out is not None:
         meta_out.clear()
         meta_out.update(computed_meta)
@@ -8189,11 +6704,12 @@ def _sanitize_script_json(obj: object) -> object:
     return [_sanitize_script_json(v) for v in obj] if isinstance(obj, (list, tuple)) else obj
 
 
-def _defer_large_tbody(raw_tbody: str, *, threshold: int = 1000) -> str:
-    if raw_tbody.count("<tr") < threshold:
+def _defer_large_tbody(raw_tbody: str, *, threshold: int = domain_bundle_store.STATIC_HTML_ROW_CAP) -> str:
+    # R25-12: Above STATIC_HTML_ROW_CAP (200 rows), omit static `<tr><td>` bloat completely;
+    # VirtualTableController decodes `<script type="application/x-mdb1-base64" id="bundle-<dom>">`!
+    if raw_tbody.count("<tr") <= threshold:
         return raw_tbody
-    safe = raw_tbody.replace("</script", "<\\/script").replace("</SCRIPT", "<\\/SCRIPT")
-    return f'<script type="text/template" class="deferred-rows">{safe}</script>'
+    return ""
 
 
 def _json_for_script(value: object) -> str:
@@ -8289,7 +6805,7 @@ def build_html(
     spx_ts_str = spx_latest_ts.strftime("%Y-%m-%d %H:%M") if spx_latest_ts else "-"
     ibl_ts_str = ibl_latest_ts.strftime("%Y-%m-%d %H:%M") if ibl_latest_ts else "-"
     nvl_ts_str = nvl_latest_ts.strftime("%Y-%m-%d %H:%M") if nvl_latest_ts else "-"
-    ethernet_topology_panel = render_topology_panel(ethernet_topology, "etop", "Ethernet", hidden_headers=("B Oper", "B Remote Host", "B Remote Port"))
+    ethernet_topology_panel = render_topology_panel(ethernet_topology, "etop", "Ethernet")
     infiniband_topology_panel = render_topology_panel(infiniband_topology, "itop", "InfiniBand")
     ethernet_diagram_panel = render_diagram_panel(ethernet_diagram, "p2p", "Latest Ethernet Topology", "*-lldpq.html")
     air_diagram_panel = render_diagram_panel(air_diagram, "air", "Latest AIR Topology", "*-air.html")
@@ -8319,6 +6835,16 @@ def build_html(
     resolved_link_meta = {
         pfx: dict(((link_meta or {}).get(pfx) if isinstance(link_meta, dict) else None) or _RENDERED_LINK_META_CACHE.get((th_html, tb_html)) or _default_empty_link_meta(pfx))
         for pfx, th_html, tb_html in (("spx", spx_thead, spx_tbody), ("ibl", ibl_thead, ibl_tbody), ("nvl", nvl_thead, nvl_tbody))
+    }
+    # R25-12: Strip `export_rows` and heavy columnar arrays from inline `__MONITOR_LINK_META__`;
+    # full columnar port/export data lives in `<script type="application/x-mdb1-base64" id="bundle-<dom>">`!
+    _stripped_meta_keys = {"export_rows", "bundle_port_records", "bundle_device_records", "device_rollups", "attention_export_rows"}
+    script_link_meta = {
+        pfx: {
+            **{k: v for k, v in m_obj.items() if k not in _stripped_meta_keys},
+            "export_rows": [],
+        }
+        for pfx, m_obj in resolved_link_meta.items()
     }
     switch_notices = "".join(_ascii_ui(n) for n in ((eth_summary or {}).get("error", ""), (eth_summary or {}).get("notice", ""), ib_notice or "", nv_notice or "") if n)
     unbound_count = int(switch_view["unbound_count"])
@@ -8352,7 +6878,7 @@ def build_html(
         "__SWITCH_BUCKET_LABELS__": _json_for_script(SWITCH_BUCKET_LABELS),
         "__SWITCH_FAMILY_COLUMNS__": _json_for_script({k: list(v) for k, v in SWITCH_FAMILY_COLUMNS.items()}),
         "__SWITCH_RECLASS_META__": _json_for_script(build_manual_reclass_metadata(eth_devices or {}, ib_devices or [], nv_devices or [])),
-        "__MONITOR_LINK_META__": _json_for_script(resolved_link_meta),
+        "__MONITOR_LINK_META__": _json_for_script(script_link_meta),
         "__SWITCH_XLSX_PAYLOAD__": _json_for_script(xlsx_payload),
         "__BRINGUP_PROGRESS__": _json_for_script(bringup_progress if bringup_progress else {"available": False}),
     }
@@ -8494,14 +7020,20 @@ def _load_link_domain_section(
     switch_uptimes: Optional[Mapping[str, object]] = None,
     expected_inventory_hosts: Iterable[str] = (),
     ber_threshold: object = None,
+    config_warnings: Optional[list[dict[str, str]]] = None,
 ) -> tuple[str, str, dict, Optional[datetime], int, Optional[dict]]:
     """Load 8-day CSV snapshots (last 7d) for one Link Monitor tab and build rendered HTML + structured meta."""
     thead = "<tr><th>(No Data)</th></tr>"
     tbody = f'<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">No CSV snapshots found under {empty_dir_label}.</td></tr>'
     stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+    inv_hosts = list(dict.fromkeys(str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()))
+
+    def _empty_ret(sc: int = 0) -> tuple[str, str, dict, Optional[datetime], int, Optional[dict]]:
+        return thead, tbody, stats, None, sc, (_build_missing_only_link_meta(domain, inv_hosts) if inv_hosts else None)
+
     if not link_dir.is_dir():
         log(f"[{log_tag}] Directory does not exist: {link_dir}")
-        return thead, tbody, stats, None, 0, None
+        return _empty_ret(0)
     dated = [(ts, p) for p in link_dir.glob("*.csv") if (ts := parse_snap_ts(p.stem)) is not None]
     max_ts = max((ts for ts, _ in dated), default=None)
     cutoff = (max_ts - timedelta(days=8)) if max_ts is not None else None
@@ -8528,59 +7060,57 @@ def _load_link_domain_section(
     log(f"[{log_tag}] Found {len(csv_paths)} 7-day CSV snapshots")
     snap_count = len(csv_paths)
     if not csv_paths:
-        return thead, tbody, stats, None, snap_count, None
+        return _empty_ret(snap_count)
     snaps = []
+    snap_sha_by_path: dict[Path, str] = {}
+    cache = _ACTIVE_L1_CACHE or domain_bundle_store.VerifiedSnapshotHtmlCache(None)
     for p in csv_paths:
         ts = parse_snap_ts(p.stem)
         if ts is None:
             continue
         try:
-            _hdrs, data = load_csv_snap(p)
+            _hdrs, data, p_sha = cache.load_or_parse_csv_snap(
+                p, scope=ENVIRONMENT_SCOPE, is_air_fn=is_air_hostname,
+                split_fn=split_concatenated_link_row, normalize_fn=normalize_link_row,
+            )
+            snap_sha_by_path[p] = p_sha
             snaps.append((ts, p, data))
         except Exception as exc:
             log(f"[{log_tag}] Failed to load {p.name}: {exc}")
     if not snaps:
         log(f"[{log_tag}] No valid snapshots")
-        return thead, tbody, stats, None, snap_count, None
+        return _empty_ret(snap_count)
     snaps.sort(key=lambda item: item[0], reverse=True)
     valid_snaps = [(ts, p, d) for ts, p, d in snaps if d]
     if not valid_snaps:
         log(f"[{log_tag}] All snapshots are empty; skipping")
-        return thead, tbody, stats, None, snap_count, None
+        return _empty_ret(snap_count)
     latest_ts, latest_path, latest_data = valid_snaps[0]
     headers, _ = load_csv_snap(latest_path)
     log(f"[{log_tag}] Latest snapshot: {latest_path.name} ({len(latest_data)} rows)")
-    eff_ber_thresh = _coerce_ber_threshold_decimal(ber_threshold)
+    eff_ber_thresh = _coerce_ber_threshold_decimal(ber_threshold, config_warnings=config_warnings)
     meta: dict[str, object] = {}
     thead, tbody, stats, _ = build_link_content(
         snaps, headers, latest_data, latest_ts, diff_hours, watch_fields,
         transceiver_temps, show_transceiver_temp=show_transceiver_temp,
         transceiver_signals=transceiver_signals, unhealthy_ports_by_host=unhealthy_ports_by_host,
         domain=domain, meta_out=meta, planned_port_map=planned_port_map, switch_uptimes=switch_uptimes,
-        ber_threshold=eff_ber_thresh,
+        expected_inventory_hosts=inv_hosts, ber_threshold=eff_ber_thresh,
+        omit_tbody_over=domain_bundle_store.STATIC_HTML_ROW_CAP,
     )
-    inv_hosts = [str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()]
-    if inv_hosts:
-        inv_exact = {h.rstrip(".").casefold() for h in inv_hosts}
-        inv_skeys = {short_key(h) for h in inv_hosts if short_key(h)}
-        csv_devs = sorted({str(k[0]) for k in latest_data.keys() if k and str(k[0]).strip()})
-        matched_csv = [d for d in csv_devs if d.rstrip(".").casefold() in inv_exact or ( "." not in d and short_key(d) in inv_skeys) or (short_key(d) in inv_skeys and not any("." in ih and ih.rstrip(".").casefold() != d.rstrip(".").casefold() and short_key(ih) == short_key(d) for ih in inv_hosts))]
-        unmatched_csv = [d for d in csv_devs if d not in matched_csv]
-        meta["inventory_match"] = {
-            "planned_devices": len(inv_hosts),
-            "matched_csv_devices": len(matched_csv),
-            "unmatched_csv_devices": len(unmatched_csv),
-            "verified": len(matched_csv) > 0,
-        }
-        if len(matched_csv) == 0 and csv_devs:
-            warn_row = (
-                f'<tr class="link-scope-warn"><td colspan="{len(meta.get("export_headers") or headers)}" '
-                f'style="padding:10px 14px;background:#fff8e1;color:#8a5300;font-weight:600;border-bottom:2px solid #f0ad4e">'
-                f'Unverified Scope: 0/{len(inv_hosts)} planned inventory devices matched in {escape(_ascii_ui(latest_path.name))} '
-                f'({len(unmatched_csv)} unmatched CSV device(s)) - pending identity verification; do not treat 0 problems as healthy production status.'
-                f'</td></tr>'
-            )
-            tbody = warn_row + tbody
+    meta["snapshot_lineage_sha256"] = hashlib.sha256(
+        "|".join(f"{p.name}:{snap_sha_by_path.get(p, '')}" for _, p, _ in valid_snaps).encode("utf-8")
+    ).hexdigest()
+    inv_m = meta.get("inventory_match") if isinstance(meta.get("inventory_match"), Mapping) else {}
+    if inv_hosts and int(inv_m.get("matched_csv_devices", 0)) == 0 and latest_data:
+        warn_row = (
+            f'<tr class="link-scope-warn"><td colspan="{len(meta.get("export_headers") or headers)}" '
+            f'style="padding:10px 14px;background:#fff8e1;color:#8a5300;font-weight:600;border-bottom:2px solid #f0ad4e">'
+            f'Unverified Scope: 0/{len(inv_hosts)} planned inventory devices matched in {escape(_ascii_ui(latest_path.name))} '
+            f'({int(inv_m.get("unmatched_csv_devices", 0))} unmatched CSV device(s)) - pending identity verification; do not treat 0 problems as healthy production status.'
+            f'</td></tr>'
+        )
+        tbody = warn_row + tbody
     return thead, tbody, stats, latest_ts, snap_count, meta
 
 
@@ -8653,14 +7183,87 @@ def _resolve_subset_archive_missing_device(
 # 主函数
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _build_switch_device_rollups(
+    eth_devices: Mapping[str, list[dict]],
+    ib_devices: Iterable[dict],
+    nv_devices: Iterable[dict],
+    *,
+    version_targets: Optional[dict],
+    link_meta_bundle: Mapping[str, Mapping[str, object]],
+) -> list[health_classifier.DeviceRollup]:
+    link_dr_by_host: dict[str, health_classifier.DeviceRollup] = {}
+    for dom_k in ("spx", "ibl", "nvl"):
+        for ldr in ((link_meta_bundle.get(dom_k) or {}).get("device_rollups") or ()):  # type: ignore[union-attr]
+            if isinstance(ldr, health_classifier.DeviceRollup):
+                link_dr_by_host[ldr.hostname.casefold()] = ldr
+                if sk := short_key(ldr.hostname):
+                    link_dr_by_host.setdefault(f"sk:{sk}", ldr)
+
+    rollups: list[health_classifier.DeviceRollup] = []
+    all_sw_entries: list[tuple[str, dict]] = [
+        *[("eth", sw) for env_k in ("air", "production") for sw in (eth_devices.get(env_k) or []) if isinstance(sw, dict)],
+        *[("ib", sw) for sw in (ib_devices or []) if isinstance(sw, dict)],
+        *[("nvl", sw) for sw in (nv_devices or []) if isinstance(sw, dict)],
+    ]
+    for fam, sw in all_sw_entries:
+        hn = str(sw.get("hostname") or "").strip()
+        if not hn:
+            continue
+        csv_t = str(sw.get("csv_type") or "").strip().casefold()
+        is_ufm = sw.get("device_kind") == "ufm"
+        link_app = False if is_ufm else (fam in {"ib", "nvl"} or csv_t in {"eth_spx", "spx"})
+        avail = str(sw.get("availability_state") or ("MISSING" if str(sw.get("health") or "").casefold() == "missing" else "Online"))
+        disp = str(sw.get("_disposition") or ("due_but_missing" if avail in {"MISSING", "Offline"} else "ok"))
+        if disp not in health_classifier.DISPOSITION_VALUES:
+            disp = "due_but_missing" if avail != "Online" else "ok"
+        comp = compare_switch_versions(sw, fam, version_targets)
+        ldr = link_dr_by_host.get(hn.casefold()) or (link_dr_by_host.get(f"sk:{short_key(hn)}") if short_key(hn) else None)
+        unh_v = sw.get("ib_unhealthy_view") if isinstance(sw.get("ib_unhealthy_view"), Mapping) else {}
+        unh_n = int(unh_v.get("self_count", 0)) if isinstance(unh_v, Mapping) else 0
+        qual_bits = health_classifier.DEV_QUAL_OK
+        if ldr is not None:
+            qual_bits |= ldr.dev_qual_bits
+        if isinstance(unh_v, Mapping) and unh_v.get("present") and unh_v.get("identity_sufficient") is False:
+            qual_bits |= health_classifier.DEV_QUAL_UFM_INELIGIBLE
+        psu_str = "-" if (not is_ufm and is_sn2201_m_model(sw)) else ("fail" if int(sw.get("psu_fail") or 0) > 0 else "ok")
+        fan_str = "fail" if int(sw.get("fan_fail") or 0) > 0 else "ok"
+        rollups.append(
+            health_classifier.rollup_device_health(
+                hostname=hn,
+                disposition=disp,
+                dev_qual_bits=qual_bits,
+                link_applicable=link_app,
+                online=(avail == "Online"),
+                raw_health=sw.get("health_raw") or sw.get("health") or "OK",
+                model=sw.get("model") or sw.get("system_type") or "",
+                psu=psu_str,
+                fan=fan_str,
+                leaking=sw.get("leakage_status") or "",
+                system_health_reason=str(sw.get("system_health_reason") or ""),
+                upgrade_needed=bool(comp.get("diff")),
+                unhealthy_ports=unh_n,
+                measured_ports=(ldr.measured_ports if ldr is not None else (0 if link_app else 1)),
+                problem_ports=(ldr.problem_ports if ldr is not None else 0),
+                warning_ports=(ldr.warning_ports if ldr is not None else 0),
+                good_up_ports=(ldr.good_up_ports if ldr is not None else 0),
+                unused_down_ports=(ldr.unused_down_ports if ldr is not None else 0),
+            )
+        )
+    return rollups
+
+
 def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> None:
-    global ENVIRONMENT_SCOPE
+    global ENVIRONMENT_SCOPE, _ACTIVE_L1_CACHE
+    t_gen_start = time.monotonic()
     ENVIRONMENT_SCOPE = scope
+    # Fail closed immediately if monitor/templates/* is missing or empty (preserving prior monitor.html!):
+    _load_monitor_templates()
     selected_inventory = committed_mini_inventory(DEVICES_CSV)
     _NAME_WARNINGS.clear()
     rotate_own_log()
     log("=== generate-monitor-html start ===")
     log(f"[ENV] 页面数据范围: {scope}")
+    config_warnings: list[dict[str, str]] = []
 
     excluded_monitor_hostnames = ztp_report_excluded_hostnames(DEVICES_CSV)
     ztp_status = load_ztp_status(scope=scope)
@@ -8669,6 +7272,13 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         ztp_status["devices"] = ztp_report_devices(
             ztp_status.get("devices", []), excluded_monitor_hostnames,
         )
+    eff_proj_dir, eff_proj_name = domain_bundle_store.resolve_bound_project_context(BASE_DIR, DEVICES_CSV, ztp_status)
+    cache_dir = (
+        (eff_proj_dir / "99-output-monitor" / ".html-cache" / scope)
+        if eff_proj_dir != BASE_DIR
+        else (BASE_DIR / ".html-cache" / scope)
+    )
+    _ACTIVE_L1_CACHE = domain_bundle_store.VerifiedSnapshotHtmlCache(cache_dir)
     if ztp_status.get("available"):
         log(f"[ZTP] 读取最新报告: {ztp_status['source']}")
     else:
@@ -9062,7 +7672,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     eth_generation_reason = _generate_page_lldpq(scope, eth_devices) if convert_p2p else None
     ib_generation_reason = _generate_missing_page_cvt(scope) if convert_p2p else None
     version_targets = load_version_targets(GLOBAL_FILE)
-    ber_threshold = load_ber_threshold(GLOBAL_FILE)
+    ber_threshold = load_ber_threshold(GLOBAL_FILE, config_warnings=config_warnings)
     planned_ports = load_planned_ports(P2P_OUTPUT_DIR, P2P_INPUT_LINK)
     if eth_generation_reason and planned_ports["eth"]["counts"] is None:
         planned_ports["eth"]["reason"] += f"; skipped conversion: {_ascii_ui(eth_generation_reason)}"
@@ -9165,6 +7775,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     eth_count = sum(len(eth_devices.get(env, [])) for env in selected_environments(scope))
     bringup_progress = load_sanitized_bringup_progress(scope=scope)
 
+    t_before_html = time.monotonic()
     html = build_html(
         eth_summary, eth_source, eth_count, ib_notice, ib_source, ib_count, eth_devices, ib_devices,
         spx_thead, spx_tbody, spx_stats, spx_latest_ts, spx_snap_count,
@@ -9176,8 +7787,63 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     )
     if selected_inventory is not None:
         recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
-    atomic_write_text(OUTPUT, html)
-    log(f"Done -> {OUTPUT} ({len(html):,} bytes)")
+
+    eff_mon_dir = OUTPUT.parent if OUTPUT.name == "monitor.html" else BASE_DIR
+    xlsx_for_bundle = build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=scope, plans=planned_ports)
+    sw_rollups = _build_switch_device_rollups(
+        eth_devices or {}, ib_devices or [], nv_devices or [],
+        version_targets=version_targets, link_meta_bundle=link_meta_bundle,
+    )
+    pub_outcome, cache_hits, pub_timings = domain_bundle_store.assemble_and_publish_monitor_snapshot(
+        monitor_dir=eff_mon_dir,
+        project_dir=eff_proj_dir,
+        project_name=eff_proj_name,
+        scope=scope,
+        templates_dir=TEMPLATES_DIR,
+        base_shell_html=html,
+        config_warnings=config_warnings,
+        ztp_status=ztp_status,
+        bringup_progress=bringup_progress,
+        xlsx_payload=xlsx_for_bundle,
+        switch_device_rollups=sw_rollups,
+        link_meta_bundle=link_meta_bundle,
+        spx_obs_at=(spx_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if spx_latest_ts else None),
+        ibl_obs_at=(ibl_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if ibl_latest_ts else None),
+        nvl_obs_at=(nvl_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if nvl_latest_ts else None),
+        ethernet_topology=topology_reports["ethernet"],
+        infiniband_topology=topology_reports["infiniband"],
+        ethernet_diagram=ethernet_diagram,
+        air_diagram=air_diagram,
+        global_file=GLOBAL_FILE,
+        devices_csv=DEVICES_CSV,
+        p2p_output_dir=P2P_OUTPUT_DIR,
+        ztp_status_dir=ZTP_STATUS_DIR,
+        eth_info_dir=ETH_INFO_DIR,
+        ib_info_dir=IB_INFO_DIR,
+        nv_info_dir=NV_INFO_DIR,
+        ufm_info_dir=UFM_INFO_DIR,
+        timezone_name=str(getattr(DISPLAY_TZ, "key", DISPLAY_TZ)),
+        row_env_fn=topology_row_environment,
+        row_sort_key_fn=air_first_row_key,
+        ascii_fn=_ascii_ui,
+        link_id_ledger_mod=_link_id_ledger,
+        read_aliases_fn=read_device_aliases,
+        cache=_ACTIVE_L1_CACHE,
+    )
+    _ACTIVE_L1_CACHE = None
+    published_html_path = eff_mon_dir / "monitor.html"
+    if pub_outcome.outcome == "published" and OUTPUT != published_html_path and published_html_path.is_file():
+        atomic_write_text(OUTPUT, published_html_path.read_text(encoding="utf-8"))
+    read_ms = int((t_before_html - t_gen_start) * 1000)
+    total_ms = int((time.monotonic() - t_gen_start) * 1000)
+    epoch_v = pub_outcome.active_identity.activation_epoch if pub_outcome.active_identity else 0
+    log(
+        f"[MONITOR-HTML] project={eff_proj_name} scope={scope} epoch={epoch_v} "
+        f"outcome={pub_outcome.outcome} read={read_ms}ms bundle_deflate={pub_timings['bundle_ms']}ms "
+        f"lock_hold={pub_timings['lock_ms']}ms total={total_ms}ms cache_hits={','.join(cache_hits) or 'none'}"
+    )
+    if OUTPUT.is_file():
+        log(f"Done -> {OUTPUT} ({OUTPUT.stat().st_size:,} bytes)")
     log("=== generate-monitor-html end ===")
 
 

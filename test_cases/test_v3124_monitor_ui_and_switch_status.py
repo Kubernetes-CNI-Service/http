@@ -1314,66 +1314,38 @@ class V3124ColumnOrderHeaderGroupingAndFaultOverlayTests(unittest.TestCase):
         self.assertNotIn("RETIRED_OP_ACTION", tables_html)
 
         dom = _parse_dom(f"<div>{tables_html}</div>")
-        prod_secs = {
-            sec.attrs["data-category"]: sec
-            for sec in dom.find_all("section", cls="topo-section")
-        }
+        prod_sec = [sec for sec in dom.find_all("section", cls="topo-section") if sec.attrs.get("data-environment") == "production"][0]
 
-        # Matching: Dst* -> th-val-exp; Source-Ref stays last; NO "ID" added!
-        m_head_ths = prod_secs["matching"].find_all("thead")[0].find_all("tr")[0].find_all("th")
+        # R25-33: Single unified 17-col IB header row (`Source-Ref` last, `th-val-*` on main row ONLY, NOT filter row!)
+        ib_head_ths = prod_sec.find_all("thead")[0].find_all("tr")[0].find_all("th")
         self.assertEqual(
             [
-                ("SU/POD", {"th-val-su"}),
-                ("SrcDevice", {"th-val-src"}),
-                ("SrcPort_Alias", {"th-val-src"}),
-                ("SrcPort", {"th-val-src"}),
-                ("DstDevice", {"th-val-exp"}),
-                ("Expected_DstDevice_Alias", {"th-val-exp"}),
-                ("DstPort_Alias", {"th-val-exp"}),
-                ("DstPort", {"th-val-exp"}),
-                ("Source-Ref", {"th-val-fix"}),
+                ("ID", {"th-val-su"}), ("Category", {"th-val-su"}), ("SU/POD", {"th-val-su"}),
+                ("SrcDevice", {"th-val-src"}), ("SrcPort_Alias", {"th-val-src"}),
+                ("SrcPort", {"th-val-src"}), ("SrcOper", {"th-val-src"}),
+                ("Expected_DstDevice", {"th-val-exp"}), ("Expected_DstDevice_Alias", {"th-val-exp"}),
+                ("Expected_DstPort_Alias", {"th-val-exp"}), ("Expected_DstPort", {"th-val-exp"}),
+                ("Actual_DstDevice", {"th-val-act"}), ("Actual_DstPort", {"th-val-act"}),
+                ("Detail", {"th-val-fix"}), ("Fix_Group", {"th-val-fix"}),
+                ("Suggested_Action", {"th-val-fix"}), ("Source-Ref", {"th-val-fix"}),
             ],
-            [(th.text(), th.classes()) for th in m_head_ths],
+            [(th.text(), th.classes()) for th in ib_head_ths],
         )
-        # Filter row ths must NOT have th-val-* classes!
-        for f_th in prod_secs["matching"].find_all("tr", cls="topo-filter-row")[0].find_all("th"):
+        for f_th in prod_sec.find_all("tr", cls="topo-filter-row")[0].find_all("th"):
             self.assertEqual(set(), f_th.classes())
 
-        # Miswired: "Operator action" hidden, "Source-Ref" moved after Fix_Group & Suggested_Action!
-        mis_head_ths = prod_secs["miswired"].find_all("thead")[0].find_all("tr")[0].find_all("th")
+        rows_by_cat: dict[str, list] = {}
+        for r_tr in prod_sec.find_all("tr", cls="topo-row"):
+            rows_by_cat.setdefault(r_tr.attrs["data-category"], []).append(r_tr)
+        mis_tds = [td.text().strip() for td in rows_by_cat["miswired"][0].find_all("td")]
         self.assertEqual(
-            [
-                ("SU/POD", {"th-val-su"}),
-                ("SrcDevice", {"th-val-src"}),
-                ("SrcPort", {"th-val-src"}),
-                ("Expected_DstDevice", {"th-val-exp"}),
-                ("Expected_DstPort", {"th-val-exp"}),
-                ("Actual_DstDevice", {"th-val-act"}),
-                ("Actual_DstPort", {"th-val-act"}),
-                ("Fix_Group", {"th-val-fix"}),
-                ("Suggested_Action", {"th-val-fix"}),
-                ("Source-Ref", {"th-val-fix"}),
-            ],
-            [(th.text(), th.classes()) for th in mis_head_ths],
-        )
-        mis_tds = [td.text().strip() for td in prod_secs["miswired"].find_all("tr", cls="topo-row")[0].find_all("td")]
-        self.assertEqual(
-            ["SU1", "ib-l1", "sw1p2", "ib-s1", "sw1p2", "ib-s2", "sw1p9", "FIX-01", "Swap fibers", "CL!3"],
+            ["-", "Miswired", "SU1", "ib-l1", "-", "sw1p2", "-", "ib-s1", "-", "-", "sw1p2", "ib-s2", "sw1p9", "-", "FIX-01", "Swap fibers", "CL!3"],
             mis_tds,
         )
-
-        # Undefined: Dst* -> th-val-act (since label != "matching")!
-        und_head_ths = prod_secs["undefined"].find_all("thead")[0].find_all("tr")[0].find_all("th")
+        und_tds = [td.text().strip() for td in rows_by_cat["undefined"][0].find_all("td")]
         self.assertEqual(
-            [
-                ("SU/POD", {"th-val-su"}),
-                ("SrcDevice", {"th-val-src"}),
-                ("SrcPort", {"th-val-src"}),
-                ("DstDevice", {"th-val-act"}),
-                ("DstPort", {"th-val-act"}),
-                ("Reason", {"th-val-fix"}),
-            ],
-            [(th.text(), th.classes()) for th in und_head_ths],
+            ["-", "Undefined", "SU1", "ib-l1", "-", "sw1p8", "-", "-", "-", "-", "-", "rogue01", "mlx5_0", "Unplanned", "-", "-", "-"],
+            und_tds,
         )
 
         # 2) Real XLSX files on disk WITH "ID" + live Fault ID overlay from fault-id-map.json (Eth & IB)
@@ -1455,45 +1427,37 @@ class V3124ColumnOrderHeaderGroupingAndFaultOverlayTests(unittest.TestCase):
             ib_panel = self.page.render_topology_panel(ib_loaded, "itop", "InfiniBand")
 
             eth_dom = _parse_dom(eth_panel)
-            eth_secs = {s.attrs["data-category"]: s for s in eth_dom.find_all("section", cls="topo-section")}
-            eth_mis_ths = eth_secs["miswired"].find_all("thead")[0].find_all("tr")[0].find_all("th")
+            eth_prod_sec = [s for s in eth_dom.find_all("section", cls="topo-section") if s.attrs.get("data-environment") == "production"][0]
+            eth_ths = eth_prod_sec.find_all("thead")[0].find_all("tr")[0].find_all("th")
+            # 19 ETH standard cols minus 3 hidden_headers (`B Oper, B Remote Host, B Remote Port`) = 16 cols:
             self.assertEqual(
                 [
-                    ("ID", {"th-val-su"}), ("SU/POD", {"th-val-su"}),
-                    ("Link Type", {"th-val-src"}), ("Status", {"th-val-src"}),
-                    ("Device A", {"th-val-src"}), ("Interface A", {"th-val-src"}), ("A Oper", {"th-val-src"}),
-                    ("A Remote Host", {"th-val-act"}), ("A Remote Port", {"th-val-act"}),
-                    ("Expected Device B", {"th-val-exp"}), ("Expected Interface B", {"th-val-exp"}),
+                    ("ID", {"th-val-su"}), ("Category", {"th-val-su"}), ("SU/POD", {"th-val-su"}),
+                    ("Link_Type", {"th-val-src"}),
+                    ("SrcDevice", {"th-val-src"}), ("SrcPort", {"th-val-src"}), ("SrcOper", {"th-val-src"}),
+                    ("Expected_DstDevice", {"th-val-exp"}), ("Expected_DstDevice_Alias", {"th-val-exp"}), ("Expected_DstPort", {"th-val-exp"}),
+                    ("Actual_DstDevice", {"th-val-act"}), ("Actual_DstPort", {"th-val-act"}),
                     ("Detail", {"th-val-fix"}), ("Fix_Group", {"th-val-fix"}),
-                    ("Suggested_Action", {"th-val-fix"}), ("Source Ref", {"th-val-fix"}),
+                    ("Suggested_Action", {"th-val-fix"}), ("Source-Ref", {"th-val-fix"}),
                 ],
-                [(th.text(), th.classes()) for th in eth_mis_ths],
+                [(th.text(), th.classes()) for th in eth_ths],
             )
-            eth_mis_rows = eth_secs["miswired"].find_all("tr", cls="topo-row")
+            eth_mis_rows = [r for r in eth_prod_sec.find_all("tr", cls="topo-row") if r.attrs.get("data-category") == "miswired"]
             self.assertEqual("NV30008 (100025)", eth_mis_rows[0].find_all("td")[0].text())
             self.assertIn("nv30008 (100025)", eth_mis_rows[0].attrs["data-search"])
             self.assertEqual("TAN!3", eth_mis_rows[0].find_all("td")[-1].text())
             # Already-formatted NV30009 (100026) stays idempotent (never NV30009 (NV30009 (100026)))!
             self.assertEqual("NV30009 (100026)", eth_mis_rows[1].find_all("td")[0].text())
             # Closed ticket NV30077 on Matching link 100001 is ignored -> stays "100001"!
-            eth_match_row = eth_secs["matching"].find_all("tr", cls="topo-row")[0]
+            eth_match_row = [r for r in eth_prod_sec.find_all("tr", cls="topo-row") if r.attrs.get("data-category") == "matching"][0]
             self.assertEqual("100001", eth_match_row.find_all("td")[0].text())
-            # Undefined Eth header classes:
-            eth_undef_ths = eth_secs["undefined"].find_all("thead")[0].find_all("tr")[0].find_all("th")
-            self.assertEqual(
-                [
-                    ("ID", {"th-val-su"}), ("SU/POD", {"th-val-su"}),
-                    ("Device", {"th-val-src"}), ("Interface", {"th-val-src"}), ("Oper Status", {"th-val-src"}),
-                    ("LLDP Remote Host", {"th-val-act"}), ("LLDP Remote Port", {"th-val-act"}),
-                    ("Detail", {"th-val-fix"}),
-                ],
-                [(th.text(), th.classes()) for th in eth_undef_ths],
-            )
+            eth_undef_row = [r for r in eth_prod_sec.find_all("tr", cls="topo-row") if r.attrs.get("data-category") == "undefined"][0]
+            self.assertEqual("100099", eth_undef_row.find_all("td")[0].text())
 
             # IB Miswired: NV30019 (200011) enriched + Operator action hidden + Source-Ref last!
             self.assertNotIn("Operator action", ib_panel)
             ib_dom = _parse_dom(ib_panel)
-            ib_mis_row = [s for s in ib_dom.find_all("section", cls="topo-section") if s.attrs["data-category"] == "miswired"][0].find_all("tr", cls="topo-row")[0]
+            ib_mis_row = [r for r in ib_dom.find_all("tr", cls="topo-row") if r.attrs.get("data-category") == "miswired"][0]
             self.assertEqual("NV30019 (200011)", ib_mis_row.find_all("td")[0].text())
             self.assertIn("nv30019", ib_mis_row.attrs["data-search"])
             self.assertIn("200011", ib_mis_row.attrs["data-search"])
@@ -1609,11 +1573,11 @@ console.log(JSON.stringify({{ byFaultId, byLinkId }}));
             show_transceiver_temp=False, domain="nvl", meta_out=nvl_meta,
         )
 
+        # R25-32: SPX removes `Peer` and `Peer-Interface` (15 -> 13 front cols; 50 -> 48 total export cols)
         expected_front_specs = {
             "spx": [
                 ("Hostname", "th-lm-basic"), ("Transceiver Temp", "th-lm-basic"),
                 ("Interface", "th-lm-basic"), ("Oper-Status", "th-lm-basic"),
-                ("Peer", "th-lm-peer"), ("Peer-Interface", "th-lm-peer"),
                 ("Signal", "th-lm-ber"), ("Effective-BER", "th-lm-ber"),
                 ("Effective-Error", "th-lm-ber"), ("Carrier-Transitions", "th-lm-ber"),
                 ("Date", "th-lm-time"), ("Time", "th-lm-time"),
@@ -1689,24 +1653,25 @@ console.log(JSON.stringify({{ byFaultId, byLinkId }}));
                 csv_rows = list(csv.reader(io.StringIO(self.page.export_link_csv_text(meta, problems_only=False))))
                 self.assertEqual([lbl for lbl, _ in front_spec], csv_rows[0][:len(front_spec)])
 
-        # Spot-check SPX row cell values at exact new column indices!
+        # Spot-check SPX row cell values at exact R25-32 column indices (48 export cols, Peer & Peer-Interface excluded)!
+        self.assertEqual(48, len(spx_meta["export_headers"]))  # type: ignore[arg-type]
+        self.assertNotIn("Peer", spx_meta["export_headers"])  # type: ignore[arg-type]
+        self.assertNotIn("Peer-Interface", spx_meta["export_headers"])  # type: ignore[arg-type]
         spx_dom = _parse_dom(f"<table><tbody>{spx_tb}</tbody></table>")
         swp10_tds = [r for r in spx_dom.find_all("tr") if r.attrs.get("data-port") == "swp10"][0].find_all("td")
         self.assertEqual("spx-sw01", swp10_tds[0].text().strip())
         self.assertEqual("55C", swp10_tds[1].text().strip())
         self.assertEqual("swp10", swp10_tds[2].text().strip())
         self.assertEqual("down", swp10_tds[3].text().strip())
-        self.assertEqual("gpu10", swp10_tds[4].text().strip())
-        self.assertEqual("eth0", swp10_tds[5].text().strip())
-        self.assertEqual("-", swp10_tds[6].text().strip())       # Signal
-        self.assertEqual("2E-12", swp10_tds[7].text().strip())   # Effective-BER
-        self.assertEqual("9", swp10_tds[8].text().strip())       # Effective-Error
-        self.assertEqual("4", swp10_tds[9].text().strip())       # Carrier-Transitions
-        self.assertEqual("2026-12-23", swp10_tds[10].text().strip())
-        self.assertEqual("12:00:00", swp10_tds[11].text().strip())
-        self.assertEqual("2", swp10_tds[12].text().strip())      # ECN-Marked
-        self.assertEqual("3", swp10_tds[13].text().strip())      # PFC-Receive
-        self.assertEqual("20", swp10_tds[14].text().strip())     # PFC-Send
+        self.assertEqual("-", swp10_tds[4].text().strip())       # Signal
+        self.assertEqual("2E-12", swp10_tds[5].text().strip())   # Effective-BER
+        self.assertEqual("9", swp10_tds[6].text().strip())       # Effective-Error
+        self.assertEqual("4", swp10_tds[7].text().strip())       # Carrier-Transitions
+        self.assertEqual("2026-12-23", swp10_tds[8].text().strip())
+        self.assertEqual("12:00:00", swp10_tds[9].text().strip())
+        self.assertEqual("2", swp10_tds[10].text().strip())      # ECN-Marked
+        self.assertEqual("3", swp10_tds[11].text().strip())      # PFC-Receive
+        self.assertEqual("20", swp10_tds[12].text().strip())     # PFC-Send
 
         # 4) Execute real Link Monitor srt() in Node.js v24 to verify column indices sort exact cells!
         if self.node_bin:
