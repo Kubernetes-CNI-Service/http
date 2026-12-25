@@ -208,25 +208,29 @@ def resolve_pm_counters(ibdiagnet_dir: Path) -> tuple[pd.DataFrame, str]:
                     g_norm = _normalize_guid(str(r.get("sw_guid") or ""))
                     ib_p = str(int(r.get("ib_port") or 0))
                     if h_key and p_key and g_norm and ib_p != "0":
-                        lst = host_port_to_guids.setdefault((h_key, p_key), [])
-                        if (g_norm, ib_p) not in lst:
-                            lst.append((g_norm, ib_p))
+                        for hk in {h_key, h_key.split(".", 1)[0]}:
+                            lst = host_port_to_guids.setdefault((hk, p_key), [])
+                            if (g_norm, ib_p) not in lst:
+                                lst.append((g_norm, ib_p))
 
         rows: list[dict[str, Any]] = []
         for idx, (host, label, kv) in enumerate(pm_agg_stanzas, start=1):
             cnt_vals = {
                 "LinkDowned": _sum_pm_agg_series(kv, "link_downed_counter_extended", "link_down_counter", "LinkDownedCounterExt"),
-                "LinkErrorRecovery": _sum_pm_agg_series(kv, "link_error_recovery_counter_extended", "LinkErrorRecoveryCounterExt"),
-                "PortRcvErrorsExt": _sum_pm_agg_series(kv, "port_rcv_errors_extended", "PortRcvErrorsExt"),
-                "PortXmitDiscardsExt": _sum_pm_agg_series(kv, "port_xmit_discards_extended", "PortXmitDiscardsExt"),
+                "LinkErrorRecovery": _sum_pm_agg_series(kv, "link_error_recovery_counter_extended", "link_error_recovery_counter", "LinkErrorRecoveryCounterExt"),
+                "PortRcvErrorsExt": _sum_pm_agg_series(kv, "port_rcv_errors_extended", "port_rcv_errors", "PortRcvErrorsExt"),
+                "PortXmitDiscardsExt": _sum_pm_agg_series(kv, "port_xmit_discards_extended", "port_xmit_discards", "PortXmitDiscardsExt"),
                 "PortSwLifetimeLimitDiscards": _sum_pm_agg_series(kv, "port_sw_lifetime_limit_discards", "PortSwLifetimeLimitDiscards"),
                 "PortSwHOQLifetimeLimitDiscards": _sum_pm_agg_series(kv, "port_sw_hoq_lifetime_limit_discards", "PortSwHOQLifetimeLimitDiscards"),
                 "PortXmitPktsExtended": _sum_pm_agg_series(kv, "port_xmit_pkts_extended", "PortXmitPktsExtended"),
                 "PortXmitWaitExt": _sum_pm_agg_series(kv, "port_xmit_wait_extended", "PortXmitWaitExt"),
             }
-            targets = host_port_to_guids.get((host.casefold(), label.casefold())) or [
-                (f"pm_agg:{host.casefold()}", label or str(idx))
-            ]
+            h_cf = host.casefold()
+            targets = (
+                host_port_to_guids.get((h_cf, label.casefold()))
+                or host_port_to_guids.get((h_cf.split(".", 1)[0], label.casefold()))
+                or [(f"pm_agg:{h_cf}", label or str(idx))]
+            )
             for guid_val, port_num in targets:
                 rows.append({"NodeGUID": guid_val, "PortNumber": port_num, **cnt_vals})
         out = pd.DataFrame(rows)
