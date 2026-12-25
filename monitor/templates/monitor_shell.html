@@ -13,6 +13,7 @@
 <div id="topbar">
   <h1>Network Monitor Dashboard</h1>
   <span class="meta">Generated: {{GEN_TIME}}</span>
+  <span id="monitor-refresh-banner" class="monitor-refresh-banner hidden" role="status" aria-live="polite"></span>
 </div>
 <div id="factory-credentials-warning" class="factory-credentials-warning hidden"
      role="status" aria-live="polite">
@@ -52,7 +53,7 @@
         <small class="monitor-control-help">Single run; non-interruptible once started</small>
         <span id="switch-collect-state" class="ztp-monitor-state" aria-live="polite">Unknown</span>
       </span>
-      <span class="monitor-control-item">
+      <span class="monitor-control-item" data-legacy-auto="1">
         <span class="monitor-control-actions">
           <label class="continuous-interval">Interval
             <input id="continuous-collection-interval" type="number" min="{{MIN_CONT_INTERVAL_MINUTES}}" max="{{MAX_CONT_INTERVAL_MINUTES}}" step="10" value="{{MIN_CONT_INTERVAL_MINUTES}}"> min
@@ -69,7 +70,7 @@
         <small class="monitor-control-help">Single run; non-interruptible once started</small>
         <span id="yaml-backup-state" class="ztp-monitor-state" aria-live="polite">Backup: Unknown</span>
       </span>
-      <span class="monitor-control-item">
+      <span class="monitor-control-item" data-legacy-auto="1">
         <span class="monitor-control-actions">
           <label class="continuous-interval">Interval
             <input id="continuous-backup-interval" type="number" min="{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}" max="{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}" step="10" value="{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}"> min
@@ -78,6 +79,13 @@
         </span>
         <small class="monitor-control-help">Periodic run; stop cancels future rounds</small>
         <span id="continuous-backup-state" class="ztp-monitor-state" aria-live="polite">Auto Backup: Unknown</span>
+      </span>
+      <span class="monitor-auto-entry">
+        <span class="monitor-control-actions">
+          <button id="auto-schedule-button" type="button" onclick="openAutoScheduleDialog()" disabled>Auto</button>
+        </span>
+        <small class="monitor-control-help">Device / Link / Config schedules</small>
+        <span id="auto-schedule-state" class="ztp-monitor-state" aria-live="polite">Auto: Paused</span>
       </span>
     </span>
     {{AUTO_REFRESH_ETH}}
@@ -95,16 +103,16 @@
         <summary>Optional Per-Platform Passwords (ETH / IB / NVL)</summary>
         <div class="yaml-backup-adv-grid">
           <label>ETH Password (<code>cumulus</code>)
-            <input id="yaml-backup-pw-eth" type="password" autocomplete="off" maxlength="1024" placeholder="Optional ETH cumulus password">
+            <input id="yaml-backup-pw-eth" type="password" autocomplete="off" maxlength="256" placeholder="Optional ETH cumulus password">
           </label>
           <label>IB Password (<code>admin</code>)
-            <input id="yaml-backup-pw-ib" type="password" autocomplete="off" maxlength="1024" placeholder="Optional IB admin password">
+            <input id="yaml-backup-pw-ib" type="password" autocomplete="off" maxlength="256" placeholder="Optional IB admin password">
           </label>
           <label>NVL Password (<code>admin</code>)
-            <input id="yaml-backup-pw-nvl" type="password" autocomplete="off" maxlength="1024" placeholder="Optional NVL admin password">
+            <input id="yaml-backup-pw-nvl" type="password" autocomplete="off" maxlength="256" placeholder="Optional NVL admin password">
           </label>
           <label>Shared Switch Password (Fallback)
-            <input id="yaml-backup-password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Optional shared fallback password">
+            <input id="yaml-backup-password" type="password" autocomplete="current-password" maxlength="256" placeholder="Optional shared fallback password">
           </label>
         </div>
       </details>
@@ -112,6 +120,58 @@
       <menu>
         <button type="button" onclick="closeYamlBackupDialog()">Cancel</button>
         <button type="submit">Start</button>
+      </menu>
+    </form>
+  </dialog>
+  <dialog id="auto-schedule-dialog" class="auto-schedule-dialog">
+    <form id="auto-schedule-form" onsubmit="submitAutoScheduleDialog(event)">
+      <strong>Auto Collection &amp; Backup Schedule</strong>
+      <small>Select categories to apply or stop. Unchecked rows keep their current backend schedule and running tasks.</small>
+      <div id="auto-schedule-migration-notices" class="auto-migration-notices hidden" role="status" aria-live="polite"></div>
+      <div id="auto-schedule-feedback" class="auto-schedule-feedback hidden" role="status" aria-live="polite"></div>
+      <div class="auto-schedule-grid" role="group" aria-label="Auto schedule categories">
+        <div class="auto-schedule-hdr">Select</div>
+        <div class="auto-schedule-hdr">Category</div>
+        <div class="auto-schedule-hdr">Interval</div>
+        <div class="auto-schedule-hdr">Status</div>
+
+        <div><input id="auto-cat-device" type="checkbox" data-auto-cat="device" aria-label="Select Device" onchange="syncAutoScheduleButtons()"></div>
+        <div class="auto-cat-name">Device</div>
+        <div class="auto-cat-interval"><input id="auto-interval-device" type="number" min="1" max="24" step="1" value="1" aria-label="Device interval hours"> <span>Hours</span></div>
+        <div><span id="auto-status-device" class="auto-cat-status">Paused</span></div>
+
+        <div><input id="auto-cat-link" type="checkbox" data-auto-cat="link" aria-label="Select Link" onchange="syncAutoScheduleButtons()"></div>
+        <div class="auto-cat-name">Link</div>
+        <div class="auto-cat-interval"><input id="auto-interval-link" type="number" min="20" max="360" step="1" value="30" aria-label="Link interval minutes"> <span>Minutes</span></div>
+        <div><span id="auto-status-link" class="auto-cat-status">Paused</span></div>
+
+        <div><input id="auto-cat-config" type="checkbox" data-auto-cat="config" aria-label="Select Config" onchange="syncAutoScheduleButtons()"></div>
+        <div class="auto-cat-name">Config</div>
+        <div class="auto-cat-interval"><input id="auto-interval-config" type="number" min="1" max="24" step="1" value="12" aria-label="Config interval hours"> <span>Hours</span></div>
+        <div><span id="auto-status-config" class="auto-cat-status">Paused</span></div>
+      </div>
+      <details id="auto-config-passwords-details" class="yaml-backup-adv">
+        <summary>Optional Config Passwords (ETH / SPX &middot; IB &middot; NVLink &mdash; RAM Only)</summary>
+        <div class="yaml-backup-adv-grid">
+          <label>ETH / SPX (<code>cumulus</code>)
+            <input id="auto-pw-eth" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing RAM password">
+            <span id="auto-cred-status-eth" class="auto-cred-badge">No password in memory</span>
+          </label>
+          <label>IB (<code>admin</code>)
+            <input id="auto-pw-ib" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing RAM password">
+            <span id="auto-cred-status-ib" class="auto-cred-badge">No password in memory</span>
+          </label>
+          <label>NVLink (<code>admin</code>)
+            <input id="auto-pw-nvl" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing RAM password">
+            <span id="auto-cred-status-nvl" class="auto-cred-badge">No password in memory</span>
+          </label>
+        </div>
+      </details>
+      <menu>
+        <button id="auto-cancel-btn" type="button" onclick="closeAutoScheduleDialog()">Cancel</button>
+        <button id="auto-clear-pw-btn" type="button" onclick="requestAutoScheduleClearPasswords()">Clear Passwords</button>
+        <button id="auto-stop-btn" type="button" onclick="stopAutoScheduleSelected()" disabled>Stop</button>
+        <button id="auto-apply-btn" type="submit" disabled>Apply</button>
       </menu>
     </form>
   </dialog>
@@ -164,9 +224,12 @@
     {{SPX_PROBLEM_BUTTONS}}
     <span id="spx-snap-note" class="link-snap-note">{{SPX_SNAP_NOTE}}</span>
     <span id="spx-row-info" class="row-info"></span>
+    <button type="button" class="dl-btn" onclick="spx.downloadAttentionCsv()">Export Attention CSV</button>
     <button type="button" class="dl-btn" onclick="spx.downloadCsv(false)">Export CSV</button>
     <button type="button" class="dl-btn" onclick="spx.downloadCsv(true)">Export Problems</button>
   </div>
+  <div id="spx-custom-filter-banner" class="v25-filter-banner hidden" role="status" aria-live="polite"></div>
+  <div id="spx-hidden-good-banner" class="v25-hidden-good-banner hidden" role="status" aria-live="polite"></div>
   <div id="spx-wrap" class="link-wrap">
     <table id="spx-tbl" class="link-tbl">
       <thead>{{SPX_THEAD}}</thead>
@@ -203,9 +266,12 @@
     {{IBL_PROBLEM_BUTTONS}}
     <span id="ibl-snap-note" class="link-snap-note">{{IBL_SNAP_NOTE}}</span>
     <span id="ibl-row-info" class="row-info"></span>
+    <button type="button" class="dl-btn" onclick="ibl.downloadAttentionCsv()">Export Attention CSV</button>
     <button type="button" class="dl-btn" onclick="ibl.downloadCsv(false)">Export CSV</button>
     <button type="button" class="dl-btn" onclick="ibl.downloadCsv(true)">Export Problems</button>
   </div>
+  <div id="ibl-custom-filter-banner" class="v25-filter-banner hidden" role="status" aria-live="polite"></div>
+  <div id="ibl-hidden-good-banner" class="v25-hidden-good-banner hidden" role="status" aria-live="polite"></div>
   <div id="ibl-wrap" class="link-wrap">
     <table id="ibl-tbl" class="link-tbl">
       <thead>{{IBL_THEAD}}</thead>
@@ -242,9 +308,12 @@
     {{NVL_PROBLEM_BUTTONS}}
     <span id="nvl-snap-note" class="link-snap-note">{{NVL_SNAP_NOTE}}</span>
     <span id="nvl-row-info" class="row-info"></span>
+    <button type="button" class="dl-btn" onclick="nvl.downloadAttentionCsv()">Export Attention CSV</button>
     <button type="button" class="dl-btn" onclick="nvl.downloadCsv(false)">Export CSV</button>
     <button type="button" class="dl-btn" onclick="nvl.downloadCsv(true)">Export Problems</button>
   </div>
+  <div id="nvl-custom-filter-banner" class="v25-filter-banner hidden" role="status" aria-live="polite"></div>
+  <div id="nvl-hidden-good-banner" class="v25-hidden-good-banner hidden" role="status" aria-live="polite"></div>
   <div id="nvl-wrap" class="link-wrap">
     <table id="nvl-tbl" class="link-tbl">
       <thead>{{NVL_THEAD}}</thead>
@@ -276,24 +345,24 @@
   <div class="ztp-wrap">
     <table id="ztp-tbl" class="ztp-tbl">
       <thead><tr>
-        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(0,'text')">Device</th>
-        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(1,'text')">Type</th>
-        <th class="ztp-sortable" data-sort-kind="ip" aria-sort="none" title="Sort within each group by primary displayed IP" onclick="sortZtpStatus(2,'ip')">IP</th>
-        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(3,'text')">MAC</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(4,'status')">DHCP</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(5,'status')">Bootstrap</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(6,'status')">YAML Fetch</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(7,'status')">SSH</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(8,'status')">Network</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(9,'status')">Version</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(10,'status')">YAML Apply</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(11,'status')">SSH Key</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(12,'status')">Complete</th>
-        <th class="ztp-sortable" data-sort-kind="number" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(13,'number')">Progress</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(14,'status')">Time Sync</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(15,'status')">Config Sync</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(16,'status')">Overall / Diagnosis</th>
-        <th>Actions</th>
+        <th class="ztp-sortable th-ztp-id" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(0,'text')">Device</th>
+        <th class="ztp-sortable th-ztp-id" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(1,'text')">Type</th>
+        <th class="ztp-sortable th-ztp-peer" data-sort-kind="ip" aria-sort="none" title="Sort within each group by primary displayed IP" onclick="sortZtpStatus(2,'ip')">IP</th>
+        <th class="ztp-sortable th-ztp-id" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(3,'text')">MAC</th>
+        <th class="ztp-sortable th-ztp-hlth" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(4,'status')">DHCP</th>
+        <th class="ztp-sortable th-ztp-hlth" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(5,'status')">Bootstrap</th>
+        <th class="ztp-sortable th-ztp-hlth" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(6,'status')">YAML Fetch</th>
+        <th class="ztp-sortable th-ztp-hlth" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(7,'status')">SSH</th>
+        <th class="ztp-sortable th-ztp-hlth" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(8,'status')">Network</th>
+        <th class="ztp-sortable th-ztp-hlth" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(9,'status')">Version</th>
+        <th class="ztp-sortable th-ztp-res" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(10,'status')">YAML Apply</th>
+        <th class="ztp-sortable th-ztp-res" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(11,'status')">SSH Key</th>
+        <th class="ztp-sortable th-ztp-res" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(12,'status')">Complete</th>
+        <th class="ztp-sortable th-ztp-res" data-sort-kind="number" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(13,'number')">Progress</th>
+        <th class="ztp-sortable th-ztp-time" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(14,'status')">Time Sync</th>
+        <th class="ztp-sortable th-ztp-res" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(15,'status')">Config Sync</th>
+        <th class="ztp-sortable th-ztp-cong" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(16,'status')">Overall / Diagnosis</th>
+        <th class="th-ztp-time">Actions</th>
       </tr></thead>
       <tbody>{{ZTP_ROWS}}</tbody>
     </table>

@@ -31,6 +31,11 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .link.dim, .node.dim, .port-label.dim { opacity: .1; }
 .link.selected { stroke: #fbbf24; stroke-opacity: 1; }
 .node rect { stroke: #dbeafe; stroke-width: 1.5; rx: 8; filter: drop-shadow(0 2px 4px #0009); }
+.node.healthy-muted rect { fill-opacity: .62; stroke-opacity: .65; }
+.node.anomaly rect { stroke: #ef4444; stroke-width: 4.5; filter: drop-shadow(0 0 8px #ef4444cc); }
+.node.unverified rect { stroke: #f59e0b; stroke-width: 3.5; stroke-dasharray: 8 5; }
+.link.anomaly { stroke: #ef4444 !important; stroke-opacity: 1 !important; }
+#anomalyToggle.active { border-color: #ef4444; background: #450a0a; color: #fecaca; }
 .node text { fill: #f3f8ff; font-size: 12px; font-weight: 700; text-anchor: middle; pointer-events: none; }
 .node { cursor: move; } .node.selected circle { stroke: #fbbf24; stroke-width: 4; }
 .node.selected rect { stroke: #fbbf24; stroke-width: 4; }
@@ -87,6 +92,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   <button id="helpButton" title="Show controls">?</button>
   <button id="save">Save layout</button>
   <button id="reset">Reset layout</button>
+  <button id="anomalyToggle" class="active" hidden title="Highlight anomaly and unverified devices while keeping full fabric skeleton">Anomalies (0)</button>
+  <button id="exportSvg" title="Export self-contained offline SVG snapshot">Export SVG</button>
 </div>
 <svg id="canvas" xmlns="http://www.w3.org/2000/svg">
   <g id="viewport">
@@ -130,7 +137,8 @@ let dragging = null, panning = null, portsVisible = true, portsManuallySet = fal
 const hiddenZones = new Set();
 const nodeMap = new Map(graph.nodes.map(n => [n.id, n]));
 const topologySignature = graph.nodes.map(n=>n.id).sort().join('|').split('').reduce((hash,ch)=>((hash*31+ch.charCodeAt(0))>>>0),0);
-const savedKey = 'dot-topology:v18:' + location.pathname + ':' + topologySignature;
+const projectScopeKey = (()=>{try{const p=window.parent?.__MONITOR_ACTIVE_IDENTITY_KEY__;if(p)return String(p);}catch(_){}const q=new URLSearchParams(location.search);return (q.get('project')||'local')+':'+(q.get('scope')||'all');})();
+const savedKey = 'dot-topology:v25:' + projectScopeKey + ':' + location.pathname + ':' + topologySignature;
 const welcomeKey = 'dot-topology:welcome:v1';
 const PORT_AUTO_HIDE_SCALE = .3;
 const NODE_W = 190, NODE_H = 114, HALF_W = NODE_W / 2, HALF_H = NODE_H / 2, LARGE_NODE_W=NODE_W*2, LARGE_NODE_H=NODE_H*2;
@@ -675,8 +683,47 @@ const welcome=document.getElementById('welcome');function closeWelcome(persist=f
 document.getElementById('helpButton').onclick=()=>{welcome.hidden=false;};document.getElementById('welcomeClose').onclick=()=>closeWelcome(false);document.getElementById('welcomeDismiss').onclick=()=>closeWelcome(true);
 addEventListener('resize',()=>{width=innerWidth;height=innerHeight;});
 initialPositions();draw();fitView();
-document.getElementById('stats').textContent=`${graph.nodes.length} devices | ${graph.edges.filter(e=>e.el).length} displayed links | ${graph.edges.reduce((s,e)=>s+(e._base?.count??e.count),0)} physical links`;
+document.getElementById('stats').textContent=graph.nodes.length?`${graph.nodes.length} devices | ${graph.edges.filter(e=>e.el).length} displayed links | ${graph.edges.reduce((s,e)=>s+(e._base?.count??e.count),0)} physical links`:'No P2P topology nodes planned';
 updateHideButton();
+let _anomalyOverlay={anomalySet:new Set(),unverifiedSet:new Set(),enabled:true};
+function renderAnomalyOverlay(){
+  const hasAny=_anomalyOverlay.anomalySet.size+_anomalyOverlay.unverifiedSet.size>0;
+  const btn=document.getElementById('anomalyToggle');
+  if(btn){btn.hidden=!hasAny;btn.classList.toggle('active',_anomalyOverlay.enabled);btn.textContent=`Anomalies (${_anomalyOverlay.anomalySet.size+_anomalyOverlay.unverifiedSet.size})`;}
+  graph.nodes.forEach(n=>{
+    if(!n.el)return;
+    const isAnom=_anomalyOverlay.enabled&&_anomalyOverlay.anomalySet.has(n.id);
+    const isUnv=_anomalyOverlay.enabled&&!isAnom&&_anomalyOverlay.unverifiedSet.has(n.id);
+    n.el.classList.toggle('anomaly',isAnom);
+    n.el.classList.toggle('unverified',isUnv);
+    n.el.classList.toggle('healthy-muted',_anomalyOverlay.enabled&&hasAny&&!isAnom&&!isUnv);
+  });
+  graph.edges.filter(e=>e.el).forEach(e=>{
+    const hit=_anomalyOverlay.enabled&&(_anomalyOverlay.anomalySet.has(e.source)||_anomalyOverlay.anomalySet.has(e.target));
+    e.el.classList.toggle('anomaly',hit);
+  });
+  if(_anomalyOverlay.enabled&&hasAny&&!selected&&selectedZone===null){
+    const items=[..._anomalyOverlay.anomalySet].map(id=>`<div class="pair">[Anomaly] ${escapeText(id)}</div>`).concat([..._anomalyOverlay.unverifiedSet].map(id=>`<div class="pair">[Unverified] ${escapeText(id)}</div>`));
+    details.innerHTML=`<b>Fabric Attention Summary (${items.length})</b>${items.slice(0,40).join('')}`;
+    details.style.display='block';
+  }
+}
+function applyMonitorTopologyAnomalies(payload={}){
+  const norm=arr=>new Set(Array.isArray(arr)?arr.map(x=>String(x||'').trim()).filter(Boolean):[]);
+  _anomalyOverlay.anomalySet=norm(payload.anomalyNodes);
+  _anomalyOverlay.unverifiedSet=norm(payload.unverifiedNodes);
+  renderAnomalyOverlay();
+}
+window.applyMonitorTopologyAnomalies=applyMonitorTopologyAnomalies;
+window.addEventListener('message',ev=>{if(ev?.data?.type==='monitor-topology-overlay')applyMonitorTopologyAnomalies(ev.data);});
+document.getElementById('anomalyToggle').onclick=()=>{_anomalyOverlay.enabled=!_anomalyOverlay.enabled;if(!_anomalyOverlay.enabled&&!selected)details.style.display='none';renderAnomalyOverlay();};
+document.getElementById('exportSvg').onclick=()=>{
+  const serialized=new XMLSerializer().serializeToString(svg);
+  const blob=new Blob([serialized],{type:'image/svg+xml;charset=utf-8'});
+  const a=Object.assign(document.createElement('a'),{href:URL.createObjectURL(blob),download:(document.getElementById('title').textContent||'topology')+'.svg'});
+  document.body.appendChild(a);a.click();document.body.removeChild(a);
+};
+try{if(window.parent?.__MONITOR_TOPOLOGY_OVERLAY__)applyMonitorTopologyAnomalies(window.parent.__MONITOR_TOPOLOGY_OVERLAY__);}catch(_){}
 try{welcome.hidden=localStorage.getItem(welcomeKey)==='1';}catch(_){welcome.hidden=false;}
 </script>
 </body>

@@ -292,6 +292,7 @@ function _formatRefreshClockTime(date = new Date()) {
 }
 
 async function _fetchPageHeadSig() {
+  if (window.location?.protocol === 'file:') return null;
   try {
     const search = window.location.search || '';
     const sep = search ? '&' : '?';
@@ -316,6 +317,15 @@ function reloadActiveTab() {
     + (tab === 'eth' ? switchHashSuffix() : tab === 'ztp' ? ztpHashSuffix() : '');
   if (window.location.hash !== target)
     window.history.replaceState(null, '', window.location.pathname + window.location.search + target);
+  if (window.location.protocol === 'file:') return;
+  if (!forceReload && typeof RefreshCoordinator !== 'undefined' && RefreshCoordinator.isManagedOnline()) {
+    RefreshCoordinator.pollSummaryNow().then(ok => {
+      _lastAutoRefreshCheckFailed = !ok;
+      if (ok) _lastAutoRefreshCheckedAt = _formatRefreshClockTime(new Date());
+      scheduleAutoRefresh();
+    });
+    return;
+  }
   if (!forceReload) {
     _fetchPageHeadSig().then(curSig => {
       if (!curSig) {
@@ -337,6 +347,7 @@ function reloadActiveTab() {
           refreshYamlBackupControl();
           refreshContinuousCollectionControl();
           refreshContinuousBackupControl();
+          if (typeof refreshAutoScheduleControl === 'function') refreshAutoScheduleControl();
         }
         scheduleAutoRefresh();
         return;
@@ -777,7 +788,7 @@ function applyPlatformBackupParams(params, extraPws) {
 }
 
 function openYamlBackupDialog(mode = 'manual') {
-  if (continuousBackupEnabled && mode === 'manual') return;
+  if (window.location.protocol === 'file:') return;
   yamlBackupDialogMode = mode;
   const dialog = document.getElementById('yaml-backup-dialog');
   const input = document.getElementById('yaml-backup-password');
@@ -834,7 +845,7 @@ async function requestYamlBackup(password, platformPws = null) {
   const extraPws = platformPws || _pendingYamlBackupPlatformPws;
   _pendingYamlBackupPlatformPws = null;
   const button = document.getElementById('yaml-backup-button');
-  if (!button || continuousBackupEnabled || yamlBackupCooling
+  if (!button || yamlBackupCooling
       || ['queued', 'collecting'].includes(yamlBackupState)) return;
   button.disabled = true;
   button.textContent = 'Submitting...';
@@ -992,8 +1003,10 @@ function renderContinuousBackupControl(payload) {
 }
 
 function renderCollectionControls() {
+  const isOfflineFile = window.location?.protocol === 'file:';
   const collectButton = document.getElementById('switch-collect-button');
   const backupButton = document.getElementById('yaml-backup-button');
+  const autoButton = document.getElementById('auto-schedule-button');
   const continuousCollectionButton = document.getElementById('continuous-collection-button');
   const continuousBackupButton = document.getElementById('continuous-backup-button');
   const collectionInterval = document.getElementById('continuous-collection-interval');
@@ -1001,11 +1014,14 @@ function renderCollectionControls() {
   const collectionBusy = ['queued', 'collecting', 'stopping'].includes(switchCollectionState);
   const backupBusy = ['queued', 'collecting'].includes(yamlBackupState);
   if (collectButton) {
-    collectButton.disabled = continuousCollectionEnabled || collectionBusy
+    collectButton.disabled = isOfflineFile || collectionBusy
       || switchCollectionCooling || switchCollectionState === 'stopped';
   }
-  if (backupButton) backupButton.disabled = continuousBackupEnabled
+  if (backupButton) backupButton.disabled = isOfflineFile
     || yamlBackupCooling || backupBusy || yamlBackupState === 'stopped';
+  if (autoButton) {
+    autoButton.disabled = isOfflineFile || _autoScheduleProcessAlive === false;
+  }
   if (continuousCollectionButton) {
     continuousCollectionButton.textContent = continuousCollectionState === 'stopping'
       ? 'Stopping...' : (continuousCollectionEnabled ? 'Stop Auto Collect' : 'Auto Collect');
@@ -1197,6 +1213,349 @@ async function pollContinuousBackup() {
       pollContinuousBackup,
       continuousBackupState === 'running' ? 2000 : 30000,
     );
+}
+
+// -- Unified Auto Schedule Dialog & RAM Password Controls (v3.1.25 R25-21/23) --
+const AUTO_SCHEDULE_CATEGORIES = ['device', 'link', 'config'];
+const AUTO_SCHEDULE_PW_SLOTS = [
+  ['auto-pw-eth', 'eth', 'eth_password'],
+  ['auto-pw-ib', 'ib', 'ib_password'],
+  ['auto-pw-nvl', 'nvl', 'nvl_password'],
+];
+let _autoScheduleSnapshot = null;
+let _autoScheduleProcessAlive = null;
+const _autoDraftDirty = new Set();
+
+function clearAutoSchedulePasswordInputs() {
+  ['auto-pw-eth', 'auto-pw-ib', 'auto-pw-nvl'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const details = document.getElementById('auto-config-passwords-details');
+  if (details) details.removeAttribute('open');
+}
+
+function consumeAutoSchedulePasswordInputs() {
+  const out = {};
+  AUTO_SCHEDULE_PW_SLOTS.forEach(([id, slot]) => {
+    const el = document.getElementById(id);
+    const val = el?.value || '';
+    if (el) el.value = '';
+    out[slot] = val;
+  });
+  const details = document.getElementById('auto-config-passwords-details');
+  if (details) details.removeAttribute('open');
+  return out;
+}
+
+function _setAutoScheduleFeedback(text, isError = false) {
+  const box = document.getElementById('auto-schedule-feedback');
+  if (!box) return;
+  if (!text) {
+    box.textContent = '';
+    box.classList.add('hidden');
+    return;
+  }
+  box.textContent = String(text);
+  box.style.borderColor = isError ? '#dc2626' : '#3b82f6';
+  box.style.color = isError ? '#991b1b' : '#1e3a8a';
+  box.classList.remove('hidden');
+}
+
+function syncAutoScheduleButtons() {
+  const anyChecked = AUTO_SCHEDULE_CATEGORIES.some(
+    cat => Boolean(document.getElementById('auto-cat-' + cat)?.checked)
+  );
+  const applyBtn = document.getElementById('auto-apply-btn');
+  const stopBtn = document.getElementById('auto-stop-btn');
+  if (applyBtn) applyBtn.disabled = !anyChecked;
+  if (stopBtn) stopBtn.disabled = !anyChecked;
+}
+
+function _populateAutoScheduleInputsFromSnapshot(snapshot, preserveDirty = false) {
+  const cats = snapshot?.categories || {};
+  const defaults = {
+    device: { min: 1, max: 24, saved: 1, status: 'Paused' },
+    link: { min: 20, max: 360, saved: 30, status: 'Paused' },
+    config: { min: 1, max: 24, saved: 12, status: 'Paused' },
+  };
+  AUTO_SCHEDULE_CATEGORIES.forEach(cat => {
+    const info = cats[cat] || {};
+    const d = defaults[cat];
+    const lo = Number.isInteger(info.min_interval) ? info.min_interval : d.min;
+    const hi = Number.isInteger(info.max_interval) ? info.max_interval : d.max;
+    const saved = Number.isInteger(info.saved_interval) ? info.saved_interval : d.saved;
+    const st = ['Paused', 'Scheduled', 'Running'].includes(info.status) ? info.status : d.status;
+    const input = document.getElementById('auto-interval-' + cat);
+    if (input) {
+      input.setAttribute('min', String(lo));
+      input.setAttribute('max', String(hi));
+      if (!preserveDirty || !_autoDraftDirty.has(cat)) {
+        input.value = String(saved);
+      }
+    }
+    const stEl = document.getElementById('auto-status-' + cat);
+    if (stEl) {
+      stEl.textContent = st;
+      stEl.classList.toggle('st-scheduled', st === 'Scheduled');
+      stEl.classList.toggle('st-running', st === 'Running');
+    }
+  });
+  const creds = cats.config?.credentials || {};
+  AUTO_SCHEDULE_PW_SLOTS.forEach(([, slot]) => {
+    const badge = document.getElementById('auto-cred-status-' + slot);
+    if (!badge) return;
+    const c = creds[slot] || {};
+    const halted = c.auth_halted === true;
+    const hasPw = c.has_password === true;
+    badge.classList.toggle('cred-halted', halted);
+    badge.classList.toggle('cred-ok', !halted && hasPw);
+    if (halted) {
+      badge.textContent = c.halt_reason
+        ? `Auth halted (${c.halt_reason})` : 'Auth halted';
+    } else if (hasPw) {
+      badge.textContent = 'Password in memory';
+    } else {
+      badge.textContent = 'No password in memory';
+    }
+  });
+  const migBox = document.getElementById('auto-schedule-migration-notices');
+  if (migBox) {
+    const notices = Array.isArray(snapshot?.migration_notices)
+      ? snapshot.migration_notices.map(x => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (notices.length) {
+      migBox.textContent = notices.join(' | ');
+      migBox.classList.remove('hidden');
+    } else {
+      migBox.textContent = '';
+      migBox.classList.add('hidden');
+    }
+  }
+}
+
+function renderAutoScheduleControl(payload) {
+  if (payload && typeof payload === 'object') {
+    _autoScheduleSnapshot = payload;
+    _autoScheduleProcessAlive = payload.process_alive !== false;
+  }
+  const dlg = document.getElementById('auto-schedule-dialog');
+  _populateAutoScheduleInputsFromSnapshot(_autoScheduleSnapshot, Boolean(dlg?.open));
+  const stateLabel = document.getElementById('auto-schedule-state');
+  if (stateLabel) {
+    if (_autoScheduleProcessAlive === false) {
+      stateLabel.textContent = 'Auto: Stopped';
+    } else {
+      const cats = _autoScheduleSnapshot?.categories || {};
+      const parts = AUTO_SCHEDULE_CATEGORIES.map(c => {
+        const st = cats[c]?.status || 'Paused';
+        const nm = c === 'device' ? 'Dev' : (c === 'link' ? 'Link' : 'Cfg');
+        return `${nm}:${st}`;
+      });
+      stateLabel.textContent = 'Auto ' + parts.join(' | ');
+    }
+  }
+  renderCollectionControls();
+}
+
+async function refreshAutoScheduleControl() {
+  if (window.location?.protocol === 'file:') return false;
+  try {
+    const response = await fetch(
+      `${SWITCH_COLLECTION_URL}?view=auto_schedule`,
+      { credentials: 'same-origin', cache: 'no-store' }
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    renderAutoScheduleControl(payload);
+    return true;
+  } catch (error) {
+    _autoScheduleProcessAlive = false;
+    const stateLabel = document.getElementById('auto-schedule-state');
+    if (stateLabel) stateLabel.textContent = `Auto: ${error.message || error}`;
+    renderCollectionControls();
+    return false;
+  }
+}
+
+function openAutoScheduleDialog() {
+  if (window.location?.protocol === 'file:') return;
+  const dialog = document.getElementById('auto-schedule-dialog');
+  if (!dialog) return;
+  clearAutoSchedulePasswordInputs();
+  _autoDraftDirty.clear();
+  _setAutoScheduleFeedback('');
+  AUTO_SCHEDULE_CATEGORIES.forEach(cat => {
+    const cb = document.getElementById('auto-cat-' + cat);
+    if (cb) cb.checked = false;
+    const inp = document.getElementById('auto-interval-' + cat);
+    if (inp && !inp.dataset.dirtyBound) {
+      inp.dataset.dirtyBound = '1';
+      inp.addEventListener('input', () => _autoDraftDirty.add(cat));
+    }
+  });
+  _populateAutoScheduleInputsFromSnapshot(_autoScheduleSnapshot, false);
+  syncAutoScheduleButtons();
+  dialog.showModal();
+  refreshAutoScheduleControl();
+}
+
+function closeAutoScheduleDialog() {
+  clearAutoSchedulePasswordInputs();
+  _autoDraftDirty.clear();
+  _setAutoScheduleFeedback('');
+  const dialog = document.getElementById('auto-schedule-dialog');
+  if (dialog?.open) dialog.close();
+}
+
+function _makeAutoRequestId() {
+  return 'req-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+}
+
+function _resolveAutoContextFields() {
+  const idInfo = (typeof RefreshCoordinator !== 'undefined' && RefreshCoordinator.activeIdentity)
+    ? RefreshCoordinator.activeIdentity()
+    : null;
+  const expected_project = _autoScheduleSnapshot?.project || idInfo?.project || 'default';
+  const expected_scope = _autoScheduleSnapshot?.scope || idInfo?.scope || 'prod';
+  const expected_activation_epoch = Number.isInteger(_autoScheduleSnapshot?.activation_epoch)
+    ? _autoScheduleSnapshot.activation_epoch
+    : (Number.isInteger(idInfo?.activation_epoch) ? idInfo.activation_epoch : 1);
+  const expected_schedule_version = Number.isInteger(_autoScheduleSnapshot?.schedule_version)
+    ? _autoScheduleSnapshot.schedule_version
+    : 1;
+  return {
+    expected_project,
+    expected_scope,
+    expected_activation_epoch,
+    expected_schedule_version,
+    request_id: _makeAutoRequestId(),
+  };
+}
+
+async function postAutoScheduleAction(action, extraFields = {}) {
+  const ctx = _resolveAutoContextFields();
+  const reqPayload = {
+    action,
+    expected_project: ctx.expected_project,
+    expected_scope: ctx.expected_scope,
+    expected_activation_epoch: ctx.expected_activation_epoch,
+    expected_schedule_version: ctx.expected_schedule_version,
+    request_id: ctx.request_id,
+    ...extraFields,
+  };
+  try {
+    const response = await fetch(SWITCH_COLLECTION_URL, {
+      credentials: 'same-origin',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SwitchCollectionControl',
+      },
+      body: JSON.stringify(reqPayload),
+      cache: 'no-store',
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (response.status === 202 || payload?.pending_verification === true) {
+      _setAutoScheduleFeedback('Pending backend confirmation - re-reading actual status');
+      await refreshAutoScheduleControl();
+      return { ok: true, confirmed: false, pending: true, payload };
+    }
+    if (response.status === 409) {
+      _setAutoScheduleFeedback(
+        `Schedule conflict (${payload?.error || 'state changed'}) - refreshed latest backend status.`,
+        true
+      );
+      await refreshAutoScheduleControl();
+      if (payload?.error === 'active_project_changed' && typeof RefreshCoordinator !== 'undefined') {
+        await RefreshCoordinator.pollSummaryNow();
+      }
+      return { ok: false, confirmed: false, payload };
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message || payload?.error || `HTTP ${response.status}`);
+    }
+    _setAutoScheduleFeedback('');
+    await refreshAutoScheduleControl();
+    return { ok: true, confirmed: payload?.confirmed !== false, payload };
+  } catch (error) {
+    _setAutoScheduleFeedback(`Auto schedule request error: ${formatControlError(error)}`, true);
+    await refreshAutoScheduleControl();
+    return { ok: false, confirmed: false, error };
+  }
+}
+
+const autoScheduleDialog = document.getElementById('auto-schedule-dialog');
+autoScheduleDialog?.addEventListener('cancel', clearAutoSchedulePasswordInputs);
+autoScheduleDialog?.addEventListener('close', () => {
+  if (!autoScheduleDialog.open) clearAutoSchedulePasswordInputs();
+});
+
+async function submitAutoScheduleDialog(event) {
+  event.preventDefault();
+  const pwMap = consumeAutoSchedulePasswordInputs();
+  const selected_categories = AUTO_SCHEDULE_CATEGORIES.filter(
+    cat => Boolean(document.getElementById('auto-cat-' + cat)?.checked)
+  );
+  if (!selected_categories.length) {
+    _setAutoScheduleFeedback('Select at least one category before clicking Apply.', true);
+    return;
+  }
+  const intervals = {};
+  for (const cat of selected_categories) {
+    const inp = document.getElementById('auto-interval-' + cat);
+    const raw = String(inp?.value ?? '').trim();
+    const lo = Number.parseInt(inp?.getAttribute('min') || (cat === 'link' ? '20' : '1'), 10);
+    const hi = Number.parseInt(inp?.getAttribute('max') || (cat === 'link' ? '360' : '24'), 10);
+    if (!/^[1-9]\d*$/.test(raw)) {
+      _setAutoScheduleFeedback(`Invalid ${cat} interval: enter a positive integer (${lo}..${hi}).`, true);
+      return;
+    }
+    const val = Number.parseInt(raw, 10);
+    if (!Number.isInteger(val) || val < lo || val > hi) {
+      _setAutoScheduleFeedback(`Out-of-range ${cat} interval ${val}: allowed ${lo}..${hi}.`, true);
+      return;
+    }
+    intervals[cat] = val;
+  }
+  const extra = { selected_categories, intervals };
+  if (selected_categories.includes('config')) {
+    const enc = new TextEncoder();
+    for (const [, slot, fieldName] of AUTO_SCHEDULE_PW_SLOTS) {
+      const pwVal = pwMap[slot] || '';
+      if (!pwVal) continue;
+      if (/[\x00\r\n]/.test(pwVal) || enc.encode(pwVal).byteLength > 256) {
+        _setAutoScheduleFeedback(`${slot.toUpperCase()} credential exceeds 256 UTF-8 bytes or contains control chars.`, true);
+        return;
+      }
+      extra[fieldName] = pwVal;
+    }
+  }
+  const result = await postAutoScheduleAction('auto_schedule_apply', extra);
+  if (result?.confirmed) {
+    _autoDraftDirty.clear();
+    const dlg = document.getElementById('auto-schedule-dialog');
+    if (dlg?.open) dlg.close();
+  }
+}
+
+async function stopAutoScheduleSelected() {
+  clearAutoSchedulePasswordInputs();
+  const selected_categories = AUTO_SCHEDULE_CATEGORIES.filter(
+    cat => Boolean(document.getElementById('auto-cat-' + cat)?.checked)
+  );
+  if (!selected_categories.length) {
+    _setAutoScheduleFeedback('Select at least one category before clicking Stop.', true);
+    return;
+  }
+  await postAutoScheduleAction('auto_schedule_stop', { selected_categories });
+}
+
+async function requestAutoScheduleClearPasswords() {
+  clearAutoSchedulePasswordInputs();
+  await postAutoScheduleAction('auto_schedule_clear_passwords', {
+    platforms: ['eth', 'ib', 'nvl'],
+  });
 }
 
 const MANUAL_ZTP_PREVIEW_STATES = new Set([
@@ -1847,7 +2206,13 @@ function switchTab(name, persist = true) {
     b.classList.toggle('active', TAB_NAMES[i] === name));
   document.querySelectorAll('.panel').forEach(p =>
     p.classList.toggle('active', p.id === 'panel-' + name));
+  if (typeof _unmountInactivePanelTables === 'function') {
+    _unmountInactivePanelTables(name);
+  }
   ensurePanelReady(name);
+  if (typeof _remountActivePanelTable === 'function') {
+    _remountActivePanelTable(name);
+  }
   if (persist) {
     storageSet(ACTIVE_TAB_KEY, name);
     window.history.replaceState(
@@ -2160,7 +2525,8 @@ function hasTopologyFilterTerm(rawFilter) {
 }
 
 function resetTopologyFilters(prefix) {
-  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
+  const panelName = prefix.split('-')[0];
+  const panel = document.getElementById('panel-' + panelName);
   if (!panel) return;
   const search = document.getElementById(prefix + '-search');
   if (search) search.value = '';
@@ -2177,10 +2543,57 @@ function resetTopologyFilters(prefix) {
   panel.querySelectorAll('.topo-col-mode').forEach(select => {
     select.value = 'contains';
   });
+  if (typeof _resetTopologyViewState === 'function') {
+    _resetTopologyViewState(prefix);
+  }
   filterTopology(prefix);
 }
 
+function toggleTopologyChip(prefix, categorySlug, button) {
+  if (typeof _toggleTopologyChipV25 === 'function' && _toggleTopologyChipV25(prefix, categorySlug, button)) {
+    return;
+  }
+  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
+  if (!panel) return;
+  const next = button?.getAttribute('aria-pressed') !== 'true';
+  if (button) {
+    button.setAttribute('aria-pressed', next ? 'true' : 'false');
+    button.classList.toggle('showing', next);
+  }
+  panel.querySelectorAll(`tr.lst-cat[data-category="${categorySlug}"]`).forEach(catTr => {
+    catTr.classList.toggle('collapsed', !next);
+    catTr.setAttribute('aria-expanded', next ? 'true' : 'false');
+  });
+  panel.querySelectorAll(`tr.topo-row[data-category="${categorySlug}"]`).forEach(row => {
+    row.classList.toggle('cat-hidden', !next);
+  });
+  filterTopology(prefix);
+}
+if (typeof window !== 'undefined') window.toggleTopologyChip = toggleTopologyChip;
+
+function toggleTopologyCategory(catRow) {
+  if (!catRow) return;
+  const panel = catRow.closest('.panel');
+  const pfx = panel?.id === 'panel-itop' ? 'itop-topo' : 'etop-topo';
+  if (typeof _toggleTopologyCategoryV25 === 'function' && _toggleTopologyCategoryV25(pfx, catRow)) {
+    return;
+  }
+  const slug = catRow.dataset.category || '';
+  const collapsed = catRow.classList.toggle('collapsed');
+  catRow.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  const tbody = catRow.parentNode;
+  if (tbody) {
+    tbody.querySelectorAll(`tr.topo-row[data-category="${slug}"]`).forEach(r => {
+      r.classList.toggle('cat-hidden', collapsed);
+    });
+  }
+}
+if (typeof window !== 'undefined') window.toggleTopologyCategory = toggleTopologyCategory;
+
 function filterTopology(prefix) {
+  if (typeof _filterTopologyWithBundleV25 === 'function' && _filterTopologyWithBundleV25(prefix)) {
+    return;
+  }
   const panel = document.getElementById('panel-' + prefix.split('-')[0]);
   if (!panel) return;
   const searchInput = document.getElementById(prefix + '-search');
@@ -2192,15 +2605,16 @@ function filterTopology(prefix) {
   if (searchInput) searchInput.classList.toggle('filter-active', searchActive);
   let visible = 0, total = 0;
   panel.querySelectorAll('.topo-section').forEach(section => {
+    const isUnified = section.dataset.unifiedTable === '1';
     const sectionCategory = section.dataset.category || '';
-    const categoryOk = category === 'all' || category === sectionCategory;
+    const categoryOk = isUnified || category === 'all' || category === sectionCategory;
     let sectionVisible = 0;
     const columnFilters = Array.from(section.querySelectorAll('.topo-col-filter'));
     const hasColumnFilter = columnFilters.some(input => hasTopologyFilterTerm(input.value));
     columnFilters.forEach(input =>
       input.classList.toggle('filter-active', hasTopologyFilterTerm(input.value)));
     const tbody = section.querySelector('tbody');
-    const deferredScript = tbody?.querySelector?.(':scope > script.deferred-rows');
+    const deferredScript = tbody?.querySelector?.(':scope > .deferred-rows');
     if (deferredScript && (searchActive || status !== 'all' || hasColumnFilter || category === sectionCategory)) {
       hydrateDeferredTbody(tbody);
     } else if (deferredScript) {
@@ -2212,6 +2626,8 @@ function filterTopology(prefix) {
     }
     const dataRows = section.querySelectorAll('tr.topo-row');
     dataRows.forEach(row => {
+      const rowCat = row.dataset.category || sectionCategory;
+      const rowCatOk = category === 'all' || category === rowCat;
       const statusOk = status === 'all' || status === (row.dataset.status || '');
       const searchOk = matchesTopologyFilter(
         row.dataset.search || '', search, searchMode, searchInput
@@ -2224,20 +2640,20 @@ function filterTopology(prefix) {
         )?.value || 'contains';
         return matchesTopologyFilter(actual, input.value, mode, input);
       });
-      const show = categoryOk && statusOk && searchOk && columnsOk;
+      const show = categoryOk && rowCatOk && statusOk && searchOk && columnsOk;
       row.classList.toggle('hidden', !show);
       total++;
-      if (show) { visible++; sectionVisible++; }
+      if (show && !row.classList.contains('cat-hidden')) { visible++; sectionVisible++; }
     });
     const noMatch = section.querySelector('.topo-no-match');
     if (noMatch) noMatch.classList.toggle('hidden', !(hasColumnFilter && sectionVisible === 0));
     const showEmpty = categoryOk && dataRows.length === 0 && !hasTopologyFilterTerm(search)
       && status === 'all' && !hasColumnFilter;
     section.classList.toggle(
-      'hidden', !categoryOk || (sectionVisible === 0 && !showEmpty && !hasColumnFilter)
+      'hidden', !categoryOk || (!isUnified && sectionVisible === 0 && !showEmpty && !hasColumnFilter)
     );
     const count = section.querySelector('.topo-section-count');
-    if (count) {
+    if (count && !isUnified) {
       const filtered = searchActive || hasColumnFilter || status !== 'all';
       count.textContent = filtered ? `${sectionVisible} / ${dataRows.length}` : dataRows.length;
     }
@@ -2389,10 +2805,12 @@ function writeSwitchHash() {
 function setView(view, persist = true) {
   const chosen = SWITCH_VIEWS.includes(view) ? view : 'pie';
   switchState.view = chosen;
-  document.getElementById('pie-view').style.display = chosen === 'pie' ? '' : 'none';
-  document.getElementById('list-view').style.display = chosen === 'list' ? '' : 'none';
-  document.getElementById('btn-pie').classList.toggle('active', chosen === 'pie');
-  document.getElementById('btn-list').classList.toggle('active', chosen === 'list');
+  const pieEl = document.getElementById('pie-view');
+  const listEl = document.getElementById('list-view');
+  if (pieEl) pieEl.style.display = chosen === 'pie' ? '' : 'none';
+  if (listEl) listEl.style.display = chosen === 'list' ? '' : 'none';
+  document.getElementById('btn-pie')?.classList.toggle('active', chosen === 'pie');
+  document.getElementById('btn-list')?.classList.toggle('active', chosen === 'list');
   if (persist) {
     storageSet(SWITCH_VIEW_KEY, chosen);
     writeSwitchHash();
@@ -3190,6 +3608,18 @@ function makeCtx(pfx) {
   let showGoodDevices = false;
   let showMode = 'problems';
   let scol = -1, sdir = 1;
+  const collapsedDevs = new Set();
+  let _scrollBound = false;
+
+  function _activeBundle() {
+    return typeof RefreshCoordinator !== 'undefined' ? RefreshCoordinator.getBundle(pfx) : null;
+  }
+
+  function _effSessionKey() {
+    return typeof RefreshCoordinator !== 'undefined'
+      ? RefreshCoordinator.viewStorageKey(pfx, sessionKey)
+      : sessionKey;
+  }
 
   function syncGoodDevicesButton(countOverride = null) {
     const goodBtn = document.getElementById(`${pfx}-good-dev-btn`);
@@ -3252,7 +3682,7 @@ function makeCtx(pfx) {
   }
 
   function saveSessionState() {
-    sessionSet(sessionKey, JSON.stringify({
+    sessionSet(_effSessionKey(), JSON.stringify({
       probs: Array.from(activeProbs),
       showUnused,
       showGoodDevices,
@@ -3262,7 +3692,7 @@ function makeCtx(pfx) {
   }
 
   function restoreSessionState() {
-    const raw = sessionGet(sessionKey);
+    const raw = sessionGet(_effSessionKey());
     if (!raw) {
       activeProbs = new Set(allProbs);
       showUnused = false;
@@ -3373,6 +3803,20 @@ function makeCtx(pfx) {
   }
 
   function applyFilters() {
+    const bObj = _activeBundle();
+    if (bObj && typeof _v25ApplyLinkBundleFilters === 'function') {
+      if (!_scrollBound) {
+        const wrapEl = document.getElementById(pfx + '-wrap');
+        if (wrapEl) {
+          _scrollBound = true;
+          wrapEl.addEventListener('scroll', () => {
+            if (_activeBundle()) _v25ApplyLinkBundleFilters(pfx, _currentViewSpec(), syncGoodDevicesButton);
+          });
+        }
+      }
+      _v25ApplyLinkBundleFilters(pfx, _currentViewSpec(), syncGoodDevicesButton);
+      return;
+    }
     const q     = (document.getElementById(pfx + '-search')?.value || '').toLowerCase();
     const tbody = document.getElementById(pfx + '-tbody');
     if (!tbody) return;
@@ -3478,6 +3922,11 @@ function makeCtx(pfx) {
       });
     th.classList.add(sdir === 1 ? 'sa' : 'sd');
     th.setAttribute('aria-sort', directionName);
+    if (_activeBundle() && typeof _v25ApplyLinkBundleFilters === 'function') {
+      _v25ApplyLinkBundleFilters(pfx, _currentViewSpec(), syncGoodDevicesButton);
+      if (persist) saveSortState(pfx, col, th.dataset.sortKind || 'text', directionName);
+      return;
+    }
     const tbody = document.getElementById(pfx + '-tbody');
     const environments = [];
     let currentEnvironment = null, cur = null;
@@ -3591,12 +4040,1455 @@ function makeCtx(pfx) {
     });
   }
 
+  function _currentViewSpec() {
+    const qVal = (document.getElementById(pfx + '-search')?.value || '').trim();
+    return {
+      domain: pfx,
+      allProbs,
+      activeProbs: new Set(activeProbs),
+      showUnused,
+      showGoodDevices,
+      showMode,
+      badge,
+      query: qVal,
+      scol,
+      sdir,
+      collapsedDevs,
+    };
+  }
+
+  function resetToAttention() {
+    activeProbs = new Set(allProbs);
+    showUnused = false;
+    showGoodDevices = false;
+    showMode = 'problems';
+    badge = null;
+    collapsedDevs.clear();
+    const wrapEl = document.getElementById(pfx + '-wrap');
+    if (wrapEl) wrapEl.scrollTop = 0;
+    saveSessionState();
+    syncToolbarUi();
+    applyFilters();
+  }
+
+  function expandAllGroups() {
+    collapsedDevs.clear();
+    const tbody = document.getElementById(pfx + '-tbody');
+    if (tbody) {
+      Array.from(tbody.querySelectorAll('tr.grp')).forEach(g => g.classList.remove('collapsed'));
+      Array.from(tbody.querySelectorAll('tr:not(.grp):not(.link-env)')).forEach(r => r.classList.remove('grp-hidden'));
+    }
+    applyFilters();
+  }
+
+  function collapseAllGroups() {
+    const bObj = _activeBundle();
+    if (bObj && bObj.devices && Array.isArray(bObj.devices.hostname_s)) {
+      bObj.devices.hostname_s.forEach(idx => {
+        const hn = bObj.strings[idx] || '';
+        if (hn) collapsedDevs.add(hn);
+      });
+    }
+    applyFilters();
+  }
+
+  function revealMatchedGood() {
+    showGoodDevices = true;
+    saveSessionState();
+    syncToolbarUi();
+    applyFilters();
+  }
+
+  function getDisplayPlan() {
+    const bObj = _activeBundle();
+    if (bObj && typeof deriveDisplayPlan === 'function') {
+      return deriveDisplayPlan(bObj, _currentViewSpec());
+    }
+    return { matchedPorts: [], hiddenGoodHitCount: 0, hiddenAttentionCount: 0, totalPorts: 0 };
+  }
+
+  function buildExportCsvText(mode = 'all') {
+    const bObj = _activeBundle();
+    if (bObj && typeof _v25BuildLinkExportCsv === 'function') {
+      return _v25BuildLinkExportCsv(bObj, mode, _currentViewSpec());
+    }
+    return '';
+  }
+
+  function buildAttentionCsvText() {
+    const bObj = _activeBundle();
+    if (bObj && typeof _v25BuildLinkAttentionCsv === 'function') {
+      return _v25BuildLinkAttentionCsv(bObj);
+    }
+    return '';
+  }
+
+  function _clearInternalState() {
+    collapsedDevs.clear();
+  }
+
   return {
     filterBadge, toggleProblem, toggleUnused, toggleGoodDevices, toggleCollapseDevices,
     syncCollapseDevicesButton, onShowSelectChange, applyFilters, srt: doSort,
     downloadCsv, initCollapse, restoreSort, restoreSessionState,
+    resetToAttention, expandAllGroups, collapseAllGroups, revealMatchedGood,
+    getDisplayPlan, buildExportCsvText, buildAttentionCsvText, _clearInternalState,
   };
 }
+
+// -- v3.1.25 Pure-ASCII MDB1 Engine, VirtualTableController & RefreshCoordinator --
+const MAX_TOTAL_PAGE_TDS = 8000;
+
+function escapeHtml(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const _CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32Uint8(u8) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < u8.length; i++) {
+    crc = _CRC32_TABLE[(crc ^ u8[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+const _SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexSync(u8) {
+  const len = u8.length;
+  const bitHi = Math.floor((len * 8) / 0x100000000) >>> 0;
+  const bitLo = (len * 8) >>> 0;
+  const padLen = ((len + 9 + 63) & ~63);
+  const msg = new Uint8Array(padLen);
+  msg.set(u8);
+  msg[len] = 0x80;
+  const dv = new DataView(msg.buffer);
+  dv.setUint32(padLen - 8, bitHi, false);
+  dv.setUint32(padLen - 4, bitLo, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + _SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+const _DEFLATE_LEN_BASE = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+  35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const _DEFLATE_LEN_EXTRA = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+  3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const _DEFLATE_DIST_BASE = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+  257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const _DEFLATE_DIST_EXTRA = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+  7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+const _DEFLATE_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+function _buildHuffmanTree(lengths) {
+  const maxBits = 15;
+  const count = new Int32Array(maxBits + 1);
+  let maxLen = 0;
+  for (let i = 0; i < lengths.length; i++) {
+    const l = lengths[i];
+    if (l > 0) {
+      if (l > maxBits) throw new Error('Invalid Huffman bit length');
+      count[l]++;
+      if (l > maxLen) maxLen = l;
+    }
+  }
+  if (maxLen === 0) return { count, firstCode: new Int32Array(maxBits + 1), firstSym: new Int32Array(maxBits + 1), symbols: new Int32Array(0), maxLen: 0 };
+  const firstCode = new Int32Array(maxBits + 1);
+  const firstSym = new Int32Array(maxBits + 1);
+  const offsets = new Int32Array(maxBits + 1);
+  let code = 0, symIdx = 0;
+  for (let bits = 1; bits <= maxLen; bits++) {
+    code = (code + count[bits - 1]) << 1;
+    if (code + count[bits] > (1 << bits)) throw new Error('Oversubscribed Huffman tree');
+    firstCode[bits] = code;
+    firstSym[bits] = symIdx;
+    offsets[bits] = symIdx;
+    symIdx += count[bits];
+  }
+  const symbols = new Int32Array(symIdx);
+  for (let sym = 0; sym < lengths.length; sym++) {
+    const l = lengths[sym];
+    if (l > 0) symbols[offsets[l]++] = sym;
+  }
+  return { count, firstCode, firstSym, symbols, maxLen };
+}
+
+const _FIXED_LIT_TREE = (() => {
+  const lens = new Int32Array(288);
+  for (let i = 0; i <= 143; i++) lens[i] = 8;
+  for (let i = 144; i <= 255; i++) lens[i] = 9;
+  for (let i = 256; i <= 279; i++) lens[i] = 7;
+  for (let i = 280; i <= 287; i++) lens[i] = 8;
+  return _buildHuffmanTree(lens);
+})();
+
+const _FIXED_DIST_TREE = (() => {
+  const lens = new Int32Array(32);
+  lens.fill(5);
+  return _buildHuffmanTree(lens);
+})();
+
+function inflateRaw(compressedUint8, expectedLen) {
+  if (!(compressedUint8 instanceof Uint8Array)) throw new Error('inflateRaw expects Uint8Array');
+  if (!Number.isInteger(expectedLen) || expectedLen <= 0 || expectedLen > 134217728) {
+    throw new Error('Invalid expected raw length');
+  }
+  const out = new Uint8Array(expectedLen);
+  let outPos = 0;
+  let bytePos = 0;
+  let bitPos = 0;
+
+  function readBit() {
+    if (bytePos >= compressedUint8.length) throw new Error('Unexpected EOF in deflate stream');
+    const b = (compressedUint8[bytePos] >>> bitPos) & 1;
+    bitPos++;
+    if (bitPos === 8) { bitPos = 0; bytePos++; }
+    return b;
+  }
+
+  function readBits(n) {
+    let val = 0;
+    for (let i = 0; i < n; i++) val |= (readBit() << i);
+    return val >>> 0;
+  }
+
+  function decodeSym(tree) {
+    if (tree.maxLen === 0) throw new Error('Empty Huffman tree');
+    let code = 0;
+    for (let bits = 1; bits <= tree.maxLen; bits++) {
+      code = (code << 1) | readBit();
+      const first = tree.firstCode[bits];
+      const cnt = tree.count[bits];
+      if (cnt > 0 && code >= first && code - first < cnt) {
+        return tree.symbols[tree.firstSym[bits] + (code - first)];
+      }
+    }
+    throw new Error('Invalid Huffman code');
+  }
+
+  let bfinal = 0;
+  while (!bfinal) {
+    bfinal = readBit();
+    const btype = readBits(2);
+    if (btype === 3) throw new Error('Invalid deflate block type 3');
+    if (btype === 0) {
+      if (bitPos !== 0) { bitPos = 0; bytePos++; }
+      if (bytePos + 4 > compressedUint8.length) throw new Error('Truncated stored block header');
+      const len = compressedUint8[bytePos] | (compressedUint8[bytePos + 1] << 8);
+      const nlen = compressedUint8[bytePos + 2] | (compressedUint8[bytePos + 3] << 8);
+      bytePos += 4;
+      if ((len ^ nlen) !== 0xffff) throw new Error('Stored block LEN/NLEN mismatch');
+      if (bytePos + len > compressedUint8.length) throw new Error('Truncated stored block data');
+      if (outPos + len > expectedLen) throw new Error('Inflated output exceeds expectedLen');
+      out.set(compressedUint8.subarray(bytePos, bytePos + len), outPos);
+      bytePos += len;
+      outPos += len;
+    } else {
+      let litTree = _FIXED_LIT_TREE;
+      let distTree = _FIXED_DIST_TREE;
+      if (btype === 2) {
+        const hlit = readBits(5) + 257;
+        const hdist = readBits(5) + 1;
+        const hclen = readBits(4) + 4;
+        const clLens = new Int32Array(19);
+        for (let i = 0; i < hclen; i++) clLens[_DEFLATE_CL_ORDER[i]] = readBits(3);
+        const clTree = _buildHuffmanTree(clLens);
+        const allLens = new Int32Array(hlit + hdist);
+        let idx = 0;
+        while (idx < hlit + hdist) {
+          const s = decodeSym(clTree);
+          if (s < 16) {
+            allLens[idx++] = s;
+          } else if (s === 16) {
+            if (idx === 0) throw new Error('Repeat code 16 at start');
+            const rep = 3 + readBits(2);
+            const prev = allLens[idx - 1];
+            if (idx + rep > allLens.length) throw new Error('Code length overflow');
+            for (let k = 0; k < rep; k++) allLens[idx++] = prev;
+          } else if (s === 17) {
+            const rep = 3 + readBits(3);
+            if (idx + rep > allLens.length) throw new Error('Code length overflow');
+            idx += rep;
+          } else {
+            const rep = 11 + readBits(7);
+            if (idx + rep > allLens.length) throw new Error('Code length overflow');
+            idx += rep;
+          }
+        }
+        litTree = _buildHuffmanTree(allLens.subarray(0, hlit));
+        distTree = _buildHuffmanTree(allLens.subarray(hlit));
+      }
+      while (true) {
+        const sym = decodeSym(litTree);
+        if (sym < 256) {
+          if (outPos >= expectedLen) throw new Error('Inflated output exceeds expectedLen');
+          out[outPos++] = sym;
+        } else if (sym === 256) {
+          break;
+        } else {
+          const lIdx = sym - 257;
+          if (lIdx < 0 || lIdx >= _DEFLATE_LEN_BASE.length) throw new Error('Invalid length symbol');
+          const matchLen = _DEFLATE_LEN_BASE[lIdx] + readBits(_DEFLATE_LEN_EXTRA[lIdx]);
+          const dSym = decodeSym(distTree);
+          if (dSym < 0 || dSym >= _DEFLATE_DIST_BASE.length) throw new Error('Invalid distance symbol');
+          const dist = _DEFLATE_DIST_BASE[dSym] + readBits(_DEFLATE_DIST_EXTRA[dSym]);
+          if (dist > outPos) throw new Error('Distance before start of buffer');
+          if (outPos + matchLen > expectedLen) throw new Error('Inflated match exceeds expectedLen');
+          for (let k = 0; k < matchLen; k++) {
+            out[outPos] = out[outPos - dist];
+            outPos++;
+          }
+        }
+      }
+    }
+  }
+  if (outPos !== expectedLen) throw new Error('Inflated length mismatch');
+  if (bitPos !== 0) {
+    if ((compressedUint8[bytePos] >>> bitPos) !== 0) throw new Error('Non-zero trailing bits');
+    bytePos++;
+  }
+  if (bytePos !== compressedUint8.length) throw new Error('Trailing bytes after deflate stream');
+  return out;
+}
+
+function _parseMdb1Header(u8) {
+  if (!(u8 instanceof Uint8Array) || u8.byteLength <= 16) throw new Error('MDB1 buffer too short');
+  if (u8[0] !== 0x4d || u8[1] !== 0x44 || u8[2] !== 0x42 || u8[3] !== 0x31) {
+    throw new Error('Invalid MDB1 magic');
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const ver = dv.getUint8(4);
+  const flags = dv.getUint8(5);
+  const res = dv.getUint16(6, false);
+  const rawLen = dv.getUint32(8, false);
+  const rawCrc = dv.getUint32(12, false);
+  if (ver !== 1 || flags !== 0 || res !== 0) throw new Error('Unsupported MDB1 header fields');
+  if (rawLen <= 0 || rawLen > 134217728) throw new Error('MDB1 raw length out of bounds');
+  return { rawLen, rawCrc };
+}
+
+function _finalizeMdb1Raw(rawBytes, rawLen, rawCrc, expectedSha) {
+  if (rawBytes.byteLength !== rawLen) throw new Error('MDB1 raw length mismatch');
+  if (crc32Uint8(rawBytes) !== rawCrc) throw new Error('MDB1 CRC32 mismatch');
+  if (expectedSha) {
+    const gotSha = sha256HexSync(rawBytes);
+    if (gotSha !== String(expectedSha).toLowerCase()) throw new Error('MDB1 SHA-256 mismatch');
+  }
+  const txt = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+  const obj = JSON.parse(txt);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('MDB1 JSON root must be object');
+  return obj;
+}
+
+function decodeMdb1BytesSync(u8, expectedSha = null) {
+  const { rawLen, rawCrc } = _parseMdb1Header(u8);
+  const rawBytes = inflateRaw(u8.subarray(16), rawLen);
+  return _finalizeMdb1Raw(rawBytes, rawLen, rawCrc, expectedSha);
+}
+
+async function decodeMdb1Bytes(u8, expectedSha = null, opts = {}) {
+  const { rawLen, rawCrc } = _parseMdb1Header(u8);
+  const payload = u8.subarray(16);
+  if (!opts?.forcePureJs && typeof DecompressionStream === 'function') {
+    const pureVerified = inflateRaw(payload, rawLen);
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+    const writePromise = (async () => {
+      await writer.write(payload);
+      await writer.close();
+    })();
+    writePromise.catch(() => {});
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > rawLen) {
+          await reader.cancel().catch(() => {});
+          throw new Error('DecompressionStream output exceeded declared length');
+        }
+        chunks.push(value);
+      }
+      await writePromise;
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+    const streamOut = new Uint8Array(total);
+    let pos = 0;
+    for (const c of chunks) { streamOut.set(c, pos); pos += c.byteLength; }
+    if (streamOut.byteLength !== pureVerified.byteLength) throw new Error('Dual decoder length mismatch');
+    return _finalizeMdb1Raw(streamOut, rawLen, rawCrc, expectedSha);
+  }
+  const rawBytes = inflateRaw(payload, rawLen);
+  return _finalizeMdb1Raw(rawBytes, rawLen, rawCrc, expectedSha);
+}
+
+function _base64ToUint8(b64) {
+  const clean = String(b64 || '').replace(/\s+/g, '');
+  if (typeof Buffer !== 'undefined') {
+    const b = Buffer.from(clean, 'base64');
+    return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  }
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const _REASON_CODE_BITS = [
+  [1 << 0, 'DOWN'],
+  [1 << 1, 'BER_HIGH'],
+  [1 << 2, 'FLAP'],
+  [1 << 3, 'SIGNAL_BAD'],
+  [1 << 4, 'TEMP_HIGH'],
+  [1 << 5, 'UFM_UNHEALTHY'],
+  [1 << 6, 'NATIVE_OPTICAL_ALARM'],
+  [1 << 8, 'BER_WARN'],
+  [1 << 9, 'ERR_DELTA'],
+  [1 << 10, 'ERR_NONZERO'],
+  [1 << 11, 'UNPLANNED_UP'],
+  [1 << 12, 'NATIVE_OPTICAL_WARNING'],
+  [1 << 13, 'INVALID_BER'],
+  [1 << 14, 'COUNTER_UNCOMPARABLE'],
+  [1 << 15, 'UNPLANNED_UNKNOWN'],
+  [1 << 16, 'BER_MISSING_ONLINE'],
+];
+
+function _formatReasonCodesV25(rb) {
+  const out = [];
+  for (const [bit, code] of _REASON_CODE_BITS) {
+    if ((rb & bit) !== 0) out.push(code);
+  }
+  return out.join(';');
+}
+
+function sanitizeCsvCell(val) {
+  const s = String(val ?? '');
+  const trimmed = s.replace(/^[\s]+/, '');
+  let safe = s;
+  if (s !== '-' && trimmed.length > 0 && ('=+-@\t\r'.includes(trimmed[0]) || s[0] === '\t' || s[0] === '\r')) {
+    safe = "'" + s;
+  }
+  return '"' + safe.replace(/\r?\n/g, ' ').replace(/"/g, '""') + '"';
+}
+
+function _buildPortCellsFromBundle(bObj, pIdx) {
+  const s = idx => bObj.strings[idx] || '';
+  const devs = bObj.devices;
+  const ports = bObj.ports;
+  const dIdx = ports.dev_idx[pIdx];
+  const hn = s(devs.hostname_s[dIdx]);
+  const frontHdrs = bObj.headers?.front_headers || [];
+  const congHdrs = bObj.headers?.cong_headers || [];
+  const exportHdrs = bObj.headers?.export_headers || frontHdrs;
+  const congMap = new Map();
+  const congVals = ports.cong_cols_s[pIdx] || [];
+  congHdrs.forEach((ch, ci) => congMap.set(ch, s(congVals[ci] || 0)));
+  const deltaVals = (ports.delta_cols_s[pIdx] || []).map(x => s(x));
+
+  function valForHeader(h) {
+    if (h === 'Hostname') return hn;
+    if (h === 'Transceiver Temp') return s(ports.temp_s[pIdx]);
+    if (h === 'Interface') return s(ports.port_s[pIdx]);
+    if (h === 'Oper-Status' || h === 'State') return s(ports.oper_s[pIdx]);
+    if (h === 'Signal') return s(ports.signal_s[pIdx]);
+    if (h === 'Effective-BER') return s(ports.ber_s[pIdx]);
+    if (h === 'Effective-Error') return s(ports.err_s[pIdx]);
+    if (h === 'Carrier-Transitions' || h === 'Carrier-Down-Count' || h === 'Link-Downed') return s(ports.flap_s[pIdx]);
+    if (h === 'UFM_Unhealthy') return ports.ufm_unhealthy[pIdx] ? 'Yes' : 'No';
+    if (h === 'UFM_Condition') return s(ports.ufm_cond_s[pIdx]);
+    if (congMap.has(h)) return congMap.get(h);
+    return '-';
+  }
+
+  const frontCells = frontHdrs.map(valForHeader);
+  const displayCells = frontCells.concat(deltaVals);
+  let dCursor = 0;
+  const exportCells = exportHdrs.map(h => {
+    if (h === 'Hostname' || h === 'Transceiver Temp' || h === 'Interface' || h === 'Oper-Status'
+        || h === 'State' || h === 'Signal' || h === 'Effective-BER' || h === 'Effective-Error'
+        || h === 'Carrier-Transitions' || h === 'Carrier-Down-Count' || h === 'Link-Downed'
+        || h === 'UFM_Unhealthy' || h === 'UFM_Condition' || congMap.has(h)) {
+      return valForHeader(h);
+    }
+    return deltaVals[dCursor++] ?? '-';
+  });
+  return { hn, frontCells, displayCells, exportCells };
+}
+
+function _portReasonChipTags(rb, ufmUnh) {
+  const tags = [];
+  if (rb & 1) tags.push('down');
+  if (rb & ((1 << 1) | (1 << 8) | (1 << 13) | (1 << 16))) tags.push('ber');
+  if (rb & (1 << 2)) tags.push('flap');
+  if (rb & ((1 << 3) | (1 << 6) | (1 << 12))) tags.push('signal');
+  if (rb & (1 << 4)) tags.push('temp');
+  if ((rb & (1 << 5)) || ufmUnh) tags.push('unhealthy');
+  return tags;
+}
+
+function deriveDisplayPlan(bObj, spec) {
+  if (!bObj || !bObj.devices || !bObj.ports) {
+    return { matchedPorts: [], visibleGroups: [], unverifiedDevices: [], hiddenGoodHitCount: 0, hiddenAttentionCount: 0, totalPorts: 0 };
+  }
+  const s = idx => bObj.strings[idx] || '';
+  const devs = bObj.devices;
+  const ports = bObj.ports;
+  const q = String(spec.query || '').trim().toLowerCase();
+  const activeProbs = spec.activeProbs || new Set();
+  const allProbs = spec.allProbs || [];
+  const isDefaultProbs = activeProbs.size === allProbs.length;
+  const showUnused = Boolean(spec.showUnused);
+  const showGoodDevices = Boolean(spec.showGoodDevices);
+  const showMode = spec.showMode || 'problems';
+  const badge = spec.badge || null;
+  const scol = Number.isInteger(spec.scol) ? spec.scol : -1;
+  const sdir = spec.sdir === -1 ? -1 : 1;
+
+  const devOrder = [];
+  for (let d = 0; d < devs.count; d++) {
+    devOrder.push({
+      dIdx: d,
+      hostname: s(devs.hostname_s[d]),
+      env: (s(devs.env_s[d]) || 'production').toLowerCase(),
+      verdict: devs.verdict[d],
+      portOffset: devs.port_offset[d],
+      portCount: devs.port_count[d],
+      probCnt: devs.prob_cnt[d],
+      warnCnt: devs.warn_cnt[d],
+      isAllGood: devs.verdict[d] === 0 && devs.prob_cnt[d] === 0 && devs.warn_cnt[d] === 0 && devs.port_count[d] > 0,
+      isUnverified: devs.verdict[d] === 3 && devs.port_count[d] === 0,
+    });
+  }
+  devOrder.sort((a, b) => {
+    const envRankA = a.env === 'air' ? 0 : 1;
+    const envRankB = b.env === 'air' ? 0 : 1;
+    if (envRankA !== envRankB) return envRankA - envRankB;
+    const cmp = naturalCompare(a.hostname, b.hostname);
+    return (scol === 0 ? sdir * cmp : cmp) || (a.dIdx - b.dIdx);
+  });
+
+  const matchedPorts = [];
+  const visibleGroups = [];
+  const unverifiedDevices = [];
+  let hiddenGoodDevs = 0;
+  let hiddenAttentionCount = 0;
+
+  for (const dev of devOrder) {
+    if (dev.isUnverified) {
+      if (!q || dev.hostname.toLowerCase().includes(q)) unverifiedDevices.push(dev);
+      continue;
+    }
+    const devPortsMatched = [];
+    let devGoodSearchHit = false;
+
+    for (let k = 0; k < dev.portCount; k++) {
+      const pIdx = dev.portOffset + k;
+      const portName = s(ports.port_s[pIdx]);
+      const sev = ports.severity[pIdx];
+      const rb = ports.reason_bits[pIdx];
+      const isUnused = ports.is_unused[pIdx] === 1;
+      const isNew = ports.is_new[pIdx] === 1;
+      const ufmUnh = ports.ufm_unhealthy[pIdx] === 1;
+      const isAttention = (sev === 1 || sev === 2);
+
+      const matchQ = !q || dev.hostname.toLowerCase().includes(q) || portName.toLowerCase().includes(q);
+      if (!matchQ) continue;
+
+      if (badge === 'new' && !isNew) continue;
+      if (badge === 'same' && isNew) continue;
+      if (showMode === 'changes' && !isNew) continue;
+
+      if (showMode === 'all' && activeProbs.size === 0) {
+        if (isUnused && !showUnused) continue;
+        if (dev.isAllGood && !showGoodDevices && !isAttention) {
+          devGoodSearchHit = true;
+          continue;
+        }
+        devPortsMatched.push(pIdx);
+        continue;
+      }
+
+      if (isAttention) {
+        const chipTags = _portReasonChipTags(rb, ufmUnh);
+        const nonChipWarn = (rb & ((1 << 9) | (1 << 10) | (1 << 11) | (1 << 14) | (1 << 15))) !== 0;
+        let passProb = false;
+        if (isUnused) {
+          passProb = isDefaultProbs || showUnused || chipTags.some(t => activeProbs.has(t));
+        } else if (chipTags.length > 0) {
+          passProb = chipTags.some(t => activeProbs.has(t));
+        } else if (nonChipWarn) {
+          passProb = activeProbs.size > 0;
+        }
+        if (passProb) {
+          devPortsMatched.push(pIdx);
+        } else {
+          hiddenAttentionCount++;
+        }
+      } else {
+        if (isUnused) {
+          if (showUnused) {
+            if (dev.isAllGood && !showGoodDevices) devGoodSearchHit = true;
+            else devPortsMatched.push(pIdx);
+          }
+        } else if (dev.isAllGood) {
+          if (showGoodDevices) devPortsMatched.push(pIdx);
+          else devGoodSearchHit = true;
+        }
+      }
+    }
+
+    if (devGoodSearchHit && devPortsMatched.length === 0) hiddenGoodDevs++;
+
+    if (devPortsMatched.length > 0 || (dev.isAllGood && showGoodDevices && (!q || dev.hostname.toLowerCase().includes(q)))) {
+      devPortsMatched.sort((ia, ib) => {
+        if (scol > 0) {
+          const ca = _buildPortCellsFromBundle(bObj, ia).displayCells[scol] || '';
+          const cb = _buildPortCellsFromBundle(bObj, ib).displayCells[scol] || '';
+          const c = naturalCompare(ca, cb) * sdir;
+          if (c) return c;
+        }
+        const pa = s(ports.port_s[ia]), pb = s(ports.port_s[ib]);
+        const nc = naturalCompare(pa, pb);
+        if (nc) return nc;
+        return ports.orig_idx[ia] - ports.orig_idx[ib];
+      });
+      visibleGroups.push({ dev, portIndices: devPortsMatched });
+      for (const pIdx of devPortsMatched) {
+        const portName = s(ports.port_s[pIdx]);
+        matchedPorts.push({
+          pIdx,
+          dIdx: dev.dIdx,
+          hostname: dev.hostname,
+          environment: dev.env,
+          port: portName,
+          entityKey: `${dev.env}|${dev.hostname}|${portName}`,
+        });
+      }
+    }
+  }
+
+  return {
+    matchedPorts,
+    visibleGroups,
+    unverifiedDevices,
+    hiddenGoodHitCount: hiddenGoodDevs,
+    hiddenAttentionCount,
+    totalPorts: ports.count,
+  };
+}
+
+function _ensurePanelBanner(panelEl, bannerId) {
+  let el = document.getElementById(bannerId);
+  if (!el && panelEl) {
+    el = document.createElement('div');
+    el.setAttribute('id', bannerId);
+    el.className = 'v25-filter-banner hidden';
+    panelEl.appendChild(el);
+  }
+  return el;
+}
+
+function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
+  const bObj = RefreshCoordinator.getBundle(pfx);
+  if (!bObj) return;
+  const tbody = document.getElementById(pfx + '-tbody');
+  const tbl = document.getElementById(pfx + '-tbl');
+  const panel = document.getElementById('panel-' + pfx);
+  if (!tbody || !tbl) return;
+
+  const frontHdrs = bObj.headers?.front_headers || [];
+  const diffHdrs = bObj.headers?.diff_headers || [];
+  const colCount = Math.max(1, frontHdrs.length + diffHdrs.length);
+  if (tbl.tHead && frontHdrs.length > 0 && diffHdrs.length === 0) {
+    const curThs = tbl.tHead.querySelectorAll('th').length;
+    if (curThs !== colCount) {
+      tbl.tHead.innerHTML = '<tr>' + frontHdrs.map(
+        (h, idx) => `<th class="sc th-lm-basic" data-sort-kind="text" aria-sort="none" onclick="srt(this,${idx})">${escapeHtml(h)}</th>`
+      ).join('') + '</tr>';
+    }
+  }
+
+  const cacheKey = `${pfx}|${spec.query}|${Array.from(spec.activeProbs).sort().join(',')}|${spec.showUnused}|${spec.showGoodDevices}|${spec.showMode}|${spec.badge}|${spec.scol}|${spec.sdir}`;
+  let plan = RefreshCoordinator._getSearchCache(cacheKey);
+  if (!plan) {
+    plan = deriveDisplayPlan(bObj, spec);
+    RefreshCoordinator._setSearchCache(cacheKey, plan);
+  }
+
+  if (typeof syncGoodBtnFn === 'function') {
+    syncGoodBtnFn(Number(bObj.summary?.good_devices || 0));
+  }
+
+  const customBanner = _ensurePanelBanner(panel, pfx + '-custom-filter-banner');
+  if (customBanner) {
+    if (plan.hiddenAttentionCount > 0) {
+      customBanner.classList.remove('hidden');
+      customBanner.textContent = `Custom filter active - Hiding ${plan.hiddenAttentionCount} attention items - [Reset to Default Attention]`;
+    } else {
+      customBanner.classList.add('hidden');
+      customBanner.textContent = '';
+    }
+  }
+
+  const hiddenGoodBanner = _ensurePanelBanner(panel, pfx + '-hidden-good-banner');
+  if (hiddenGoodBanner) {
+    if (spec.query && plan.matchedPorts.length === 0 && plan.hiddenGoodHitCount > 0) {
+      hiddenGoodBanner.classList.remove('hidden');
+      hiddenGoodBanner.textContent = `0 attention items matched "${spec.query}" - ${plan.hiddenGoodHitCount} healthy device(s) matched in hidden Good - [Reveal Matched Good]`;
+    } else {
+      hiddenGoodBanner.classList.add('hidden');
+      hiddenGoodBanner.textContent = '';
+    }
+  }
+
+  const flatItems = [];
+  let prevEnv = null;
+  for (const unv of plan.unverifiedDevices) {
+    if (unv.env !== prevEnv) {
+      flatItems.push({ kind: 'env', env: unv.env, tdCost: 1 });
+      prevEnv = unv.env;
+    }
+    flatItems.push({ kind: 'unverified', dev: unv, tdCost: 1 });
+  }
+  for (const grp of plan.visibleGroups) {
+    if (grp.dev.env !== prevEnv) {
+      flatItems.push({ kind: 'env', env: grp.dev.env, tdCost: 1 });
+      prevEnv = grp.dev.env;
+    }
+    const isCollapsed = spec.collapsedDevs?.has(grp.dev.hostname);
+    flatItems.push({ kind: 'grp', dev: grp.dev, collapsed: isCollapsed, tdCost: 1 });
+    if (!isCollapsed) {
+      for (const pIdx of grp.portIndices) {
+        flatItems.push({ kind: 'port', dev: grp.dev, pIdx, tdCost: colCount });
+      }
+    }
+  }
+
+  tbody.innerHTML = '';
+  const otherTds = document.querySelectorAll('td').length;
+  const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
+  const wrapEl = document.getElementById(pfx + '-wrap');
+  const scrollTop = Math.max(0, Number(wrapEl?.scrollTop || 0));
+  const rowHeight = 28;
+  const totalFlat = flatItems.length;
+  let startIdx = Math.min(totalFlat, Math.max(0, Math.floor(scrollTop / rowHeight)));
+
+  const reserveSpacerTds = 2;
+  const rowBudget = Math.max(0, maxAvailable - reserveSpacerTds);
+  let usedTds = 0;
+  let endIdx = startIdx;
+  while (endIdx < totalFlat && usedTds + flatItems[endIdx].tdCost <= rowBudget) {
+    usedTds += flatItems[endIdx].tdCost;
+    endIdx++;
+  }
+  while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
+    startIdx--;
+    usedTds += flatItems[startIdx].tdCost;
+  }
+
+  const htmlRows = [];
+  if (startIdx > 0 && usedTds + 1 <= maxAvailable) {
+    htmlRows.push(`<tr class="virtual-spacer-top"><td colspan="${colCount}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
+    usedTds += 1;
+  }
+  for (let i = startIdx; i < endIdx; i++) {
+    const it = flatItems[i];
+    if (it.kind === 'env') {
+      const label = it.env === 'air' ? 'AIR' : 'Production';
+      htmlRows.push(`<tr class="link-env" data-environment="${escapeHtml(it.env)}"><td colspan="${colCount}">${label}</td></tr>`);
+    } else if (it.kind === 'unverified') {
+      htmlRows.push(
+        `<tr class="grp grp-unverified" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}">` +
+        `<td colspan="${colCount}"><span class="grp-title">${escapeHtml(it.dev.hostname)}</span> ` +
+        `<span class="badge-stale">UNVERIFIED / Collection Missing (0 measured ports)</span></td></tr>`
+      );
+    } else if (it.kind === 'grp') {
+      const cls = it.collapsed ? 'grp collapsed' : 'grp';
+      htmlRows.push(
+        `<tr class="${cls}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-sort-value="${escapeHtml(it.dev.hostname)}">` +
+        `<td colspan="${colCount}"><span class="grp-title">${escapeHtml(it.dev.hostname)}</span> ` +
+        `<span class="grp-pill">Problems: ${it.dev.probCnt} | Warnings: ${it.dev.warnCnt}</span></td></tr>`
+      );
+    } else {
+      const built = _buildPortCellsFromBundle(bObj, it.pIdx);
+      const sev = bObj.ports.severity[it.pIdx];
+      const portStr = bObj.strings[bObj.ports.port_s[it.pIdx]] || '';
+      const rowCls = sev === 2 ? 'r-prob' : (sev === 1 ? 'r-warn' : 'r-good');
+      const tds = built.displayCells.map(v => `<td>${escapeHtml(v)}</td>`).join('');
+      htmlRows.push(
+        `<tr class="${rowCls}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-port="${escapeHtml(portStr)}">${tds}</tr>`
+      );
+    }
+  }
+  if (endIdx < totalFlat && usedTds + 1 <= maxAvailable) {
+    htmlRows.push(`<tr class="virtual-spacer-bottom"><td colspan="${colCount}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
+  }
+  tbody.innerHTML = htmlRows.join('');
+
+  const rowInfo = document.getElementById(pfx + '-row-info');
+  if (rowInfo) {
+    rowInfo.innerHTML = `<span class="row-vis">${plan.matchedPorts.length}</span> / <span class="row-total">${plan.totalPorts}</span> ports`;
+  }
+}
+
+function _v25BuildLinkAttentionCsv(bObj) {
+  const cacheKey = `attn:${bObj.domain}:${bObj.ports?.count || 0}:${bObj.devices?.count || 0}`;
+  const cached = RefreshCoordinator._getExportCache(cacheKey);
+  if (cached) return cached;
+
+  const s = idx => bObj.strings[idx] || '';
+  const exportHdrs = bObj.headers?.export_headers || bObj.headers?.front_headers || [];
+  const fullHdrs = ['Record_Type', 'Severity', 'Port_Plan', 'Attention_Reasons', 'Optical_Evidence', ...exportHdrs];
+  const lines = [fullHdrs.map(sanitizeCsvCell).join(',')];
+
+  const devs = bObj.devices;
+  const ports = bObj.ports;
+  const orderedDevs = [];
+  for (let d = 0; d < devs.count; d++) {
+    orderedDevs.push({
+      dIdx: d,
+      hostname: s(devs.hostname_s[d]),
+      env: (s(devs.env_s[d]) || 'production').toLowerCase(),
+      verdict: devs.verdict[d],
+      portOffset: devs.port_offset[d],
+      portCount: devs.port_count[d],
+    });
+  }
+  orderedDevs.sort((a, b) => {
+    const ea = a.env === 'air' ? 0 : 1;
+    const eb = b.env === 'air' ? 0 : 1;
+    if (ea !== eb) return ea - eb;
+    return naturalCompare(a.hostname, b.hostname) || (a.dIdx - b.dIdx);
+  });
+
+  for (const dev of orderedDevs) {
+    if (dev.portCount === 0) continue;
+    const attnIndices = [];
+    for (let k = 0; k < dev.portCount; k++) {
+      const pIdx = dev.portOffset + k;
+      const sev = ports.severity[pIdx];
+      if (sev === 1 || sev === 2) attnIndices.push(pIdx);
+    }
+    attnIndices.sort((ia, ib) => {
+      const nc = naturalCompare(s(ports.port_s[ia]), s(ports.port_s[ib]));
+      return nc || (ports.orig_idx[ia] - ports.orig_idx[ib]);
+    });
+    for (const pIdx of attnIndices) {
+      const sev = ports.severity[pIdx];
+      const rb = ports.reason_bits[pIdx];
+      const isUnused = ports.is_unused[pIdx] === 1;
+      const optEv = s(ports.optical_ev_s[pIdx]);
+      const built = _buildPortCellsFromBundle(bObj, pIdx);
+      const row = [
+        'port_attention',
+        sev === 2 ? 'Problem' : 'Warning',
+        isUnused ? 'Unused' : 'Planned',
+        _formatReasonCodesV25(rb),
+        optEv,
+        ...built.exportCells,
+      ];
+      lines.push(row.map(sanitizeCsvCell).join(','));
+    }
+  }
+
+  for (const dev of orderedDevs) {
+    if (dev.verdict === 3 && dev.portCount === 0) {
+      const bizCells = exportHdrs.map(h => {
+        if (h === 'Hostname') return dev.hostname;
+        return '-';
+      });
+      const row = ['device_unverified', 'Unverified', '-', 'UNVERIFIED_ZERO_PORT', '', ...bizCells];
+      lines.push(row.map(sanitizeCsvCell).join(','));
+    }
+  }
+
+  const out = '\ufeff' + lines.join('\r\n');
+  RefreshCoordinator._setExportCache(cacheKey, out);
+  return out;
+}
+
+function _v25BuildLinkExportCsv(bObj, mode, viewSpec) {
+  const exportHdrs = bObj.headers?.export_headers || bObj.headers?.front_headers || [];
+  const lines = [exportHdrs.map(sanitizeCsvCell).join(',')];
+  const s = idx => bObj.strings[idx] || '';
+  const devs = bObj.devices;
+  const ports = bObj.ports;
+
+  if (mode === 'current' && viewSpec) {
+    const plan = deriveDisplayPlan(bObj, viewSpec);
+    for (const mp of plan.matchedPorts) {
+      lines.push(_buildPortCellsFromBundle(bObj, mp.pIdx).exportCells.map(sanitizeCsvCell).join(','));
+    }
+    return '\ufeff' + lines.join('\r\n');
+  }
+
+  for (let pIdx = 0; pIdx < ports.count; pIdx++) {
+    const sev = ports.severity[pIdx];
+    if (mode === 'problems' && sev !== 2) continue;
+    lines.push(_buildPortCellsFromBundle(bObj, pIdx).exportCells.map(sanitizeCsvCell).join(','));
+  }
+  void s; void devs;
+  return '\ufeff' + lines.join('\r\n');
+}
+
+// -- Link Validation v3.1.25 Bundle Engine --
+const _topoExpandedCategories = {
+  'etop-topo': new Set(['miswired', 'down', 'undefined', 'unchecked']),
+  'itop-topo': new Set(['miswired', 'down', 'undefined', 'unchecked']),
+};
+
+function _topoSlug(cat) {
+  const c = String(cat || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (c === 'down_links' || c === 'missing' || c === 'missing_links') return 'down';
+  if (c === 'loose_matching_links' || c === 'loose_match') return 'loose_matching';
+  if (c === 'matching_links') return 'matching';
+  if (c === 'miswired_links') return 'miswired';
+  if (c === 'undefined_links') return 'undefined';
+  if (c === 'unchecked_links') return 'unchecked';
+  return c;
+}
+
+const _TOPO_CAT_ORDER = ['matching', 'loose_matching', 'miswired', 'down', 'undefined', 'unchecked'];
+
+function getTopologyDisplayPlan(prefix) {
+  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const bObj = RefreshCoordinator.getBundle(dom);
+  if (!bObj || !bObj.rows) {
+    return { matchedRows: [], hiddenLooseHitCount: 0, hiddenMatchingHitCount: 0, headers: [] };
+  }
+  const s = idx => bObj.strings[idx] || '';
+  const expanded = _topoExpandedCategories[prefix] || new Set(['miswired', 'down', 'undefined', 'unchecked']);
+  const searchInput = document.getElementById(prefix + '-search');
+  const q = String(searchInput?.value || '').trim().toLowerCase();
+  const catFilter = document.getElementById(prefix + '-category')?.value || 'all';
+  const statusFilter = document.getElementById(prefix + '-status')?.value || 'all';
+
+  const allItems = [];
+  for (let i = 0; i < bObj.rows.count; i++) {
+    const cat = s(bObj.rows.category_s[i]);
+    const slug = _topoSlug(cat);
+    const env = s(bObj.rows.env_s[i]) || 'production';
+    const st = s(bObj.rows.status_s[i]);
+    const cells = (bObj.rows.cells_s[i] || []).map(x => s(x));
+    allItems.push({ idx: i, category: cat, categorySlug: slug, environment: env, status: st, cells, searchBlob: cells.join(' ').toLowerCase() });
+  }
+  allItems.sort((a, b) => {
+    const ea = a.environment === 'air' ? 0 : 1;
+    const eb = b.environment === 'air' ? 0 : 1;
+    if (ea !== eb) return ea - eb;
+    const ca = _TOPO_CAT_ORDER.indexOf(a.categorySlug);
+    const cb = _TOPO_CAT_ORDER.indexOf(b.categorySlug);
+    if (ca !== cb) return (ca < 0 ? 99 : ca) - (cb < 0 ? 99 : cb);
+    return a.idx - b.idx;
+  });
+
+  const matchedRows = [];
+  let hiddenLooseHitCount = 0;
+  let hiddenMatchingHitCount = 0;
+
+  for (const row of allItems) {
+    if (catFilter !== 'all' && _topoSlug(catFilter) !== row.categorySlug) continue;
+    if (statusFilter !== 'all' && statusFilter !== row.status) continue;
+    if (q && !row.searchBlob.includes(q)) continue;
+    if (!expanded.has(row.categorySlug)) {
+      if (row.categorySlug === 'loose_matching') hiddenLooseHitCount++;
+      else if (row.categorySlug === 'matching') hiddenMatchingHitCount++;
+      continue;
+    }
+    matchedRows.push(row);
+  }
+  return { matchedRows, hiddenLooseHitCount, hiddenMatchingHitCount, headers: bObj.headers || [] };
+}
+
+function _filterTopologyWithBundleV25(prefix) {
+  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const bObj = RefreshCoordinator.getBundle(dom);
+  if (!bObj || !bObj.rows) return false;
+  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
+  if (!panel) return false;
+
+  const plan = getTopologyDisplayPlan(prefix);
+  const banner = _ensurePanelBanner(panel, prefix + '-hidden-hit-banner');
+  const q = String(document.getElementById(prefix + '-search')?.value || '').trim();
+  if (banner) {
+    const hiddenTotal = plan.hiddenLooseHitCount + plan.hiddenMatchingHitCount;
+    if (q && hiddenTotal > 0) {
+      banner.classList.remove('hidden');
+      banner.textContent = `${hiddenTotal} verified link(s) matched "${q}" in collapsed categories - [Reveal Matched Good]`;
+    } else {
+      banner.classList.add('hidden');
+      banner.textContent = '';
+    }
+  }
+
+  const tbodies = Array.from(panel.querySelectorAll('tbody')).filter(
+    tb => !tb.dataset.bundleDomain || tb.dataset.bundleDomain === dom
+  );
+  tbodies.forEach(tb => { tb.innerHTML = ''; });
+  const hdrs = plan.headers;
+  const colCount = Math.max(1, hdrs.length);
+  panel.querySelectorAll('table.topo-tbl').forEach(tbl => {
+    if (tbl.tHead && hdrs.length > 0 && tbl.tHead.querySelectorAll('th').length !== colCount) {
+      tbl.tHead.innerHTML = '<tr>' + hdrs.map(h => `<th class="th-val-src">${escapeHtml(h)}</th>`).join('') + '</tr>';
+    }
+  });
+
+  if (tbodies.length === 0) return true;
+  const targetTb = tbodies[0];
+  const otherTds = document.querySelectorAll('td').length;
+  const budget = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds - 2);
+  let usedTds = 0;
+  let prevCat = null;
+  const htmlRows = [];
+  for (const r of plan.matchedRows) {
+    if (r.categorySlug !== prevCat) {
+      if (usedTds + 1 > budget) break;
+      htmlRows.push(`<tr class="lst-cat" data-category="${escapeHtml(r.categorySlug)}"><td colspan="${colCount}">${escapeHtml(r.category)}</td></tr>`);
+      usedTds += 1;
+      prevCat = r.categorySlug;
+    }
+    if (usedTds + colCount > budget) break;
+    htmlRows.push(
+      `<tr class="topo-row" data-category="${escapeHtml(r.categorySlug)}" data-status="${escapeHtml(r.status)}">` +
+      r.cells.map(c => `<td>${escapeHtml(c)}</td>`).join('') +
+      `</tr>`
+    );
+    usedTds += colCount;
+  }
+  targetTb.innerHTML = htmlRows.join('');
+  return true;
+}
+
+function _toggleTopologyChipV25(prefix, categorySlug, button) {
+  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  if (!RefreshCoordinator.getBundle(dom)) return false;
+  const slug = _topoSlug(categorySlug);
+  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
+  const next = !set.has(slug);
+  if (next) set.add(slug); else set.delete(slug);
+  if (button) {
+    button.setAttribute('aria-pressed', next ? 'true' : 'false');
+    button.classList.toggle('showing', next);
+  }
+  _filterTopologyWithBundleV25(prefix);
+  return true;
+}
+
+function _toggleTopologyCategoryV25(prefix, catRow) {
+  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  if (!RefreshCoordinator.getBundle(dom)) return false;
+  const slug = _topoSlug(catRow?.dataset?.category || '');
+  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
+  if (set.has(slug)) set.delete(slug); else set.add(slug);
+  _filterTopologyWithBundleV25(prefix);
+  return true;
+}
+
+function _resetTopologyViewState(prefix) {
+  _topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']);
+}
+
+function buildTopologyCsvText(prefix, mode = 'attention') {
+  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const bObj = RefreshCoordinator.getBundle(dom);
+  if (!bObj || !bObj.rows) return '';
+  const s = idx => bObj.strings[idx] || '';
+  const hdrs = bObj.headers || [];
+  const lines = [hdrs.map(sanitizeCsvCell).join(',')];
+  for (let i = 0; i < bObj.rows.count; i++) {
+    const slug = _topoSlug(s(bObj.rows.category_s[i]));
+    if (mode === 'loose' && slug !== 'loose_matching') continue;
+    if (mode === 'attention' && !['miswired', 'down', 'undefined', 'unchecked'].includes(slug)) continue;
+    const cells = (bObj.rows.cells_s[i] || []).map(x => s(x));
+    lines.push(cells.map(sanitizeCsvCell).join(','));
+  }
+  return '\ufeff' + lines.join('\r\n');
+}
+
+function downloadTopologyCsv(prefix, mode = 'attention') {
+  const csv = buildTopologyCsvText(prefix, mode);
+  if (!csv) return;
+  const a = Object.assign(document.createElement('a'), {
+    href: URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })),
+    download: `${prefix}-${mode}.csv`,
+  });
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+const _TAB_TO_BUNDLE_DOMAIN = {
+  ztp: 'ztp',
+  eth: 'switch_status',
+  etop: 'eth_val',
+  spx: 'spx',
+  itop: 'ib_val',
+  ibl: 'ibl',
+  nvl: 'nvl',
+  p2p: 'topology',
+  air: 'topology',
+};
+
+function _unmountInactivePanelTables(activeTab) {
+  for (const dom of ['spx', 'ibl', 'nvl']) {
+    if (dom !== activeTab && RefreshCoordinator.getBundle(dom)) {
+      const tb = document.getElementById(dom + '-tbody');
+      if (tb) tb.innerHTML = '';
+    }
+  }
+  for (const [tab, dom] of [['etop', 'eth_val'], ['itop', 'ib_val']]) {
+    if (tab !== activeTab && RefreshCoordinator.getBundle(dom)) {
+      const p = document.getElementById('panel-' + tab);
+      if (p) p.querySelectorAll('tbody').forEach(tb => { tb.innerHTML = ''; });
+    }
+  }
+}
+
+function _remountActivePanelTable(activeTab) {
+  if (activeTab === 'spx' || activeTab === 'ibl' || activeTab === 'nvl') {
+    if (RefreshCoordinator.getBundle(activeTab)) {
+      const ctx = activeTab === 'spx' ? spx : (activeTab === 'ibl' ? ibl : nvl);
+      ctx.applyFilters();
+    }
+  } else if (activeTab === 'etop') {
+    if (RefreshCoordinator.getBundle('eth_val')) _filterTopologyWithBundleV25('etop-topo');
+  } else if (activeTab === 'itop') {
+    if (RefreshCoordinator.getBundle('ib_val')) _filterTopologyWithBundleV25('itop-topo');
+  }
+}
+
+const RefreshCoordinator = (() => {
+  let currentSummary = null;
+  let currentIdentity = null;
+  let currentPrincipal = null;
+  let authHalted = false;
+  const decodedBundles = new Map();
+  const domainShaMap = new Map();
+  const searchCache = new Map();
+  const exportCache = new Map();
+  const inFlightControllers = new Set();
+
+  function _idSignature(sumDoc) {
+    if (!sumDoc || typeof sumDoc !== 'object') return '';
+    return `${sumDoc.state || 'active'}|${sumDoc.project ?? ''}|${sumDoc.scope ?? ''}|${sumDoc.activation_epoch ?? 0}`;
+  }
+
+  function bootstrapFromDom() {
+    const manifestEl = document.getElementById('monitor-summary-manifest');
+    if (manifestEl && manifestEl.textContent.trim()) {
+      try {
+        currentSummary = JSON.parse(manifestEl.textContent);
+        currentIdentity = _idSignature(currentSummary);
+      } catch (_e) {
+        currentSummary = null;
+      }
+    }
+    if (window.location?.protocol === 'file:') {
+      const topbar = document.getElementById('topbar');
+      if (topbar && !document.getElementById('monitor-offline-badge')) {
+        const badge = document.createElement('span');
+        badge.setAttribute('id', 'monitor-offline-badge');
+        badge.className = 'offline-snapshot-badge';
+        badge.textContent = 'Offline Snapshot';
+        topbar.appendChild(badge);
+      }
+    }
+    const initDom = _TAB_TO_BUNDLE_DOMAIN[activeTabName()];
+    if (initDom) _hydrateFromEmbeddedSync(initDom);
+  }
+
+  function _hydrateFromEmbeddedSync(dom) {
+    if (decodedBundles.has(dom)) return true;
+    const tag = document.getElementById('bundle-' + dom);
+    if (!tag || !tag.textContent.trim()) return false;
+    const tagSha = tag.getAttribute('data-content-sha256') || '';
+    const sumSha = currentSummary?.domains?.[dom]?.content_sha256;
+    if (sumSha && tagSha && sumSha !== tagSha) return false;
+    try {
+      const u8 = _base64ToUint8(tag.textContent);
+      const obj = decodeMdb1BytesSync(u8, tagSha || null);
+      decodedBundles.set(dom, obj);
+      if (tagSha) domainShaMap.set(dom, tagSha);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function purgeAllState() {
+    for (const ctrl of Array.from(inFlightControllers)) {
+      try { ctrl.abort(); } catch (_e) {}
+    }
+    inFlightControllers.clear();
+    decodedBundles.clear();
+    domainShaMap.clear();
+    searchCache.clear();
+    exportCache.clear();
+    Array.from(document.querySelectorAll('script[type="application/x-mdb1-base64"]')).forEach(el => {
+      el.textContent = '';
+    });
+    Array.from(document.querySelectorAll('tbody')).forEach(tb => { tb.innerHTML = ''; });
+    Array.from(document.querySelectorAll('td')).forEach(td => {
+      if (td.parentNode) td.parentNode.removeChild(td);
+    });
+  }
+
+  function _updateObservedMetaInPlace(sumDoc) {
+    if (!sumDoc?.domains) return;
+    for (const dom of ['spx', 'ibl', 'nvl']) {
+      const dInfo = sumDoc.domains[dom];
+      if (!dInfo?.observed_at) continue;
+      const metaEl = document.querySelector(`#${dom}-topbar .link-meta`);
+      if (metaEl) {
+        metaEl.innerHTML = `Latest Snapshot: <strong>${escapeHtml(dInfo.observed_at)}</strong>`;
+      }
+    }
+  }
+
+  async function _fetchAndInstallDomainBin(dom, dInfo, allow404Retry = true) {
+    if (!dInfo?.bundle || !dInfo?.content_sha256) return false;
+    const ctrl = new AbortController();
+    inFlightControllers.add(ctrl);
+    try {
+      const resp = await fetch(dInfo.bundle, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        authHalted = true;
+        purgeAllState();
+        return false;
+      }
+      if (resp.status === 404 && allow404Retry) {
+        const sumResp = await fetch('data/summary.json', { credentials: 'same-origin', cache: 'no-store' });
+        if (sumResp.status === 401 || sumResp.status === 403) {
+          authHalted = true;
+          purgeAllState();
+          return false;
+        }
+        if (sumResp.ok) {
+          const freshSum = await sumResp.json();
+          const freshSig = _idSignature(freshSum);
+          if (currentIdentity && freshSig !== currentIdentity) {
+            currentSummary = freshSum;
+            currentIdentity = freshSig;
+            purgeAllState();
+            return false;
+          }
+          currentSummary = freshSum;
+          currentIdentity = freshSig;
+          const freshDom = freshSum?.domains?.[dom];
+          if (freshDom?.bundle && freshDom?.content_sha256) {
+            return await _fetchAndInstallDomainBin(dom, freshDom, false);
+          }
+        }
+        return false;
+      }
+      if (!resp.ok) return false;
+      const ab = await resp.arrayBuffer();
+      const obj = await decodeMdb1Bytes(new Uint8Array(ab), dInfo.content_sha256);
+      decodedBundles.set(dom, obj);
+      domainShaMap.set(dom, dInfo.content_sha256);
+      searchCache.clear();
+      exportCache.clear();
+      _remountActivePanelTable(activeTabName());
+      return true;
+    } finally {
+      inFlightControllers.delete(ctrl);
+    }
+  }
+
+  async function ensureActiveTabHydrated() {
+    const tab = activeTabName();
+    const dom = _TAB_TO_BUNDLE_DOMAIN[tab];
+    if (!dom) return false;
+    if (decodedBundles.has(dom)) {
+      _remountActivePanelTable(tab);
+      return true;
+    }
+    if (_hydrateFromEmbeddedSync(dom)) {
+      _remountActivePanelTable(tab);
+      return true;
+    }
+    if (window.location?.protocol === 'file:') return false;
+    const dInfo = currentSummary?.domains?.[dom];
+    if (dInfo?.bundle && dInfo?.content_sha256) {
+      return await _fetchAndInstallDomainBin(dom, dInfo, true);
+    }
+    return false;
+  }
+
+  async function pollSummaryNow() {
+    if (window.location?.protocol === 'file:') return false;
+    const ctrl = new AbortController();
+    inFlightControllers.add(ctrl);
+    let resp;
+    try {
+      resp = await fetch('data/summary.json', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+    } finally {
+      inFlightControllers.delete(ctrl);
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      authHalted = true;
+      purgeAllState();
+      return false;
+    }
+    if (!resp.ok) return false;
+    const principal = resp.headers?.get?.('x-authenticated-principal') || null;
+    if (currentPrincipal && principal && principal !== currentPrincipal) {
+      currentPrincipal = principal;
+      purgeAllState();
+      return false;
+    }
+    if (principal) currentPrincipal = principal;
+
+    const nextSum = await resp.json();
+    const nextSig = _idSignature(nextSum);
+    if (nextSum?.state === 'unbound' || !nextSum?.project || (currentIdentity && nextSig !== currentIdentity)) {
+      currentSummary = nextSum;
+      currentIdentity = nextSig;
+      purgeAllState();
+      return false;
+    }
+    currentSummary = nextSum;
+    currentIdentity = nextSig;
+    _updateObservedMetaInPlace(nextSum);
+
+    const activeDom = _TAB_TO_BUNDLE_DOMAIN[activeTabName()];
+    const candidateDoms = new Set(decodedBundles.keys());
+    if (activeDom) candidateDoms.add(activeDom);
+
+    for (const dom of candidateDoms) {
+      const dInfo = nextSum?.domains?.[dom];
+      if (!dInfo || dInfo.state !== 'ready' || !dInfo.content_sha256) continue;
+      const curSha = domainShaMap.get(dom);
+      if (curSha === dInfo.content_sha256 && decodedBundles.has(dom)) continue;
+      if (_hydrateFromEmbeddedSync(dom) && domainShaMap.get(dom) === dInfo.content_sha256) {
+        _remountActivePanelTable(activeTabName());
+        continue;
+      }
+      await _fetchAndInstallDomainBin(dom, dInfo, true);
+    }
+    return true;
+  }
+
+  function injectDecodedBundleForTest(dom, sha, obj) {
+    decodedBundles.set(dom, obj);
+    domainShaMap.set(dom, sha);
+    searchCache.clear();
+    exportCache.clear();
+  }
+
+  function registerInFlightControllerForTest() {
+    const c = new AbortController();
+    inFlightControllers.add(c);
+    return c;
+  }
+
+  function viewStorageKey(tab, fallback) {
+    if (currentSummary?.project && currentSummary?.scope) {
+      return `monitor_view_v25:${currentSummary.project}:${currentSummary.scope}:${tab}`;
+    }
+    const anyBundle = decodedBundles.get(tab) || decodedBundles.values().next().value;
+    if (anyBundle?.project && anyBundle?.scope) {
+      return `monitor_view_v25:${anyBundle.project}:${anyBundle.scope}:${tab}`;
+    }
+    return fallback;
+  }
+
+  return {
+    bootstrapFromDom,
+    ensureActiveTabHydrated,
+    pollSummaryNow,
+    purgeAllState,
+    isManagedOnline: () => Boolean(window.location?.protocol !== 'file:' && currentSummary),
+    activeIdentity: () => currentSummary
+      ? { project: currentSummary.project, scope: currentSummary.scope, activation_epoch: currentSummary.activation_epoch }
+      : null,
+    getBundle: dom => decodedBundles.get(dom) || null,
+    viewStorageKey,
+    injectDecodedBundleForTest,
+    registerInFlightControllerForTest,
+    _getSearchCache: k => searchCache.get(k) || null,
+    _setSearchCache: (k, v) => searchCache.set(k, v),
+    _getExportCache: k => exportCache.get(k) || null,
+    _setExportCache: (k, v) => exportCache.set(k, v),
+    debugState: () => ({
+      cachedDomains: Array.from(decodedBundles.keys()),
+      searchCacheSize: searchCache.size,
+      exportCacheSize: exportCache.size,
+      authHalted,
+      identity: currentIdentity,
+    }),
+  };
+})();
 
 const spx = makeCtx('spx');
 const ibl = makeCtx('ibl');
@@ -3730,18 +5622,22 @@ function bindGlobalCollapseListeners() {
 }
 
 // -- Initialization --
+RefreshCoordinator.bootstrapFromDom();
 convertDisplayedTimes();
 bindGlobalCollapseListeners();
 initAutoRefresh();
 ensurePanelReady(activeTabName());
 restoreSortState();
-_fetchPageHeadSig().then(sig => { _initialPageHeadSig = sig; });
-refreshZtpMonitorControl();
-refreshSwitchCollectionControl();
-refreshYamlBackupControl();
-refreshContinuousCollectionControl();
-refreshContinuousBackupControl();
-refreshManualZtpControl();
+if (window.location?.protocol !== 'file:') {
+  _fetchPageHeadSig().then(sig => { _initialPageHeadSig = sig; });
+  refreshZtpMonitorControl();
+  refreshSwitchCollectionControl();
+  refreshYamlBackupControl();
+  refreshContinuousCollectionControl();
+  refreshContinuousBackupControl();
+  refreshManualZtpControl();
+  if (typeof refreshAutoScheduleControl === 'function') refreshAutoScheduleControl();
+}
 document.querySelectorAll('iframe').forEach(frame => {
   frame.addEventListener('load', () => {
     try { convertDisplayedTimes(frame.contentDocument?.body); }
