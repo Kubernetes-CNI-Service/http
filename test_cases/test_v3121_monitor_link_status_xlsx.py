@@ -30,8 +30,10 @@ Covers:
 
 from __future__ import annotations
 
+import base64
 import csv
 from datetime import datetime, timedelta, timezone
+import glob
 import importlib.util
 import io
 import json
@@ -55,6 +57,7 @@ for _candidate in (ROOT, ROOT / "tools", ROOT / "monitor/tools"):
     if str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
 
+from monitor.tools import domain_bundle_store  # noqa: E402
 from tools import bringup_state  # noqa: E402
 
 PAGE_SCRIPT = ROOT / "monitor/generate-monitor-html.py"
@@ -142,6 +145,62 @@ def _extract_js_json_const(html_text: str, const_name: str) -> object:
     if match is None:
         raise AssertionError(f"missing JS constant {const_name} in rendered HTML")
     return json.loads(match.group(1))
+
+
+def _find_node_bin() -> str | None:
+    candidates = [
+        shutil.which("node"),
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/Applications/Codex.app/Contents/Resources/node",
+        "/Applications/Grok Build.app/Contents/Resources/app/resources/helpers/node",
+        "/Applications/Cursor.app/Contents/Resources/app/resources/helpers/node",
+        *glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin/node")),
+        *glob.glob("/Applications/*.app/Contents/Resources/**/node", recursive=True),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _decode_embedded_mdb1_bundles(html_text: str, domains: tuple[str, ...] = ("spx", "ibl", "nvl")) -> dict[str, dict[str, object]]:
+    found = {
+        m.group(1): (m.group(2), m.group(3))
+        for m in re.finditer(
+            r'<script type="application/x-mdb1-base64" id="bundle-([a-z0-9_]+)" '
+            r'data-encoding="mdb1-deflate-raw-base64" data-content-sha256="([0-9a-f]{64})">'
+            r"([^<]+)</script>",
+            html_text,
+        )
+    }
+    out: dict[str, dict[str, object]] = {}
+    for dom in domains:
+        if dom not in found:
+            raise AssertionError(f"missing embedded MDB1 bundle-{dom} in monitor.html")
+        sha_hex, b64_payload = found[dom]
+        out[dom] = domain_bundle_store.decode_mdb1_bundle(
+            base64.b64decode(b64_payload), expected_content_sha256=sha_hex
+        )
+    return out
+
+
+def _extract_js_function_block(js_text: str, signature_prefix: str) -> str:
+    idx = js_text.find(signature_prefix)
+    if idx < 0:
+        raise AssertionError(f"missing JS block {signature_prefix!r}")
+    depth = 0
+    started = False
+    for pos in range(idx, len(js_text)):
+        ch = js_text[pos]
+        if ch == "{":
+            depth += 1
+            started = True
+        elif ch == "}":
+            depth -= 1
+            if started and depth == 0:
+                return js_text[idx : pos + 1]
+    raise AssertionError(f"unterminated JS block {signature_prefix!r}")
 
 
 def _inspect_raw_xlsx_xml(xlsx_bytes: bytes) -> dict[str, object]:
@@ -426,12 +485,51 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
             self.assertNotIn("flap", re.search(r'data-problems="([^"]*)"', tag_swp1).group(1))
 
     def test_link_ui_structured_meta_dual_csv_flat_headers_session_storage_and_10m_refresh(self) -> None:
+        spx_hdrs = [
+            "Hostname", "Interface", "Effective-BER", "Effective-Error",
+            "Carrier-Transitions", "Date", "Time", "ECN-Marked", "PFC-Receive", "PFC-Send",
+            "Oper-Status", "Peer", "Peer-Interface",
+        ]
         ib_hdrs = [
             "Hostname", "Interface", "Effective-BER", "Effective-Error",
             "Carrier-Down-Count", "QP1-Drops-Receive", "QP1-Drops-Transmit", "State",
         ]
+        nvl_hdrs = [
+            "Hostname", "Interface", "Effective-BER", "Effective-Error",
+            "Link-Downed", "QP1-Drops", "State",
+        ]
         now = datetime(2026, 12, 2, 12, 0)
         prev = now - timedelta(hours=6)
+
+        # SPX fixture: includes AIR (`swp1`, `swp2`, `swp10` for natural port order), Production flapping + NEW port,
+        # raw `Peer` + `Peer-Interface` input (must be stripped to 48 cols per R25-32!), and unverified planned host `tan-missing-sw99`.
+        spx_old = {
+            ("air-spx-leaf01", "swp10"): ["air-spx-leaf01", "swp10", "1E-254", "0", "0", "2026-12-02", "06:00:00", "0", "0", "0", "up", "peerA", "eth10"],
+            ("air-spx-leaf01", "swp1"): ["air-spx-leaf01", "swp1", "1E-254", "0", "0", "2026-12-02", "06:00:00", "0", "0", "0", "up", "peerA", "eth1"],
+            ("air-spx-leaf01", "swp2"): ["air-spx-leaf01", "swp2", "1E-254", "0", "0", "2026-12-02", "06:00:00", "0", "0", "0", "up", "peerA", "eth2"],
+            ("tan-leaf01", "swp1"): ["tan-leaf01", "swp1", "1E-254", "0", "1", "2026-12-02", "06:00:00", "0", "0", "0", "up", "peerB", "eth1"],
+        }
+        spx_cur = {
+            ("tan-leaf01", "swp1"): ["tan-leaf01", "swp1", "1E-254", "0", "9", "2026-12-02", "12:00:00", "0", "0", "0", "up", "peerB", "eth1"],     # Flapping (delta 8 >= 2*4)
+            ("tan-leaf01", "swp2"): ["tan-leaf01", "swp2", "2E-12", "3", "0", "2026-12-02", "12:00:00", "0", "0", "0", "down", "peerB", "eth2"],    # NEW + Down + Bad BER
+            ("air-spx-leaf01", "swp10"): ["air-spx-leaf01", "swp10", "1E-254", "0", "0", "2026-12-02", "12:00:00", "0", "0", "0", "up", "peerA", "eth10"],
+            ("air-spx-leaf01", "swp2"): ["air-spx-leaf01", "swp2", "1E-254", "0", "0", "2026-12-02", "12:00:00", "0", "0", "0", "up", "peerA", "eth2"],
+            ("air-spx-leaf01", "swp1"): ["air-spx-leaf01", "swp1", "1E-254", "0", "0", "2026-12-02", "12:00:00", "0", "0", "0", "up", "peerA", "eth1"],
+        }
+        spx_raw_meta: dict[str, object] = {}
+        spx_thead, spx_tbody, spx_stats, _spx_hist = self.page.build_link_content(
+            [(now, Path("20261202-1200.csv"), spx_cur), (prev, Path("20261202-0600.csv"), spx_old)],
+            spx_hdrs,
+            spx_cur,
+            now,
+            self.page.SPX_DIFF_HOURS,
+            self.page.SPX_WATCH_FIELDS,
+            show_transceiver_temp=True,
+            domain="spx",
+            expected_inventory_hosts=["air-spx-leaf01", "tan-leaf01", "tan-missing-sw99"],
+            meta_out=spx_raw_meta,
+        )
+
         old_data = {
             ("air-ib-leaf01", "sw1p1"): ["air-ib-leaf01", "sw1p1", "1E-254", "0", "0", "0", "0", "up"],
             ("ib-leaf02", "sw1p1"): ["ib-leaf02", "sw1p1", "1E-254", "0", "1", "0", "0", "up"],
@@ -445,7 +543,8 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
             ("ib-leaf10", "sw1p1"): ["ib-leaf10", "sw1p1", "1E-254", "0", "0", "0", "0", "up"],   # Healthy device!
         }
         snaps = [(now, Path("20261202-1200.csv"), cur_data), (prev, Path("20261202-0600.csv"), old_data)]
-        ib_thead, ib_tbody, ib_stats, ib_hist = self.page.build_link_content(
+        ibl_raw_meta: dict[str, object] = {}
+        ib_thead, ib_tbody, ib_stats, _ib_hist = self.page.build_link_content(
             snaps,
             ib_hdrs,
             cur_data,
@@ -454,17 +553,74 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
             self.page.IBL_WATCH_FIELDS,
             show_transceiver_temp=True,
             domain="ibl",
+            expected_inventory_hosts=["air-ib-leaf01", "ib-leaf02", "ib-leaf10", "ib-missing-sw99"],
+            meta_out=ibl_raw_meta,
         )
-        empty_stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
-        html_text = self.page.build_html(
+
+        nvl_cur = {
+            ("pod1-nvsw01", "acp1"): ["pod1-nvsw01", "acp1", "1E-254", "0", "0", "0", "down"],
+        }
+        nvl_raw_meta: dict[str, object] = {}
+        nvl_thead, nvl_tbody, nvl_stats, _nvl_hist = self.page.build_link_content(
+            [(now, Path("20261202-1200.csv"), nvl_cur)],
+            nvl_hdrs,
+            nvl_cur,
+            now,
+            self.page.NVL_DIFF_HOURS,
+            self.page.NVL_WATCH_FIELDS,
+            show_transceiver_temp=False,
+            domain="nvl",
+            expected_inventory_hosts=["pod1-nvsw01", "pod1-nvsw02"],
+            meta_out=nvl_raw_meta,
+        )
+
+        base_shell_html = self.page.build_html(
             {}, "", 0, "", "", 0, {}, [],
-            "", "", empty_stats, None, 0,
+            spx_thead, spx_tbody, spx_stats, now, 2,
             ib_thead, ib_tbody, ib_stats, now, 2,
             "", "", 0, [],
-            "", "", empty_stats, None, 0,
+            nvl_thead, nvl_tbody, nvl_stats, now, 1,
             {}, {}, {}, {},
             {"available": False, "counts": {}, "environment_updates": {}, "devices": []},
+            link_meta={"spx": spx_raw_meta, "ibl": ibl_raw_meta, "nvl": nvl_raw_meta},
         )
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as pub_tmp:
+            pub_root = Path(pub_tmp).resolve()
+            mon_dir = pub_root / "monitor"
+            proj_dir = pub_root / "proj-link-ui"
+            mon_dir.mkdir(parents=True, exist_ok=True)
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            empty_topo = {"path": None, "source": "(No Data)", "generated": "-", "result": "NO DATA", "summary": {}, "sections": [], "counts": {}, "sources": {}, "downloads": []}
+            empty_diag = {"path": None, "source": "(No Data)", "href": "", "modified": "-"}
+            domain_bundle_store.assemble_and_publish_monitor_snapshot(
+                monitor_dir=mon_dir,
+                project_dir=proj_dir,
+                project_name="proj-link-ui",
+                scope="all",
+                templates_dir=ROOT / "monitor/templates",
+                base_shell_html=base_shell_html,
+                config_warnings=[],
+                ztp_status={"available": False, "counts": {}, "environment_updates": {}, "devices": []},
+                bringup_progress={"available": False},
+                xlsx_payload={"headers": EXPECTED_XLSX_HEADERS, "rows": []},
+                switch_device_rollups=[],
+                link_meta_bundle={"spx": spx_raw_meta, "ibl": ibl_raw_meta, "nvl": nvl_raw_meta},
+                spx_obs_at="2026-12-02 12:00:00",
+                ibl_obs_at="2026-12-02 12:00:00",
+                nvl_obs_at="2026-12-02 12:00:00",
+                ethernet_topology=empty_topo,
+                infiniband_topology=empty_topo,
+                ethernet_diagram=empty_diag,
+                air_diagram=empty_diag,
+                global_file=None,
+                devices_csv=None,
+                p2p_output_dir=None,
+                ztp_status_dir=None,
+                row_env_fn=self.page.topology_row_environment,
+                row_sort_key_fn=self.page.air_first_row_key,
+                ascii_fn=self.page._ascii_ui,
+            )
+            html_text = (mon_dir / "monitor.html").read_text(encoding="utf-8")
 
         # 1) Invalid highlight window selector (`hl-sel`) removed across all 3 Link tabs
         for pfx in ("spx", "ibl", "nvl"):
@@ -474,9 +630,15 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         self.assertIn('data-prob="temp"', html_text.split('id="panel-ibl"', 1)[1].split('id="panel-nvl"', 1)[0])
         self.assertNotIn('data-prob="temp"', html_text.split('id="panel-nvl"', 1)[1].split('id="panel-ztp"', 1)[0])
 
-        # 2) Structured MONITOR_LINK_META & 40-column flat CSV export verification (38 + Unhealthy/Detail)
+        # 2) Lightweight inline `MONITOR_LINK_META` (`export_rows == []` per R25-12) + decoded `spx / ibl / nvl` MDB1 bundles
         link_meta = _extract_js_json_const(html_text, "MONITOR_LINK_META")
         ibl_meta = link_meta["ibl"]
+        spx_meta = link_meta["spx"]
+        self.assertEqual([], ibl_meta["export_rows"])
+        self.assertEqual([], spx_meta["export_rows"])
+        self.assertEqual(48, len(spx_meta["export_headers"]))
+        self.assertNotIn("Peer", spx_meta["export_headers"])
+        self.assertNotIn("Peer-Interface", spx_meta["export_headers"])
         self.assertEqual(40, len(ibl_meta["export_headers"]))
         self.assertEqual(
             [
@@ -495,10 +657,82 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         self.assertEqual({"down": 1, "ber": 1, "signal": 0, "flap": 1, "temp": 0, "unhealthy": 0}, ibl_meta["problem_counts"])
         self.assertEqual(2, ibl_meta["problem_union_count"])
 
-        all_csv = self.page.export_link_csv_text(ibl_meta, problems_only=False)
-        prob_csv = self.page.export_link_csv_text(ibl_meta, problems_only=True)
-        all_rows = list(csv.reader(io.StringIO(all_csv)))
-        prob_rows = list(csv.reader(io.StringIO(prob_csv)))
+        bundles = _decode_embedded_mdb1_bundles(html_text, ("spx", "ibl", "nvl"))
+        spx_b, ibl_b, nvl_b = bundles["spx"], bundles["ibl"], bundles["nvl"]
+
+        # Verify SPX MDB1 bundle: 48 business cols (no Peer / Peer-Interface per R25-32), AIR first + natural port sort, & is_new
+        self.assertEqual(48, len(spx_b["headers"]["export_headers"]))
+        self.assertNotIn("Peer", spx_b["headers"]["export_headers"])
+        self.assertNotIn("Peer-Interface", spx_b["headers"]["export_headers"])
+        spx_str = spx_b["strings"]
+        spx_dev_port_order = [
+            (spx_str[spx_b["devices"]["hostname_s"][d_i]], spx_str[p_s])
+            for d_i, p_s in zip(spx_b["ports"]["dev_idx"], spx_b["ports"]["port_s"])
+        ]
+        self.assertEqual(
+            [
+                ("air-spx-leaf01", "swp1"),
+                ("air-spx-leaf01", "swp2"),
+                ("air-spx-leaf01", "swp10"),
+                ("tan-leaf01", "swp1"),
+                ("tan-leaf01", "swp2"),
+            ],
+            spx_dev_port_order,
+        )
+        self.assertEqual([0, 0, 0, 0, 1], spx_b["ports"]["is_new"])
+        self.assertEqual(["tan-missing-sw99"], [spx_str[spx_b["devices"]["hostname_s"][i]] for i in spx_b["unverified_dev_indices"]])
+        self.assertEqual(["pod1-nvsw02"], [nvl_b["strings"][nvl_b["devices"]["hostname_s"][i]] for i in nvl_b["unverified_dev_indices"]])
+
+        # Execute real `monitor_app.js` `buildExportCsvText` & `buildAttentionCsvText` against the decoded MDB1 bundles!
+        node_bin = _find_node_bin()
+        self.assertIsNotNone(node_bin, "Node.js runtime is required for Link Monitor MDB1 CSV export assertions")
+        app_js = (ROOT / "monitor/templates/monitor_app.js").read_text(encoding="utf-8")
+        reason_bits_const = re.search(r"const _REASON_CODE_BITS = \[.*?\];", app_js, flags=re.S).group(0)
+        js_blocks = "\n".join(
+            _extract_js_function_block(app_js, sig)
+            for sig in (
+                "function naturalCompare(",
+                "function sessionGet(",
+                "function sessionSet(",
+                "function _formatReasonCodesV25(",
+                "function sanitizeCsvCell(",
+                "function _buildPortCellsFromBundle(",
+                "function _v25BuildLinkAttentionCsv(",
+                "function _v25BuildLinkExportCsv(",
+                "function makeCtx(",
+            )
+        )
+        export_driver = f"""
+global.window = {{ sessionStorage: {{ getItem: () => null, setItem: () => {{}} }} }};
+global.document = {{ getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] }};
+const _bundles = {json.dumps({"spx": spx_b, "ibl": ibl_b, "nvl": nvl_b})};
+const _expCache = new Map();
+const RefreshCoordinator = {{
+  getBundle: dom => _bundles[dom] || null,
+  viewStorageKey: (_p, k) => k,
+  _getExportCache: k => _expCache.get(k) || null,
+  _setExportCache: (k, v) => _expCache.set(k, v),
+}};
+const MONITOR_LINK_META = {json.dumps(link_meta)};
+{reason_bits_const}
+{js_blocks}
+const spx = makeCtx('spx');
+const ibl = makeCtx('ibl');
+const nvl = makeCtx('nvl');
+console.log(JSON.stringify({{
+  spxAll: spx.buildExportCsvText('all'),
+  spxAttn: spx.buildAttentionCsvText(),
+  iblAll: ibl.buildExportCsvText('all'),
+  iblProb: ibl.buildExportCsvText('problems'),
+  iblAttn: ibl.buildAttentionCsvText(),
+  nvlAttn: nvl.buildAttentionCsvText(),
+}}));
+"""
+        exp_out = json.loads(
+            subprocess.run([node_bin, "-e", export_driver], capture_output=True, text=True, timeout=20, check=True).stdout
+        )
+        all_rows = list(csv.reader(io.StringIO(exp_out["iblAll"].lstrip("\ufeff"))))
+        prob_rows = list(csv.reader(io.StringIO(exp_out["iblProb"].lstrip("\ufeff"))))
         self.assertEqual(5, len(all_rows))   # 1 header + 4 port rows (AIR first, then ib-leaf02, ib-leaf10)
         self.assertEqual(3, len(prob_rows))  # 1 header + 2 problem rows
         for r in all_rows + prob_rows:
@@ -510,6 +744,38 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         self.assertEqual(
             [("ib-leaf02", "sw1p1"), ("ib-leaf02", "sw1p2")],
             [(r[0], r[2]) for r in prob_rows[1:]],
+        )
+
+        # SPX All CSV (48 business cols, no Peer/Peer-Interface, AIR first + natural port sort):
+        spx_all_rows = list(csv.reader(io.StringIO(exp_out["spxAll"].lstrip("\ufeff"))))
+        self.assertEqual(6, len(spx_all_rows))  # 1 header + 5 port rows
+        self.assertEqual(48, len(spx_all_rows[0]))
+        self.assertNotIn("Peer", spx_all_rows[0])
+        self.assertNotIn("Peer-Interface", spx_all_rows[0])
+        self.assertEqual(spx_dev_port_order, [(r[0], r[2]) for r in spx_all_rows[1:]])
+
+        # Record_Type (`port_attention` / `device_unverified`) Attention CSV verification across SPX, IBL, and NVL:
+        spx_attn_rows = list(csv.DictReader(io.StringIO(exp_out["spxAttn"].lstrip("\ufeff"))))
+        self.assertEqual(
+            ["Record_Type", "Severity", "Port_Plan", "Attention_Reasons", "Optical_Evidence"],
+            list(spx_attn_rows[0].keys())[:5],
+        )
+        self.assertEqual(5 + 48, len(spx_attn_rows[0]))
+        self.assertNotIn("Peer", spx_attn_rows[0])
+        self.assertNotIn("Peer-Interface", spx_attn_rows[0])
+        self.assertEqual(
+            [("port_attention", "tan-leaf01", "swp1"), ("port_attention", "tan-leaf01", "swp2"), ("device_unverified", "tan-missing-sw99", "-")],
+            [(r["Record_Type"], r["Hostname"], r["Interface"]) for r in spx_attn_rows],
+        )
+        ibl_attn_rows = list(csv.DictReader(io.StringIO(exp_out["iblAttn"].lstrip("\ufeff"))))
+        self.assertEqual(
+            [("port_attention", "ib-leaf02", "sw1p1"), ("port_attention", "ib-leaf02", "sw1p2"), ("device_unverified", "ib-missing-sw99", "-")],
+            [(r["Record_Type"], r["Hostname"], r["Interface"]) for r in ibl_attn_rows],
+        )
+        nvl_attn_rows = list(csv.DictReader(io.StringIO(exp_out["nvlAttn"].lstrip("\ufeff"))))
+        self.assertEqual(
+            [("port_attention", "pod1-nvsw01", "acp1"), ("device_unverified", "pod1-nvsw02", "-")],
+            [(r["Record_Type"], r["Hostname"], r["Interface"]) for r in nvl_attn_rows],
         )
 
         # 3) Independent sessionStorage, filter/collapse separation, B4 badge, 10m auto-refresh
@@ -524,18 +790,8 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
             self.assertIn('value="10"', panel_chunk)
 
     def test_link_ui_js_make_ctx_b4_collapse_csv_and_refresh_migration(self) -> None:
-        node_bin = shutil.which("node")
-        if node_bin is None:
-            for candidate in (
-                "/opt/homebrew/bin/node",
-                "/usr/local/bin/node",
-                "/Applications/Codex.app/Contents/Resources/node",
-            ):
-                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                    node_bin = candidate
-                    break
-        if node_bin is None:
-            return
+        node_bin = _find_node_bin()
+        self.assertIsNotNone(node_bin, "Node.js runtime is required for Link UI makeCtx tests")
 
         app_js = (ROOT / "monitor/templates/monitor_app.js").read_text(encoding="utf-8")
         session_get_m = re.search(r"^function sessionGet\(key\) \{.*?\n\}\n", app_js, flags=re.DOTALL | re.MULTILINE)
@@ -1312,14 +1568,14 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
 
             # Add Link CSVs & active Bringup state
             (out / "ethernet/spx-link/20261201-0100.csv").write_text(
-                "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"
-                "tan-leaf01,swp1,up,1E-254,0,2,0,0,0,peer:swp1\n",
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+                "tan-leaf01,swp1,1E-254,0,2,2026-12-01,01:00:00,0,0,0,up,peer,swp1\n",
                 encoding="utf-8",
             )
             (out / "ethernet/spx-link/20261201-0300.csv").write_text(
-                "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"
-                "tan-leaf01,swp1,up,1E-254,0,8,0,0,0,peer:swp1\n"
-                "tan-leaf01,swp2,polling,2E-12,3,1,0,0,0,peer:swp2\n",
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+                "tan-leaf01,swp1,1E-254,0,8,2026-12-01,03:00:00,0,0,0,up,peer,swp1\n"
+                "tan-leaf01,swp2,2E-12,3,1,2026-12-01,03:00:00,0,0,0,polling,peer,swp2\n",
                 encoding="utf-8",
             )
 
@@ -1366,18 +1622,23 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
             self.assertEqual("OK", by_host_r2["ufm01"][19])
             self.assertEqual("000987", by_host_r2["pod1-nvsw01"][2])
 
-            # Verify E1 Link NEW & Flapping in Round 2
+            # Verify E1 Link NEW & Flapping + embedded MDB1 bundles in Round 2
             link_meta = _extract_js_json_const(html_r2, "MONITOR_LINK_META")
             self.assertEqual({"down": 1, "ber": 1, "signal": 0, "flap": 1, "temp": 0}, link_meta["spx"]["problem_counts"])
             self.assertIn('class="r-new"', html_r2)  # swp2 is NEW relative to 01:00
+            r2_bundles = _decode_embedded_mdb1_bundles(html_r2, ("spx", "ibl", "nvl"))
+            self.assertEqual(48, len(r2_bundles["spx"]["headers"]["export_headers"]))
+            self.assertNotIn("Peer", r2_bundles["spx"]["headers"]["export_headers"])
+            self.assertNotIn("Peer-Interface", r2_bundles["spx"]["headers"]["export_headers"])
+            self.assertEqual([0, 1], r2_bundles["spx"]["ports"]["is_new"])
 
             # Verify BU2 read-only board in Round 2
             bu_meta = _extract_js_json_const(html_r2, "BRINGUP_PROGRESS")
             self.assertEqual(1, bu_meta["families"]["ib"]["stages"]["initial_setup"]["finished"])
             self.assertIn('id="bringup-progress-board"', html_r2)
 
-            # Optional JS XLSX parity check if Node is present (never requires headless browser, R21-4)
-            node_bin = shutil.which("node")
+            # JS XLSX parity check via Node (never requires headless browser, R21-4)
+            node_bin = _find_node_bin()
             if node_bin:
                 js_fn_match = re.search(
                     r"// -- Switch Status XLSX Export --.*?// -- END Switch Status XLSX Export --",
@@ -1392,7 +1653,6 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
                     + "process.stdout.write(Buffer.from(bytes).toString('base64'));\n"
                 )
                 node_proc = subprocess.run([node_bin, "-e", driver], capture_output=True, text=True, timeout=20, check=True)
-                import base64
                 js_xlsx_bytes = base64.b64decode(node_proc.stdout)
                 wb_js = openpyxl.load_workbook(io.BytesIO(js_xlsx_bytes), data_only=False)
                 ws_js = wb_js["Switch Status"]

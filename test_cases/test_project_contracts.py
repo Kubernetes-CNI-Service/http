@@ -6422,7 +6422,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertIn('aria-label="用户手册章节"', text)
         self.assertIn('aria-label="本页目录"', text)
         self.assertNotRegex(text, r'<(?:script|link)[^>]+(?:src|href)=["\']https?://')
-        self.assertIn('data-manual-version="v3.1.24"', text)
+        self.assertIn('data-manual-version="v3.1.25"', text)
         self.assertIn("Native/systemd", text)
         self.assertIn("host-tools/deploy.sh", text)
 
@@ -6473,7 +6473,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
 
     def test_user_manual_starts_each_version_with_release_notes(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        self.assertIn("HTTP-ZTP v3.1.24 部署与运维手册", text)
+        self.assertIn("HTTP-ZTP v3.1.25 部署与运维手册", text)
         self.assertIn("1. 部署模式总览与双闭环", text)
 
     def test_user_manual_names_each_supported_scenario_and_its_boundary(self):

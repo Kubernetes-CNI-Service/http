@@ -400,7 +400,10 @@
         "test_cases.test_v3125_mk25a_health_and_summary",
         "test_cases.test_v3125_switch_json_collectors_and_cron",
         "test_cases.test_v3125_json_collectors_and_normalizer",
-        "test_cases.test_v3125_auto_scheduler_and_ram_auth"
+        "test_cases.test_v3125_auto_scheduler_and_ram_auth",
+        "test_cases.test_v3125_deflate_bundle_and_incremental_ui",
+        "test_cases.test_v3125_viewport_sort_filter_export",
+        "test_cases.test_v3125_joint_multifreq_workflow"
       ]
     },
     {
@@ -4001,6 +4004,67 @@
       "tests": [
         "test_cases.test_v3125_lifecycle_diff_and_hotfix"
       ]
+    },
+    {
+      "id": "v3125_deflate_bundle_and_incremental_ui_direct",
+      "paths": [
+        "monitor/generate-monitor-html.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "monitor/tools/switch_status_xlsx.py",
+        "monitor/issue-tracker/switch-status.py",
+        "infra/apache/boundary.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "tools/http-doctor.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_deflate_bundle_and_incremental_ui"
+      ]
+    },
+    {
+      "id": "v3125_viewport_sort_filter_export_direct",
+      "paths": [
+        "monitor/generate-monitor-html.py",
+        "monitor/tools/dot_to_html.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "monitor/tools/auto_schedule_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_viewport_sort_filter_export"
+      ]
+    },
+    {
+      "id": "v3125_joint_multifreq_workflow_direct",
+      "paths": [
+        "monitor/generate-monitor-html.py",
+        "monitor/collector-cron.py",
+        "monitor/switch-collection-worker.py",
+        "monitor/switch-collection-control.cgi",
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "ethernet/monitor/cron.sh",
+        "infiniband/monitor/cron.sh",
+        "nvlink/monitor/cron.sh",
+        "ethernet/monitor/sw-info.sh",
+        "infiniband/monitor/sw-info.sh",
+        "nvlink/monitor/sw-info.sh",
+        "ethernet/monitor/sw-link.sh",
+        "infiniband/monitor/sw-link.sh",
+        "nvlink/monitor/sw-link.sh",
+        "infiniband/monitor/ufm-info.sh",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "tools/http-doctor.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_joint_multifreq_workflow"
+      ]
     }
   ],
   "workflows": [
@@ -7496,6 +7560,63 @@
       "tests": [
         "test_cases.test_v3125_lifecycle_diff_and_hotfix"
       ]
+    },
+    {
+      "id": "v3125_deflate_bundle_and_incremental_ui_workflow",
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "monitor/tools/switch_status_xlsx.py",
+        "monitor/issue-tracker/switch-status.py",
+        "infra/apache/boundary.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "tools/http-doctor.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_deflate_bundle_and_incremental_ui"
+      ]
+    },
+    {
+      "id": "v3125_viewport_sort_filter_export_workflow",
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "monitor/tools/dot_to_html.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "monitor/tools/auto_schedule_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_viewport_sort_filter_export"
+      ]
+    },
+    {
+      "id": "v3125_joint_multifreq_workflow",
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "monitor/collector-cron.py",
+        "monitor/switch-collection-worker.py",
+        "monitor/switch-collection-control.cgi",
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/domain_bundle_store.py",
+        "monitor/tools/health_classifier.py",
+        "ethernet/monitor/cron.sh",
+        "infiniband/monitor/cron.sh",
+        "nvlink/monitor/cron.sh",
+        "ethernet/monitor/sw-info.sh",
+        "ethernet/monitor/sw-link.sh",
+        "infiniband/monitor/ufm-info.sh",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "tools/http-doctor.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3125_joint_multifreq_workflow"
+      ]
     }
   ],
   "path_rules": [
@@ -8340,7 +8461,10 @@
         "test_cases.test_project_contracts",
         "test_cases.test_ib_post_collect",
         "test_cases.test_continuous_interval_handoff_workflow",
-        "test_cases.test_v3124_monitor_ui_and_switch_status"
+        "test_cases.test_v3124_monitor_ui_and_switch_status",
+        "test_cases.test_v3125_deflate_bundle_and_incremental_ui",
+        "test_cases.test_v3125_viewport_sort_filter_export",
+        "test_cases.test_v3125_joint_multifreq_workflow"
       ]
     },
     {

@@ -6163,4 +6163,176 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - [x] 已纳入全量 discovery
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
 
+## TC-REAL-V3125-MONITOR-PERF-BENCHMARK-001 — 4K 集群真实 Chrome 浏览器 5 场景 × 20 次中位数/P95 性能（含同机 `v3.1.24` 冷加载对照）、离线 `file://` 自包含与 Apache 在线热更新验收
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3125-MONITOR-PERF-BENCHMARK-001`
+- 名称：4K 交换机/6 万+ 端口规模项目在真实受控 Chrome 浏览器（`1920 × 1080` 无扩展独立 Profile）下的 `S1～S5` 五场景 × 20 次中位数/P95 性能基准（含同机 `v3.1.24` 冷启动对照）、`monitor.html <= 8 MiB` 离线 `file://` 全功能自包含、`monitor/data/summary.json`（`<= 8,192 B` 原始 / `<= 2,048 B` gzip）与 `MDB1` 分块增量热更新验收。
+- 类型：real-environment / scenario / benchmark-verification。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.25` `R25-01`～`R25-16`、`R25-32`、`R25-33`（无自指纯数据 `MonitorDomainBundle v1` + `MDB1` `deflate-raw`、共享根锁 `.summary-publish.lock`、剩余预算 `VirtualTableController` `<td> <= 8,000`、SPX 48 列与 Validation 五类 15 核心列统一）。
+- 自动化文件与测试方法：`test_cases/test_v3125_mk25a_health_and_summary.py`、`test_cases/test_v3125_deflate_bundle_and_incremental_ui.py`、`test_cases/test_v3125_viewport_sort_filter_export.py` 与 `test_cases/test_v3125_joint_multifreq_workflow.py`（本机已完成 `MDB1` 双解码器逐字节恒等、虚拟视口预算、缓存失效、代次配对与 Node 渲染验证；真实 Chrome 渲染管线 TTI/Long Tasks 与 Apache 线上 gzip 传输字节须在真实环境实测，禁止用静态文本解析代替真实浏览器计时）。
+- 适用平台：management-server（Apache2 + Basic Auth）+ 受控桌面 Chrome 浏览器（`1920 × 1080`）。
+
+### 风险与目标
+
+- 要防止的故障：4K 集群全量端口 DOM 撑爆浏览器内存或切页卡顿；在线首屏重复拉取已内嵌的 `.bin` 分块；同值新轮次采集因包内混入时间戳触发全量重下载；`S4` 单域增量发布持锁过久阻塞并发读取；角色切换（`nvis` / `admin`）或项目激活切换（`activation_epoch` 递增）后残留上一身份内存/搜索/导出缓存或旧 `.bin` 文件。
+- 涉及的模块和状态边界：`monitor/generate-monitor-html.py`、`monitor/tools/{domain_bundle_store.py,health_classifier.py}`、`monitor/templates/{monitor_shell.html,monitor_styles.css,monitor_app.js,topology_viewer.html}`、`infra/apache/boundary.py`、`tools/{tar-for-download.py,http-doctor.py}`。
+- 成功标准：`S1` 离线 `file://` 单文件 `<= 8,388,608 B`、外部请求 `== 0`、三网切页 Median `<= 120 ms`（SPX/NVL `<= 50 ms`）、`Show All` Median `<= 100 ms`、实时 `<td> <= 8,000`；`S2` 服务端冷生成 Median `<= 6.0 s`（P95 `<= 8.5 s`）、浏览器首屏 TTI Median `<= min(350 ms, 0.50 × v3.1.24_median)`、首屏编码体 `<= 0.40 × v3.1.24_gzip_bytes` 且重复 `.bin` 请求 `== 0`；`S3` `summary.json` 原始 `<= 8,192 B`/gzip `<= 2,048 B`、轮询处理 Median `<= 8 ms`、`reload == 0`；`S4` 四段计时 `server_total_wall_ms` Median `<= 3.0 s`、持锁 `lock_hold_ms` Median `<= 50 ms`、前端增量应用 Median `<= 90 ms`；`S5` 后台非激活域更新 `.bin` 预下载字节 `== 0`、顶栏徽章更新 Median `<= 5 ms`。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前候选树全量测试证明；管理服务器部署 9 域完整大规模项目快照，并在同一台机器、同一 Apache 压缩配置与同一无扩展 Chrome Profile（`1920 × 1080`）下先完成 20 次 `v3.1.24` 冷加载基线测量。
+- 外部依赖：Ubuntu Native 管理服务器 `apache2`（启用 `mod_deflate`、`mod_headers`、Basic Auth `nvis`/`admin`）与桌面 Chrome DevTools Performance/Network 采证环境。
+- 所需权限：管理机 `<operator>`（配合受控 `sudo` 触发增量重生成）与浏览器 Web 登录凭据。
+- 初始状态：记录候选 Git Commit SHA、`bundle_generation_id`、`monitor/monitor.html` 与 `monitor/data/summary.json` SHA-256，`python3 -B tools/http-doctor.py --json` 状态为 `OK`。
+
+### 步骤
+
+1. **`S1` 离线 `file://` 自包含与 `tar-for-download.py` 断网审阅（20 次）**：
+   - 运行 `sudo python3 -B tools/tar-for-download.py -p <project> -o /tmp/proj-download.tar.gz`，解压后在断网 Chrome 打开 `file:///.../runtime-tree/monitor/monitor.html`；
+   - 逐一切换全部 9 个 Tab，在 `NVLink` 点击 `Show All`、自然端口排序、批量展开组、滚动到底部并执行 `Export Attention CSV`，连续记录 20 轮 TTI、切页耗时、实时 `<td>` 峰值与导出记录数。
+2. **`S2 / S3 / S4 / S5` Apache 在线冷加载与分块热更新基准（各 20 次）**：
+   - `S2`：清空缓存与 `sessionStorage`，分步测量服务端空缓存冷生成耗时与浏览器打开 `http://192.0.2.10:8080/monitor/monitor.html` 首屏 TTI、响应头（`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`X-Authenticated-Principal`）及额外 `.bin` 请求数；
+   - `S3`：停留在 `IB` 域（设搜索词与排序），执行 20 次无变化轮询与同值新轮次核验，记录 `summary.json` 原始/gzip/含头字节、JS 耗时与焦点/滚动锚点保持情况；
+   - `S4`：每轮更新 `IB` 快照（新增 2 告警、恢复 1 告警），记录后端四段计时（`domain_build_ms`、`lock_wait_ms`、`lock_hold_ms`、`server_total_wall_ms`）与前端热更新耗时；
+   - `S5`：停留在 `IB` 域，仅更新后台 `NVLink` 与 `ZTP` 域 20 次，验证后台 `.bin` 预下载字节为 `0`、切入 `NVLink` 时才按需拉取最新分块。
+3. **代次淘汰、鉴权失权与跨项目激活隔离核验**：
+   - 连续发布推进 `>= 3` 代验证 `N-2` 旧 `.bin` 回收与前端 `404` 自动重取新 `summary.json` 恢复；切换 `nvis <-> admin` 账号、模拟 `401` 响应及执行 `01-a-setup.py` 切换项目推进 `activation_epoch`，核查旧项目的 `.bin` 文件与前端 DOM/内存缓存立即清零。
+
+### 预期结果
+
+- 正向结果：全部 5 个场景 × 20 次观测的 Median 与 P95 均满足量化门禁，失败次数 `== 0`，离线单文件与在线增量视图展示、筛选、排序和 CSV/XLSX 导出逐行一致。
+- 拒绝/失败结果：未授权或 `401/403` 立即停止轮询并清空敏感视图缓存；旧代次退至 `<= N-2` 后访问旧 `.bin` 返回 `404` 并由前端无感收敛至最新代次。
+- 不允许发生的副作用：首屏重复请求内嵌分块；后台非激活域静默拉取大体积 `.bin`；跨项目切换后残留上一项目 `.bin` 可被 URL 直接读取。
+- 需要保存的证据：同机 `v3.1.24` 与 `v3.1.25` 5×20 原始计时/字节 CSV、HTTP 响应头快照、`http-doctor.py --json` 输出及离线/在线关键 Tab 脱敏截图。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：在 `.summary-publish.lock` 外并发触发渲染验证锁等待与代次单调性；模拟 `404` 旧分块与 `401` 失权验证前端恢复与清缓存。
+- 清理/回滚验证：测试结束后清理 `/tmp/proj-download.tar.gz` 与临时解压目录，复核活动项目归位且 `http-doctor.py` 全绿。
+- 重复执行与幂等性：重复运行 `generate-monitor-html.py --scope prod --no-p2p-convert` 产出的各域 `content_sha256` 逐字节恒等。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3125_deflate_bundle_and_incremental_ui.py`、`test_cases/test_v3125_viewport_sort_filter_export.py` 与 `test_cases/test_v3125_joint_multifreq_workflow.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3125-MULTIFREQ-AUTO-AND-RAM-VAULT-001 — Linux 管理服务器 Apache CGI + `systemd` 常驻 Worker 多频调度、Linux `root` 私有命名空间降权入口、真实交换机配置备份恢复、RAM 口令熔断及轨道 B `device_lifecycle` 系统 DHCP 重载 / `hotfix --rollback` 真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3125-MULTIFREQ-AUTO-AND-RAM-VAULT-001`
+- 名称：Ubuntu Native 管理服务器上的 Apache CGI 多频 `Auto` 调度器（`Device / Link / Config` + CAS + 四元组回执）、Linux `EUID 0` 私有命名空间特权降权入口、真实交换机非空公钥登录与 `yaml-collect.py` `startup.yaml` 备份恢复、RAM 口令首台熔断防锁号、轨道 B `device_lifecycle.py replace` 系统 DHCP 重载及 `tools/hotfix.py` 宿主 CGI 同步与 `--rollback latest` 真机验证。
+- 类型：real-environment / integration / transaction / security。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.25` `R25-17`～`R25-24`、`R25-28`～`R25-31`、`R25-37`（分频自动任务与 RAM 口令保险箱、双轨免 `load` 身份更新、官方 20 位封存微发布与系统 DHCP 闭环、`hotfix.py` 七项生产加固及 `exec_trace` 退出码保真）。
+- 自动化文件与测试方法：`test_cases/test_v3125_auto_scheduler_and_ram_auth.py`、`test_cases/test_v3125_lifecycle_diff_and_hotfix.py`、`test_cases/test_v3125_mk25a_health_and_summary.py` 与 `test_cases/test_v3125_joint_multifreq_workflow.py`（本机已完成状态机、CAS、口令熔断、20 位封存 5 路读取器、Pin 守卫与 `--rollback` 三重核验模拟；真实 Linux `systemd` 命名空间、`AF_UNIX` 套接字、真实交换机 `sudo` 备份恢复与 `isc-dhcp-server` 实机放行须现场验证）。
+- 适用平台：Ubuntu 22.04 / 24.04 Native management-server + Cumulus / NVOS 交换机 + ISC DHCP Server。
+
+### 风险与目标
+
+- 要防止的故障：双浏览器并发修改 `Auto` 周期互相静默覆盖；错误 `sudo` 口令并发打爆全网交换机导致账号锁定；Worker 重启后丢失周期配置或将空密码发往交换机；轨道 B `device_lifecycle.py replace` 只改仓库文件未重载系统 `isc-dhcp-server` 导致新换交换机拿不到管理 IP；`hotfix.py` 热修 CGI 未同步 `/usr/lib/cgi-bin/*-control` 导致线上未生效或回滚破坏文件。
+- 涉及的模块和状态边界：`monitor/switch-collection-control.cgi`、`monitor/switch-collection-worker.py`、`monitor/tools/auto_schedule_contract.py`、`ztp/backup/yaml-collect.py`、`tools/{release_publisher.py,device_lifecycle.py,hotfix.py,http-doctor.py}`、`DAY0-Prepare/11-load.py`。
+- 成功标准：CGI 鉴权与 `AF_UNIX` `.yaml-backup.sock` 权限/inode 绑定严密，过期 `expected_schedule_version` 返回 `409`；Linux `EUID 0` 私有命名空间入口正确降权且解释器异常立即 Fail-Closed；真实交换机完成 `startup.yaml` 备份与恢复闭环；单平台首台认证失败立即阻断同批未发交换机并置 `auth_halted=True`，`systemctl restart http-ztp-collection-worker` 后保留已保存周期、清空 RAM 口令且零历史补跑；轨道 B `replace` 在 `< 2s` 内完成 20 位封存发布、`dhcpd -t` 校验与 `isc-dhcp-server` 重载；`hotfix.py` 同步更新 `/usr/lib/cgi-bin/*-control` 并经 `--rollback latest` 逐字节无损回退。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前候选树全量测试证明；Ubuntu Native 管理服务器位于 `/home/<operator>/http`，包含测试或维护窗口授权的可控交换机样本与非生产测试台账（未获明确授权严禁写入生产在线 Google Sheet）。
+- 外部依赖：`apache2`、`isc-dhcp-server`、`http-ztp-collection-worker.service`、至少 1 台可达测试交换机。
+- 所需权限：Web `nvis`（读写）与 `admin`（只读）账号、管理机 `<operator>` 与 `sudo` 权限。
+- 初始状态：先用 `tar-for-download.py` 留存项目热备快照；确认 `http-doctor.py` 与 `systemctl is-active apache2 http-ztp-collection-worker` 正常。
+
+### 步骤
+
+1. **Apache CGI 双标签页 CAS、多频 `Auto` 调度与 Linux 特权降权入口核验**：
+   - 用 `admin` 账号向 `/cgi-bin/switch-collection-control` 发送 `POST` 验证返回 `403`；用两个 `nvis` 浏览器标签页同时打开 `Auto` 弹窗，标签页 1 提交勾选 `Device (1h) + Link (30m)` `Apply` 确认四元组回执 `confirmed=true`，标签页 2 持旧 `expected_schedule_version` 提交验证返回 `409`；
+   - 核查运行中 Worker 进程 UID/GID 为非 root `<operator>`、`.yaml-backup.sock` 权限与目录隔离符合最小权限契约。
+2. **真实交换机 `startup.yaml` 备份恢复闭环、RAM 口令首台熔断与 Worker 重启核验**：
+   - 对至少 1 台测试交换机验证非空 SSH 公钥登录，在 Web `Auto` / `Backup Config` 注入正确口令触发 `yaml-collect.py` 拉取 `startup.yaml`，核验备份产物完整性并在受控测试机演练配置恢复；
+   - 在测试批次故意输入 1 次错误备份口令（`cred_ver=1`），确认首台认证失败后立即熔断跳过同平台剩余未发交换机（防账号锁定），随后更新正确口令（`cred_ver=2`）验证恢复；执行 `sudo systemctl restart http-ztp-collection-worker`，确认周期保留、RAM 口令清空（`has_password == false`）且不补跑历史轮次。
+3. **轨道 B `device_lifecycle.py replace` 系统 DHCP 重载与 `hotfix.py --rollback` 实机演练**：
+   - 在启用 DHCP 的测试环境运行 `sudo python3 -B tools/device_lifecycle.py replace -p <project> --devices <test-sw> --new-mac 02:00:00:00:09:99 --new-sn TESTSN0999 --intent rma --apply -y`，验证 `< 2s` 生成 20 位 `generations/<id>`（内部无 `generation-report.json`）、通过 `dhcpd -t` 并重载 `isc-dhcp-server`，测试客户端凭新 MAC 领到预期固定 IP；
+   - 对 `monitor/switch-collection-control.cgi` 执行 `sudo python3 -B tools/hotfix.py --dry-run`、正向热修、`sudo python3 -B tools/hotfix.py --list --json` 与 `sudo python3 -B tools/hotfix.py --rollback latest -y`，核查仓库文件与 `/usr/lib/cgi-bin/switch-collection-control` 同步更新并逐字节恢复原 SHA-256，`http-doctor.py` 全绿；若获授权配置非生产测试在线表，仅在 `--precheck-only` 通过后验证冲突保护（无授权跳过在线写表）。
+
+### 预期结果
+
+- 正向结果：多频自动调度、RAM 口令保护、真实备份恢复、`< 2s` 换机 DHCP 闭环与 `hotfix` 正反向操作全部一次通过且审计留痕完整。
+- 拒绝/失败结果：只读账号 `POST` 返 `403`；过期 `schedule_version` 返 `409`；单改 `control_auth.py` 漏传持锚文件被 `hotfix.py` 零写盘拦截；错密首台即停。
+- 不允许发生的副作用：口令明文落盘或出现在 `ps` / 日志 / `99-output-trace/`；未授权写入生产在线 Google Sheet；换机破坏其余在线设备 DHCP 服务。
+- 需要保存的证据：CGI 请求/响应脱敏日志、`auto-schedule.status.json`、`generations/<20位id>` 目录清单、`systemctl status isc-dhcp-server`、`hotfix --list --json` 前后输出与 `http-doctor.py --json` 回执。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：注入双标签页旧版本号并发 `POST`、单次错密熔断、单边修改锚定文件触发 Pin-Integrity Guard 拦截及 Worker 服务重启。
+- 清理/回滚验证：通过 `hotfix.py --rollback latest` 恢复系统 CGI 端点，通过 `device_lifecycle.py replace` 恢复测试交换机原 MAC/SN，确认所有文件 SHA-256 与初始快照一致。
+- 重复执行与幂等性：目标身份未变时重跑 `device_lifecycle.py replace` 立即 `0` 写盘幂等返回 `0`；`hotfix --list` 纯只读零副作用。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3125_auto_scheduler_and_ram_auth.py` 与 `test_cases/test_v3125_lifecycle_diff_and_hotfix.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3125-PLATFORM-JSON-PARITY-AND-IB-ARCHIVE-001 — 多型号交换机（`SN2201` 复测、带光模块/非空应用/非零 `QP1` 的 `NVLink`、Cumulus OOB 非交互 SSH `$PATH` 下 BMC FDB 实采恢复核验、XDR `IB` 原始 `.tgz` 与真实 HCA `PortGUID`）双格式采证与真实 UFM 绿色零条闭环
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3125-PLATFORM-JSON-PARITY-AND-IB-ARCHIVE-001`
+- 名称：多型号真实交换机（`SN2201` 直流 PSU 例外复测、含光模块/非空应用/非零 `QP1` 计数的 `NVLink`、Cumulus OOB 非交互 SSH `$PATH` 补齐后 `bridge -j fdb` BMC 端口实采恢复、XDR `IB` 完整 `.tgz` `.aports`/`.pm_agg` 完整性与真实服务器 HCA `PortGUID` 宽松匹配）双格式采证及在线健康 UFM `green_zero_eligible == True` 全绿闭环验证。
+- 类型：real-environment / integration / hardware-parity。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.25` `R25-05`、`R25-17`～`R25-20`、`R25-34`～`R25-36`（升级衔接 `TC-REAL-V3124-NV-VERIFY-BENCHMARK-001`：Layer-2/3 NVUE JSON 归一化、Step 0 `SN2201_M` 前置归一、非交互 SSH `$PATH` 补齐、XDR `.aports` 缺件拦截、真实 HCA `PortGUID` 宽松核线与 UFM 绿色零条资格门禁）。
+- 自动化文件与测试方法：`test_cases/test_v3125_switch_json_collectors_and_cron.py`、`test_cases/test_v3125_json_collectors_and_normalizer.py` 与 `test_cases/test_v3125_mk25a_health_and_summary.py`（本机已完成归一化真值表、`$PATH` 注入、`.aports`/`.pm_agg` 损坏负例、`PortGUID` 宽松匹配与八段计时缓存等价验证；真实硬件计数器、非交互 SSH 权限环境与健康 UFM 实时快照须在现场只读核验）。
+- 适用平台：management-server + Cumulus Linux（`SN2201` / `SN5600` OOB & SPX）+ NVOS XDR IB（`QM9700` / `Q3400` + UFM HA）+ NVOS NVLink（`N5500_LD`）。
+
+### 风险与目标
+
+- 要防止的故障：非交互 SSH 下 `/sbin`/`/usr/sbin` 不在默认 `$PATH` 导致 `bridge -j fdb` 静默漏采机柜内服务器 BMC MAC；部分交换机 `lldpcli` 权限拒绝被吞没错误码；`SN2201_M` 直流机型正常 `PSU == "-"` 被误判故障或反过来掩盖同机真实红口故障；XDR `ibdiagnet` 归档缺失 `.aports` 静默退化漏检拆分口；UFM 采集缺包/失败时被误标为绿色 `0` 条异常口。
+- 涉及的模块和状态边界：`ethernet/monitor/{sw-info.sh,sw-link.sh}`、`monitor/collector-cron.py`、`monitor/tools/{nvue_json_normalizer.py,legacy_projection_adapter.py,health_classifier.py}`、`tools/{helper-nv-verify.py,bcm-device-sync.py,topology_refresh.py}`、`tools/lldp-analyze-tool/`、`tools/ibdiagnet-analyze-tool/`。
+- 成功标准：① 完成受管交换机 `known_hosts` 严格身份登记后，记录首个可用域发布时延与全域采集完成时延；② 相同操作员账号、相同非交互 SSH 发射路径下，`sw-info.sh` 补齐 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` 后真实恢复 OOB 交换机 `bridge -j fdb` 可归属主机 BMC 端口，且若存在 `lldpcli` 权限受限设备原样保留非零退出码与 `stderr` 诊断；③ `SN2201_M` 单纯直流 `PSU == "-"` 归入 `Good`，若叠加红口/部分采集异常仍准确落入 `Problem` / `Incomplete`；④ 含真实光模块与非零 `QP1` 的 `NVLink`、带 `.aports`/`.pm_agg` 的 XDR `IB` `.tgz` 与真实服务器 `0x[0-9a-f]{16}` HCA `PortGUID` 经 `topology_refresh.py` 准确分离 `Matching` 与 `Loose_Matching_Links`；⑤ 在线健康主 UFM 6 类 REST 包齐全且 `unhealthy_ports == []` 时，`green_zero_eligible == True` 并在页面展示绿色 `0`。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前候选树全量测试证明；现场项目具备包含 `SN2201`、OOB Leaf、SPX、XDR IB、NVLink 及 `server_ufm` 的 `02-devices_config.csv`，以及含真实服务器网卡 MAC 与可选第 9 列 HCA `guid` 的 `04-host-interfaces.csv`。
+- 外部依赖：管理服务器免密 SSH 密钥与已完成严格公钥核验的 `known_hosts`、在线主备 UFM 服务。
+- 所需权限：管理机 `<operator>` 只读采集权限；全程只读采集与本地拓扑重算，不改动交换机运行配置。
+- 初始状态：记录采集前 `summary.json` 代次与 `topology_refresh.py` 基准报告摘要。
+
+### 步骤
+
+1. **`known_hosts` 严格登记核查与非交互 SSH `$PATH` 下 BMC FDB 实采恢复验证**：
+   - 核实目标交换机（含曾发生更换或重装的 OOB Leaf）SSH 主机密钥已在管理机 `known_hosts` 严格登记；
+   - 以运行采集器的同一 `<operator>` 账号触发 `python3 -B monitor/collector-cron.py --network ethernet --scope prod`，检查生成的 `.info` 归档中 `bridge -j fdb` 采回的下行 BMC MAC 数量与 `Eth Link Validation` 恢复归属端口数，同时核查无权限命令是否诚实记录非零 `rc` 与 `stderr`。
+2. **多平台 `helper-nv-verify.py` 双格式对账、`SN2201` 真值与 XDR IB `.tgz` / HCA `PortGUID` 核线**：
+   - 对 `SN2201`、带光模块/非零 `QP1` 的 `NVLink` 与 XDR `IB` 代表样本执行 `python3 -B tools/helper-nv-verify.py --csv <sample_csv> --mode verify --all --skip-config --out <dir>`，确认 JSON 与文本路径关键链路字段、光模块原生告警及 `QP1` 计数对齐；
+   - 核验最新 `ufm-ibdiagnet` `.tgz` 内含非空 `.aports` 与 `.pm_agg`，填入真实服务器 HCA `PortGUID` 至 `04-host-interfaces.csv` 后连续运行两次 `python3 -B tools/topology_refresh.py -p <project> --scope prod --json`，比对八段冷/热刷新耗时及 `Matching` / `Loose_Matching_Links` 稳定性（新增 SSH 连接数 `== 0`）。
+3. **在线健康 UFM 全量观测与绿色零条闭环验证**：
+   - 执行 `python3 -B monitor/collector-cron.py --network infiniband --scope prod` 与 `python3 -B monitor/generate-monitor-html.py --scope prod --no-p2p-convert`；
+   - 在健康 UFM 主节点返回完整 6 类 REST 快照条件下验证 `green_zero_eligible == True`、`Switch Status` 与 `IB Link` 正确呈现绿色 `0`（若存在真实不健康口则精确区分 `sw` 红标与 `peer-host` 琥珀标，绝不漏报）。
+
+### 预期结果
+
+- 正向结果：三网多型号交换机批量 JSON 采集、OOB FDB 主机归属、HCA `PortGUID` 宽松核线与 UFM 健康状态闭环准确无误，热增量 `topology_refresh.py` 秒级收敛且结果与干净冷算 100% 一致。
+- 拒绝/失败结果：未登记 `known_hosts`、`COL-ID-GUARD` 身份失配、缺 `.aports` 或 UFM REST 超时截断均被诚实标记隔离，绝不伪造全绿状态。
+- 不允许发生的副作用：为规避权限提示而在采集脚本中静默提权或使用 `2>/dev/null || true` 抹平真实错误码；改动任何交换机或 UFM 配置。
+- 需要保存的证据：脱敏后的首域/全域采集耗时记录、`helper-nv-verify.py` `summary.json`/`consumer.json`、`topology_refresh.py --json` 冷热八段计时回执及 `monitor.html` 对应视图截图。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅在 `/tmp` 隔离私有副本上复测删除 `.aports` 触发 `DataIncompleteError` 拒绝，绝不篡改项目 `99-output-monitor/` 正式归档。
+- 清理/回滚验证：清理 `/tmp` 下的离线测试副本与 `helper-nv-verify` 临时采证目录（`0700`），确认无残留 SSH `ControlMaster` 套接字。
+- 重复执行与幂等性：连续执行只读采集与 `topology_refresh.py` 完全幂等，对生产网络零写操作。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3125_switch_json_collectors_and_cron.py`、`test_cases/test_v3125_json_collectors_and_normalizer.py` 与 `test_cases/test_v3125_mk25a_health_and_summary.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
 

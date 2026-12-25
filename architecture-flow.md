@@ -1,8 +1,8 @@
-# HTTP-ZTP v3.1.24 全景系统架构与端到端数据/控制流规范
+# HTTP-ZTP v3.1.25 全景系统架构与端到端数据/控制流规范
 
 > 导航入口：[服务器总览与可视化架构页 (`index.html`)](index.html) · [离线完整版部署与运维手册 (`user-manual.html`)](user-manual.html) · [52 篇可执行功能脚本深度详解总索引 (`docs/scripts/README.md`)](docs/scripts/README.md)
 
-本文档以 **`DAY0-Prepare/11-load.py`（`load` 全链路总控编排与零断流发布中枢）** 为核心坐标，完整刻画仓库内全部 **50 个面向操作员的可执行脚本**、**静态模板与规则底座**、**`DAY0-Prepare/<project>/` 项目输入与共享介质**、**10 类 `99-output-*` 运行产物目录** 以及 **Day-0 / Day-1 / Day-2 全生命周期闭环** 的数据流与控制流边界。文档中出现的每一个可执行脚本均带有指向 `docs/scripts/` 下 6 章节深度规范文档的超链接，点击即可查阅其内部状态机、锁契约、CLI 参数与排障细节。
+本文档以 **`DAY0-Prepare/11-load.py`（`load` 全链路总控编排与零断流发布中枢）** 为核心坐标，完整刻画仓库内全部 **52 个面向操作员的可执行脚本**、**静态模板与规则底座**、**`DAY0-Prepare/<project>/` 项目输入与共享介质**、**10 类 `99-output-*` 运行产物目录** 以及 **Day-0 / Day-1 / Day-2 全生命周期闭环（含 `v3.1.25` 轨道 A 纯监控 0s 免 `load` 直通与轨道 B `< 2s` 20 位封存换机微发布）** 的数据流与控制流边界。文档中出现的每一个可执行脚本均带有指向 `docs/scripts/` 下 6 章节深度规范文档的超链接，点击即可查阅其内部状态机、锁契约、CLI 参数与排障细节。
 
 ---
 
@@ -124,7 +124,7 @@ flowchart TB
 
 ```text
 ========================================================================================================================
-                        HTTP-ZTP v3.1.24 全景系统架构与数据/控制流图（以 DAY0-Prepare/11-load.py 为中枢）
+                        HTTP-ZTP v3.1.25 全景系统架构与数据/控制流图（以 DAY0-Prepare/11-load.py 为中枢）
 ========================================================================================================================
 
   ┌──────────────────────────────────────────────────────┐   ┌──────────────────────────────────────────────────────┐
@@ -242,8 +242,8 @@ flowchart TB
 
 | 输入路径 | 维护/生成方式 | 核心数据结构与消费链路 |
 |---|---|---|
-| `<project>/01-global.yaml` | 人工编辑；设备口令哈希由 [`tools/password-update.py`](docs/scripts/tools/password-update.md) 交互轮换 | `schema_version: 2` 全局权威配置。拆分为 `ztp_delivery_sha256`（HTTP/DHCP/ZTP/版本/AAA/`yaml-file`，变更须重跑 `11-load.py`）与 `independent_ops_sha256`（固件升级、`issue-tracker`、`bcm`、`execution-trace`，热生效免重跑 `load`）。 |
-| `<project>/02-devices_config.csv` | 人工维护 | 全网设备主清单（ETH / SPX / AIR / IB / NVLink / UFM / Server）。表头感知解析，支持标准第 2 列 `sn`（`hostname,sn,type,template,eth0_ip,...`）或任意列位置 `sn`，并支持 `MAC`、`SN`、`MAC+SN` 三种合法身份声明组合。 |
+| `<project>/01-global.yaml` | 人工编辑（全段 16 区块内置 `[LOAD 规则：...]` 前置注释）；设备口令哈希由 [`tools/password-update.py`](docs/scripts/tools/password-update.md) 交互轮换 | `schema_version: 2` 全局权威配置。拆分为 `ztp_delivery_sha256`（HTTP/DHCP/ZTP/AAA/`yaml-file` 及开局态 `version`，变更须重跑 `11-load.py`）与 `independent_ops_sha256`（`issue-tracker`、`bcm`、`execution-trace`、`ber-threshold`、`switches[].{ib,nvl}.upgrade` 及 `servers[].ufm` 整块配置，热生效免重跑 `load`）。 |
+| `<project>/02-devices_config.csv` | 人工维护或由 [`tools/helper-extract-snmac.py`](docs/scripts/tools/helper-extract-snmac.md) 批量回填 | 全网设备主清单（ETH / SPX / AIR / IB / NVLink / UFM / Server）。表头感知解析，支持第 2 列或任意列 `sn`；轨道 A（`ztp` 与 `dhcp-server` 均 `disabled`）下仅改 `(sn, eth0_mac, eth1_mac)` 经 `devices_core_sha256` 双域哈希核验 **0 秒免 `load` 直通**，轨道 B 下经 [`tools/device_lifecycle.py`](docs/scripts/tools/device_lifecycle.md) `< 2s` 发布 20 位封存代次。 |
 | `<project>/02-dhcp-subnet_config.csv` | 人工维护 | 管理网 shared-network、子网掩码、动态池起止、网关、`ztp_service_ip`、`cumulus_profile` 与 `nvos_ztp` 策略，供 [`c1-generate_dhcp.py`](docs/scripts/ztp/config/isc-dhcp-server/c1-generate_dhcp.md) 规划子网与静态保留。 |
 | `<project>/p2p.xlsx`（或 `p2p/*.xlsx`） | 人工维护点对点布线表 | 物理连线唯一真相源。在 `11-load.py` 与 [`tools/topology_refresh.py`](docs/scripts/tools/topology_refresh.md) 中驱动以太网 DOT/拆分配置与 IB/NVLink CVT 标准验证工作簿生成。 |
 | `<project>/04-device-aliases.csv` | 人工维护（可选） | 前 2 列定义监控核线拓扑设备别名映射，第 3 列 `Generator Name` 为 Fabric Studio 配置生成提供精确主机名对齐映射。 |
@@ -347,7 +347,7 @@ flowchart TB
    - 采集完成后自动触发 `{ethernet,infiniband,nvlink}/monitor/post-collect.py`，调用 `tools/lldp-analyze-tool`（结合 `99-output-p2p/`、`04-device-aliases.csv` 与 `04-host-interfaces.csv`）及 `tools/ibdiagnet-analyze-tool`（结合 `*-cvt.xlsx`）产出 22 列（`分类` + 21 列）全文本拓扑核线 `.xlsx` / `.json` 报告与 `Fix_Group` / `Suggested_Action` 修复建议。
    - [`monitor/issue-tracker/switch-status.py`](docs/scripts/monitor/issue-tracker/switch-status.md)：执行全局 1 对 1 唯一快照认领，汇总三网交换机与 UFM 运行版本、温度/漏液告警、光功率 `Bad Signal`、**`FB10-D1` 三口径 `Unhealthy Port`**，并按精确 FQDN 遵守 `device_lifecycle.py` 写入的换机历史 `effective_at` 截止线生成工单候选行。
 3. **双出口呈现：单页离线监控大盘与在线 Google Sheets 工单同步**
-   - [`monitor/generate-monitor-html.py`](docs/scripts/monitor/generate-monitor-html.md)：校验发布代次血统（`FB10-N6`），聚合设备状态、核线报告、光功率、UFM 不健康端口与 `#panel-ztp` 时间线，渲染零外部依赖的 `monitor/monitor.html`。
+   - [`monitor/generate-monitor-html.py`](docs/scripts/monitor/generate-monitor-html.md)：锁外构建无自指纯数据 `MDB1`（`deflate-raw`）分块，经共享根 `.summary-publish.lock` 原子发布自包含单页 `monitor/monitor.html`（`<= 8 MiB`）与增量轮询摘要 `monitor/data/summary.json`（`<= 8 KiB`）及 `monitor/data/<dom>-<sha16>.bin`。
    - [`monitor/issue-tracker/issue-tracker-sync.py`](docs/scripts/monitor/issue-tracker/issue-tracker-sync.md)：基于项目内 `0600` `cre.json` 与 `cabletracker-v3.0` 虚拟环境，将合格采集与核线结果无损增量同步至在线 Google Sheet 三张业务工作表。
 
 ---
@@ -371,7 +371,7 @@ flowchart TB
    - [`tools/tar-for-download.py`](docs/scripts/tools/tar-for-download.md)：管理服务器在线快照或结项停服静止封存（`--stop-services`）唯一打包入口，生成权限 `0600`、内含逐文件 SHA-256 `archive-manifest.json` 的全景备份包。
    - [`tools/import-from-download.py`](docs/scripts/tools/import-from-download.md)：在本地工作站校验 `archive-manifest.json`，支持 `--review-only` 只读审阅或无覆盖安全增量导入管理机回传归档。
 4. **单点轻量热修与安全停服/卸除闭环（4 个）**
-   - [`tools/hotfix.py`](docs/scripts/tools/hotfix.md)：Native 管理机单入口补丁热修工具，全批语法与目标路径预检通过后建立 `hotfix-backup` 原子替换，并在保护在途请求队列的前提下平滑重启受影响 Worker。
+   - [`tools/hotfix.py`](docs/scripts/tools/hotfix.md)：Native 管理机单入口补丁热修工具，支持静态语法与 Pin 哈希锚点预检、`HOST_MIRROR_MAP` 同步更新 `/usr/lib/cgi-bin/*-control` 宿主端点、多服务队列感知重启，以及 `--list [--json]` 查询与 `--rollback latest|<BATCH_ID>` 三重核验原子回退。
    - [`DAY0-Prepare/13-unload.py`](docs/scripts/DAY0-Prepare/13-unload.md)：安全停止并卸除 `11-load.py` 创建的受管服务与后台 Worker（纯监控禁用 DHCP 模式下绝不触碰宿主外部活动 DHCP），100% 保留 `<project>/` 项目数据。
    - [`DAY0-Prepare/02-unsetup.py`](docs/scripts/DAY0-Prepare/02-unsetup.md)：清理 `DAY0-Prepare/activate-project` 活动指针与各模块目录下的 `project-files` 软链。
    - [`infra/infra-teardown.sh`](docs/scripts/infra/infra-teardown.md)：按 `infra-setup.py` 安装记录安全回滚受管配置与软件包。

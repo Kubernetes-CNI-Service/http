@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="HTTP-ZTP v3.1.24 网络自动化开局、升级、运维与三网监控完整离线用户手册">
-<title>HTTP-ZTP v3.1.24 User Manual</title>
+<meta name="description" content="HTTP-ZTP v3.1.25 网络自动化开局、升级、运维与三网监控完整离线用户手册">
+<title>HTTP-ZTP v3.1.25 User Manual</title>
 <style>
   :root {
     --green: #76b900;
@@ -225,7 +225,7 @@
 
 <div class="toolbar" role="search">
   <div class="toolbar-meta">
-    <span class="version-badge">v3.1.24</span>
+    <span class="version-badge">v3.1.25</span>
     <span>离线完整版 · Native &amp; Ubuntu 24.04 Docker 双闭环</span>
   </div>
   <div class="search-wrap">
@@ -236,14 +236,14 @@
 
 <div class="layout">
   <aside class="sidebar">
-    <p class="sidebar-title">v3.1.24 章节导航</p>
+    <p class="sidebar-title">v3.1.25 章节导航</p>
     <div class="tree-actions" aria-label="目录展开控制">
       <button type="button" data-tree-action="expand">全部展开</button>
       <button type="button" data-tree-action="collapse">全部收起</button>
     </div>
     <p class="tree-hint">点击章节或子项直达对应位置；顶部搜索框自动筛选展开匹配卡片并用高亮标记关键词。</p>
     <nav aria-label="用户手册章节">
-      <ol class="chapter-tree" data-version-nav="v3.1.24">
+      <ol class="chapter-tree" data-version-nav="v3.1.25">
         <li><a href="#sec-deploy-modes">1. 部署模式总览与双闭环</a></li>
         <li><a href="#sec-day0-inputs">2. DAY0 项目输入契约</a></li>
         <li><a href="#sec-day0-ztp">3. 静态体检、发布与 ZTP</a></li>
@@ -258,14 +258,14 @@
   <main id="manual-content" tabindex="-1">
     <p class="empty-search" id="empty-search">当前未找到匹配的章节或命令卡片，请尝试缩短关键词（如输入 <code>--diff</code>、<code>replace</code>、<code>Unhealthy</code> 或 <code>deploy.sh</code>）。</p>
 
-    <article data-manual-version="v3.1.24" data-visible-in="v3.1.24">
-      <div class="breadcrumb"><a href="index.html">首页</a> / User Manual / v3.1.24</div>
-      <h1>HTTP-ZTP v3.1.24 部署与运维手册</h1>
-      <p class="lede">本手册直接面向架构、实施与驻场运维工程师，完整覆盖 Ethernet（Cumulus / SPX / Fabric Studio）、InfiniBand（NVOS + UFM）与 NVLink（GB200 NVSW + NMX）三网统一开局、升级、边部署边改与监控排障全流程。全页零外部依赖，支持完全离线浏览。</p>
+    <article data-manual-version="v3.1.25" data-visible-in="v3.1.25">
+      <div class="breadcrumb"><a href="index.html">首页</a> / User Manual / v3.1.25</div>
+      <h1>HTTP-ZTP v3.1.25 部署与运维手册</h1>
+      <p class="lede">本手册直接面向架构、实施与驻场运维工程师，完整覆盖 Ethernet（Cumulus / SPX / Fabric Studio）、InfiniBand（NVOS + UFM）与 NVLink（GB200 NVSW + NMX）三网统一开局、升级、边部署边改（轨道 A 纯监控 0s 免 <code>load</code> 与轨道 B <code>&lt; 2s</code> 20 位封存微发布）与 <code>MDB1</code> 增量监控排障全流程。全页零外部依赖，支持完全离线浏览。</p>
 
       <section id="sec-deploy-modes" data-chapter>
         <h2>1. 部署模式总览与双闭环</h2>
-        <p>管理服务器严格采用「受管代码树 + <code>DAY0-Prepare/&lt;project&gt;/</code> 项目数据分离」架构。生产服务生命周期支持 <strong>Native/systemd</strong> 与 <strong>Ubuntu 24.04 通用 Docker 容器</strong> 两种互斥后端，以及面向存量已开局机房的<strong>纯监控 / 链路校验免 ZTP 模式</strong>。两种后端共享同一套项目输入、<code>/run/http-ztp/deployment.lock</code> 部署互斥锁（容器内独立运行态）与 <code>infra/apache/boundary.py</code> 动态公开白名单（<code># HTTP-ZTP-PUBLIC-BOUNDARY-V2</code>）。以 <code>DAY0-Prepare/11-load.py</code> 为中枢覆盖全部 50 个可执行脚本、静态模板、项目输入与 <code>99-output-*</code> 产物的端到端架构流图详见 <a href="architecture-flow.md"><code>architecture-flow.md</code></a>（及 <a href="index.html#architecture-flow-diagram"><code>index.html</code> 首页可视化架构图</a>），单脚本 6 章节深度剖析详见 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code></a>。</p>
+        <p>管理服务器严格采用「受管代码树 + <code>DAY0-Prepare/&lt;project&gt;/</code> 项目数据分离」架构。生产服务生命周期支持 <strong>Native/systemd</strong> 与 <strong>Ubuntu 24.04 通用 Docker 容器</strong> 两种互斥后端，以及面向存量已开局机房的<strong>纯监控 / 链路校验免 ZTP 模式</strong>。两种后端共享同一套项目输入、<code>/run/http-ztp/deployment.lock</code> 部署互斥锁（容器内独立运行态）与 <code>infra/apache/boundary.py</code> 动态公开白名单（<code># HTTP-ZTP-PUBLIC-BOUNDARY-V2</code>）。以 <code>DAY0-Prepare/11-load.py</code> 为中枢覆盖全部 52 个可执行脚本、静态模板、项目输入与 <code>99-output-*</code> 产物的端到端架构流图详见 <a href="architecture-flow.md"><code>architecture-flow.md</code></a>（及 <a href="index.html#architecture-flow-diagram"><code>index.html</code> 首页可视化架构图</a>），单脚本 6 章节深度剖析详见 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code></a>。</p>
 
         <table>
           <thead><tr><th>部署模式</th><th>唯一生命周期入口</th><th>运行位置与权限隔离</th><th>核心适用场景</th></tr></thead>
@@ -374,11 +374,11 @@ sha256sum -c SHA256SUMS
             <tr data-path-pattern="apps/ubuntu-24.04/&lt;arch&gt;/"><td><code>apps/ubuntu-24.04/&lt;arch&gt;/</code></td><td>Ubuntu 离线 APT 仓库（含 <code>repository.meta</code>、<code>Packages.gz</code> 与完整依赖闭包）。</td></tr>
             <tr data-path-pattern="download/*"><td><code>download/*</code></td><td><code>tar-for-download.py</code> 导出的 <code>0600</code> 全景备份归档存放区，由 <code>import-from-download.py</code> 校验 <code>archive-manifest.json</code> 后安全审阅导入。</td></tr>
             <tr data-path-pattern="monitor/status/*"><td><code>monitor/status/*</code></td><td>采集周期台账、请求队列与持续任务控制文件，由持锁 worker 串行维护。</td></tr>
-            <tr data-path-pattern="DAY0-Prepare/&lt;project&gt;/99-output-trace/"><td><code>&lt;project&gt;/99-output-trace/</code></td><td><code>v3.1.24</code> 脚本执行自证黑匣子默认 <code>0700</code> 目录（含 <code>metrics-30d.jsonl</code>、<code>sessions/</code>、<code>periodic/</code>、<code>crashes/</code> 四池），与公开 Web 路径严格零重叠。</td></tr>
+            <tr data-path-pattern="DAY0-Prepare/&lt;project&gt;/99-output-trace/"><td><code>&lt;project&gt;/99-output-trace/</code></td><td><code>v3.1.25</code> 脚本执行自证黑匣子默认 <code>0700</code> 目录（含 <code>metrics-30d.jsonl</code>、<code>sessions/</code>、<code>periodic/</code>、<code>crashes/</code> 四池），与公开 Web 路径严格零重叠。</td></tr>
           </tbody>
         </table>
 
-        <h3 id="day0-global-yaml" data-nav-title="2.2 01-global.yaml 配置与分域漂移">2.2 <code>01-global.yaml</code>（<code>schema_version: 2</code>）核心配置与分域漂移规则</h3>
+        <h3 id="day0-global-yaml" data-nav-title="2.2 01-global.yaml 配置与分域漂移">2.2 <code>01-global.yaml</code>（<code>schema_version: 2</code>）核心配置与 16 区块 <code>[LOAD 规则]</code> 速查表</h3>
         <ul>
           <li><strong>三源配置生成策略（<code>switches[].{eth,spx,ib,nvl}.yaml-file</code>）：</strong>
             <code>source: built-in</code>（默认，使用本仓模板 + CSV + P2P 渲染）；
@@ -387,21 +387,41 @@ sha256sum -c SHA256SUMS
           <li><strong>在线工单同步（<code>common.mgmt.issue-tracker</code> + <code>cre.json</code>）：</strong>设置 <code>status: enabled</code>、<code>spreadsheet_id</code>、可选 <code>publish_every_cycles</code>、<code>google_proxy</code>（如 <code>socks5h://192.0.2.100:1080</code>）与 <code>instance</code>，并在项目根放置权限 <code>0600</code> 的单链接普通文件 <code>cre.json</code>。</li>
           <li><strong>BCM 主机清单接入（<code>common.mgmt.bcm</code>）：</strong>配置 <code>endpoint: 'https://198.51.100.10:8081'</code> 与项目内 <code>0600</code> 客户端证书 <code>bcm-admin.pem</code> / <code>bcm-admin.key</code>，供 <code>bcm-device-sync.py</code> 拉取主机网卡与序列号。</li>
           <li><strong>脚本执行黑匣子（<code>common.mgmt.execution-trace</code>）：</strong>支持 <code>status: disabled | enabled</code>（默认 <code>disabled</code> 零 I/O）、<code>mode: light | verbose</code>、可选受控绝对路径 <code>dir</code> 及 <code>max_mb: 200</code>（<code>10..2048</code>）。</li>
-          <li><strong>UFM HA 与全量观测策略（<code>servers[].ufm</code> / <code>ufm.rest</code> / <code>ufm.telemetry</code>）：</strong>除主备接口、<code>vip</code>（如 <code>192.0.2.250</code>）与升级版本外，可选配置 <code>ufm.rest</code>（默认本机 <code>http://127.0.0.1:8000</code> <code>remote_user: admin</code>，或远端 HTTPS + 项目内 <code>token_file</code> / <code>credentials_file</code>，单接口限时 <code>15s</code>、上限 <code>16 MiB</code>）与 <code>ufm.telemetry</code>（主 <code>127.0.0.1:9001</code> / 辅 <code>127.0.0.1:9002</code> CSV 快照，单路限时 <code>20s</code>、上限 <code>32 MiB</code>）。</li>
+          <li><strong>UFM HA 与全量观测策略（<code>servers[].ufm</code> / <code>ufm.rest</code> / <code>ufm.telemetry</code>）：</strong>除主备接口、<code>vip</code>（如 <code>192.0.2.250</code>）与升级版本外，可选配置 <code>ufm.rest</code>（默认本机 <code>http://127.0.0.1:8000</code> <code>remote_user: admin</code>，或远端 HTTPS + 项目内 <code>token_file</code> / <code>credentials_file</code>，单接口限时 <code>15s</code>、上限 <code>16 MiB</code>）与 <code>ufm.telemetry</code>（主 <code>127.0.0.1:9001</code> / 辅 <code>127.0.0.1:9002</code> CSV 快照，单路限时 <code>20s</code>、上限 <code>32 MiB</code>）。<code>v3.1.25</code> 起 <code>servers[].ufm</code>（及顶层 <code>ufm</code>）<strong>整块归入 <code>independent_ops_sha256</code> 免 <code>load</code> 动态运维域</strong>（取消注释或修改 <code>vip</code> / <code>version</code> / <code>interfaces</code> / <code>rest</code> / <code>telemetry</code> / <code>upgrade</code> 均无需重跑 <code>11-load.py</code>）。</li>
         </ul>
         <div class="callout warning">
-          <strong><code>01-global.yaml</code> 分域漂移豁免边界（<code>compute_global_yaml_domain_hashes</code>）</strong>
-          系统将全局配置拆分为两个独立哈希域：仅修改 <strong>独立运维/升级域（<code>independent_ops_sha256</code>）</strong>——即 <code>switches[].{ib,nvl}.upgrade</code>、<code>ufm.upgrade</code>、<code>common.mgmt.issue-tracker</code>、<code>common.mgmt.bcm</code>、<code>common.mgmt.execution-trace</code> 时，相关工具立即读取新值生效，<code>http-doctor.py</code> 明确报告<strong>无需重跑 <code>11-load.py</code></strong>；但凡修改 <code>switches[].{eth,spx,ib,nvl}.version</code>（ZTP 引导镜像版本）、DNS/NTP、HTTP/DHCP/ZTP 地址前缀、AAA 口令哈希或 <code>yaml-file</code>（<code>ztp_delivery_sha256</code> 变化），必须重跑 <code>11-load.py</code> 发布新一代配置。
+          <strong><code>01-global.yaml</code> 16 区块 <code>[LOAD 规则：...]</code> 三档判定总表（<code>compute_global_yaml_domain_hashes</code>，<code>R25-25</code>～<code>R25-27</code>）</strong>
+          <code>DAY0-Prepare/template/01-global.yaml</code> 已在全部 16 个配置区块正上方加注标准 <code>[LOAD 规则：...]</code> 前置注释（纯 <code>#</code> 注释或空行增删改永远免重跑 <code>11-load.py</code>）：
+          <table>
+            <thead><tr><th><code>[LOAD 规则]</code> 等级</th><th>覆盖的 <code>01-global.yaml</code> 区块 / 字段</th><th>修改后行为</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><strong>免重跑 <code>11-load</code>（热生效）</strong><br><code>independent_ops_sha256</code></td>
+                <td><code>common.mgmt.issue-tracker</code>、<code>common.mgmt.bcm</code>、<code>common.mgmt.execution-trace</code>、<code>common.switch.ber-threshold</code>、<code>switches[].{ib,nvl}.upgrade</code>、<strong><code>servers[].ufm</code> 全段</strong>（含 <code>version</code>/<code>vip</code>/<code>interfaces</code>/<code>upgrade</code>/<code>rest</code>/<code>telemetry</code> 及 <code>ufm.upgrade</code>）</td>
+                <td>任何模式下修改或取消注释均<strong>免重跑 <code>11-load.py</code></strong>，<code>http-doctor.py</code> 返回 <code>OK (independent_ops_ready)</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>纯监控态免重跑 <code>11-load</code></strong></td>
+                <td><code>switches[].{eth,spx,ib,nvl}.version</code></td>
+                <td>当 <code>ztp.status</code> 与 <code>dhcp-server.status</code> 均为 <code>disabled</code> 时仅作页面版本对比基准，<strong>免重跑 <code>11-load.py</code></strong>；任一为 <code>enabled</code> 时修改须重跑 <code>11-load.py</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>修改后必须重跑 <code>11-load.py</code></strong><br><code>ztp_delivery_sha256</code></td>
+                <td><code>schema_version</code>、<code>common.mgmt.{dhcp-server,http,ztp}</code>、<code>common.switch.system</code>（DNS/NTP/时区）、<code>switches[].{eth,spx,ib,nvl}</code> 下的 <code>yaml-file</code> / <code>mlag</code> / <code>bridge</code> / <code>vrr</code> / <code>services</code> / <code>system</code> / <code>vrf</code> / <code>vrl</code></td>
+                <td>属 ZTP/DHCP/Apache 交付封存域，有效值改动后<strong>必须重跑 <code>11-load.py</code></strong> 推进发布代次。</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
 
         <h3 id="day0-csv-and-tables" data-nav-title="2.3 02-devices_config.csv 任意列 sn 与配套表">2.3 <code>02-devices_config.csv</code> 表头感知扩展列与配套表格契约</h3>
         <ul>
-          <li><strong><code>02-devices_config.csv</code> 支持任意非重复单值列位置放置 <code>sn</code> / <code>config_method</code>（<code>CSV-EXT-ANY</code>）：</strong>默认模板表头升级为 <code>hostname,sn,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,...</code>，同时 100% 兼容旧版无 <code>sn</code> 表头、表尾 <code>...,sn</code> 或前 12 列之间的任意单值列位置（仅禁止插入 <code>eth0_ip,netmask</code>、<code>vlan_id..vlan_ports</code>、<code>evpn_vrf..vlan_ports</code> 等重复多列组内部，且禁止重复同名列）。全仓读取器（含 <code>ufm-setup-upgrade.py</code> 对 8 列 <code>server_ufm</code> 短行的解析）统一按表头名寻址。</li>
+          <li><strong><code>02-devices_config.csv</code> 支持任意非重复单值列位置放置 <code>sn</code> / <code>config_method</code>（<code>CSV-EXT-ANY</code> + <code>R25-28</code> 双域哈希）：</strong>默认模板表头升级为 <code>hostname,sn,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,...</code>，同时 100% 兼容旧版无 <code>sn</code> 表头、表尾 <code>...,sn</code> 或前 12 列之间的任意单值列位置（仅禁止插入 <code>eth0_ip,netmask</code>、<code>vlan_id..vlan_ports</code>、<code>evpn_vrf..vlan_ports</code> 等重复多列组内部，且禁止重复同名列）。系统按表头与列位置独立计算核心业务域 <code>devices_core_sha256</code> 与硬件身份域 <code>devices_identity_sha256</code>：在纯监控态（<code>ztp</code> 与 <code>dhcp-server</code> 均 <code>disabled</code>）下仅修改 <code>(sn, eth0_mac, eth1_mac)</code> 时 <strong>0 秒免 <code>11-load.py</code> 直通</strong>（全仓读取器含 <code>ufm-setup-upgrade.py</code> 对 8 列 <code>server_ufm</code> 短行统一按表头名寻址）。</li>
           <li><strong>四类设备身份模式与纯监控留空支持（<code>REQ24</code> + <code>COL-ID-GUARD</code>）：</strong>支持 ① 纯 <code>eth0_mac</code>（如 <code>02:00:00:00:01:01</code>）；② 纯硬件 <code>sn</code>（免抄 MAC 直接基于 DHCP Option 61 / 系统序列号 ZTP 开局）；③ <code>MAC + SN</code> 双填强互验；④ 纯监控/链路校验场景下，交换机与 <code>server_ufm</code> 行均允许同时留空 <code>eth0_mac</code> 与 <code>sn</code>（仅在显式运行 <code>ufm-setup-upgrade.py</code> 初始化部署 UFM 时要求提供 <code>server_ufm</code> 的 <code>eth0_mac</code>）。</li>
-          <li><strong><code>02-dhcp-subnet_config.csv</code>：</strong>定义各管理网段的 <code>subnet</code>、<code>netmask</code>、动态地址池起止范围、<code>gateway</code>、管理端 Service IP（如 <code>192.0.2.10</code>）及平台 ZTP 开关。</li>
-          <li><strong><code>04-device-aliases.csv</code>：</strong>支持标准 2 列（拓扑/采集设备名 → 标准设备名，仅影响验证展示），以及可选第 3 列 <code>Generator Name</code>（映射配置生成主机名，改动第 3 列会影响生成 YAML）。</li>
-          <li><strong><code>04-host-interfaces.csv</code>：</strong>固定 8 列（<code>hostname,sn,rack_unit,iface,mac,bond,role,source</code>）主机侧网卡基准表，融合 <code>source=bcm</code> 自动增量拉取与 <code>source=manual</code> 手工采集记录，驱动交换机下行口错线定位与物理换线建议。</li>
-          <li><strong><code>p2p.xlsx</code> 与 <code>p2p-rules/</code>：</strong>包含标准 TAN/OOB、CL/CS 连线工作表及可选 <code>Intra-Rack</code> 机柜内管理连线表（供 NVSW <code>&lt; 10G</code> 同机柜单层接力升级推导 <code>&lt;rack_id&gt;@&lt;oob_short_key&gt;</code>）；<code>p2p-rules/{01-inventory.log,02-port-mapping.log,03-splitter.log}</code> 为端口分类与硬件拆分（<code>1to2</code>/<code>1to4</code>/<code>1to8</code>）唯一规则源。</li>
+          <li><strong><code>02-dhcp-subnet_config.csv</code>：</strong>定义各管理网段的 <code>subnet</code>、<code>netmask</code>、动态地址池起止范围、<code>gateway</code>、管理端 Service IP（如 <code>192.0.2.10</code>）及平台 ZTP 开关；当 <code>ztp</code> 与 <code>dhcp-server</code> 同时为 <code>disabled</code> 时豁免漂移告警（一旦任一重新启用则严格校验 SHA-256）。</li>
+          <li><strong><code>04-device-aliases.csv</code>（支持多源 4 列表头，<code>R25-34</code>）：</strong>支持标准 2 列（拓扑/采集设备名 → 标准设备名，仅影响验证展示）、可选第 3 列 <code>Generator Name</code>（映射配置生成主机名，改动第 3 列会影响生成 YAML）及可选第 4 列 <code>Source</code>（如 <code>p2p</code> / <code>bcm</code>，主显示名按 <code>p2p</code> 最优先 + 规范化 <code>source</code> 字母序确定性排序）。</li>
+          <li><strong><code>04-host-interfaces.csv</code>（兼容 8 列与可选第 9 列 <code>guid</code>，<code>R25-35</code>）：</strong>标准 8 列（<code>hostname,sn,rack_unit,iface,mac,bond,role,source</code>）及可选第 9 列 HCA <code>guid</code>（<code>0x[0-9a-f]{16}</code> <code>PortGUID</code>），融合 <code>source=bcm</code> 自动增量拉取与 <code>source=manual</code> 手工采集记录（BCM 刷新无损保留人工行与既有 <code>guid</code>），驱动交换机下行口错线定位、宽松匹配（<code>Loose_Matching_Links</code>）与物理换线建议。</li>
+          <li><strong><code>p2p.xlsx</code> 与 <code>p2p-rules/</code>：</strong>包含标准 TAN/OOB、CL/CS 连线工作表及可选 <code>Intra-Rack</code> 机柜内管理连线表（供 NVSW <code>&lt; 10G</code> 同机柜单层接力升级推导 <code>&lt;rack_id&gt;@&lt;oob_short_key&gt;</code>）；注意区分「在 <code>p2p/</code> 目录旁置新工作簿」与「切换 <code>p2p.xlsx</code> 软链实际生效绑定」；<code>p2p-rules/{01-inventory.log,02-port-mapping.log,03-splitter.log}</code> 为端口分类与硬件拆分（<code>1to2</code>/<code>1to4</code>/<code>1to8</code>）唯一规则源。</li>
         </ul>
       </section>
       <section id="sec-day0-ztp" data-chapter>
@@ -422,7 +442,7 @@ python3 DAY0-Prepare/01-a-setup.py --validate -p &lt;project&gt; --json</code></
         </ul>
 
         <h3 id="ztp-load-diff-keepalive" data-nav-title="3.2 11-load.py 预览、保活与租约门禁">3.2 <code>11-load.py</code> 变更影响面预览、Apache 零断流保活与单 IP 租约门禁</h3>
-        <p><code>DAY0-Prepare/11-load.py</code> 在 <code>v3.1.24</code> 提供从只读差异预览、摘要防篡改绑定到在途连接无损发布的完整保护链：</p>
+        <p><code>DAY0-Prepare/11-load.py</code> 在 <code>v3.1.25</code> 提供从只读复合差异预览、摘要防篡改绑定到在途连接无损发布的完整保护链：</p>
         <pre><code># 1) 纯只读免 sudo 预览六类设备级变更影响面与 DHCP 地址池余量，获取快照摘要
 python3 DAY0-Prepare/11-load.py --diff -p &lt;project&gt;
 python3 DAY0-Prepare/11-load.py --diff --prod --switch ib -p &lt;project&gt; --json
@@ -434,7 +454,7 @@ python3 DAY0-Prepare/11-load.py --host-role=workstation --deployment-scope prod 
 sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --expected-input-digest &lt;sha256&gt; --start-services --start-ztp-monitor --ztp-monitor-scope prod -p &lt;project&gt;
 sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --prod --switch ib --expected-input-digest &lt;sha256&gt; --start-services -p &lt;project&gt;</code></pre>
         <ul>
-          <li><strong><code>--diff</code> 六类设备级变更分类与范围保留（<code>DYN-2</code> + <code>FB13-N8</code>）：</strong>在私有临时目录预渲染候选配置并与当前 <code>current-release.json</code> / <code>latest_yaml/</code> 逐台比对（已上线证据按完整 FQDN 与所属网络精确绑定，防同短名跨网串用；生成的 <code>next_apply_command</code> 自动保留预览传入的 <code>--prod</code>/<code>--air</code>/<code>--deployment-scope</code>、<code>--switch</code>、<code>--p2p-file</code> 等全部有效范围参数，绝不隐式扩大正式发布范围），清晰归类：① <code>added_devices</code>（新增设备）；② <code>removed_devices</code>（移除并将自动回收旧 <code>&lt;mac&gt;.*</code> / <code>sn-&lt;SN&gt;.*</code> 映射）；③ <code>identity_changed</code>（同名设备 <code>eth0_mac</code> 或 <code>sn</code> 改变，提示用 <code>--replace-device</code> 连同 <code>known_hosts</code> 一键清障）；④ <code>unprovisioned_config_updated</code>（尚未完成 ZTP 的设备候选 YAML 更新，直接刷新下次生效）；⑤ <code>provisioned_config_drifted</code>（已上线设备生成 YAML 变化，高亮变更节如 <code>interface</code>/<code>router.bgp</code>/<code>mlag</code> 并对 <code>bond_mac</code> 联动 VXLAN <code>anycast-ip</code> 变化重点标红告警，提示现网需通过 <code>manual-ztp.py --replace-config</code> 确认补推）；⑥ <code>version_or_policy_changes</code>（系统镜像、子网或独立升级版本变化）。</li>
+          <li><strong><code>--diff</code> 六类设备级复合变更分类与上下文参数保留（<code>DYN-2</code> + <code>FB13-N8</code> + <code>R25-30</code>）：</strong>在私有临时目录预渲染候选配置并与当前 <code>current-release.json</code> / <code>latest_yaml/</code> 逐台比对（显式 <code>--p2p-file</code> 同步透传至摘要计算与沙盒渲染；<code>04-device-aliases.csv</code> 按有效规则条目计算规范化摘要忽略纯注释/空行；同行同时修改 <code>eth0_mac</code>/<code>eth1_mac</code>/<code>sn</code> 与 <code>bgp_asn</code> 等配置列时<strong>并存展示 <code>identity</code> + <code>config</code> + <code>dhcp</code> 复合差异并阻断误走 <code>--replace-device</code></strong>；生成的 <code>next_apply_command</code> 自动携带当前有效的 <code>--host-role</code>、<code>--prod</code>/<code>--air</code>/<code>--deployment-scope</code>、<code>--switch</code> 及 <code>--p2p-file</code>），清晰归类：① <code>added_devices</code>；② <code>removed_devices</code>；③ <code>identity_changed</code>（纯身份变更提示走 <code>--replace-device</code>）；④ <code>unprovisioned_config_updated</code>；⑤ <code>provisioned_config_drifted</code>（提示现网经 <code>manual-ztp.py --replace-config</code> 同步）；⑥ <code>version_or_policy_changes</code>。</li>
           <li><strong>Apache 在途大文件下载零重启保活：</strong>管理端发布阶段对比本次 <code>infra/apache/boundary.py</code> 渲染站点字节与生效配置：若逐字节一致且 <code>apache2</code> 处于 <code>active (running)</code> 健康态，自动<strong>跳过 <code>systemctl restart/reload apache2</code></strong>（输出 <code>[OK] Apache 边界配置未变，保持现有连接不断流</code>），100% 保护机房内正在 HTTP 拉取数 GB 系统镜像的在途交换机。</li>
           <li><strong>DHCP 地址池余量与单 IP 最终态活跃租约冲突门禁（<code>ztp/tools/dhcp_lease_audit.py</code>，<code>OBS-2</code> / <code>FB10-D2</code>）：</strong>不复用按 MAC 折叠的诊断表，直接扫描 <code>/var/lib/dhcp/dhcpd.leases</code> 提取<strong>每个 IPv4 地址最后一条完整 <code>lease &lt;ip&gt; { ... }</code> 记录</strong>（防同 MAC 多 IP 漏报，末尾未闭合残块显式标为 <code>truncated_tail_record</code>），O(N) 秒算各子网 <code>pool_total</code>、<code>reserved_in_pool</code>、<code>active_in_pool</code> 与 <code>estimated_free</code>（使用率 <code>&gt;= 90%</code> 告警）。正式切换与换机前精确区分七种状态（<code>no_lease_file</code>、<code>unverified_non_authoritative</code>、<code>read_error</code>、<code>truncated_tail_record</code>、<code>unknown_holder</code>、<code>released_or_expired</code>、<code>active_conflict</code>）：凡管理机权威切换遇到跨机活跃租约冲突或租约文件残缺/持有人不明无法证明无冲突时，立即阻断发布并打印占用者身份与到期时间。</li>
         </ul>
@@ -500,31 +520,97 @@ python3 infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py --project-dir 
         </ul>
       </section>
       <section id="sec-day2-ops" data-chapter>
-        <h2>5. 边部署边改与 Day-2 运维工具箱</h2>
-        <p>机房施工期常出现边上电边改表、换坏件、调拓扑规则或升级线上脚本的需求。<code>v3.1.24</code> 按影响域严格分级，提供免中断最短运维路径：</p>
+        <h2>5. 边部署边改与 Day-2 双轨运维工具箱</h2>
+        <p>现场修改设备身份（<code>sn</code> / <code>eth0_mac</code> / <code>eth1_mac</code>）或项目输入文件时，<code>v3.1.25</code> 按当前项目的 <code>common.mgmt.ztp.status</code> 与 <code>common.mgmt.dhcp-server.status</code> 自动分流为 <strong>轨道 A（纯监控 0 秒免 <code>load</code> 直通）</strong> 与 <strong>轨道 B（ZTP/DHCP 开局态 <code>&lt; 2s</code> 20 位封存微发布）</strong>：</p>
 
+        <h3 id="ops-track-a-sop" data-nav-title="5.0A 轨道 A 纯监控 8 场景免 load SOP">5.0A 轨道 A 操作手册（纯监控 / 存量运维模式：<code>ztp: disabled</code> 且 <code>dhcp-server: disabled</code>）</h3>
         <table>
-          <thead><tr><th>现场变更场景</th><th>推荐最短命令入口</th><th>是否需 <code>sudo</code> / 重跑 <code>11-load</code></th></tr></thead>
+          <thead><tr><th>现场变更场景</th><th>修改的文件</th><th>使更新生效的标准操作命令</th><th>是否需要 <code>11-load.py</code></th></tr></thead>
           <tbody>
             <tr>
-              <td>微调 <code>p2p-rules/</code>、<code>04-host-interfaces.csv</code>、<code>04-device-aliases.csv</code>（前 2 列）或用新 <code>p2p.xlsx</code> 刷核线报告</td>
-              <td><code>python3 tools/topology_refresh.py -p &lt;project&gt;</code><br>（或 <code>python3 DAY0-Prepare/11-load.py --refresh-topology</code>）</td>
-              <td><strong>免 <code>sudo</code>、免重跑 <code>load</code></strong>（2 秒刷新本地报告与 <code>monitor.html</code>，零服务触碰）</td>
+              <td><strong>1. 单台/多台设备首次补录 MAC/SN 或录错更正</strong>（含 <code>helper-extract-snmac.py</code> 批量回填）</td>
+              <td><code>02-devices_config.csv</code>（仅改 <code>sn / eth0_mac / eth1_mac</code> 列）</td>
+              <td>1) 直接保存 CSV（或运行 <code>python3 -B tools/helper-extract-snmac.py -p &lt;project&gt;</code>）；<br>2) 运行 <code>python3 -B tools/http-doctor.py -p &lt;project&gt;</code> 确认 <code>OK (independent_ops_ready)</code>，通过 <code>devices_core_sha256</code> 双域哈希核验后下一轮采集/备份 <strong>0 秒自动生效</strong>！（注：若历史旧项目缺封存输入基线报 <code>baseline_insufficient</code>，首次执行一次 <code>sudo python3 -B DAY0-Prepare/11-load.py -p &lt;project&gt; --host-role=management-server --deployment-scope prod --no-upgrade</code> 建立 20 位监控基准即可）</td>
+              <td><strong>不需要</strong>（有封存基准时）</td>
             </tr>
             <tr>
-              <td>调高独立固件包版本（<code>switches[].{ib,nvl}.upgrade</code> / <code>ufm.upgrade</code>）或改 <code>issue-tracker</code> / <code>bcm</code> / <code>execution-trace</code></td>
-              <td>直接编辑 <code>01-global.yaml</code> 后运行 <code>upgrade.py</code> / <code>bringup.py</code> / <code>exec_trace.py</code></td>
-              <td><strong>免重跑 <code>load</code></strong>（属 <code>independent_ops_sha256</code> 豁免域，<code>http-doctor.py</code> 确认即刻就绪）</td>
+              <td><strong>2. 存量坏件原位换新机</strong>（主机名与管理 IP 不变，换新硬件 MAC/SN 需清旧 SSH 密钥）</td>
+              <td>命令行直传或 <code>02-devices_config.csv</code></td>
+              <td><code>python3 -B tools/device_lifecycle.py replace -p &lt;project&gt; --devices &lt;expr&gt; --new-mac 02:00:00:00:01:99 --new-sn &lt;sn&gt; --intent rma --apply</code>（自动更新 CSV + 清理本机与跳板旧 <code>known_hosts</code>，零停服）</td>
+              <td><strong>不需要</strong></td>
             </tr>
             <tr>
-              <td>单台或多台交换机 DOA / RMA 硬件更换（改 <code>MAC</code> / <code>SN</code> / <code>MAC+SN</code>）或同机补录标识</td>
-              <td><code>sudo python3 tools/device_lifecycle.py replace --devices &lt;expr&gt; -p &lt;project&gt; --apply</code><br>（或 <code>sudo python3 DAY0-Prepare/11-load.py --replace-device &lt;expr&gt;</code>）</td>
-              <td>需 <code>sudo</code>（持部署锁五步幂等清障，未变 Apache 零重启不断流）</td>
+              <td><strong>3. 新增/删除交换机或修改管理 IP / 主机名 / 类型 / BGP / VLAN</strong></td>
+              <td><code>02-devices_config.csv</code>（核心或业务列变化）</td>
+              <td>1) 预览：<code>python3 -B DAY0-Prepare/11-load.py -p &lt;project&gt; --deployment-scope prod --diff</code><br>2) 刷新封存清单：<code>sudo python3 -B DAY0-Prepare/11-load.py -p &lt;project&gt; --host-role=management-server --deployment-scope prod --no-upgrade</code>（启用升级时去掉 <code>--no-upgrade</code>）</td>
+              <td><strong>必须执行</strong></td>
             </tr>
             <tr>
-              <td>增删交换机、修改管理 IP/VLAN/BGP/MLAG 或修改 ZTP 引导系统镜像 <code>version</code></td>
-              <td><code>python3 DAY0-Prepare/11-load.py --diff -p &lt;project&gt;</code> → 确认后运行正式 <code>11-load.py</code></td>
-              <td>预览免 <code>sudo</code>；正式发布需 <code>sudo</code>（Apache 边界未变仍保持在途下载不断流）</td>
+              <td><strong>4. 调整目标版本号、<code>ber-threshold</code>、<code>servers[].ufm</code> 全段（含 VIP/接口/REST）、<code>issue-tracker</code>、<code>bcm</code>、<code>execution-trace</code> 或 <code>ib/nvl.upgrade</code></strong></td>
+              <td><code>01-global.yaml</code></td>
+              <td>直接编辑保存；若想立即在当前页面看到新版本号对比或新 BER 颜色，执行 <code>sudo python3 -B monitor/issue-tracker/switch-status.py --device-type eth &amp;&amp; sudo python3 -B monitor/generate-monitor-html.py --scope prod --no-p2p-convert</code></td>
+              <td><strong>不需要</strong></td>
+            </tr>
+            <tr>
+              <td><strong>5. 切换客户主 P2P 工作簿版本或修改 <code>p2p-rules/*</code></strong></td>
+              <td><code>&lt;project&gt;/p2p.xlsx</code> 或 <code>p2p-rules/*</code></td>
+              <td>若 <code>p2p.xlsx</code> 软链已显式钉选旧版（如 <code>v1.4</code>），先切换 <code>p2p.xlsx</code> 软链指向目标新版本（仅把新表旁置放入 <code>p2p/</code> 目录不会改变已钉选绑定），再执行 <code>python3 -B tools/topology_refresh.py -p &lt;project&gt; --scope prod</code></td>
+              <td><strong>不需要</strong></td>
+            </tr>
+            <tr>
+              <td><strong>6. 新增或升级机柜内带外连线表</strong></td>
+              <td><code>&lt;project&gt;/intra-rack_v1.1.xlsx</code></td>
+              <td>放入项目根或 <code>p2p/</code> 目录（自动选最高版本），下一轮 ETH 采集或运行 <code>topology_refresh.py</code> 立即生效</td>
+              <td><strong>不需要</strong></td>
+            </tr>
+            <tr>
+              <td><strong>7. 更新设备别名、主机网卡表（含第 9 列 <code>guid</code>）或 Google Sheet 密钥</strong></td>
+              <td><code>04-device-aliases.csv</code> / <code>04-host-interfaces.csv</code> / <code>cre.json</code></td>
+              <td>直接保存（<code>cre.json</code> 保持 <code>0600</code> 权限），下一轮采集/同步或运行 <code>topology_refresh.py</code> 立即生效</td>
+              <td><strong>不需要</strong></td>
+            </tr>
+            <tr>
+              <td><strong>8. 更换或新增运维人员 SSH 公钥 / 编辑子网表备注</strong></td>
+              <td><code>&lt;project&gt;/*.pub</code> / <code>02-dhcp-subnet_config.csv</code></td>
+              <td>用密码或已有权限执行 <code>ssh-copy-id -i &lt;key.pub&gt; &lt;user&gt;@192.0.2.21</code> 刷入设备（若新增全新文件名供 <code>bringup</code> 引用，执行一次 <code>python3 -B DAY0-Prepare/01-a-setup.py &lt;project&gt;</code> 刷新公钥软链即可）</td>
+              <td><strong>不需要</strong></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3 id="ops-track-b-sop" data-nav-title="5.0B 轨道 B 开局态 &lt;2s 微发布 SOP">5.0B 轨道 B 操作手册（ZTP / DHCP 开局交付模式：<code>ztp: enabled</code> 或 <code>dhcp-server: enabled</code>）</h3>
+        <table>
+          <thead><tr><th>现场变更场景</th><th>推荐标准操作步骤（零编辑漂移窗口）</th><th>耗时与服务影响</th><th>是否需要完整 <code>11-load.py</code></th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>1. 未到货/未上线交换机补录 MAC/SN（支持仅传 <code>--new-mac</code> 保留原 SN），或上电前抄错纠偏</strong></td>
+              <td><strong>勿直接手改活动 CSV</strong>，直接运行（省略的 <code>--new-sn</code> / <code>--new-eth1-mac</code> 自动保留封存原值；同批多台传 <code>--from-csv /tmp/devices-draft.csv</code>）：<br>1) <code>sudo python3 -B tools/device_lifecycle.py replace -p &lt;project&gt; --devices &lt;expr&gt; --new-mac 02:00:00:00:01:88 --intent enroll --plan</code><br>2) <code>sudo python3 -B tools/device_lifecycle.py replace -p &lt;project&gt; --devices &lt;expr&gt; --new-mac 02:00:00:00:01:88 --intent enroll --apply</code></td>
+              <td><strong><code>&lt; 2s</code></strong>；复用既有 <code>&lt;hostname&gt;.yaml</code>、原子重载系统 DHCP 并推进标准 <strong>20 位 <code>generations/&lt;id&gt;</code> 封存代次</strong>（保留既有 SSH 密钥与历史记录），其余设备零中断</td>
+              <td><strong>不需要完整 <code>load</code></strong>（走 <code>replace</code> 快通道）</td>
+            </tr>
+            <tr>
+              <td><strong>2. 已上线故障交换机同槽位整机 RMA 替换</strong>（主机名、IP、角色、接线不变）</td>
+              <td>1) 确认旧故障机已下电隔离；<br>2) <code>sudo python3 -B tools/device_lifecycle.py replace -p &lt;project&gt; --devices &lt;expr&gt; --new-mac 02:00:00:00:01:99 --new-sn &lt;new_sn&gt; --intent rma --plan</code><br>3) <code>sudo python3 -B tools/device_lifecycle.py replace -p &lt;project&gt; --devices &lt;expr&gt; --new-mac 02:00:00:00:01:99 --new-sn &lt;new_sn&gt; --intent rma --apply</code></td>
+              <td><strong><code>&lt; 2s</code></strong> 完成 20 位封存代次切换、系统 DHCP <code>dhcpd -t</code> 预检与重载、旧机 <code>known_hosts</code> 清理及旧成功回执归档</td>
+              <td><strong>不需要完整 <code>load</code></strong>（走 <code>replace</code> 快通道）</td>
+            </tr>
+            <tr>
+              <td><strong>3. 修改交换机管理 IP、BGP ASN、VLAN、EVPN、模板、目标 OS 版本或增删设备</strong></td>
+              <td>1) <code>python3 -B DAY0-Prepare/11-load.py -p &lt;project&gt; --deployment-scope prod --diff</code><br>2) 核对无误后复制 <code>next_apply_command</code>（含 <code>--host-role</code> 与 <code>--expected-input-digest</code>）执行正式 <code>11-load.py</code>；已上线设备按需经 <code>ztp/manual-ztp.py --replace-config</code> 同步</td>
+              <td>约 <code>2～4 分钟</code> 全量重渲染与校验（Apache 边界未变仍保持在途下载不断流）</td>
+              <td><strong>必须执行完整 <code>11-load.py</code></strong></td>
+            </tr>
+            <tr>
+              <td><strong>4. 修改 <code>01-global.yaml</code> 中的 6 类免 <code>load</code> 运维块</strong>（<code>issue-tracker</code>、<code>bcm</code>、<code>execution-trace</code>、<code>ber-threshold</code>、<code>ib/nvl.upgrade</code>、<code>servers[].ufm</code> 全段）</td>
+              <td>直接编辑保存 <code>01-global.yaml</code>，对应组件下次运行直接生效</td>
+              <td><code>0s</code></td>
+              <td><strong>不需要</strong></td>
+            </tr>
+            <tr>
+              <td><strong>5. 现场紧急单点微修生产脚本 / CGI / 常驻 Worker</strong></td>
+              <td>1) 替换：<code>sudo python3 -B tools/hotfix.py /tmp/fix.py:&lt;repo_rel_path&gt;</code>（语法与 Pin 锚点守卫、同步 <code>/usr/lib/cgi-bin/*-control</code>、队列空闲时重启关联 Worker）；<br>2) 查询：<code>sudo python3 -B tools/hotfix.py --list</code>；<br>3) 一键回退：<code>sudo python3 -B tools/hotfix.py --rollback latest</code></td>
+              <td><code>&lt; 1s</code></td>
+              <td>仅命中 <code>ztp/config/*</code> 等配置渲染器时需重跑 <code>11-load.py</code></td>
             </tr>
           </tbody>
         </table>
@@ -538,21 +624,25 @@ python3 DAY0-Prepare/11-load.py --refresh-topology -p &lt;project&gt;</code></pr
           <li><strong>验证态与配置态精确提示：</strong>若检测到 <code>04-device-aliases.csv</code> 第 3 列 <code>Generator Name</code> 变化，或新版 <code>p2p.xlsx</code> 改变了交换机端口/BGP/拆分配置生成输入，工具照常刷新本地连线验证视图，同时在终端与 JSON 输出显式打印 <code>[CONFIG-DRIFT-NOTICE]</code>（<code>"config_drift_notice": true</code>）提醒择机执行 <code>11-load.py</code>。</li>
         </ul>
 
-        <h3 id="ops-device-replace" data-nav-title="5.2 device_lifecycle.py DOA/RMA 换机清障">5.2 支持 <code>MAC / SN / MAC+SN</code> 的单机换机与纠错清障（<code>tools/device_lifecycle.py</code>）</h3>
-        <pre><code># 1) 只读预览身份变更分类（Mode A/B/C/D）与拟执行步骤（零磁盘写入）
-python3 tools/device_lifecycle.py replace --devices eth-leaf-01,ib-leaf-0[1-2] -p &lt;project&gt; --plan
+        <h3 id="ops-device-replace" data-nav-title="5.2 device_lifecycle.py 20位封存换机与补录">5.2 <code>&lt; 2s</code> 20 位封存换机、系统 DHCP 重载与单字段补录（<code>tools/device_lifecycle.py</code>，<code>R25-29</code>）</h3>
+        <pre><code># 1) 零漂移窗口单台直传预览与生效（--new-mac / --new-sn / --new-eth1-mac 未传项自动保留封存原值）
+sudo python3 tools/device_lifecycle.py replace --devices nvl-sw-01 --new-mac 02:00:00:00:02:01 --intent enroll -p &lt;project&gt; --plan
+sudo python3 tools/device_lifecycle.py replace --devices eth-leaf-01 --new-mac 02:00:00:00:01:99 --new-sn MT2501ETH01 --intent rma -p &lt;project&gt; --apply -y
 
-# 2) 正式执行五步幂等可重入清障流水线（亦可通过 11-load.py --replace-device 转发，支持锁内校验 --expected-input-digest）
-sudo python3 tools/device_lifecycle.py replace --devices eth-leaf-01,ib-leaf-0[1-2] -p &lt;project&gt; --apply -y
-sudo python3 DAY0-Prepare/11-load.py --replace-device &lt;expr&gt; --expected-input-digest &lt;sha256&gt; -p &lt;project&gt; -y</code></pre>
+# 2) 从外部草稿 CSV 批量执行 73+ 列差分核验，或经 11-load.py --replace-device 转发（支持锁内校验 --expected-input-digest）
+sudo python3 tools/device_lifecycle.py replace --devices eth-leaf-01,ib-leaf-0[1-2] --from-csv /tmp/devices-draft.csv -p &lt;project&gt; --apply -y
+sudo python3 DAY0-Prepare/11-load.py --replace-device &lt;expr&gt; --new-mac 02:00:00:00:01:99 --intent rma --expected-input-digest &lt;sha256&gt; -p &lt;project&gt; -y</code></pre>
         <ul>
-          <li><strong>四种身份变更形态与委派参数边界（<code>FB13-M10</code> + <code>FB13-N8</code>）：</strong>形态 A（纯 MAC 换机）、形态 B（纯 SN 换机）、形态 C（<code>MAC+SN</code> 双填整机更换）判定为<strong>硬件更换</strong>并执行完整五步清障；形态 D（同机补录第二标识如 <code>SN_A -&gt; MAC_A+SN_A</code> 或零历史预录入死码纠错）判定为<strong>身份补全</strong>，仅更新 <code>latest_yaml/</code> 与 DHCP 而不误删健康 <code>known_hosts</code> 或开局状态（除非显式传 <code>--reset-state</code>）；若新 <code>MAC</code>/<code>SN</code> 与他机冲突则立即零写入硬阻断。经 <code>11-load.py --replace-device</code> 调用且传入 <code>--expected-input-digest &lt;sha256&gt;</code> 时，在持有 <code>deployment.lock</code> 后、首次写入前严格复核当前项目输入摘要一致（过期或错误摘要立即零副作用拒绝）；同时因换机作用范围由选中设备完整 FQDN 唯一决定，<strong>明确拒绝传入与目标冲突或无关的 <code>--switch</code> / <code>--deployment-scope</code>（<code>--prod</code> / <code>--air</code>）范围参数</strong>。</li>
-          <li><strong>双端目标冻结与五步幂等恢复（<code>FB10-D4</code> + <code>FB11-L1/L2/L3/L6</code>）：</strong>全流程按 <code>(环境, 网络, short_key)</code> 精确隔离同短名跨网设备（裸短名同时命中多网络时拒绝歧义并要求传 FQDN；同时拦截未选中设备的未发布变更与管理 IP 改动，禁止部分换机冒充整表同步），在 <code>deployment_lock</code> 内对 <code>eth0</code> 与 <code>eth1</code> 双管理口统一执行活跃租约冲突核验并完整保留/更新双口 DHCP 固定保留；先在 <code>0600</code> <code>99-output-ztp/replaced-history/&lt;ts&gt;-&lt;host&gt;/replace-journal.json</code> 同时冻结原身份 <code>(old_mac, old_eth1_mac, old_sn, old_gen)</code> 与本次目标 <code>(new_mac, new_eth1_mac, new_sn, target_csv_sha256, target_release_id, effective_at)</code>，每步完成位仅在独立磁盘复核通过后落盘（若跳板暂不可达记 <code>jump_pending: true</code> 支持断点续清；若此期间用户又将 CSV 从 B 改为新备件 C，重跑自动将旧事务标 <code>superseded_by_new_target</code> 开启新事务，绝不误清 C 的新密钥与回执）：① 核实归属后撤旧建新 <code>latest_yaml/</code> 与同代 DHCP；② 备份并精准剔除仅匹配该台 <code>&lt;hostname&gt;</code> 与管理 IP 的 <code>known_hosts</code> 旧公钥；③ 归档失效的旧 ZTP 回执；④ 重置 <code>switch-status.py</code> 该台旧在线缓存并建立 <code>effective_at</code> 截止线；⑤ 仅将该单台 <code>device-state.json</code> 重置为 <code>ready</code> 并打印单台续跑命令。</li>
+          <li><strong>零漂移候选输入与 <code>--intent {auto,enroll,rma}</code> 四态精确语义（<code>R25-29</code> + <code>FB13-M10</code>）：</strong>推荐通过 <code>--new-mac</code> / <code>--new-sn</code> / <code>--new-eth1-mac</code>（省略项保留封存基准原值）或 <code>--from-csv &lt;draft.csv&gt;</code> 在不触碰线上活动 CSV 的前提下完成 73+ 列位置差分严检（任何非身份列或非目标行差异立即零写盘阻断），仅在部署锁最终提交阶段同步原子更新活动 <code>02-devices_config.csv</code>。精细区分四类场景：① 空值首次补录（<code>blank -&gt; value</code>，<code>auto|enroll</code> 保留既有 <code>known_hosts</code> 与开局/采集记录）；② 同 <code>SN</code> 补第二 MAC 或零上线历史纠偏（<code>auto|enroll</code> 保留既有状态，除非显式传 <code>--reset-state</code>）；③ <code>auto|enroll</code> 下与已上线异机证据冲突（立即 Fail-Closed 拒绝并提示核实后指定 <code>--intent rma</code>）；④ 确认整机故障换新（<code>--intent rma</code> 或 <code>auto</code> 下已上线设备 <code>SN+MAC</code> 齐换，完整执行五步清障）。经 <code>11-load.py --replace-device</code> 调用时严格拒绝冲突的 <code>--switch</code> / <code>--deployment-scope</code>（<code>--prod</code> / <code>--air</code>）范围参数。</li>
+          <li><strong>官方 20 位封存代次微发布、系统 DHCP 闭环与双端 <code>replace-journal.json</code> 自愈（<code>&lt; 2s</code>）：</strong>100% 复用已封存验证的 <code>&lt;hostname&gt;.yaml</code>，调用同源发布引擎产出标准 <strong>20 位 <code>generations/&lt;release_id&gt;</code></strong>（<code>generation-report.json</code> 仅置于外层 <code>99-output-ztp/</code>）并在隔离候选根预验 5 大真实下游读取器；当 <code>dhcp-server: enabled</code> 时核验活跃租约无冲突后执行 <code>dhcpd -t</code> 语法预检、原子安装系统 DHCP 配置并重载 <code>isc-dhcp-server</code>；全程在 <code>0600</code> <code>99-output-ztp/replaced-history/&lt;ts&gt;-&lt;host&gt;/replace-journal.json</code> 冻结新旧双端目标（跳板暂不可达记 <code>jump_pending: true</code>，连续换为新备件 C 时自动标旧事务 <code>superseded_by_new_target</code>），依次完成映射/DHCP 切换、<code>known_hosts</code> 清理、旧 ZTP 回执归档、<code>switch-status.py</code> <code>effective_at</code> 截止线打标及 <code>device-state.json</code> 单机重入重置。</li>
         </ul>
 
-        <h3 id="ops-hotfix-doctor-backup" data-nav-title="5.3 hotfix、http-doctor、全景备份与 BCM">5.3 现场热修、全局体检、全景备份与主机接口同步</h3>
-        <pre><code># Native 模式单入口受控热修（先全批只读预检，备份至 hotfix-backup/&lt;ts&gt;/，在途请求队列非空自动延迟重启）
-sudo python3 tools/hotfix.py monitor/generate-monitor-html.py -p &lt;project&gt;
+        <h3 id="ops-hotfix-doctor-backup" data-nav-title="5.3 hotfix 加固、http-doctor 与全景备份">5.3 生产级热修加固（<code>hotfix.py</code>）、全局体检、全景备份与主机接口同步</h3>
+        <pre><code># Native 模式单入口受控热修：支持 --dry-run 预演、自动同步 /usr/lib/cgi-bin/*-control、--list 查询与 --rollback 回退
+python3 tools/hotfix.py --dry-run /tmp/fix.py:monitor/switch-collection-control.cgi -p &lt;project&gt;
+sudo python3 tools/hotfix.py /tmp/fix.py:monitor/switch-collection-control.cgi -p &lt;project&gt; -y
+sudo python3 tools/hotfix.py --list --json
+sudo python3 tools/hotfix.py --rollback latest -y
 
 # 1 秒纯只读全局体检（分域漂移、DHCP 池余量、st_blocks 硬链去重占盘、服务/worker/持锁 PID 与双 venv）
 python3 tools/http-doctor.py -p &lt;project&gt;
@@ -568,8 +658,9 @@ python3 tools/bcm-device-sync.py -p &lt;project&gt; --json
 python3 ethernet/monitor/helper-host-info-collect.py --hosts 192.0.2.61,192.0.2.62 -o /tmp/cpu-hosts.csv
 python3 tools/password-update.py -p &lt;project&gt; --platform all --dry-run</code></pre>
         <ul>
+          <li><strong><code>tools/hotfix.py</code> 七项生产加固（<code>R25-31</code>）：</strong>① 加锁前静态语法编译预检（<code>.py</code>/<code>.cgi</code> <code>compile</code>、<code>.sh</code> 拒绝 <code>\r\n</code> CRLF + <code>bash -n</code>、<code>.json</code>/<code>.yaml</code> 解析）与 <strong>Pin-Integrity Guard</strong> 硬编码 SHA-256 锚点联动守卫（精确核验 <code>tools/control_auth.py</code>、<code>tools/control-auth.py</code> 的 4 个持锚文件及 <code>yaml-collect.py</code> 沙盒锚点，漏传配套脚本零写盘阻断）；② <code>HOST_MIRROR_MAP</code> 同锁备份并原子替换 <code>/usr/lib/cgi-bin/*-control</code> 与 <code>/usr/local/lib/http-ztp/*</code> 宿主端点（CGI 补丁 0.1s 生效免跑 <code>11-load.py</code>）；③ 一对多公共库常驻服务映射、<code>Scheduled</code> 空闲间隙安全重启与内存自动备份口令清空预警；④ <code>--list [--json]</code> 台账查看与 <code>--rollback {latest|&lt;BATCH_ID&gt;}</code> 写盘前三重强核验（正向批次 + 线上实时哈希一致 + 备份原件哈希无损）一键回退。</li>
           <li><strong><code>http-doctor.py</code> 硬链去重真实占盘扫描（<code>tools/storage_budget.py</code>，<code>OBS-4a</code> / <code>B12</code>）：</strong>按 <code>(st_dev, st_ino)</code> 集合去重累加 <code>st_blocks * 512</code> 真实分配字节（确保采集硬链接快照与 <code>-daily.tar.gz</code> 绝不双倍重复计费），不跟随软链、不跨文件系统挂载点，内置 <code>20s</code> 单调时钟与条目数保护上限（超限或无权限目录显式返回 <code>"unknown"</code>，绝不伪报 <code>0</code> 字节且绝不自动删文件）。</li>
-          <li><strong><code>tar-for-download.py</code> 三大层自证归档：</strong>一键产出权限 <code>0600</code> 的 <code>&lt;project&gt;-&lt;YYYYMMDD-HHMMSS&gt;-download.tar.gz</code>，内含 <code>DAY0-Prepare/&lt;project&gt;/</code>（含凭据与外链物化 <code>symlink-manifest.json</code>）、<code>runtime-tree/</code>、<code>service-snapshot/</code> 及逐文件 SHA-256 <code>archive-manifest.json</code>；<code>--stop-services</code> 在确认窗口重验项目/inode 与剩余磁盘空间通过后才调用 <code>13-unload.py --stop-only</code> 静止封存。</li>
+          <li><strong><code>tar-for-download.py</code> 三大层自证归档：</strong>一键产出权限 <code>0600</code> 的 <code>&lt;project&gt;-&lt;YYYYMMDD-HHMMSS&gt;-download.tar.gz</code>，内含 <code>DAY0-Prepare/&lt;project&gt;/</code>（含凭据与外链物化 <code>symlink-manifest.json</code>）、<code>runtime-tree/</code>（含核对一致的 <code>monitor.html</code> 与 <code>monitor/data/summary.json</code> 代次分块）、<code>service-snapshot/</code> 及逐文件 SHA-256 <code>archive-manifest.json</code>；<code>--stop-services</code> 在确认窗口重验项目/inode 与剩余磁盘空间通过后才调用 <code>13-unload.py --stop-only</code> 静止封存。</li>
         </ul>
 
         <h3 id="ops-exec-trace" data-nav-title="5.4 exec_trace.py 脚本运行自证黑匣子">5.4 脚本运行自证黑匣子（<code>tools/exec_trace.py</code>，<code>ET-1</code> / <code>ET-2</code>）</h3>
@@ -620,7 +711,7 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <li><strong>UFM 全量观测采集归档（<code>OBS-1</code> + <code>FB10-D1</code>）：</strong>活动主 UFM 节点（<code>ufm-info.sh</code> + <code>tools/ufm_rest_snapshot.py</code>）零数据库依赖只读采集三大类数据源并随 <code>infiniband/monitor/ufm-info/*.tar.gz</code>（<code>ufm-obs/</code> 子目录）按 168h/日包策略归档：① 6 类 UFM REST 接口（<code>ufm_version.json</code>、<code>alarms.json</code>、<code>events.json</code>、<code>unhealthy_ports.json</code>、<code>unhealthy_devices.json</code>、<code>pkeys.json</code>）；② 主/辅两路 Telemetry CSV 快照（<code>9001</code> / <code>9002</code>，未启用记 <code>unavailable</code> 不阻断采集）；③ <code>/opt/ufm/files/log/{ufm,opensm,event,ufmhealth}.log</code> 有界脱敏尾部（每文件 <code>&lt;= 256 KiB</code>）。归一化器严格区分<strong>合法空数组 <code>[]</code>（绿色 <code>0</code>）与请求超时/截断（<code>incomplete</code>/<code>failed</code>，显示 <code>采集异常</code>/<code>未采集</code>）</strong>，显式保留 <code>UnhealthyNodeType</code> / <code>PeerNodeType</code>（<code>switch</code> / <code>host</code> / <code>Unknown</code>）与 <code>unresolved</code>，统一输出 <code>total_records</code>、<code>dedup_unhealthy_ports</code>、<code>resolved_link_ports</code> 三种口径。</li>
           <li><strong><code>Switch Status</code> 与 <code>IB Link</code> <code>Unhealthy Port</code> 双页联动（不做 <code>PKey</code> 页面展示）及 <code>FB10-N6</code> 失步横幅：</strong>
             <code>Switch Status</code> 的 <code>UFM</code> 表（Active 主节点显绿 <code>0</code> 或分类徽章点击展开明细，Standby 显 <code>— (Standby)</code>）与 <code>IB 交换机</code> 表（默认勾选 <code>Unhealthy Port</code> 列：本机交换机口异常显红 <code>N (sw)</code>，仅对端主机 HCA 或未知类型对端异常显琥珀色 <code>N (peer-host)</code> / <code>N (peer-unknown)</code> 而不把健康交换机误判标红为 <code>NOT OK</code>）同步展示；<code>IB Link</code> 顶部工具栏新增同构 <strong><code>Unhealthy Port (&lt;count&gt;)</code></strong> 筛选按钮（支持 <code>sessionStorage</code> 独立持久化与 CSV 导出 <code>UFM_Unhealthy</code> / <code>UFM_Condition</code> 列）。若检测到 <code>switch-status</code> 历史与问题状态双文件 <code>generation</code> 不一致，页面顶部显式渲染<strong>「历史与问题状态不同步，请执行拓扑/状态重算」</strong>告警横幅。</li>
-          <li><strong>NVSW 液冷、光模块 <code>Signal</code> 与主机错线定位：</strong>支持分类型「显示列」定制（7 个公共核心列固定）与 <code>Data Hall -&gt; Pod/SU -&gt; Row -&gt; Rack</code> 自然序分组；NVSW 表展示 <code>ASIC LID</code>、液冷 <code>Leaking</code>（全 <code>ok</code> 为绿 <code>NO</code>，异常显红 <code>YES</code>）、<code>NMX-C/T</code>（<code>Yes</code>/<code>No</code>/<code>—</code>）及分离的 <code>BMC</code>/<code>FPGA</code>/<code>ERoT</code> 列；<code>SPX Link</code> / <code>IB Link</code> / <code>NVLink</code> 提供光功率 <code>Signal</code> 列（绿 <code>N</code> / 红 <code>H</code>/<code>L</code>/<code>H/L</code> 悬停各通道 <code>RX/TX dBm</code>）与 <code>Bad Signal</code> 筛选按钮；<code>Eth Link Validation</code> 结合 <code>04-host-interfaces.csv</code> 输出成对错线 <code>Fix_Group</code>、<code>Suggested_Action</code> 物理换线指引与 22 列（<code>分类</code> + 21 列）全文本 XLSX 导出。</li>
+          <li><strong><code>MDB1</code> 分块增量大盘、NVSW 液冷、光模块 <code>Signal</code> 与宽松主机核线（<code>v3.1.25</code>）：</strong><code>generate-monitor-html.py</code> 锁外构建无自指纯数据 <code>MDB1</code>（<code>deflate-raw</code>）分块，经共享根锁 <code>.summary-publish.lock</code> 原子发布完全离线自包含的 <code>monitor/monitor.html</code>（<code>&lt;= 8 MiB</code>）与在线轻量摘要 <code>monitor/data/summary.json</code>（<code>&lt;= 8 KiB</code>）及按需域分块 <code>monitor/data/&lt;dom&gt;-&lt;sha16&gt;.bin</code>，配合 <code>Device / Link / Config</code> 分频 <code>Auto</code> 调度与内存口令保险箱实现零整页刷新热更新；支持分类型「显示列」定制（7 个公共核心列固定）与 <code>Data Hall -&gt; Pod/SU -&gt; Row -&gt; Rack</code> 自然序分组；NVSW 表展示 <code>ASIC LID</code>、液冷 <code>Leaking</code>（全 <code>ok</code> 为绿 <code>NO</code>，异常显红 <code>YES</code>）、<code>NMX-C/T</code>（<code>Yes</code>/<code>No</code>/<code>—</code>）及分离的 <code>BMC</code>/<code>FPGA</code>/<code>ERoT</code> 列；<code>SPX Link</code>（48 基础列）/ <code>IB Link</code> / <code>NVLink</code> 提供光功率 <code>Signal</code> 列（绿 <code>N</code> / 红 <code>H</code>/<code>L</code>/<code>H/L</code> 悬停各通道 <code>RX/TX dBm</code>）与 <code>Bad Signal</code> 筛选按钮；<code>Eth/IB Link Validation</code> 统一五类顺序（<code>Matching / Loose_Matching / Miswired / Down / Undefined</code>）与 15 核心列，结合 <code>04-host-interfaces.csv</code> 输出成对错线 <code>Fix_Group</code>、<code>Suggested_Action</code> 物理换线指引与 22 列（<code>分类</code> + 21 列）Switch Status 全文本 XLSX 导出。</li>
           <li><strong><code>cabletracker-v3.0</code> 在线 Google Sheet 三表无损同步：</strong><code>monitor/issue-tracker/issue-tracker-sync.py</code> 严守仅增量更新 <code>ETH&amp;IB Switch</code>、<code>ETH Cabling</code>、<code>IB Cabling</code> 三张业务表（及两张底表），100% 保护第 5 列 <code>RU</code>、第 9 列 <code>Model</code> 的 <code>VLOOKUP</code> 公式与人工排障备注列（合同详见 <a href="docs/scripts/monitor/issue-tracker/issue-tracker-sync.md"><code>docs/scripts/monitor/issue-tracker/issue-tracker-sync.md</code></a>）。</li>
         </ul>
 
@@ -658,9 +749,9 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
       </section>
       <section id="sec-cli-reference" data-chapter>
         <h2>7. 操作员命令行速查索引</h2>
-        <p>以下卡片汇总面向操作员开放的全部受支持命令行入口（已剔除内部私有库与开发测试脚本）。所有入口统一启用 <code>allow_abbrev=False</code>（禁止参数缩写猜测）、移除并显式拒绝冗余 <code>-v/--verbose</code>（<code>D-01</code>），全部非 <code>helper-</code> 生产 Python 脚本统一内置 <code>tools/exec_trace.py</code> 可重入执行黑匣子支持（<code>D-03</code>），并支持同目录 <code>project-files</code> 自动定位当前激活项目；可在顶部搜索框输入脚本名或 <code>--参数</code> 即时过滤并高亮。如需深入查阅每个脚本在项目中的上下游位置、内部架构、执行流程与输入输出契约，请进入 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code>（50 篇可执行功能脚本架构与流程详解总索引）</a> 或点击各卡片内的详细架构链接。</p>
+        <p>以下卡片汇总面向操作员开放的全部受支持命令行入口（已剔除内部私有库与开发测试脚本）。所有入口统一启用 <code>allow_abbrev=False</code>（禁止参数缩写猜测）、移除并显式拒绝冗余 <code>-v/--verbose</code>（<code>D-01</code>），全部非 <code>helper-</code> 生产 Python 脚本统一内置 <code>tools/exec_trace.py</code> 可重入执行黑匣子支持（<code>D-03</code>），并支持同目录 <code>project-files</code> 自动定位当前激活项目；可在顶部搜索框输入脚本名或 <code>--参数</code> 即时过滤并高亮。如需深入查阅每个脚本在项目中的上下游位置、内部架构、执行流程与输入输出契约，请进入 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code>（52 篇可执行功能脚本架构与流程详解总索引）</a> 或点击各卡片内的详细架构链接。</p>
         <div class="catalog-summary">
-          <span><strong>50</strong> 个受支持操作员 CLI 入口</span>
+          <span><strong>52</strong> 个受支持操作员 CLI 入口</span>
           <span><strong>9</strong> 个模块域分组</span>
           <span>零外部依赖 · 支持卡片级过滤与关键词高亮</span>
           <span>全量配套 <a href="docs/scripts/README.md"><code>docs/scripts/</code></a> 六节深度解析</span>
@@ -677,8 +768,8 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <p><strong>示例：</strong></p><pre><code>python3 -B DAY0-Prepare/02-unsetup.py --expect-project &lt;project&gt; --dry-run</code></pre></div>
         </details>
         <details data-script-reference="DAY0-Prepare/11-load.py" class="script-reference">
-          <summary><code>DAY0-Prepare/11-load.py</code> — 统一配置生成、--diff 六类变更预览、单 IP 租约冲突门禁、Apache 零断流保活发布与拓扑/换机转发入口。</summary>
-          <div class="script-body"><dl><dt>作用：</dt><dd>统一配置生成、--diff 六类变更预览、单 IP 租约冲突门禁、Apache 零断流保活发布与拓扑/换机转发入口。</dd><dt>是否直接运行：</dt><dd>是；--diff / --refresh-topology 免 sudo，Native 管理机正式发布加 sudo 与 --host-role=management-server。</dd><dt>运行环境：</dt><dd>项目电脑（--host-role=workstation）或 Native 管理服务器（--host-role=management-server）；Docker 由 host-tools/deploy.sh load 调用。</dd><dt>使用场景：</dt><dd>DAY0 首发、增量变更预览与摘要绑定发布、免 sudo 拓扑热刷新转发及 DOA/RMA 换机转发。</dd><dt>主要参数：</dt><dd>-p, --project, -y, --yes, --host-role, --p2p-file, --import-configs, --import-network, --credentials-fd, --p2p-legacy-columns, --mini, --dry-run, --validation-only, --no-upgrade, --skip-infra, --skip-doca, --download-doca, --skip-generate, --update-passwords, --start-services, --start-ztp-monitor, --monitor-interval, --deployment-scope, --air, --prod, --switch, --ztp-monitor-scope, --diff, --expected-input-digest, --refresh-topology, --replace-device, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/DAY0-Prepare/11-load.md"><code>docs/scripts/DAY0-Prepare/11-load.md</code></a></dd></dl>
+          <summary><code>DAY0-Prepare/11-load.py</code> — 统一配置生成、--diff 复合变更预览、单 IP 租约冲突门禁、Apache 零断流保活发布与拓扑/换机转发入口。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>统一配置生成、--diff 复合变更预览、单 IP 租约冲突门禁、Apache 零断流保活发布与拓扑/换机转发入口。</dd><dt>是否直接运行：</dt><dd>是；--diff / --refresh-topology 免 sudo，Native 管理机正式发布加 sudo 与 --host-role=management-server。</dd><dt>运行环境：</dt><dd>项目电脑（--host-role=workstation）或 Native 管理服务器（--host-role=management-server）；Docker 由 host-tools/deploy.sh load 调用。</dd><dt>使用场景：</dt><dd>DAY0 首发、增量变更预览与摘要绑定发布、免 sudo 拓扑热刷新转发及 &lt; 2s 20 位封存换机转发。</dd><dt>主要参数：</dt><dd>-p, --project, -y, --yes, --host-role, --p2p-file, --import-configs, --import-network, --credentials-fd, --p2p-legacy-columns, --mini, --dry-run, --validation-only, --no-upgrade, --skip-infra, --skip-doca, --download-doca, --skip-generate, --update-passwords, --start-services, --start-ztp-monitor, --monitor-interval, --deployment-scope, --air, --prod, --switch, --ztp-monitor-scope, --diff, --expected-input-digest, --refresh-topology, --replace-device, --new-mac, --new-sn, --new-eth1-mac, --from-csv, --intent, --plan, --reset-state, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/DAY0-Prepare/11-load.md"><code>docs/scripts/DAY0-Prepare/11-load.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>python3 -B DAY0-Prepare/11-load.py --diff -p &lt;project&gt;</code></pre></div>
         </details>
         <details data-script-reference="DAY0-Prepare/12-ztp-monitor.py" class="script-reference">
@@ -709,14 +800,14 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <p><strong>示例：</strong></p><pre><code>python3 -B tools/topology_refresh.py -p &lt;project&gt; --scope prod</code></pre></div>
         </details>
         <details data-script-reference="tools/device_lifecycle.py" class="script-reference">
-          <summary><code>tools/device_lifecycle.py</code> — 支持纯 MAC、纯 SN、MAC+SN 双填换机与同机补录的五步幂等清障工具（replace-journal.json 双端目标冻结）。</summary>
-          <div class="script-body"><dl><dt>作用：</dt><dd>支持纯 MAC、纯 SN、MAC+SN 双填换机与同机补录的五步幂等清障工具（replace-journal.json 双端目标冻结）。</dd><dt>是否直接运行：</dt><dd>是；先运行 replace --plan 只读预览分类，再用 sudo 加 --apply 执行清障。</dd><dt>运行环境：</dt><dd>Native 管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>现场 DOA/RMA 硬件更换一键更新 latest_yaml/DHCP、单台剔除 known_hosts 并重置监控与开局状态。</dd><dt>主要参数：</dt><dd>replace, --devices, -p, --project, --plan, --apply, --reset-state, -y, --yes, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/device_lifecycle.md"><code>docs/scripts/tools/device_lifecycle.md</code></a></dd></dl>
-          <p><strong>示例：</strong></p><pre><code>python3 -B tools/device_lifecycle.py replace --devices ib-leaf-01 -p &lt;project&gt; --plan</code></pre></div>
+          <summary><code>tools/device_lifecycle.py</code> — 支持 --new-mac / --from-csv / --intent {auto,enroll,rma} 的 &lt; 2s 20 位封存发布、系统 DHCP 重载与五步幂等换机清障工具。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>支持 --new-mac / --from-csv / --intent {auto,enroll,rma} 的 &lt; 2s 20 位封存发布、系统 DHCP 重载与五步幂等换机清障工具（replace-journal.json 双端目标冻结）。</dd><dt>是否直接运行：</dt><dd>是；先运行 replace --plan 只读预览分类，再用 sudo 加 --apply 执行微发布与清障。</dd><dt>运行环境：</dt><dd>Native 管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>未上线设备零漂移补录 MAC/SN（--intent enroll）或 DOA/RMA 整机更换（--intent rma）一键推进 20 位封存代次、重载 DHCP 并剔除旧 known_hosts。</dd><dt>主要参数：</dt><dd>replace, --devices, -p, --project, --plan, --apply, --new-mac, --new-sn, --new-eth1-mac, --from-csv, --intent, --reset-state, -y, --yes, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/device_lifecycle.md"><code>docs/scripts/tools/device_lifecycle.md</code></a></dd></dl>
+          <p><strong>示例：</strong></p><pre><code>python3 -B tools/device_lifecycle.py replace --devices ib-leaf-01 --new-mac 02:00:00:00:01:99 --intent enroll -p &lt;project&gt; --plan</code></pre></div>
         </details>
         <details data-script-reference="tools/hotfix.py" class="script-reference">
-          <summary><code>tools/hotfix.py</code> — Native 管理服务器轻量单入口热修工具（全批预检、hotfix-backup 原子替换与在途请求队列保护重启）。</summary>
-          <div class="script-body"><dl><dt>作用：</dt><dd>Native 管理服务器轻量单入口热修工具（全批预检、hotfix-backup 原子替换与在途请求队列保护重启）。</dd><dt>是否直接运行：</dt><dd>是；仅适用于 Native 模式（通用 Docker 请替换镜像重新 up + load）。</dd><dt>运行环境：</dt><dd>Native Linux 管理服务器（需 sudo）。</dd><dt>使用场景：</dt><dd>现场应急替换单个或多个受管生产脚本并安全重启空闲 worker。</dd><dt>主要参数：</dt><dd>-p, --project, -y, --yes, --force-restart</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/hotfix.md"><code>docs/scripts/tools/hotfix.md</code></a></dd></dl>
-          <p><strong>示例：</strong></p><pre><code>sudo python3 -B tools/hotfix.py monitor/generate-monitor-html.py -p &lt;project&gt;</code></pre></div>
+          <summary><code>tools/hotfix.py</code> — Native 管理服务器单入口热修工具（语法与 Pin 锚点守卫、HOST_MIRROR_MAP 同步、--list 查询与 --rollback 三重核验回退）。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>Native 管理服务器单入口热修工具（语法与 Pin 锚点守卫、HOST_MIRROR_MAP 同步、--list 查询与 --rollback 三重核验回退）。</dd><dt>是否直接运行：</dt><dd>是；仅适用于 Native 模式（通用 Docker 请替换镜像重新 up + load）。</dd><dt>运行环境：</dt><dd>Native Linux 管理服务器（替换与回滚需 sudo，--dry-run 预演免写盘）。</dd><dt>使用场景：</dt><dd>现场应急替换受管脚本或 CGI（自动同步 /usr/lib/cgi-bin/*-control）、查看历史批次或一键原子回退。</dd><dt>主要参数：</dt><dd>-p, --project, -y, --yes, --force-restart, --list, --rollback, --dry-run, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/tools/hotfix.md"><code>docs/scripts/tools/hotfix.md</code></a></dd></dl>
+          <p><strong>示例：</strong></p><pre><code>sudo python3 -B tools/hotfix.py --list --json</code></pre></div>
         </details>
         <details data-script-reference="tools/http-doctor.py" class="script-reference">
           <summary><code>tools/http-doctor.py</code> — 1 秒纯只读全局状态体检工具（分域配置漂移、DHCP 池余量、st_blocks 硬链去重占盘、服务/worker/锁 PID 与 venv）。</summary>
@@ -894,8 +985,8 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <p><strong>示例：</strong></p><pre><code>python3 -B monitor/collector-cron.py --network ethernet --scope prod --devices eth-leaf-01</code></pre></div>
         </details>
         <details data-script-reference="monitor/generate-monitor-html.py" class="script-reference">
-          <summary><code>monitor/generate-monitor-html.py</code> — 聚合三网状态、拓扑验证、光功率 Signal、UFM Unhealthy Port 与 ZTP 进度，渲染单页离线 monitor.html（含 FB10-N6 代次校验）。</summary>
-          <div class="script-body"><dl><dt>作用：</dt><dd>聚合三网状态、拓扑验证、光功率 Signal、UFM Unhealthy Port 与 ZTP 进度，渲染单页离线 monitor.html（含 FB10-N6 代次校验）。</dd><dt>是否直接运行：</dt><dd>是；只读渲染静态监控面板（加 --no-p2p-convert 可跳过工作簿转换）。</dd><dt>运行环境：</dt><dd>管理服务器、通用容器或本地审阅环境。</dd><dt>使用场景：</dt><dd>采集或拓扑刷新后重生成最新 /monitor/monitor.html 与交互拓扑图。</dd><dt>主要参数：</dt><dd>--scope, --air, --prod, --no-p2p-convert</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/monitor/generate-monitor-html.md"><code>docs/scripts/monitor/generate-monitor-html.md</code></a></dd></dl>
+          <summary><code>monitor/generate-monitor-html.py</code> — 锁外构建无自指纯数据 MDB1 分块，原子发布离线自包含 monitor.html（&lt;= 8 MiB）与在线增量摘要 data/summary.json。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>锁外构建无自指纯数据 MDB1（deflate-raw）分块，经共享根锁 .summary-publish.lock 原子发布离线自包含 monitor.html（&lt;= 8 MiB）与在线增量摘要 monitor/data/summary.json（&lt;= 8 KiB，含 FB10-N6 代次校验）。</dd><dt>是否直接运行：</dt><dd>是；渲染监控面板与分块（加 --no-p2p-convert 可跳过工作簿转换）。</dd><dt>运行环境：</dt><dd>管理服务器、通用容器或本地审阅环境。</dd><dt>使用场景：</dt><dd>采集或拓扑刷新后重生成最新 /monitor/monitor.html、monitor/data/summary.json 与交互拓扑图。</dd><dt>主要参数：</dt><dd>--scope, --air, --prod, --no-p2p-convert</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/monitor/generate-monitor-html.md"><code>docs/scripts/monitor/generate-monitor-html.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>python3 -B monitor/generate-monitor-html.py --scope prod --no-p2p-convert</code></pre></div>
         </details>
         <details data-script-reference="monitor/issue-tracker/switch-status.py" class="script-reference">
@@ -949,7 +1040,7 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
   </aside>
 </div>
 
-<footer>HTTP-ZTP v3.1.24 User Manual · Native &amp; Ubuntu 24.04 Generic Docker · 离线自包含文档</footer>
+<footer>HTTP-ZTP v3.1.25 User Manual · Native &amp; Ubuntu 24.04 Generic Docker · 离线自包含文档</footer>
 
 <script>
 (() => {
@@ -965,9 +1056,9 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
   const themeBtn = document.getElementById("theme-toggle");
 
   const availableVersions = articles.map(a => a.dataset.manualVersion).filter(Boolean);
-  let currentVersion = availableVersions.includes("v3.1.24")
-    ? "v3.1.24"
-    : (availableVersions.includes("v2") ? "v2" : (availableVersions[0] || "v3.1.24"));
+  let currentVersion = availableVersions.includes("v3.1.25")
+    ? "v3.1.25"
+    : (availableVersions.includes("v2") ? "v2" : (availableVersions[0] || "v3.1.25"));
 
   if (themeBtn && document.documentElement) {
     try {

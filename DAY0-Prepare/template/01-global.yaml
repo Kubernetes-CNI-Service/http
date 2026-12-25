@@ -8,7 +8,17 @@
 #   - 注释标 [已支持·可选]：当前版本已实现，按项目实际需求取消注释启用；
 #   - 注释标 [规划支持·v3.1.xx]：后续版本（.16 / .21 / .22 / .23）将启用的配置，
 #     当前保持注释以确保现有严格 schema 校验 100% 通过。
+#
+# =============================================================================
+# 11-load.py 重跑判定速查约定（v3.1.25）：
+#   - 仅增删改「# 注释」或空行缩进：永远【免重跑 11-load.py】；
+#   - 标有 [LOAD 规则：免重跑 11-load（热生效）] 的字段/段落：任何时候修改均【免重跑 11-load.py】；
+#   - 标有 [LOAD 规则：纯监控态免重跑 11-load] / [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]
+#     的字段：当 ztp.status 与 dhcp-server.status 均为 disabled 时修改【免重跑 11-load.py】（任一为 enabled 时修改须重跑 11-load.py）；
+#   - 标有 [LOAD 规则：修改后必须重跑 11-load.py] 的字段：修改后【必须重跑 11-load.py】。
+# =============================================================================
 
+# [LOAD 规则：修改后必须重跑 11-load.py] 配置 Schema 版本号
 schema_version: 2
 
 common:
@@ -19,6 +29,7 @@ common:
     #    开启时将 status 改为 enabled，填写 spreadsheet_id，并将 Google 服务账号密钥
     #    cre.json（权限 0600，普通文件，不进 Git）放入本项目目录 DAY0-Prepare/<project>/cre.json。
     # -------------------------------------------------------------------------
+    # [LOAD 规则：免重跑 11-load（热生效）] 在线 Issue Tracker（Google Sheets）全段参数均热生效
     issue-tracker:
       status: disabled
       # [已支持·可选] status 为 enabled 时必填：Google Sheet URL 中 /d/ 与 /edit 之间的文档 ID
@@ -39,6 +50,7 @@ common:
     # -------------------------------------------------------------------------
     # 2) 管理服务器 DHCP 服务（关闭时 ztp.status 也必须同步设为 disabled）
     # -------------------------------------------------------------------------
+    # [LOAD 规则：修改后必须重跑 11-load.py] 管理服务器 ISC DHCP 服务启停与包名
     dhcp-server:
       status: enabled
       package: isc-dhcp-server
@@ -46,6 +58,7 @@ common:
     # -------------------------------------------------------------------------
     # 3) 管理服务器 HTTP 服务（status: enabled 时必须显式指定本机可达的服务 IPv4）
     # -------------------------------------------------------------------------
+    # [LOAD 规则：修改后必须重跑 11-load.py] 管理服务器 Apache HTTP / CGI 服务监听地址、端口与根目录
     http:
       status: enabled
       # [已支持] 支持写单个本机服务 IPv4，或多管理网出口下写成 IPv4 列表：
@@ -61,6 +74,7 @@ common:
     # -------------------------------------------------------------------------
     # 4) ZTP 自动开局入口前缀（启用时 dhcp-server.status 也必须同步设为 enabled）
     # -------------------------------------------------------------------------
+    # [LOAD 规则：修改后必须重跑 11-load.py] ZTP 自动开局总开关与 URL 前缀
     ztp:
       status: enabled
       ztp_url_prefix: /ztp
@@ -73,6 +87,7 @@ common:
     #    注：若 BCM 报 "REST v2 is disabled"，需在头节点执行：
     #    /cm/local/apps/cmd/sbin/cm-manipulate-advanced-config.py RestV2Enabled=1 && systemctl restart cmd
     # -------------------------------------------------------------------------
+    # [LOAD 规则：免重跑 11-load（热生效）] BCM 集群主机/电源架清单同步全段参数均热生效
     # bcm:
     #   status: disabled                      # disabled | enabled
     #   endpoint: 'https://198.51.100.10:8081'
@@ -83,6 +98,7 @@ common:
     # -------------------------------------------------------------------------
     # 6) [已支持·可选·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
     # -------------------------------------------------------------------------
+    # [LOAD 规则：免重跑 11-load（热生效）] 运行自证与黑匣子追踪全段参数均热生效
     # execution-trace:
     #   status: disabled          # disabled (默认，零文件I/O开销) | enabled（亦可通过 tools/exec_trace.py on|off 动态热启停）
     #   mode: light               # light (指标+异常+会话骨架) | verbose (附加内部 DEBUG 与脱敏输出镜像)
@@ -93,9 +109,10 @@ common:
   # 交换机跨网络族公共系统基线（会被合并进下方 switches 各族的 system 段）
   # ---------------------------------------------------------------------------
   switch:
-    # [已支持·v3.1.24] Link Monitor Effective-BER 分级告警阈值（改此值免重跑 load）：
-    #   15E-255 < Effective-BER < ber-threshold 显示黄色，>= ber-threshold 显示红色
+    # [已支持·v3.1.24] Link Monitor Effective-BER 分级告警阈值（15E-255 < Effective-BER < ber-threshold 显示黄色，>= ber-threshold 显示红色）
+    # [LOAD 规则：免重跑 11-load（热生效）] Link Monitor Effective-BER 分级告警阈值（改后重生成页面即生效）
     ber-threshold: 1.5E-12
+    # [LOAD 规则：修改后必须重跑 11-load.py] 交换机跨网络族公共系统基线（auto-save / DNS / NTP / timezone）
     system:
       config:
         auto-save:
@@ -123,10 +140,13 @@ switches:
 # =============================================================================
 # 1) 以太网交换机（Cumulus Linux：涵盖 eth / eth_spx / air，未单独声明 spx 段时亦含 spx）
 # =============================================================================
+# [LOAD 规则：修改后必须重跑 11-load.py] 以太网交换机配置段（其中 version 在纯监控态免重跑 11-load）
 - eth:
+    # [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]（纯监控态免重跑 11-load）
     version: 5.16.4
     # [已支持·v3.1.22 P1] 交换机 YAML 配置来源策略及完整可选参数：
     #   source        : built-in（默认，本仓内置模板+CSV生成）| fabricstudio（内置 Fabric Studio 生成后自动合并受管底座）| external（导入现成完整 <hostname>.yaml，原字节保真）
+    # [LOAD 规则：修改后必须重跑 11-load.py] 以下 yaml-file / mlag / bridge / vrr / services / system / vrf / vrl 均属交换机配置渲染域
     yaml-file:
       source: built-in
       # --- (A) 当 source: external 时的可选参数 ---
@@ -212,8 +232,11 @@ switches:
 # =============================================================================
 # 2) [已支持·可选·v3.1.22 P1] 独立计算网以太网交换机（type=spx 与 eth 使用不同 Cumulus 版本时启用）
 # =============================================================================
+# [LOAD 规则：修改后必须重跑 11-load.py] 独立计算网 SPX 交换机配置段（其中 version 在纯监控态免重跑 11-load）
 # - spx:
+#     # [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]（纯监控态免重跑 11-load）
 #     version: 5.19.0
+#     # [LOAD 规则：修改后必须重跑 11-load.py] SPX 配置来源与网络渲染参数
 #     yaml-file:
 #       source: fabricstudio                  # built-in | fabricstudio | external
 #       # --- (A) 当 source: fabricstudio（SPX Two-tier 计算网子引擎）时的可选参数 ---
@@ -225,12 +248,15 @@ switches:
 # =============================================================================
 # 3) InfiniBand 交换机（NVOS：涵盖 ib）
 # =============================================================================
+# [LOAD 规则：修改后必须重跑 11-load.py] InfiniBand 交换机配置段（其中 version 在纯监控态免重跑 11-load，upgrade 热生效）
 - ib:
+    # [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]（纯监控态免重跑 11-load）
     version: 25-03-2008
     # [已支持·可选·v3.1.22 P1] IB 交换机 YAML 配置来源策略（built-in | external）
     # yaml-file:
     #   source: built-in                      # built-in | external
     #   dir: import-configs/ib                # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/ib 下最新 YYYYMMDD_HHMMSS 批次）
+    # [LOAD 规则：修改后必须重跑 11-load.py] IB 交换机配置来源与系统账户/安全/ZTP 渲染参数（yaml-file / system）
     system:
       aaa:
         user:
@@ -248,6 +274,7 @@ switches:
       #   vrf: mgmt
     # [已支持·可选] IB 交换机多跳 OS / BIOS / CPLD / SSD 升级路线声明（供 xdr-upgrade/upgrade.py 与 os-image-download.py 使用；
     # 最后一跳 OS 版本须等于上方 ib.version）：
+    # [LOAD 规则：免重跑 11-load（热生效）] IB 交换机 OS / BIOS / CPLD / SSD 升级路线声明（xdr-upgrade 与页面对比实时读取）
     # upgrade:
     #   package_dir: /var/www/html
     #   packages:
@@ -291,12 +318,15 @@ switches:
 # =============================================================================
 # 4) NVLink 交换机（NVOS：涵盖 nvl）
 # =============================================================================
+# [LOAD 规则：修改后必须重跑 11-load.py] NVLink 交换机配置段（其中 version 在纯监控态免重跑 11-load，upgrade 热生效）
 - nvl:
+    # [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]（纯监控态免重跑 11-load）
     version: 25.02.4347
     # [已支持·可选·v3.1.22 P1] NVLink 交换机 YAML 配置来源策略（built-in | external）
     # yaml-file:
     #   source: built-in                      # built-in | external
     #   dir: import-configs/nvl               # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/nvl 下最新 YYYYMMDD_HHMMSS 批次）
+    # [LOAD 规则：修改后必须重跑 11-load.py] NVLink 交换机配置来源与系统渲染参数（yaml-file / system）
     system:
       aaa:
         user:
@@ -308,6 +338,7 @@ switches:
       ztp:
         config-save: enabled
     # [已支持·可选·v3.1.22 P11] NVSW 交换机 OS / BIOS / CPLD 统一升级路线声明（复用 upgrade.py，低速出口支持同 Rack 单层接力）：
+    # [LOAD 规则：免重跑 11-load（热生效）] NVLink 交换机 OS / BIOS / CPLD 升级路线声明（upgrade.py 与页面对比实时读取）
     # upgrade:
     #   package_dir: /var/www/html
     #   packages:
@@ -333,7 +364,10 @@ switches:
 #    启用时取消注释并替换全部示例 IP：vip 须位于 devices_config.csv 中 server_ufm 管理子网内，其他业务接口不得与管理子网重叠；
 #    声明 version 时启用 UFM 版本升级；监控采集从 servers[].ufm.vip 读取 HA VIP。
 # =============================================================================
+# [LOAD 规则：免重跑 11-load（热生效）] UFM 主备集群全段配置（servers[].ufm：version / vip / interfaces / upgrade / rest / telemetry）
+# 均不由 11-load.py 消费，取消注释或修改任意子字段均直接对 UFM 监控采集、ufm-setup-upgrade.py 与监控页面生效，无需重跑 11-load.py！
 # servers:
+#   # [LOAD 规则：免重跑 11-load（热生效）] servers[].ufm 全段归入 independent_ops_sha256 免 load 域
 #   - ufm:
 #       version: "2.6.1-5"
 #       vip: 192.0.2.210

@@ -4,76 +4,77 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`tools/hotfix.py` 是针对 **Ubuntu Native（`systemd`）管理服务器**设计的**现场轻量单入口应急微修工具（`v3.1.22 P5 / REQ5 / R22-1`）**。当隔离现场管理服务器需要紧急替换一至数个经过验证的脚本或模板补丁，但又不希望手工 `cp` 破坏文件属主权限、遗漏原件备份或粗暴重启正在执行任务的常驻守护进程时，统一通过本脚本完成整批只读预检、锁内二次哈希复核、私有目录 `0600` 原件备份、保留元数据的原子替换以及在途请求队列感知的安全重启引导。
+`tools/hotfix.py` 是针对 **Ubuntu Native（`systemd`）管理服务器**设计的**现场轻量单入口应急微修与原子回退工具（`v3.1.22 P5` + `v3.1.25 R25-31` 七项加固）**。当隔离现场管理服务器需要紧急替换一至数个经过验证的脚本、CGI 端点或前端模板补丁，但又不希望手工 `cp` 破坏文件属主权限、遗漏系统镜像路径、触发硬编码哈希锚点熔断或粗暴重启正在执行任务的常驻守护进程时，统一通过本脚本完成整批静态语法与 Pin-Integrity Guard 预检、锁内二次哈希复核、私有目录 `0600` 原件备份、`HOST_MIRROR_MAP` 系统运行端点同步替换、队列感知安全重启以及 `--list` / `--rollback` 一键可审计回退。
 
 - **上游调用方**：
-  - **获授权管理员人工 CLI**：在 Native 管理服务器上执行 `sudo python3 tools/hotfix.py [-p <project>] [-y] [--force-restart] <源文件>:<仓库相对目标路径> [...]`。
+  - **获授权管理员人工 CLI**：在 Native 管理服务器上执行正向热修、只读预演（`--dry-run`）、批次查询（`--list [--json]`）或一键原子回滚（`--rollback {latest|<BATCH_ID>}`）。
 - **下游交互的服务、脚本与公共模块**：
-  - **系统服务控制**：通过 `systemctl` 检查并在队列空闲时安全重启第 2 类常驻服务（`http-ztp-monitor.service`、`http-ztp-collection-worker.service`、`http-ztp-manual-worker.service`）；
-  - **可选联动重跑发布**：当微修命中第 3/4 类（配置生成器、模板、CGI 或项目输入）时，读取匹配当前 `current-release.json` 的成功回执参数提示（或在交互确认后调用）`DAY0-Prepare/11-load.py`；
-  - **审计联动**：产出的 `<状态根>/hotfix-backup/<batch_id>/event.json` 会被 `tools/http-doctor.py`（检查是否存在中断/回滚失败批次）与 `tools/tar-for-download.py`（纳入 `service-snapshot/host-summary.txt`）自动读取审计；
-  - **依赖公共模块**：`tools/cli_args.py`、`tools/deployment_lock.py`、`tools/fs_atomic.py`、`tools/operator_identity.py`、`tools/project_loader.py`、`tools/ztp_service_runtime.py`、`tools/exec_trace.py`。
+  - **宿主系统端点同步（`HOST_MIRROR_MAP`）**：当 `/usr/lib/cgi-bin/{ztp-monitor-control,switch-collection-control,manual-ztp-control}`（`0755`）或 `/usr/local/lib/http-ztp/{control_auth.py,control-auth.py}`（`0644`/`0755`）已安装时，在同一部署锁与备份批次内同步原子替换（CGI 补丁 `0.1s` 立即生效，免跑 `11-load.py`）；
+  - **系统服务控制**：通过 `systemctl` 检查并在队列空闲时安全重启关联的一个或多个常驻服务（`http-ztp-monitor.service`、`http-ztp-collection-worker.service`、`http-ztp-manual-worker.service`）；
+  - **可选联动重跑或局部刷新**：命中 `monitor/{generate-monitor-html.py,templates/*,tools/dot_to_html.py}` 时提示直接执行 `generate-monitor-html.py --no-p2p-convert`；命中 `ztp/config/*` 等渲染器时从匹配当前 `current-release.json` 的成功回执 `effective` 字典重建完整 `DAY0-Prepare/11-load.py` 参数提示；
+  - **审计联动**：产出的 `<状态根>/hotfix-backup/<batch_id>/event.json` 会被 `tools/http-doctor.py`（核查 `completed` / `rolled_back` 健康终态）与 `tools/tar-for-download.py`（纳入 `service-snapshot/host-summary.txt`）自动读取审计；
+  - **依赖公共模块**：`tools/cli_args.py`、`tools/deployment_lock.py`、`tools/fs_atomic.py`、`tools/operator_identity.py`、`tools/project_contract.py`、`tools/project_loader.py`、`tools/ztp_service_runtime.py`、`tools/exec_trace.py`。
 
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：
-  1. **杜绝猜测目标路径与越界覆盖**：强制使用 `<源文件路径>:<仓库相对目标路径>` 显式映射（或在补丁暂存根传入至少两级的完整仓库相对路径），严禁仅凭单个文件名猜测目标目录，严禁将项目名当作位置参数误传，且拒绝穿过任何符号链接父目录或触碰 `99-output-*`、`.deployment.lock`、`.setup_manifest`；
-  2. **整批原子性与失败自动回滚**：在全局部署锁内再次复核所有线上目标文件的 SHA-256 与权限模式相对预检时刻零漂移；先将全部旧文件备份至 `0700` 私有 `hotfix-backup/<YYYYMMDD_HHMMSS>/files/` 并落盘 `in_progress` 台账，再逐个通过同目录临时文件 + `fchown`/`fchmod`/`fsync` + `os.replace` 原子替换；若中途任一文件替换异常，自动从备份逆序回滚并逐字节校验恢复完整性；
-  3. **四类消费者静态分级与在途请求队列保护（`R3-05`）**：替换完成后自动识别目标文件所属消费者层级；对关联常驻 Worker 的文件，深度检查 `monitor/status/` 下的排队与活动状态文件——**存在排队/在途请求或状态不明时一律默认延迟重启（`等待重启`）且绝不清空请求队列文件**。
+  1. **杜绝猜测目标路径与越界覆盖**：强制使用 `<源文件路径>:<仓库相对目标路径>` 显式映射（或在补丁暂存根传入至少两级的完整仓库相对路径），严禁仅凭单个文件名猜测目标目录，严禁将项目名当作位置参数误传，且拒绝穿过任何符号链接父目录或触碰 `99-output-*`、`.deployment.lock`、`.setup_manifest`（若误传活动项目输入文件则在写前拦截并分流引导至 `11-load.py --diff` 或 `device_lifecycle.py replace`）；
+  2. **锁前静态语法编译与 Pin-Integrity Guard 硬编码锚点联动守卫（`HF-3`）**：
+     - 触碰线上文件前对候选字节做零副作用内存自检：`.py`/`.cgi` 执行 UTF-8 解码与内置 `compile(..., "exec", dont_inherit=True)`；`.sh` 拦截 `\r\n` CRLF 行尾并调用 `/bin/bash -n`；`.json`/`.yaml` 执行严格结构解析；
+     - 在虚拟叠加视图上精确核验双组硬编码 SHA-256 锚点：`tools/control_auth.py`（Core）与 `tools/control-auth.py`（Helper）精确核对 **4 个真实持锚文件**（`DAY0-Prepare/11-load.py`、`infra/infra-setup.py`、`infra/infra-teardown.sh`、`monitor/ztp-monitor-control.cgi`——绝不误拒未定义该常量的 `manual-ztp-control.cgi` 与 `switch-collection-control.cgi`）；`ztp/tools/_bounded_process*.py` 精确核对 `ztp/backup/yaml-collect.py` 的 `_BOUNDED_SOURCE_SHA256`。漏传配套持锚脚本时在加锁前零写盘阻断；
+  3. **`HOST_MIRROR_MAP` 系统端点同锁热替换与逆序回滚（`HF-2`）**：核验活动仓库根与 `sudo`（`euid == 0`）权限后，将 `/usr/lib/cgi-bin/*-control` 与 `/usr/local/lib/http-ztp/*` 原件同步备份至 `backup_dir/host_mirrors/` 并原子替换；中途异常时仓库文件与宿主镜像同步逆序回滚并逐字节复核；
+  4. **一对多常驻服务映射、多频调度忙闲识别与内存口令保护（`HF-4` / `HF-5`）**：公共基础库热修自动去重关联全部受影响常驻服务；适配 `auto-schedule.status.json`（允许两轮间空闲 `Scheduled` 状态安全重启，仅在 `Running`、`ufm_slow == "running"` 或排队非空时判 `busy`），且检测到内存自动备份口令非空时安全延迟或交互预警；
+  5. **`--list` 审计查询与 `--rollback` 三重强核验原子回退（`HF-7`）**：无需手工拼接备份文件路径，一键核验批次类型、线上当前哈希与备份原件完整性后安全回退。
 - **支持的运行环境与权限要求**：
   - **仅支持 Ubuntu Native（`systemd`）管理服务器**（检测到 `supervisor` 后端或 `/.dockerenv` 容器环境时直接报错拒绝；通用 Docker 容器环境应通过重建并更新不可变镜像发布）；
-  - 线上替换与服务重启通常通过 `sudo` 执行（遵循 `operator_identity` 代码树与活动项目属主校验，原子替换严格保留目标文件原有的 `uid`、`gid` 与 `mode`）。
+  - 正向替换与 `--rollback` 通常通过 `sudo` 执行（`--list` 与未触碰特权路径的 `--dry-run` 支持只读运行）。
 
 ## 3. 脚本自身架构与核心数据结构
 
-1. **四类目标消费者静态分类器（`classify_target_consumer`）**：
-   - **第 1 类（下次调用自动生效）**：如 `ethernet/monitor/post-collect.py`、`tools/*` 单次 CLI 脚本等，替换后下一轮采集或下次运行自动加载新代码，无需重启任何服务；
-   - **第 2 类（常驻守护服务 `TIER2_RESIDENT_MAP`）**：`DAY0-Prepare/12-ztp-monitor.py`（对应 `ztp-monitor` / `http-ztp-monitor.service`）、`monitor/switch-collection-worker.py` 及其门禁/发射器模块（对应 `switch-collection-worker` / `http-ztp-collection-worker.service`）、`monitor/manual-ztp-worker.py` 与 `config_sync_authority.py`（对应 `manual-ztp-worker` / `http-ztp-manual-worker.service`）；
-   - **第 3 类（生成器/模板/Web 发布项 `TIER3_LOAD_PREFIXES` 及 `*.cgi`）**：如 `01-a-setup.py`、`11-load.py`、`ztp/config/`、`ztp/templates/`、`infra/apache/`、`*.cgi` 等，需重新执行 `11-load.py` 发布生效；
-   - **第 4 类（项目输入文件）**：`DAY0-Prepare/<project>/...` 下的输入文件，同样提示重新执行 `11-load.py`。
+1. **宿主系统镜像表（`HOST_MIRROR_MAP`）与五级消费者分类器（`classify_target_consumer`）**：
+   - **`HOST_MIRROR_MAP`**：映射 `monitor/{ztp-monitor,switch-collection,manual-ztp}-control.cgi` → `/usr/lib/cgi-bin/*-control`（`0755`），`tools/control_auth.py` → `/usr/local/lib/http-ztp/control_auth.py`（`0644`），`tools/control-auth.py` → `/usr/local/lib/http-ztp/control-auth.py`（`0755`）；
+   - **Tier 1（下次调用/请求自动生效）**：单次执行的采集/分析/备份脚本及已同步 `HOST_MIRROR_MAP` 的 `monitor/*.cgi`；
+   - **Tier 1B（监控页面渲染项）**：`monitor/{generate-monitor-html.py,templates/*,tools/dot_to_html.py}`，提示直接运行 `generate-monitor-html.py --no-p2p-convert` 立即刷新页面，无需 `11-load.py`；
+   - **Tier 2（一对多常驻守护服务 `TIER2_RESIDENT_DEPS`）**：除常驻 Worker 入口外，覆盖启动即驻留内存的公共模块（`tools/{project_contract,operator_identity,credentials_fd,control_auth,fs_atomic}.py` 与 `monitor/tools/{auto_schedule_contract,domain_bundle_store,health_classifier}.py`），按服务独立跟踪 `disk_sha256`、`running_code_state` 与 `restart_pending`；
+   - **Tier 3 / Tier 4（配置生成器与输入分流）**：纯监控态下改 `ztp/tools/p2p_standardize.py` 提示跑 `topology_refresh.py`；其余 `ztp/config/*`、`infra/apache/*` 从真机回执 `rec["effective"]`（兼容 `invocation.argv == null` 脱敏回执，若显式钉选的 `--p2p-file` 缺失或漂移则返回 `None` 拒拼残缺命令）重建 `11-load.py` 参数。
 2. **常驻 Worker 忙闲核验器（`inspect_worker_busy_state`）**：
-   - `manual-ztp-worker`：读取 `manual-ztp.request.json` 排队列表与 `manual-ztp.status.json` 中处于 `MANUAL_ZTP_ACTIVE_REQUEST_STATES`（如 `queued`、`running`、`ztp_running`、`previewing`、`config_sync_running` 等 11 种活动态）的设备，并校验 `updated_at` 未超过 24 小时陈旧阈值；
-   - `switch-collection-worker`：读取 `switch-collection.request`、`switch-collection.status.json`、`yaml-backup.status.json` 以及持续采集/持续备份开关状态；
-   - `ztp-monitor`：检查是否有正在等待监控确认的在途手工 ZTP 操作。
-3. **私有备份与事件台账结构**：
-   - 默认根目录：Linux `root` 下为 `/var/lib/http-ztp-hotfix/hotfix-backup/<YYYYMMDD_HHMMSS>/`（普通用户测试或覆盖环境变量 `HTTP_ZTP_PRIVATE_STATE_ROOT` 时使用对应 `0700` 目录）；
-   - `event.json`（`0600`，Schema 1）：记录 `batch_id`、`state`（`in_progress` → `completed` / `rolled_back` / `rollback_failed`）、`operator`、`files`（新旧 SHA-256 与权限模式）、`service_states` 及 `forced_restart_affected_requests`。
+   - 检查 `manual-ztp.request.json` / `manual-ztp.status.json`、`switch-collection.request`、`switch-collection.status.json`、`yaml-backup.status.json` 及 `auto-schedule.status.json`（含 `categories.*.status == "Running"` 与异步慢任务 `ufm_slow.status == "running"`）与内存口令槽位。
+3. **私有备份与事件台账结构（100% 兼容 `http-doctor.py`）**：
+   - 默认根目录：`/var/lib/http-ztp-hotfix/hotfix-backup/<YYYYMMDD_HHMMSS>/`（`0700`），含 `files/`、`host_mirrors/` 与 `event.json`（`0600`）；
+   - 正向批次记 `kind: "apply", state: "completed"`（被回退后补充 `reverted_by_batch`）；回滚新建独立审计批次 `kind: "rollback", rollback_of: "<batch_id>", state: "completed"`。
 
 ## 4. 核心逻辑与端到端执行流程
 
-1. **运行后端与操作员身份核验**：确认当前为 Native `systemd` 且不在容器内；校验代码树与活动项目的操作员属主权限。
-2. **全批无副作用只读预检（`_resolve_one_spec`）**：
-   - 逐项解析文件映射，拦截目录/项目名误传、重复目标路径、路径穿越、软链父目录、软链目标文件及源目同 inode 自替换；
-   - 使用 `O_NOFOLLOW` 读取全部待替换新文件与线上旧文件字节、计算 SHA-256 并记录旧文件的 `(mode, uid, gid)`；打印预检变更清单与所属消费者类别，非 `-y` 时交互确认（取消则未拿锁、零写入返回 `0`）。
-3. **持全局部署锁备份与原子替换**：
-   - 获取 `deployment_lock(root)`；
-   - **锁内二次复核**：逐文件重读线上目标文件核对 `old_sha256` 与 `old_mode` 未发生并发漂移；
-   - 创建 `0700` 备份批次目录，将原文件逐一原子写入 `files/<target_rel>`（`0600`）并写入初始 `event.json`（`state: "in_progress"`）；
-   - 调用 `_atomic_swap_preserving_meta()` 在目标父目录 `dir_fd` 下创建随机临时文件、恢复原 `uid:gid` 与 `mode`、`fsync` 文件后 `os.replace()` 覆盖目标并 `fsync` 父目录；
-   - 若任一文件替换失败，立即逆序从 `files/` 备份原子回滚已触碰目标并调用 `_verify_target_matches_original()` 逐项核实字节与属主权限，将 `event.json` 更新为 `rolled_back`（全部恢复）或 `rollback_failed`（若有未恢复项，提示立即运行 `http-doctor.py`）后报错退出；全部成功则置 `state: "completed"` 并释放部署锁。
-4. **队列感知重启与 `11-load.py` 重放提示**：
-   - 对命中的第 2 类运行中服务执行 `inspect_worker_busy_state`：
-     - 若处于 `busy` 或 `uncertain`：默认打印 `[等待重启]` 保留队列不中断；仅当显式传入 `--force-restart`（交互模式还须手动输入大写 `FORCE`，非交互须同时带 `--force-restart -y`）才强制重启并将受影响请求 ID 记入 `event.json`；
-     - 若处于 `idle`：交互确认（或 `-y`）后，在执行 `systemctl restart <unit>` 前做**最后一次队列二次复核**，重启后再执行 `systemctl is-active` 验证服务存活并记为 `已验证`；
-   - 若包含第 3/4 类文件，核对 `load-records/current_success.json` 与 `current-release.json` 摘要，打印匹配的 `11-load.py` 命令提示（交互非 `-y` 模式可选择直接调用）。
+1. **运行后端、CLI 模式分流与操作员身份核验**：校验 Native `systemd` 环境与参数互斥；若为 `--list [--json]`，只读扫描历史 `event.json` 输出批次摘要与 `"等待重启"` 服务列表后直接返回 `0`。
+2. **全批无副作用只读预检（正向或 `--rollback` 准备）**：
+   - 正向模式执行路径映射、`_validate_candidate_syntax` 静态编译及 `_verify_pin_integrity_across_batch` 锚点联动守卫，探测已安装的 `HOST_MIRROR_MAP` 系统端点；
+   - `--rollback` 模式在写盘前强制执行**三重核验**：① 目标批次 `kind == "apply"`、`state == "completed"` 且未被回退；② 当前线上文件（含 `host_mirrors`）实时 SHA-256 严格等于目标批次 `new_sha256`（防乱序回滚抹除更新批次修改）；③ 备份原件实时 SHA-256 严格等于 `old_sha256`（任一损坏整批零写盘中止）；
+   - 若指定 `--dry-run`，输出完整文本或 `--json` 执行计划后零加锁、零写盘返回 `0`。
+3. **持全局部署锁备份、双端原子替换与异常逆序回滚**：
+   - 获取 `deployment_lock(root)`，二次复核全部仓库目标与 `host_mirrors` 未发生并发漂移；
+   - 将旧仓库文件与旧宿主镜像分别写入 `files/` 与 `host_mirrors/`（`0600`）并落盘 `in_progress` `event.json`；
+   - 逐项通过父目录 `dir_fd` 临时文件 + `fchown`/`fchmod`/`fsync` + `os.replace()` 完成原子交换；中途异常自动逆序恢复全部仓库文件与 `host_mirrors` 并逐字节校验。
+4. **多服务队列感知重启与后续指引输出**：逐个检查受影响常驻服务的忙闲与内存口令状态，空闲则二次复核后 `systemctl restart` 并验证 `is-active`，繁忙或含未授权清空的内存口令则安全标记 `[等待重启]` 写入台账。
 
 ## 5. 命令行参数、输入源与输出产物契约
 
 ### 5.1 受支持的 CLI 参数
-- `REPLACEMENT_FILE [REPLACEMENT_FILE ...]`（必填位置参数，1 个或多个）：推荐格式 `<待替换新文件路径>:<仓库相对目标路径>`（如 `/tmp/patches/post-collect.py:ethernet/monitor/post-collect.py`）。
+- `REPLACEMENT_FILE [REPLACEMENT_FILE ...]`：正向热修待替换文件映射列表（推荐 `<源文件路径>:<仓库相对目标路径>`；与 `--list`、`--rollback` 互斥）。
+- `--list`：只读列出历史热修批次、宿主镜像状态及待重启常驻服务（与 `files`、`--rollback`、`--force-restart`、`--dry-run` 互斥）。
+- `--rollback <BATCH_ID>`：按 `latest` 或精确批次号 `YYYYMMDD_HHMMSS[_N]` 执行三重核验原子回滚（与 `files`、`--list` 互斥）。
+- `--dry-run`：执行完整静态语法编译、Pin 锚点守卫、路径与忙闲预检后零加锁零写盘退出（与 `--list` 互斥）。
+- `--json`：配合 `--list` 或 `--dry-run` 输出结构化 JSON 摘要。
 - `-p, --project <PROJECT>`：显式指定关联 DAY0 项目（省略时自动读取 `activate-project`）。
-- `-y, --yes`：非交互自动确认替换与空闲 Worker 重启（在途繁忙 Worker 若未加 `--force-restart` 仍默认安全延迟重启）。
-- `--force-restart`：允许在常驻 Worker 存在排队/在途请求时强制重启（交互模式须输入 `FORCE` 二次确认；请求队列文件依然保留不清空）。
+- `-y, --yes`：非交互自动确认替换/回滚与空闲无口令 Worker 重启。
+- `--force-restart`：允许在常驻 Worker 存在排队/在途请求或持有内存备份口令时强制重启（交互模式须输入 `FORCE` 二次确认）。
 
 ### 5.2 输入源与输出产物
-- **输入源**：本地补丁源文件、仓库内线上目标文件、`monitor/status/*` 队列与状态文件、`<project>/99-output-ztp/{current-release.json,load-records/current_success.json}`。
-- **输出产物**：原位保留 `uid:gid:mode` 更新后的仓库目标文件，以及 `/var/lib/http-ztp-hotfix/hotfix-backup/<YYYYMMDD_HHMMSS>/{event.json,files/...}`（目录 `0700`，文件 `0600`）。
-- **标准退出码**：`0`（替换成功或交互取消；若交互触发 `11-load.py` 则透传其退出码）、`1`（预检失败、哈希漂移、容器环境拒绝、回滚或服务重启失败）、`2`（CLI 参数语法错误）。
+- **输入源**：本地补丁源文件（或 `hotfix-backup` 原件）、仓库目标文件与 `HOST_MIRROR_MAP` 宿主端点、`monitor/status/*`（含 `auto-schedule.status.json`）、`<project>/99-output-ztp/{current-release.json,load-records/current_success.json}`。
+- **输出产物**：原位保留 `uid:gid:mode` 更新后的仓库文件与宿主系统端点，以及 `/var/lib/http-ztp-hotfix/hotfix-backup/<YYYYMMDD_HHMMSS>/{event.json,files/...,host_mirrors/...}`（目录 `0700`，备份与台账 `0600`）。
+- **标准退出码**：`0`（查询、`--dry-run`、正向热修、回滚成功或交互取消）、`1`（语法/锚点守卫阻断、哈希漂移、备份校验失败、容器环境拒绝或服务重启失败）、`2`（CLI 参数互斥或格式错误）。
 
 ## 6. 安全边界、幂等性与排障要点
 
-- **权限与符号链接防逃逸**：全程使用 `O_NOFOLLOW` 与父目录文件描述符（`dir_fd`）绑定操作，绝不跟随任何父级或末级符号链接，且替换后自动继承原文件的精确属主与可执行位（如 `.cgi` 或 `.py` 的 `0755`/`0644`）。
-- **幂等性与可追溯回退**：备份目录每次生成唯一时间戳批次（同秒冲突自动追加 `_1`、`_2`），需要人工回退某次热修时，可直接将对应 `hotfix-backup/<batch_id>/files/<rel_path>` 作为源文件再次传给 `tools/hotfix.py` 安全换回！
-- **常见报错排查**：
-  - **报 `严禁仅凭绝对路径文件名猜测仓库目标目录`**：将参数改为 `/tmp/fix.py:tools/fix.py` 形式的冒号显式映射；
-  - **报 `[等待重启] ... 存在排队或在途请求`**：等待 Web 监控页面上的当前采集或手工 ZTP 任务自然结束后，执行 `sudo systemctl restart <unit>` 即可加载新代码。
+- **权限、符号链接防逃逸与 Pin 锚点不断链**：全程使用 `O_NOFOLLOW` 与父目录 `dir_fd` 原子操作，保留可执行位（即使 `/tmp/fix.py` 为 `0644`，替换 `0755` 目标仍保持 `0755`），并在加锁前拦截任何会导致 `control_auth` 或 `yaml-collect` SHA-256 锚点断链的单边替换。
+- **防乱序与防套娃回滚**：若文件先后经历 `B1 -> B2` 两次热修，直接 `--rollback B1` 会因当前哈希不等于 `B1.new_sha256` 被安全拒绝，按提示依次执行 `--rollback latest` 即可无损退回最初状态。
+- **全仓统一 CLI 与执行追踪黑匣子契约（`D-01` / `D-03`）**：启用 `allow_abbrev=False` 严格参数匹配并显式拒绝已退役 `-v` / `--verbose`（退出码 `2`）；入口内置 [`tools/exec_trace.py`](exec_trace.md) 可重入执行追踪钩子（默认 `off` 零开销，开启 `HTTP_TRACE`、`.trace-mode` 或 `01-global.yaml` `execution-trace` 后自动采集脱敏耗时、阶段轨迹与异常现场）。

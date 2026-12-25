@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Staging Server | HTTP-ZTP v3.1.24 Overview &amp; Architecture</title>
+<title>Staging Server | HTTP-ZTP v3.1.25 Overview &amp; Architecture</title>
 <style>
   :root {
     --bg: #f3f6fa;
@@ -196,14 +196,14 @@
   <header class="hero-header">
     <div class="hero-title-row">
       <h1>Staging HTTP/HTTPS Server</h1>
-      <span class="ver-pill">HTTP-ZTP v3.1.24</span>
+      <span class="ver-pill">HTTP-ZTP v3.1.25</span>
     </div>
-    <p class="hero-sub">Open the live Network Monitor Dashboard, or browse the offline User Manual, 50 operator script references, and the end-to-end architecture centered on <code>DAY0-Prepare/11-load.py</code>:</p>
+    <p class="hero-sub">Open the live Network Monitor Dashboard, or browse the offline User Manual, 52 operator script references, and the end-to-end architecture centered on <code>DAY0-Prepare/11-load.py</code>:</p>
 
     <div class="cards">
       <a class="card" href="monitor/monitor.html">
         <h2>Network Monitor Dashboard</h2>
-        <p>View Ethernet, InfiniBand, and NVLink switch status, optical DOM signals, link counters, and topology validation reports.</p>
+        <p>View Ethernet, InfiniBand, and NVLink switch status, optical DOM signals, link counters, and topology validation reports (<code>MDB1</code> incremental bundles).</p>
       </a>
       <a class="card" href="monitor/monitor.html#panel-ztp">
         <h2>ZTP Status</h2>
@@ -211,11 +211,11 @@
       </a>
       <a class="card" href="user-manual.html">
         <h2>User Manual</h2>
-        <p>Offline deployment and operations handbook covering Native/systemd and Ubuntu 24.04 Docker workflows, input contracts, and runbooks.</p>
+        <p>Offline deployment and operations handbook covering Native/systemd and Ubuntu 24.04 Docker workflows, Track A / Track B load-free SOPs, and runbooks.</p>
       </a>
       <a class="card" href="docs/scripts/README.md">
         <h2>Executable Scripts Index</h2>
-        <p>Detailed 6-section architecture, state-machine, and CLI troubleshooting reference for all 50 operator scripts.</p>
+        <p>Detailed 6-section architecture, state-machine, and CLI troubleshooting reference for all 52 operator scripts.</p>
       </a>
       <a class="card" href="architecture-flow.md">
         <h2>Architecture Flow (Markdown)</h2>
@@ -419,8 +419,8 @@
             </div>
           </div>
           <div class="branch-card">
-            <strong>3. 5-Step Idempotent RMA Replacement (<code>--replace-device</code>)</strong>
-            <span>Freeze dual-copy <code>replace-journal.json</code>, clear stale keys/receipts, write replacement cutoff, and reset per-device stage state.</span>
+            <strong>3. &lt; 2s Sealed Identity &amp; RMA Release (<code>--replace-device</code>)</strong>
+            <span>Publish 20-char sealed generation via <code>--new-mac / --from-csv / --intent {enroll,rma}</code>, reload DHCP, and clean stale keys/receipts.</span>
             <div class="pill-row">
               <a class="pill pill-ops" href="docs/scripts/tools/device_lifecycle.md">tools/device_lifecycle.py</a>
               <span class="flow-arrow-inline">-&gt;</span>

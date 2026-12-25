@@ -5,7 +5,7 @@
 
 ## 文档定位与统一结构
 
-本目录覆盖 `v3.1.24` 面向操作员开放的全部 **52** 个受支持可执行脚本（横跨 **9** 个模块域，已剔除仅供内部 `import` 的私有公共库与开发期测试脚本）。与侧重场景闭环与命令速查的 [`user-manual.html`](../../user-manual.html) 互补，每篇脚本说明统一按以下 **6 个标准章节** 展开深度技术说明：
+本目录覆盖 `v3.1.25` 面向操作员开放的全部 **52** 个受支持可执行脚本（横跨 **9** 个模块域，已剔除仅供内部 `import` 的私有公共库与开发期测试脚本）。与侧重场景闭环与命令速查的 [`user-manual.html`](../../user-manual.html) 互补，每篇脚本说明统一按以下 **6 个标准章节** 展开深度技术说明：
 
 1. **在整个项目中的位置与上下游关系**（触发方、调用链、互斥锁与共享模块依赖）
 2. **核心职责、运行环境与适用场景**（工作站 / Native 管理机 / Ubuntu 24.04 通用 Docker / 软链入口路由或 `helper-*` 辅助定位）
@@ -28,7 +28,7 @@
 |---|---|---|---|
 | `DAY0-Prepare/01-a-setup.py` | 独立脚本 | [`DAY0-Prepare/01-a-setup.md`](DAY0-Prepare/01-a-setup.md) | 创建、1 秒静态体检（`--validate`，含 Excel 数值 `SN` 前导零拦截）与激活 DAY0 项目指针。 |
 | `DAY0-Prepare/02-unsetup.py` | 独立脚本 | [`DAY0-Prepare/02-unsetup.md`](DAY0-Prepare/02-unsetup.md) | 撤销当前激活项目指针 `DAY0-Prepare/activate-project` 并清理 `project-files` 便捷软链。 |
-| `DAY0-Prepare/11-load.py` | 独立脚本 | [`DAY0-Prepare/11-load.md`](DAY0-Prepare/11-load.md) | 统一配置生成、`--diff` 六类变更预览、单 IP 租约冲突门禁、Apache 零断流保活发布与拓扑/换机转发入口。 |
+| `DAY0-Prepare/11-load.py` | 独立脚本 | [`DAY0-Prepare/11-load.md`](DAY0-Prepare/11-load.md) | 统一配置生成、`--diff` 复合差异预览（保留 `--host-role`/`--p2p-file`）、单 IP 租约门禁、Apache 零断流发布与 `--replace-device`（`--new-mac`/`--from-csv`/`--intent`）转发。 |
 | `DAY0-Prepare/12-ztp-monitor.py` | 独立脚本 | [`DAY0-Prepare/12-ztp-monitor.md`](DAY0-Prepare/12-ztp-monitor.md) | 增量关联 DHCP 六项 Option 指纹、Apache 访问与设备回执，输出单机 ZTP 时间线、热感知状态与未认领队列。 |
 | `DAY0-Prepare/13-unload.py` | 独立脚本 | [`DAY0-Prepare/13-unload.md`](DAY0-Prepare/13-unload.md) | 安全停止并卸除 `11-load.py` 创建的 Native/容器内受管运行态服务（纯监控禁用 DHCP 时绝不触碰宿主外部活动 DHCP），完整保留项目数据。 |
 
@@ -48,8 +48,8 @@
 |---|---|---|---|
 | `tools/exec_trace.py` | 独立脚本 | [`tools/exec_trace.md`](tools/exec_trace.md) | 生产部署脚本运行自证黑匣子管理工具（`off/light/verbose` 热开关、`200MB` 四池报表与 `0600` 零凭据脱敏导出）。 |
 | `tools/topology_refresh.py` | 独立脚本 | [`tools/topology_refresh.md`](tools/topology_refresh.md) | 2 秒免 `sudo` 拓扑转换与主机连线验证基准热刷新工具（零服务中断、重签血统并输出 `[CONFIG-DRIFT-NOTICE]`）。 |
-| `tools/device_lifecycle.py` | 独立脚本 | [`tools/device_lifecycle.md`](tools/device_lifecycle.md) | 支持纯 `MAC`、纯 `SN`、`MAC+SN` 双填换机与同机补录的五步幂等清障工具（`replace-journal.json` 双端目标冻结与同短名跨网精确隔离）。 |
-| `tools/hotfix.py` | 独立脚本 | [`tools/hotfix.md`](tools/hotfix.md) | Native 管理服务器轻量单入口热修工具（全批预检、`hotfix-backup` 原子替换与在途请求队列保护重启）。 |
+| `tools/device_lifecycle.py` | 独立脚本 | [`tools/device_lifecycle.md`](tools/device_lifecycle.md) | 支持 `--new-mac`/`--new-sn`/`--new-eth1-mac`/`--from-csv` 与 `--intent {auto,enroll,rma}` 的 `< 2s` 20 位封存发布、系统 DHCP 重载及五步幂等换机清障引擎。 |
+| `tools/hotfix.py` | 独立脚本 | [`tools/hotfix.md`](tools/hotfix.md) | Native 管理机单点微修工具（语法与 Pin 锚点守卫、`HOST_MIRROR_MAP` 同步更新 `/usr/lib/cgi-bin/*-control`、`--list`/`--dry-run`/`--rollback` 三重核验回退）。 |
 | `tools/http-doctor.py` | 独立脚本 | [`tools/http-doctor.md`](tools/http-doctor.md) | 1 秒纯只读全局状态体检工具（分域配置漂移、DHCP 池余量、`st_blocks` 硬链去重占盘、服务/worker/锁 PID 与 venv）。 |
 | `tools/bcm-device-sync.py` | 独立脚本 | [`tools/bcm-device-sync.md`](tools/bcm-device-sync.md) | 对接 BCM REST v2（或离线 JSON 快照）幂等增量更新 8 列 `04-host-interfaces.csv`（保留 `source=manual` 行）。 |
 | `tools/tar-for-download.py` | 独立脚本 | [`tools/tar-for-download.md`](tools/tar-for-download.md) | 管理服务器三大层项目全景备份与结项静止封存工具（`0600` 权限 + `archive-manifest.json` 逐文件 SHA-256 自证）。 |
@@ -119,7 +119,7 @@
 | 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
 |---|---|---|---|
 | `monitor/collector-cron.py` | 独立脚本 | [`monitor/collector-cron.md`](monitor/collector-cron.md) | ETH / IB / NVLink / UFM 统一采集编排器（15s/10s 快速取回、`COL-ID-GUARD` 严格头部身份核验 + `nohup` 前 VIP 复核、UFM 全量观测归档与 `--devices` 局部重采）。 |
-| `monitor/generate-monitor-html.py` | 独立脚本 | [`monitor/generate-monitor-html.md`](monitor/generate-monitor-html.md) | 聚合三网状态、拓扑验证、光功率 `Signal`、UFM `Unhealthy Port` 与 ZTP 进度，渲染单页离线 `monitor.html`（含 `FB10-N6` 代次校验）。 |
+| `monitor/generate-monitor-html.py` | 独立脚本 | [`monitor/generate-monitor-html.md`](monitor/generate-monitor-html.md) | 锁外构建无自指纯数据 `MDB1` 分块并经 `.summary-publish.lock` 原子发布自包含 `monitor.html`（`<= 8 MiB`）与增量摘要 `data/summary.json`（`<= 8 KiB`）。 |
 | `monitor/issue-tracker/switch-status.py` | 独立脚本 | [`monitor/issue-tracker/switch-status.md`](monitor/issue-tracker/switch-status.md) | 汇总三网交换机与 UFM 健康状态、全局 1 对 1 唯一快照认领、聚合 `FB10-D1` 三口径 `Unhealthy Port` 并按精确 FQDN 维护换机历史截止线与工单候选行。 |
 | `monitor/issue-tracker/issue-tracker-sync.py` | 独立脚本 | [`monitor/issue-tracker/issue-tracker-sync.md`](monitor/issue-tracker/issue-tracker-sync.md) | 基于 `cre.json` 与 `cabletracker-v3.0` 将全量合格采集结果无损增量同步至在线 Google Sheet 三张目标业务表。 |
 

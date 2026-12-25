@@ -596,3 +596,84 @@ intra-rack.xlsx（可选多 OEM 机柜内部带外连线标准模板）
 Gigabyte_GB300_NVL72、Dell_GB300_NVL72、Foxconn_GB300_NVL72 与 Supermicro_B300_HGX_9Node 四套 OEM 规则）。
 Link Validation 核线作业运行时动态扫描 <project>/ 与 <project>/p2p/ 下的 *intra-rack*.xlsx 并自动选择最高版本号文件；
 更新或替换该文件与 11-load.py 完全解耦，无需重新执行 load。
+
+
+四、双轨免 load 动态生效边界与现场变更标准操作指南（v3.1.25 Operator SOP）
+-------------------------------------------------------------------------
+
+01-global.yaml 全部 16 个配置区块（schema_version、issue-tracker、dhcp-server、http、ztp、bcm、
+execution-trace、ber-threshold、common.switch.system、eth、spx、ib、ib.upgrade、nvl、nvl.upgrade、
+servers[].ufm）均已加注三档标准 [LOAD 规则：...] 前置注释：
+  - [LOAD 规则：免重跑 11-load（热生效）]：任何模式下增删改或取消注释均免重跑 11-load.py
+    （涵盖 issue-tracker、bcm、execution-trace、ber-threshold、switches[].{ib,nvl}.upgrade 以及
+    servers[].ufm 整块——含 version / vip / interfaces / upgrade / rest / telemetry）；
+  - [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]：
+    专用于 switches[].{eth,spx,ib,nvl}.version；
+  - [LOAD 规则：修改后必须重跑 11-load.py]：属于 ZTP/DHCP/Apache 交付封存域（ztp_delivery_sha256），
+    任何有效值改动都必须重跑 11-load.py（纯 # 注释与空行改动永远免 load）。
+
+现场修改设备身份（sn / eth0_mac / eth1_mac）及其他项目输入时，按当前项目的 ztp.status 与
+dhcp-server.status 自动分流为「轨道 A」与「轨道 B」：
+
+1) 轨道 A 操作手册（纯监控 / 存量运维模式：common.mgmt.ztp.status: disabled 且 common.mgmt.dhcp-server.status: disabled）
+  适用阶段：集群已完成开局交付，管理服务器仅承担监控采集、拓扑核线、配置备份与在线工单同步。
+  8 类常见现场变更场景与生效动作：
+  - 场景 1：单台或多台设备首次补录 MAC/SN 或录错更正（02-devices_config.csv 仅改 sn / eth0_mac / eth1_mac 列，
+    含 tools/helper-extract-snmac.py 批量回填）
+    操作：直接保存 CSV（或运行 python3 -B tools/helper-extract-snmac.py -p <project> 自动回填），再运行
+    python3 -B tools/http-doctor.py -p <project> 确认显示 OK (independent_ops_ready)；通过 devices_core_sha256
+    双域哈希校验与唯一性检查后，下一轮采集、Web Collect/Backup 与 yaml-collect 0 秒自动生效，无需重跑 11-load.py。
+    （注：若历史旧项目缺失封存输入基准或范围不全，http-doctor 报 baseline_insufficient，在双服务关闭下首次执行一次
+    sudo python3 -B DAY0-Prepare/11-load.py -p <project> --host-role management-server --scope prod --no-upgrade
+    建立 20 位纯监控封存基准即可。）
+  - 场景 2：存量坏件原位换新机（主机名与管理 IP 不变，更换新硬件 MAC/SN，需清旧 SSH 密钥）
+    操作：运行 python3 -B tools/device_lifecycle.py replace -p <project> --devices <fqdn> --new-mac <mac> --new-sn <sn> --intent rma --apply
+    （自动更新 CSV 并清理本机与 eth_jump 跳板旧 known_hosts 密钥，零停服，无需 11-load.py）。
+  - 场景 3：新增/删除交换机或修改管理 IP / 主机名 / 类型 / BGP / VLAN（改变 devices_core_sha256）
+    操作：先执行 sudo python3 -B DAY0-Prepare/11-load.py -p <project> --scope prod --diff 预览，确认后执行
+    sudo python3 -B DAY0-Prepare/11-load.py -p <project> --host-role management-server --scope prod [--no-upgrade]
+    刷新封存清单（必须执行 11-load.py）。
+  - 场景 4：调整目标版本号、ber-threshold、servers[].ufm 全段配置（含 VIP/接口/REST/Telemetry）、issue-tracker 或 bcm
+    操作：直接保存 01-global.yaml；若需立即刷新当前页面版本对比或 BER 标色，运行
+    sudo python3 -B monitor/issue-tracker/switch-status.py --device-type eth && sudo python3 -B monitor/generate-monitor-html.py --scope prod --no-p2p-convert
+    （无需 11-load.py）。
+  - 场景 5：切换客户主 P2P 工作簿版本或修改 p2p-rules/* 规则
+    操作：注意区分「旁置新文件」与「切换实际生效绑定」——若项目 p2p.xlsx 软链此前已显式钉选在旧版本（如 v1.4），
+    仅把新工作簿（如 P2P_v1.5.xlsx）旁置放入 p2p/ 目录不会改变已钉选的绑定；需先更新 p2p.xlsx 软链指向目标新版本
+    （或传 --p2p-file），再执行 python3 -B tools/topology_refresh.py -p <project> --scope prod（无需 11-load.py）。
+  - 场景 6：新增或升级机柜内带外连线表（*intra-rack*.xlsx）
+    操作：直接放入项目根目录或 p2p/ 目录（自动取最高版本号），下一轮 ETH 采集或运行一次 topology_refresh.py 立即生效（无需 11-load.py）。
+  - 场景 7：更新 04-device-aliases.csv、04-host-interfaces.csv（支持第 9 列可选 HCA PortGUID）或 cre.json
+    操作：直接保存（cre.json 保持 0600 权限；改别名或主机接口后可跑一次 topology_refresh.py 立即刷新核线表），无需 11-load.py。
+  - 场景 8：更换或新增运维人员 SSH 公钥（*.pub）或编辑 02-dhcp-subnet_config.csv 备注
+    操作：纯监控态下 02-dhcp-subnet_config.csv 豁免漂移告警；*.pub 变更无需 11-load.py，可通过密码或
+    ssh-copy-id -i <key.pub> <user>@<device_ip> 刷入目标设备（新增全新文件名供 bringup 引用时执行一次
+    python3 -B DAY0-Prepare/01-a-setup.py <project> 刷新公钥软链即可）。
+
+2) 轨道 B 操作手册（ZTP / DHCP 开局交付模式：common.mgmt.ztp.status: enabled 或 common.mgmt.dhcp-server.status: enabled）
+  适用阶段：新建机房或扩容 POD 正在通过 ISC DHCP 分配管理 IP、通过 HTTP ZTP 下发 <mac>.yaml / sn-<SN>.yaml 配置。
+  5 类标准操作步骤（零编辑漂移窗口）：
+  - 场景 1：未到货/未上线交换机补录 MAC/SN（支持仅传 --new-mac 自动保留封存原 sn / eth1_mac）或上电前抄错纠偏
+    操作：不要直接手改活动 02-devices_config.csv，直接通过 CLI 或外部草稿 CSV 执行：
+      预览：sudo python3 -B tools/device_lifecycle.py replace -p <project> --devices <fqdn> --new-mac <mac> [--new-sn <sn>] --intent enroll --plan
+      生效：sudo python3 -B tools/device_lifecycle.py replace -p <project> --devices <fqdn> --new-mac <mac> [--new-sn <sn>] --intent enroll --apply
+      （同批多台补录可传 --from-csv /tmp/devices-draft.csv；亦可通过 DAY0-Prepare/11-load.py --replace-device <fqdn> 转发）
+    耗时与效果：< 2s 完成 73+ 列位置差分校验、100% 复用既有 <hostname>.yaml、原子重载系统 DHCP 并推进标准 20 位
+    generations/<release_id> 封存代次（空值补录与同 SN 补录完整保留既有 SSH 密钥与开局记录），无需完整 11-load.py。
+  - 场景 2：已上线故障交换机同槽位整机 RMA 替换（主机名、IP、角色、接线不变）
+    操作：确认旧故障机已下电隔离后执行：
+      预览：sudo python3 -B tools/device_lifecycle.py replace -p <project> --devices <fqdn> --new-mac <new_mac> --new-sn <new_sn> --intent rma --plan
+      生效：sudo python3 -B tools/device_lifecycle.py replace -p <project> --devices <fqdn> --new-mac <new_mac> --new-sn <new_sn> --intent rma --apply
+    耗时与效果：< 2s 完成 20 位封存代次发布、系统 DHCP dhcpd -t 预检安装与重载、本机及跳板 known_hosts 旧密钥清理、
+    旧 ZTP 回执归档与单台状态置待验证，无需完整 11-load.py。
+  - 场景 3：修改交换机管理 IP、BGP ASN、VLAN、EVPN、模板、目标 OS 版本或增删设备
+    操作：先执行 sudo python3 -B DAY0-Prepare/11-load.py -p <project> --scope prod --diff 审阅 identity / config / dhcp
+    复合差异，复制 --diff 给出的完整命令（含 --host-role 与 --expected-input-digest）执行正式 11-load.py；已上线存量交换机按需经
+    ztp/manual-ztp.py --replace-config 受控同步。
+  - 场景 4：修改 01-global.yaml 中的 6 类免 load 运维块（issue-tracker、bcm、execution-trace、ber-threshold、ib/nvl.upgrade、servers[].ufm）
+    操作：直接编辑保存 01-global.yaml，0s 热生效，无需重跑 11-load.py。
+  - 场景 5：现场紧急单点微修生产脚本 / CGI / 常驻 Worker
+    操作：执行 sudo python3 -B tools/hotfix.py /tmp/fix.py:<repo_rel_path>（自动静态语法编译与 Pin 哈希锚点守卫、
+    同步更新 /usr/lib/cgi-bin/*-control 宿主运行端点、队列空闲时安全重启关联常驻服务）；支持 sudo python3 -B tools/hotfix.py --list
+    查看批次与待重启服务，以及 sudo python3 -B tools/hotfix.py --rollback latest 一键三重核验原子回退。
+

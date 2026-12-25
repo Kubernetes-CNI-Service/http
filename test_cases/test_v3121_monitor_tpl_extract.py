@@ -24,6 +24,7 @@ Verifies:
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
@@ -43,9 +44,11 @@ from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-for _candidate in (ROOT, ROOT / "tools"):
+for _candidate in (ROOT, ROOT / "tools", ROOT / "monitor/tools"):
     if str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
+
+from monitor.tools import domain_bundle_store  # noqa: E402
 
 PAGE_SCRIPT = ROOT / "monitor/generate-monitor-html.py"
 DOT_SCRIPT = ROOT / "monitor/tools/dot_to_html.py"
@@ -58,33 +61,18 @@ EXPECTED_TEMPLATE_FILES = (
     "topology_viewer.html",
 )
 
-# Pre-refactor v3.1.16 (`b6a88c9`) exact line counts & deterministic fixture SHA-256 digests.
+# Pre-refactor v3.1.16 (`b6a88c9`) exact line counts & v3.1.25 line caps (`<= 8200`, hard cap `<= 9252`).
 V3116_GENERATE_MONITOR_LINES = 10752
 V3116_DOT_TO_HTML_LINES = 962
 MIN_NET_LINE_REDUCTION = 1500
+HARD_CAP_GENERATE_MONITOR_LINES = 9252
+TARGET_CAP_GENERATE_MONITOR_LINES = 8200
 
-BASELINE_DOT_LLDPQ = (
-    63003,
-    "8f9f52f32bd13e4a502b3200fc8b5e7adfbfb4ac64ee2a1dbddc017555f50bff",
+_ALLOWED_W3C_XMLNS_PREFIXES = (
+    "http://www.w3.org/2000/svg",
+    "http://www.w3.org/1999/xhtml",
+    "http://www.w3.org/1999/xlink",
 )
-BASELINE_DOT_AIR = (
-    62332,
-    "491003b5ca17f4766f4590aaf253521c55b8b678d13e4fcda291b997205fc43f",
-)
-BASELINE_MONITOR_HTML = {
-    "all": (
-        366791,
-        "6aaf1f92022430e9ae5c4a7c34e7731e5e43db7657ea9fe38c97542f41d187e1",
-    ),
-    "prod": (
-        351661,
-        "37e04cb5182f45afc198a17c9352c86648d7f6fb90d982e4e7d45d479bd03b00",
-    ),
-    "air": (
-        289215,
-        "547e986b3e5ac328afecb86d98f64547e3829674819c24accf0821623c7138ce",
-    ),
-}
 
 SEP = "#" * 52
 
@@ -504,22 +492,40 @@ class _FixedDatetime(datetime):
 
 
 class _SelfContainedHtmlInspector(HTMLParser):
-    """Collect `<link>`, `<script>`, `<style>`, and `<iframe>` tags to verify zero external CSS/JS."""
+    """Collect `<link>`, `<script>`, `<style>`, `<img>`, and `<iframe>` tags to verify zero external CDN links."""
 
     def __init__(self) -> None:
         super().__init__()
         self.external_links: list[dict[str, str]] = []
         self.external_scripts: list[dict[str, str]] = []
+        self.external_cdn_urls: list[str] = []
         self.inline_style_count = 0
         self.inline_script_count = 0
+        self.executable_script_count = 0
+        self.json_manifest_scripts: dict[str, str] = {}
+        self.mdb1_bundle_scripts: dict[str, dict[str, str]] = {}
         self._in_style = False
         self._in_script = False
+        self._cur_script_attrs: dict[str, str] = {}
+        self._cur_script_chunks: list[str] = []
         self.style_texts: list[str] = []
         self.script_texts: list[str] = []
+
+    def _check_external_url(self, raw_url: str) -> None:
+        u = raw_url.strip()
+        if not u or u.startswith(("data:", "#", "blob:", "about:")):
+            return
+        if u.startswith(("http://", "https://", "//")):
+            if any(u.startswith(p) for p in _ALLOWED_W3C_XMLNS_PREFIXES):
+                return
+            self.external_cdn_urls.append(u)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         t = tag.lower()
+        for url_attr in ("href", "src", "xlink:href"):
+            if url_attr in attr_map:
+                self._check_external_url(attr_map[url_attr])
         if t == "link":
             self.external_links.append(attr_map)
         elif t == "script":
@@ -527,7 +533,12 @@ class _SelfContainedHtmlInspector(HTMLParser):
                 self.external_scripts.append(attr_map)
             else:
                 self.inline_script_count += 1
+                s_type = attr_map.get("type", "").strip().lower()
+                if s_type in ("", "text/javascript", "application/javascript", "module"):
+                    self.executable_script_count += 1
                 self._in_script = True
+                self._cur_script_attrs = attr_map
+                self._cur_script_chunks = []
         elif t == "style":
             self.inline_style_count += 1
             self._in_style = True
@@ -536,14 +547,30 @@ class _SelfContainedHtmlInspector(HTMLParser):
         t = tag.lower()
         if t == "style":
             self._in_style = False
-        elif t == "script":
+        elif t == "script" and self._in_script:
+            body = "".join(self._cur_script_chunks)
+            s_type = self._cur_script_attrs.get("type", "").strip().lower()
+            s_id = self._cur_script_attrs.get("id", "")
+            if s_type == "application/json":
+                self.json_manifest_scripts[s_id] = body
+            elif s_type == "application/x-mdb1-base64":
+                self.mdb1_bundle_scripts[s_id] = {
+                    "encoding": self._cur_script_attrs.get("data-encoding", ""),
+                    "sha256": self._cur_script_attrs.get("data-content-sha256", ""),
+                    "b64": body.strip(),
+                }
+            self.script_texts.append(body)
             self._in_script = False
+            self._cur_script_attrs = {}
+            self._cur_script_chunks = []
 
     def handle_data(self, data: str) -> None:
         if self._in_style:
             self.style_texts.append(data)
+            for m in re.finditer(r"url\(\s*['\"]?([^)'\"\s]+)['\"]?\s*\)", data, flags=re.IGNORECASE):
+                self._check_external_url(m.group(1))
         elif self._in_script:
-            self.script_texts.append(data)
+            self._cur_script_chunks.append(data)
 
 
 def _load_module_at(name: str, path: Path):
@@ -627,6 +654,16 @@ class MonitorTemplateExtractionDirectTests(unittest.TestCase):
             f"({V3116_GENERATE_MONITOR_LINES} -> {page_lines})",
         )
         self.assertLessEqual(
+            page_lines,
+            HARD_CAP_GENERATE_MONITOR_LINES,
+            f"generate-monitor-html.py exceeded hard cap {HARD_CAP_GENERATE_MONITOR_LINES}: {page_lines}",
+        )
+        self.assertLessEqual(
+            page_lines,
+            TARGET_CAP_GENERATE_MONITOR_LINES,
+            f"generate-monitor-html.py must stay <= {TARGET_CAP_GENERATE_MONITOR_LINES} lines, got {page_lines}",
+        )
+        self.assertLessEqual(
             dot_lines,
             V3116_DOT_TO_HTML_LINES - 550,
             f"expected dot_to_html.py to shrink by >= 550 lines ({V3116_DOT_TO_HTML_LINES} -> {dot_lines})",
@@ -683,7 +720,12 @@ class MonitorTemplateExtractionDirectTests(unittest.TestCase):
             broken_release = base / "broken-release"
             mon = populate_full_monitor_fixture(broken_release, symlink_generator=False)
             shutil.copy2(PAGE_SCRIPT, mon / "generate-monitor-html.py")
-            (mon / "tools").mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                ROOT / "monitor/tools",
+                mon / "tools",
+                symlinks=True,
+                dirs_exist_ok=True,
+            )
             shutil.copy2(DOT_SCRIPT, mon / "tools/dot_to_html.py")
             shutil.copytree(ROOT / "tools", broken_release / "tools", symlinks=True)
             shutil.copytree(
@@ -791,9 +833,58 @@ class MonitorTemplateExtractionDirectTests(unittest.TestCase):
 
 
 class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
-    """Workflow contracts: `dot_to_html.py` -> `generate-monitor-html.py` byte-exact parity & CLI invocation."""
+    """Workflow contracts: `dot_to_html.py` -> `generate-monitor-html.py` self-contained `MDB1` parity & CLI invocation."""
+
+    @staticmethod
+    def _normalize_wall_clock_monitor_html(html_text: str) -> str:
+        normalized = re.sub(
+            r"(Generated: )\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+            r"\g<1>2026-12-01 02:00:00",
+            html_text,
+            count=1,
+        )
+        normalized = re.sub(
+            r"(Modified: <strong>)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+            r"\g<1>2026-12-01 01:30:00",
+            normalized,
+        )
+        normalized = re.sub(
+            r"(switch-status-(?:all|prod|air)-)\d{8}-\d{4}(\.xlsx)",
+            r"\g<1>20261201-0200\g<2>",
+            normalized,
+        )
+        normalized = re.sub(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+            "2026-12-01T02:00:00Z",
+            normalized,
+        )
+        normalized = re.sub(
+            r'(<meta name="monitor-bundle-generation" content=")\d{8}-\d{8}-[0-9a-f]{12}(">)',
+            r"\g<1>00000001-00000001-000000000000\g<2>",
+            normalized,
+        )
+        normalized = re.sub(
+            r'("bundle_generation_id":")\d{8}-\d{8}-[0-9a-f]{12}(")',
+            r"\g<1>00000001-00000001-000000000000\g<2>",
+            normalized,
+        )
+        # Normalize only the top-level summary `content_sha256` (which hashes wall-clock `last_attempt_at`),
+        # while keeping every domain's `content_sha256` and `MDB1` base64 payload 100% intact!
+        normalized = re.sub(
+            r'("config_warnings":\[[^\]]*\],"content_sha256":")[0-9a-f]{64}(")',
+            r"\g<1>" + ("0" * 64) + r"\g<2>",
+            normalized,
+        )
+        return normalized
 
     def test_byte_identical_baseline_parity_and_self_contained_html(self) -> None:
+        topo_tpl_bytes = (TEMPLATES_DIR / "topology_viewer.html").read_bytes()
+        min_monitor_bytes = (
+            len((TEMPLATES_DIR / "monitor_styles.css").read_bytes())
+            + len((TEMPLATES_DIR / "monitor_app.js").read_bytes())
+        )
+        expected_bundle_ids = {f"bundle-{dom}" for dom in domain_bundle_store.CANONICAL_DOMAINS}
+
         with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
             ws = Path(tmp) / "ws"
             mon = populate_full_monitor_fixture(ws, symlink_generator=True)
@@ -804,43 +895,100 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
             os.utime(lldpq_html, (1764552600, 1764552600))
             os.utime(air_html, (1764552600, 1764552600))
 
-            for path, (expected_len, expected_sha) in (
-                (lldpq_html, BASELINE_DOT_LLDPQ),
-                (air_html, BASELINE_DOT_AIR),
+            for path, dot_src, exp_nodes, exp_edges in (
+                (lldpq_html, mon / "99-output-p2p/fabric-demo-lldpq.dot", 5, 3),
+                (air_html, mon / "99-output-p2p/fabric-demo-air.dot", 2, 1),
             ):
                 raw = path.read_bytes()
-                self.assertEqual(expected_len, len(raw), f"size mismatch for {path.name}")
-                self.assertEqual(
-                    expected_sha,
-                    hashlib.sha256(raw).hexdigest(),
-                    f"SHA-256 mismatch for {path.name}",
-                )
+                self.assertGreater(len(raw), len(topo_tpl_bytes) - 64, f"unexpectedly small {path.name}")
+                self.assertLess(len(raw), 512 * 1024, f"unexpectedly large {path.name}")
+                # Deterministic byte-for-byte parity with `build_html(dot_src, *parse_dot(dot_src))`
+                parsed_nodes, parsed_edges = dot_mod.parse_dot(dot_src)
+                self.assertEqual(exp_nodes, len(parsed_nodes))
+                self.assertEqual(exp_edges, len(parsed_edges))
+                expected_doc = dot_mod.build_html(dot_src, parsed_nodes, parsed_edges).encode("utf-8")
+                self.assertEqual(expected_doc, raw, f"byte parity mismatch for {path.name}")
+
+                html_doc = raw.decode("utf-8")
+                self.assertNotIn("{{TOPOLOGY_TITLE}}", html_doc)
+                self.assertNotIn("__TOPOLOGY_GRAPH_PAYLOAD__", html_doc)
                 inspector = _SelfContainedHtmlInspector()
-                inspector.feed(raw.decode("utf-8"))
+                inspector.feed(html_doc)
                 self.assertEqual([], inspector.external_links)
                 self.assertEqual([], inspector.external_scripts)
+                self.assertEqual([], inspector.external_cdn_urls)
                 self.assertEqual(1, inspector.inline_style_count)
+                self.assertEqual(1, inspector.executable_script_count)
                 self.assertEqual(1, inspector.inline_script_count)
+                self.assertEqual({}, inspector.mdb1_bundle_scripts)
 
             page_mod = _load_module_at("tpl_parity_page", mon / "generate-monitor-html.py")
+            scope_sizes: dict[str, int] = {}
             with mock.patch.object(page_mod, "datetime", _FixedDatetime):
-                for scope, (expected_len, expected_sha) in BASELINE_MONITOR_HTML.items():
+                for scope in ("all", "prod", "air"):
                     with self.subTest(scope=scope):
                         page_mod.main(scope, convert_p2p=False)
                         raw = (mon / "monitor.html").read_bytes()
-                        self.assertEqual(expected_len, len(raw))
-                        self.assertEqual(expected_sha, hashlib.sha256(raw).hexdigest())
+                        scope_sizes[scope] = len(raw)
+                        self.assertGreater(len(raw), min_monitor_bytes)
+                        self.assertLess(len(raw), 8 * 1024 * 1024)
 
                         html_text = raw.decode("utf-8")
                         inspector = _SelfContainedHtmlInspector()
                         inspector.feed(html_text)
                         self.assertEqual([], inspector.external_links)
                         self.assertEqual([], inspector.external_scripts)
+                        self.assertEqual([], inspector.external_cdn_urls)
                         self.assertEqual(1, inspector.inline_style_count)
-                        self.assertEqual(1, inspector.inline_script_count)
+                        self.assertEqual(1, inspector.executable_script_count)
+                        self.assertIn("monitor-summary-manifest", inspector.json_manifest_scripts)
+                        summary_disk = json.loads((mon / "data/summary.json").read_text(encoding="utf-8"))
+                        summary_emb = json.loads(inspector.json_manifest_scripts["monitor-summary-manifest"])
+                        self.assertEqual(summary_disk, summary_emb)
+                        self.assertEqual(
+                            set(domain_bundle_store.CANONICAL_DOMAINS),
+                            set(summary_disk["domains"].keys()),
+                        )
+                        applicable_domains = [
+                            dom for dom in domain_bundle_store.CANONICAL_DOMAINS
+                            if summary_disk["domains"][dom]["bundle"] is not None
+                        ]
+                        if scope in ("all", "prod"):
+                            self.assertEqual(expected_bundle_ids, {f"bundle-{d}" for d in applicable_domains})
+                        else:
+                            self.assertEqual(
+                                {"bundle-ztp", "bundle-switch_status", "bundle-spx", "bundle-eth_val", "bundle-topology"},
+                                {f"bundle-{d}" for d in applicable_domains},
+                            )
+                        self.assertEqual(
+                            {f"bundle-{d}" for d in applicable_domains},
+                            set(inspector.mdb1_bundle_scripts.keys()),
+                        )
+                        self.assertEqual(
+                            1 + 1 + len(applicable_domains),
+                            inspector.inline_script_count,
+                        )
                         self.assertNotIn("monitor_styles.css", html_text)
                         self.assertNotIn("monitor_app.js", html_text)
                         self.assertNotIn("monitor_shell.html", html_text)
+
+                        self.assertIn(
+                            f'<meta name="monitor-bundle-generation" content="{summary_disk["bundle_generation_id"]}">',
+                            html_text,
+                        )
+                        for dom in applicable_domains:
+                            tag_meta = inspector.mdb1_bundle_scripts[f"bundle-{dom}"]
+                            self.assertEqual("mdb1-deflate-raw-base64", tag_meta["encoding"])
+                            dom_info = summary_disk["domains"][dom]
+                            self.assertEqual(dom_info["content_sha256"], tag_meta["sha256"])
+                            bin_bytes = (mon / dom_info["bundle"]).read_bytes()
+                            self.assertEqual(bin_bytes, base64.b64decode(tag_meta["b64"]))
+                            decoded = domain_bundle_store.decode_mdb1_bundle(
+                                bin_bytes, expected_content_sha256=tag_meta["sha256"]
+                            )
+                            self.assertEqual(dom, decoded["domain"])
+
+            self.assertGreater(scope_sizes["all"], scope_sizes["air"])
 
     def test_placeholder_tokens_in_runtime_data_do_not_cascade(self) -> None:
         page_mod = _load_module_at("tpl_non_cascading_page", PAGE_SCRIPT)
@@ -875,6 +1023,11 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
             arbitrary_cwd.mkdir(parents=True)
 
             # 1) Relative path invocation of dot_to_html.py from an arbitrary working directory.
+            dot_mod = _load_module_at("tpl_cwd_ref_dot", DOT_SCRIPT)
+            ref_dot_out = dot_mod.convert(
+                mon / "99-output-p2p/fabric-demo-lldpq.dot",
+                output=base / "ref-standalone-topo.html",
+            )
             rel_dot_script = os.path.relpath(DOT_SCRIPT, arbitrary_cwd)
             dot_out = base / "standalone-topo.html"
             dot_proc = subprocess.run(
@@ -896,12 +1049,39 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(0, dot_proc.returncode, dot_proc.stderr)
             self.assertEqual(
-                BASELINE_DOT_LLDPQ[1],
+                hashlib.sha256(ref_dot_out.read_bytes()).hexdigest(),
                 hashlib.sha256(dot_out.read_bytes()).hexdigest(),
             )
 
-            # 2) Single-file symlink invocation of generate-monitor-html.py via relative path from arbitrary CWD
+            # Pre-generate diagrams with deterministic mtimes:
+            for d_name in ("fabric-demo-lldpq.dot", "fabric-demo-air.dot"):
+                h_path = dot_mod.convert(mon / "99-output-p2p" / d_name)
+                os.utime(h_path, (1764552600, 1764552600))
+
+            # 2) Reference direct invocation vs single-file symlink invocation via relative path from arbitrary CWD
             #    (notice `ws/monitor/templates` does NOT exist!).
+            ref_proc = subprocess.run(
+                [sys.executable, "-B", str(mon / "generate-monitor-html.py"), "--type", "all", "--no-p2p-convert"],
+                cwd=mon,
+                env={**os.environ, "MONITOR_TIMEZONE": "UTC"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(0, ref_proc.returncode, ref_proc.stderr + ref_proc.stdout)
+            ref_summary = json.loads((mon / "data/summary.json").read_text(encoding="utf-8"))
+            ref_bins = {
+                dom: (mon / ref_summary["domains"][dom]["bundle"]).read_bytes()
+                for dom in domain_bundle_store.CANONICAL_DOMAINS
+            }
+            ref_html_raw = (mon / "monitor.html").read_text(encoding="utf-8")
+
+            # Reset published outputs and re-run from `arbitrary_cwd` via relative symlink path:
+            shutil.rmtree(mon / "data", ignore_errors=True)
+            shutil.rmtree(mon / "status", ignore_errors=True)
+            (mon / "monitor.html").unlink()
+
             self.assertFalse((mon / "templates").exists())
             rel_symlink_page = os.path.relpath(mon / "generate-monitor-html.py", arbitrary_cwd)
             page_proc = subprocess.run(
@@ -916,29 +1096,28 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
             self.assertEqual(0, page_proc.returncode, page_proc.stderr + page_proc.stdout)
             output_html = mon / "monitor.html"
             self.assertTrue(output_html.is_file())
-            html_text = output_html.read_text(encoding="utf-8")
 
-            # Normalize the live wall-clock timestamps (`Generated: ...` and newly generated diagram `Modified: ...`)
-            # and verify exact byte-for-byte parity with the pure-ASCII English baseline!
-            normalized = re.sub(
-                r"(Generated: )\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
-                r"\g<1>2026-12-01 02:00:00",
-                html_text,
-                count=1,
-            )
-            normalized = re.sub(
-                r"(Modified: <strong>)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
-                r"\g<1>2026-12-01 01:30:00",
-                normalized,
-            )
-            normalized = re.sub(
-                r"(switch-status-(?:all|prod|air)-)\d{8}-\d{4}(\.xlsx)",
-                r"\g<1>20261201-0200\g<2>",
-                normalized,
-            )
+            cwd_summary = json.loads((mon / "data/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(ref_summary["project"], cwd_summary["project"])
+            self.assertEqual(ref_summary["scope"], cwd_summary["scope"])
+            self.assertEqual(ref_summary["ui_version"], cwd_summary["ui_version"])
+            for dom in domain_bundle_store.CANONICAL_DOMAINS:
+                self.assertEqual(
+                    ref_summary["domains"][dom]["content_sha256"],
+                    cwd_summary["domains"][dom]["content_sha256"],
+                    f"domain {dom} MDB1 content_sha256 mismatch",
+                )
+                self.assertEqual(
+                    ref_bins[dom],
+                    (mon / cwd_summary["domains"][dom]["bundle"]).read_bytes(),
+                    f"domain {dom} MDB1 binary mismatch",
+                )
+
+            ref_normalized = self._normalize_wall_clock_monitor_html(ref_html_raw)
+            cwd_normalized = self._normalize_wall_clock_monitor_html(output_html.read_text(encoding="utf-8"))
             self.assertEqual(
-                BASELINE_MONITOR_HTML["all"][1],
-                hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+                hashlib.sha256(ref_normalized.encode("utf-8")).hexdigest(),
+                hashlib.sha256(cwd_normalized.encode("utf-8")).hexdigest(),
             )
 
 

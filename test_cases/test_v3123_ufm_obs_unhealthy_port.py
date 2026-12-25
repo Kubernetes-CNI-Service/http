@@ -36,9 +36,11 @@ Covers:
 
 from __future__ import annotations
 
+import base64
 import copy
 import csv
 from datetime import datetime, timedelta
+import glob
 from html.parser import HTMLParser
 import importlib.util
 import io
@@ -58,6 +60,8 @@ ROOT = Path(__file__).resolve().parents[1]
 for _p in (ROOT, ROOT / "tools", ROOT / "monitor/tools"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+
+from monitor.tools import domain_bundle_store  # noqa: E402
 
 PAGE_SCRIPT = ROOT / "monitor/generate-monitor-html.py"
 TEMPLATES_DIR = ROOT / "monitor/templates"
@@ -79,6 +83,11 @@ def _require_node_v24() -> str:
         "/tmp/v3122-node-bin/node",
         "/opt/homebrew/bin/node",
         "/usr/local/bin/node",
+        "/Applications/Codex.app/Contents/Resources/node",
+        "/Applications/Grok Build.app/Contents/Resources/app/resources/helpers/node",
+        "/Applications/Cursor.app/Contents/Resources/app/resources/helpers/node",
+        *glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin/node")),
+        *glob.glob("/Applications/*.app/Contents/Resources/**/node", recursive=True),
     ]
     for cand in candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -862,11 +871,41 @@ console.log(JSON.stringify({{
             self.assertNotIn("prob-unhealthy", nvl_panel)
 
             # 2) Consistent count agreement between Switch Status (1 sw + 1 sw + 1 peer-host = 3 switch ports) & IB Link (3)
+            #    plus embedded MDB1 `bundle-ibl` & `bundle-switch_status` parity (`export_rows == []` inline per R25-12)!
             link_meta = _extract_js_json_const(html, "MONITOR_LINK_META")
             ibl_meta = link_meta["ibl"]
+            self.assertEqual([], ibl_meta["export_rows"])
             self.assertEqual(3, ibl_meta["problem_counts"]["unhealthy"])
             self.assertEqual(1, ibl_meta["problem_counts"]["down"])
             self.assertEqual(4, ibl_meta["problem_union_count"])  # 3 unhealthy + 1 down
+
+            bundle_tags = {
+                m.group(1): (m.group(2), m.group(3))
+                for m in re.finditer(
+                    r'<script type="application/x-mdb1-base64" id="bundle-([a-z0-9_]+)" '
+                    r'data-encoding="mdb1-deflate-raw-base64" data-content-sha256="([0-9a-f]{64})">'
+                    r"([^<]+)</script>",
+                    html,
+                )
+            }
+            self.assertIn("ibl", bundle_tags)
+            self.assertIn("switch_status", bundle_tags)
+            ibl_sha, ibl_b64 = bundle_tags["ibl"]
+            sw_sha, sw_b64 = bundle_tags["switch_status"]
+            bundle_ibl = domain_bundle_store.decode_mdb1_bundle(
+                base64.b64decode(ibl_b64), expected_content_sha256=ibl_sha
+            )
+            bundle_sw = domain_bundle_store.decode_mdb1_bundle(
+                base64.b64decode(sw_b64), expected_content_sha256=sw_sha
+            )
+            sw_strings = bundle_sw["strings"]
+            sw_rollup_hosts = {sw_strings[i] for i in bundle_sw["devices"]["hostname_s"]}
+            self.assertEqual({"ib-spine01", "ib-leaf01", "ib-leaf02", "ufm01", "ufm02"}, sw_rollup_hosts)
+            sw_table_hosts = {sw_strings[row_s[1]] for row_s in bundle_sw["table_rows_s"]}
+            self.assertEqual({"ib-spine01", "ib-leaf01", "ib-leaf02", "ufm01", "ufm02"}, sw_table_hosts)
+            self.assertEqual(6, bundle_ibl["ports"]["count"])
+            self.assertEqual(4, bundle_ibl["summary"]["problem_ports"])
+            self.assertEqual(3, sum(bundle_ibl["ports"]["ufm_unhealthy"]))
 
             sw_rows = {r.attrs.get("data-hostname"): r for r in dom.find_all("tr", cls="lst-row")}
             self.assertIn("Primary | Online 2/2", sw_rows["ufm01"].text())
@@ -899,11 +938,22 @@ console.log(JSON.stringify({{
 
             self.assertNotEqual("1", port_rows[("ib-leaf02", "sw5p2")].attrs.get("data-unhealthy"))
 
-            # 4) Execute REAL `monitor_app.js` `makeCtx('ibl')` in Node v24 on the rendered `ibl_meta`!
+            # 4) Execute REAL `monitor_app.js` `makeCtx('ibl')` in Node v24 on the rendered `ibl_meta` + decoded `bundle-ibl`!
             app_js = (TEMPLATES_DIR / "monitor_app.js").read_text(encoding="utf-8")
+            reason_bits_const = re.search(r"const _REASON_CODE_BITS = \[.*?\];", app_js, flags=re.S).group(0)
             js_fns = "\n".join(
                 _extract_js_function_lines(app_js, p)
-                for p in ("function sessionGet(", "function sessionSet(", "function makeCtx(")
+                for p in (
+                    "function naturalCompare(",
+                    "function sessionGet(",
+                    "function sessionSet(",
+                    "function _formatReasonCodesV25(",
+                    "function sanitizeCsvCell(",
+                    "function _buildPortCellsFromBundle(",
+                    "function _v25BuildLinkAttentionCsv(",
+                    "function _v25BuildLinkExportCsv(",
+                    "function makeCtx(",
+                )
             )
             row_specs = [
                 {
@@ -927,6 +977,15 @@ global.CSS = {{ escape: s => s }};
 const downloads = [];
 global.Blob = class Blob {{ constructor(parts) {{ this.text = parts.join(''); }} }};
 global.URL = {{ createObjectURL: blob => blob.text }};
+const _bundleIbl = {json.dumps(bundle_ibl)};
+const _expCache = new Map();
+const RefreshCoordinator = {{
+  getBundle: dom => dom === 'ibl' ? _bundleIbl : null,
+  viewStorageKey: (_p, k) => k,
+  _getExportCache: k => _expCache.get(k) || null,
+  _setExportCache: (k, v) => _expCache.set(k, v),
+}};
+{reason_bits_const}
 {js_fns}
 
 function makeClassList(initial = []) {{
@@ -1030,17 +1089,18 @@ iblReloaded.restoreSessionState();
 iblReloaded.applyFilters();
 const restoredVis = visPorts();
 
-// Toggle back ON & export both All CSV and Problem CSV
+// Toggle back ON & export All CSV, Problem CSV, and Attention CSV from decoded MDB1 `bundle-ibl`
 iblReloaded.toggleProblem('unhealthy');
 const afterToggleOnVis = visPorts();
-iblReloaded.downloadCsv(false);
-iblReloaded.downloadCsv(true);
+const csvAll = iblReloaded.buildExportCsvText('all');
+const csvProb = iblReloaded.buildExportCsvText('problems');
+const csvAttn = iblReloaded.buildAttentionCsvText();
 
 console.log(JSON.stringify({{
   defaultVis, defaultBtnActive, collapseDecoupled,
   afterToggleOffVis, btnOff, savedSession, spxIsolated,
   restoredVis, afterToggleOnVis,
-  csvAll: downloads[0].body, csvProb: downloads[1].body,
+  csvAll, csvProb, csvAttn,
 }}));
 """
             res = json.loads(
@@ -1061,10 +1121,9 @@ console.log(JSON.stringify({{
             self.assertEqual(["ib-leaf01:sw12p2"], res["restoredVis"])
             self.assertEqual(sorted(res["defaultVis"]), sorted(res["afterToggleOnVis"]))
 
-            all_csv_rows = list(csv.reader(io.StringIO(res["csvAll"])))
-            prob_csv_rows = list(csv.reader(io.StringIO(res["csvProb"])))
-            self.assertEqual(res["csvAll"], self.page.export_link_csv_text(ibl_meta, problems_only=False))
-            self.assertEqual(res["csvProb"], self.page.export_link_csv_text(ibl_meta, problems_only=True))
+            all_csv_rows = list(csv.reader(io.StringIO(res["csvAll"].lstrip("\ufeff"))))
+            prob_csv_rows = list(csv.reader(io.StringIO(res["csvProb"].lstrip("\ufeff"))))
+            attn_csv_rows = list(csv.DictReader(io.StringIO(res["csvAttn"].lstrip("\ufeff"))))
             hdr = all_csv_rows[0]
             self.assertIn("UFM_Unhealthy", hdr)
             self.assertIn("UFM_Condition", hdr)
@@ -1072,14 +1131,18 @@ console.log(JSON.stringify({{
             cond_idx = hdr.index("UFM_Condition")
             self.assertEqual(7, len(all_csv_rows))   # 1 header + 6 ports
             self.assertEqual(5, len(prob_csv_rows))  # 1 header + 4 problem ports (3 unhealthy + 1 down)
+            self.assertEqual(4, len(attn_csv_rows))  # 4 port_attention rows == problem_union_count!
+            self.assertTrue(all(r["Record_Type"] == "port_attention" for r in attn_csv_rows))
             if_idx = hdr.index("Interface")
             by_dev_port = {(r[0], r[if_idx]): r for r in all_csv_rows[1:]}
-            self.assertEqual("1", by_dev_port[("ib-leaf02", "sw5p1")][unh_idx])
+            self.assertEqual("Yes", by_dev_port[("ib-leaf02", "sw5p1")][unh_idx])
             self.assertIn("EXCESSIVE_ERRORS", by_dev_port[("ib-leaf02", "sw5p1")][cond_idx])
-            self.assertEqual("1", by_dev_port[("ib-leaf01", "sw12p1")][unh_idx])
+            self.assertEqual("Yes", by_dev_port[("ib-leaf01", "sw12p1")][unh_idx])
             self.assertIn("HIGH_BER", by_dev_port[("ib-leaf01", "sw12p1")][cond_idx])
             self.assertIn("SYMBOL_BER", by_dev_port[("ib-leaf01", "sw12p1")][cond_idx])
-            self.assertEqual("0", by_dev_port[("ib-leaf02", "sw5p2")][unh_idx])
+            self.assertEqual("Yes", by_dev_port[("ib-spine01", "sw1p1")][unh_idx])
+            self.assertIn("HIGH_BER", by_dev_port[("ib-spine01", "sw1p1")][cond_idx])
+            self.assertEqual("No", by_dev_port[("ib-leaf02", "sw5p2")][unh_idx])
             self.assertEqual("", by_dev_port[("ib-leaf02", "sw5p2")][cond_idx])
 
 

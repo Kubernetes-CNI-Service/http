@@ -4,63 +4,63 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`monitor/generate-monitor-html.py` 是整个监控与可观测平面的**统一数据聚合与单页零外部依赖离线 Web 大盘（`/monitor/monitor.html`）静态渲染引擎**。同时，它内部的设备信息解析函数也作为权威标准被 [`monitor/issue-tracker/switch-status.py`](issue-tracker/switch-status.md) 直接加载复用，确保页面展示与工单判定 100% 口径一致。
+`monitor/generate-monitor-html.py` 是整个监控与可观测平面的**统一多域数据聚合、无自指纯数据 `MDB1`（`deflate-raw`）二进制分块构建与离线/在线双模 Web 大盘（`/monitor/monitor.html` + `/monitor/data/summary.json`）原子发布引擎（`v3.1.25 R25-12`～`R25-16` / `R25-32` / `R25-33`）**。同时，它与 `monitor/tools/health_classifier.py` 提供的设备及端口判定规则被 [`monitor/issue-tracker/switch-status.py`](issue-tracker/switch-status.md) 同源复用，确保页面展示、XLSX/CSV 导出与工单状态 100% 口径一致。
 
 - **上游触发方**：
-  - **[`monitor/collector-cron.py`](collector-cron.md) & `post-collect.py`**：每轮采集或拓扑核线完成后加 `--no-p2p-convert` 刷新最新大盘；
-  - **`tools/topology_refresh.py`**：在 2 秒免 `sudo` 拓扑热刷新末尾重渲染页面，即时呈现最新错线归因与机柜坐标；
-  - **`DAY0-Prepare/12-ztp-monitor.py` & `DAY0-Prepare/11-load.py`**：ZTP 状态更新或项目首次发布时刷新 `ZTP Status` 视图；
-  - **操作员人工 CLI**：在管理服务器或本地审阅环境直接运行重建 `monitor.html`。
+  - **[`monitor/collector-cron.py`](collector-cron.md)、`switch-collection-worker.py` & `post-collect.py`**：每轮分频采集（`Device` / `Link` / `Config` / `ufm_slow`）或拓扑核线完成后加 `--no-p2p-convert` 锁外构建变更域并短锁原子发布；
+  - **`tools/topology_refresh.py`**：在免 `sudo` 拓扑热刷新末尾重算 `eth_val / ib_val / topology` 域分块并刷新页面，即时呈现最新错线归因、`Loose_Matching_Links` 与机柜坐标；
+  - **`DAY0-Prepare/12-ztp-monitor.py`、`DAY0-Prepare/01-a-setup.py` & `DAY0-Prepare/11-load.py`**：ZTP 状态更新或项目切换激活（推进 `activation_epoch` 清空旧分块）时刷新面板；
+  - **操作员人工 CLI**：在管理服务器或本地审阅环境直接运行重建 `monitor.html` 与 `monitor/data/*`。
 - **下游消费方**：
-  - **运维人员浏览器（`/monitor/monitor.html`）**：通过 Apache 受控白名单与 Basic 双角色鉴权（`nvis` 读写控制、`admin` 只读查看）访问 `Switch Status`、`SPX Link`、`IB Link`、`NVLink`、`Eth/IB Topology Validation`、`Topology Diagrams` 与 `ZTP Status` 全功能面板；
-  - **[`monitor/issue-tracker/switch-status.py`](issue-tracker/switch-status.md)**：通过 `importlib` 私有加载本脚本的 `parse_info_file`、`parse_ufm_info_file`、`temperature_status_class` 等解析器，保证温度/风扇/电源/健康状态判定完全同源。
+  - **运维人员浏览器（在线 `/monitor/monitor.html` 与离线 `file:///.../monitor.html`）**：在线模式通过 Apache 精确白名单（`^/monitor/data/(summary\.json|[a-z0-9_]+-[0-9a-f]{16}\.bin)$`）与 Basic 双角色鉴权（`nvis` 读写控制、`admin` 只读查看），首屏直解内嵌 `MDB1` 块零重复请求，后续轻量轮询 `monitor/data/summary.json`（未压缩 `<= 8,192 B`、gzip `<= 2,048 B`）按需增量拉取变化域 `.bin` 零整页刷新；离线下载单文件 `monitor.html`（严格 **`<= 8 MiB`［`8,388,608 B`］**）零网络请求完整浏览全部 9 个 Tab；
+  - **[`tools/http-doctor.py`](../tools/http-doctor.md) & [`tools/tar-for-download.py`](../tools/tar-for-download.md)**：只读核验 `monitor/monitor.html` 与 `monitor/data/summary.json` 的 `bundle_generation_id` 及引用 `.bin` 分块完整性配对一致。
 
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：
-  1. **三网设备全景状态与局部重采无损合并渲染**：聚合 Ethernet（`eth`/`eth_spx`/`spx`/`air`）、InfiniBand（`ib` + `server_ufm`）与液冷 NVLink（`nvl`，如 `N5500_LD`）最新全量归档与局部 `subset: true` 补充归档，支持分类型自定义「显示列」（7 个公共核心列固定）、`Data Hall -> Pod/SU -> Row -> Rack` 自然序分组及 22 列（`分类` + 21 列）全文本 `.xlsx` 导出。
-  2. **液冷 NVSW 专项指标、三网光功率 `Signal` 与主机错线指引**：
-     - NVSW 表完整呈现 `ASIC LID`、液冷漏液检测 `Leaking`（`nv show platform environment leakage` 全 `ok` 显绿 `NO`，异常显红 `YES`）、`NMX-C` / `NMX-T` 控制面状态（`Yes`/`No`/`—`）及独立分离的只读 `BMC` / `FPGA` / `ERoT` 固件列；
-     - `SPX Link` / `IB Link` / `NVLink` 链路页解析多通道 `RX/TX dBm` 光功率，渲染 `Signal` 列（绿 `N` / 红 `H`/`L`/`H/L` 悬停通道明细）与顶部 `Bad Signal` 筛选按钮；
-     - `Eth Link Validation` 展示结合 `04-host-interfaces.csv` 推导的成对错线 `Fix_Group` 与 `Suggested_Action` 物理换线建议。
-  3. **UFM `Unhealthy Port` 双页联动与 `FB10-N6` 代次失步横幅保护**：
-     - 在 `Switch Status`（`UFM` 表 Active 主节点可展开明细，Standby 显 `— (Standby)`；`IB 交换机` 表默认勾选 `Unhealthy Port` 列，严格区分本机口红标 `N (sw)` 与对端主机 HCA 琥珀标 `N (peer-host)` 而不把健康交换机误判标红为 `NOT OK`）与 `IB Link`（`Unhealthy Port (<count>)` 筛选按钮，支持 `sessionStorage` 持久化与 CSV 导出 `UFM_Unhealthy` / `UFM_Condition` 列）同源展示，且遵守规范**不展示冗余 `PKey` 列**；
-     - 当检测到 `switch-status` 的设备历史文件与问题状态文件 `generation` 印章不一致时，在页面顶部显式渲染**「历史与问题状态不同步，请执行拓扑/状态重算」**告警横幅（`FB10-N6`），绝不静默显示假绿色。
+  1. **无自指纯数据 `MonitorDomainBundle v1` 与 `MDB1` `deflate-raw` 内容寻址（`R25-12`）**：
+     - 9 个监控数据域（`switch_status`、`spx`、`ibl`、`nvl`、`eth_val`、`ib_val`、`topology`、`ztp`、`bringup`）包内剔除原归档哈希与生成时间戳，仅按纯业务数据 UTF-8 字节计算 `content_sha256` 命名 `monitor/data/<dom>-<sha16>.bin`（封装 16 字节 `MDB1` 头与 CRC32）；同值新轮次采集分块哈希逐字节不变，浏览器 `0` 分块下载仅刷新核验时间；
+     - 搭配前端 `VirtualTableController`（全页实时 `<td> <= 8,000`）将 4K 集群 6 万+ 端口单文件离线 `monitor.html` 从 `~144 MB` 压降至 **`<= 8 MiB`（`8,388,608 B`）**。
+  2. **四级语义分类、SPX 48 列精简与两网 Link Validation 统一列契约（`R25-32` / `R25-33` / `R25-35`）**：
+     - 统一区分 `PROBLEM`、`ATTENTION`、`UNVERIFIED`（如缺测设备导出 `Record_Type="device_unverified"` 绝不混入 `Good`）与 `GOOD`（含 `GOOD_UNUSED_DOWN`）；
+     - `SPX Link` 展示与 CSV 导出移除冗余对端两列（基础业务列 `50 -> 48`，保留磁盘原 CSV 字节与全部 QoS/PFC 独有指标）；
+     - `Eth/IB Link Validation` 统一固定五类顺序（`Matching / Loose_Matching / Miswired / Down / Undefined`）与 **15 核心列**（ETH `19` 列 = 15 核心 + 4 扩展，IB `17` 列 = 15 核心 + 2 扩展；`Loose_Matching` 行保留实测占位名不伪造预期名，并支持独立 `Loose Match (N)` 筛选芯片）。
+  3. **液冷 NVSW 专项指标、光功率 `Signal`、UFM `Unhealthy Port` 双页联动与 `FB10-N6` 代次守卫**：
+     - NVSW 表完整呈现 `ASIC LID`、液冷漏液 `Leaking`、`NMX-C` / `NMX-T` 及只读 `BMC` / `FPGA` / `ERoT` 列，支持 22 列（`分类` + 21 列）Switch Status 全文本 `.xlsx` 导出；
+     - `Switch Status` 与 `IB Link` 同源展示 UFM `Unhealthy Port`（区分本机口红标 `N (sw)` 与对端主机 HCA 琥珀标 `N (peer-host)`，不做冗余 `PKey` 列展示），并在检测到历史与问题状态 `generation` 印章失步时显式渲染顶部告警横幅。
 - **运行环境**：Ubuntu Native 管理服务器、Ubuntu 24.04 通用 Docker 容器或 macOS/Linux 本地审阅环境。
 
 ## 3. 脚本自身架构与核心数据结构
 
-1. **非阻塞/排他页面生成锁 `GENERATION_LOCK`（`.generate-monitor-html.lock`）**：
-   - 串行化并发 HTML 渲染请求，配合同目录临时文件 + `os.replace()` 原子替换 `monitor/monitor.html`，确保 Apache 并发读取的永远是完整闭合的 HTML 文档，绝不返回半截页面。
-2. **模板与内联资产合成层**：
-   - 从 `monitor/templates/`（如 `monitor_app.js` 等）与 `monitor/tools/{dot_to_html.py,switch_status_xlsx.py}` 合成完全离线自包含的 HTML/CSS/JS（零外部 CDN 请求），自动将采集归档的 UTC 时间戳转换为项目 `01-global.yaml` 配置的 `DISPLAY_TZ`（默认 `Asia/Shanghai`）。
-3. **跨模块状态源核验**：
-   - 交叉读取 `release_inventory_for_csv()`、`*-device-status.json`（S8 持久化设备历史）、`*-switch-status.json`、`ztp-status/`（含 `.ztp-monitor-watch-state.json` 守护健康度）与 `99-output-p2p/` 最新验证工作簿及交互拓扑图。
+1. **活动身份隔离（`active-identity.json`）与共享根短锁（`.summary-publish.lock`）**：
+   - 启动瞬间快照绑定 `bound_identity = (project, scope, activation_epoch)`；全部受验证归档解析（L1/L2 `content_sha256` 血统缓存）、`MDB1` 压缩与 `<script id="bundle-<dom>">` Base64 片段预编码均在**锁外**完成；
+   - 进入 `<http_root>/monitor/.summary-publish.lock` 后第一时间重读 `active-identity.json`：若项目已切换或 `02-unsetup.py` 已解绑导致任一分量不匹配，立即丢弃共享层写入（写入 `0` 字节），严防后台旧任务污染新项目页面！
+2. **`monitor/data/summary.json` 摘要契约与中断前滚自愈（`.publish-journal.json`）**：
+   - `summary.json`（权限 `0644`，原始未压缩 `<= 8,192 B`、Apache gzip `<= 2,048 B`）携带与 `monitor.html` 完全一致的 `bundle_generation_id`、各域 `content_sha256`、`sources_effective`（同时记录最近全成功 `published_seq` 与包含部分成功轮次新告警/缺测的 `effective_observed_seq`）及独立刷新源 `state_inputs`（`ztp` / `bringup` / `topology_plan`）；
+   - 锁内先落盘 `.publish-journal.json`（`fsync`），再依次执行单一权威提交点 `os.replace(summary_tmp, summary_path)` 与 `os.replace(html_tmp, html_path)`；若进程在两次替换间崩溃，下一轮同身份获锁发布者自动前滚补齐 `monitor.html`，并仅回收退至 `<= N-2` 代的无引用历史 `.bin`。
+3. **模板合成层**：
+   - 从 `monitor/templates/{monitor_shell.html,monitor_styles.css,monitor_app.js,topology_viewer.html}` 与 `monitor/tools/{domain_bundle_store.py,health_classifier.py,dot_to_html.py,switch_status_xlsx.py}` 合成完全零外部 CDN 请求的离线/在线同构单文件页面。
 
 ## 4. 核心逻辑与端到端执行流程
 
-1. **阶段 1 — 参数解析与生成锁获取**：通过 `cli_args` 解析 `--scope all|prod|air`（或 `--prod`/`--air`）与 `--no-p2p-convert`，获取 `.generate-monitor-html.lock` 并轮转 `generate-monitor.log`。
-2. **阶段 2 — 清单、时区与可选 P2P DOT 图更新**：读取活动项目 `01-global.yaml`、`02-devices_config.csv`、`ib.csv`、`04-device-aliases.csv` 与机柜位置映射；未传 `--no-p2p-convert` 时按需调用 `dot_to_html.py` 更新 `*-lldpq` / `*-air` 交互拓扑 HTML。
-3. **阶段 3 — 三网状态、链路趋势、UFM 观测与 ZTP 进度聚合**：
-   - 解析三网最新采集归档与 S8 历史状态（核对历史与问题文档 `generation` 一致性）；
-   - 汇总近 3 天 `SPX` / `IB` / `NVLink` 端口状态与光功率 `Signal`，关联 UFM `unhealthy_ports` 三口径数据；
-   - 解析最新以太网 LLDP 与 IB/NVL CVT 验证工作簿及 `ztp-status` 单机时间线。
-4. **阶段 4 — 单文件 HTML 与 XLSX 载荷嵌入原子发布**：将结构化 JSON 数据与前端交互脚本内联渲染至临时文件，原子替换 `monitor/monitor.html` 后释放锁。
+1. **阶段 1 — 参数解析与活动身份快照**：解析 `--scope all|prod|air`（或 `--prod`/`--air`）与 `--no-p2p-convert`，读取当前活动项目配置与 `active-identity.json` 的 `(project, scope, activation_epoch)`。
+2. **阶段 2 — 可选拓扑图更新与 L1/L2 受验证缓存加载**：未传 `--no-p2p-convert` 时按需调用 `dot_to_html.py` 更新交互拓扑 HTML；按受验证归档 `content_sha256` + 别名/主机接口/阈值全血统摘要命中或增量重算各监控域。
+3. **阶段 3 — 锁外构建 `MDB1` 纯数据分块与 Base64 片段**：对 9 个域执行规范化序列化、`deflate-raw` 压缩、CRC32/SHA-256 校验与 HTML 内嵌片段预拼装，校验候选 `monitor.html <= 8,388,608 B` 且 `summary.json <= 8,192 B`。
+4. **阶段 4 — 持 `.summary-publish.lock` 身份复核、混合域收敛与双文件原子发布**：核对 `active-identity.json` 未变（若并发发布推进了更新依赖序号则锁外重算不倒退 `ui_version/config_warnings`），经 `.publish-journal.json` 原子发布 `monitor/data/<dom>-<sha16>.bin`、`monitor/data/summary.json` 与 `monitor/monitor.html`，安全回收 `<= N-2` 旧分块后释放锁。
 
 ## 5. 命令行参数、输入源与输出产物契约
 
 - **命令行参数**：
-  - `--scope all|prod|air`（或 `--prod`、`--air`）：控制渲染到面板中的环境范围（默认 `all` 同时包含可用环境页签）；
+  - `--scope all|prod|air`（或 `--prod`、`--air`）：控制汇总发布的环境范围（默认 `all`）；
   - `--no-p2p-convert`：跳过源 `p2p.xlsx` 到 DOT 的重转换检查，直接消费现有 `99-output-p2p/` 产物极速渲染（由 `collector-cron.py` 与 `topology_refresh.py` 标准传入）。
-- **输入源**：`monitor/{ethernet,infiniband,nvlink}/` 软链指向的采集归档与状态文件、`monitor/99-output-p2p/`、`monitor/ztp-status/`、`01-global.yaml`、`02-devices_config.csv`。
-- **输出产物**：`<HTTP_ROOT>/monitor/monitor.html`、`<project>/99-output-p2p/` 下的拓扑图 HTML 及 `monitor/generate-monitor.log`。
+- **输入源**：`monitor/{ethernet,infiniband,nvlink}/` 采集归档与状态文件、`monitor/99-output-p2p/`、`monitor/ztp-status/`、`99-output-bringup/device-state.json`、`01-global.yaml`、`02-devices_config.csv`、`04-device-aliases.csv`、`04-host-interfaces.csv`。
+- **输出产物**：`<HTTP_ROOT>/monitor/monitor.html`（`<= 8 MiB`）、`<HTTP_ROOT>/monitor/data/summary.json`（`<= 8 KiB`）、`<HTTP_ROOT>/monitor/data/<dom>-<sha16>.bin`、`<project>/99-output-p2p/` 交互拓扑图 HTML 及 `monitor/generate-monitor.log`。
 
 ## 6. 安全边界、幂等性与排障要点
 
-- **安全边界**：
-  - 所有嵌入 HTML 与内联 `<script>` 的设备名、端口描述、日志摘要均经过严格 HTML 转义与 JSON 安全序列化，杜绝反射/存储型 XSS；
-  - 本脚本绝不将 `01-global.yaml` 口令哈希、`cre.json` 或私钥读入前端载荷。
+- **安全与隔离边界**：
+  - 所有文本与 JSON 载荷严格转义防 XSS，绝不将口令哈希、`cre.json` 或私钥读入前端分块；前端遇 `401/403`、登录主体变化或 `activation_epoch` 切换时立即全清内存/DOM/导出缓存；
+  - `http-doctor.py` 与 `tar-for-download.py` 全程保持 100% 纯只读校验代次配对，绝不在体检中暗改线上文件。
 - **幂等性与排障要点**：
-  - 同一组磁盘归档重复执行无数次均无副作用且幂等；
-  - 若页面顶部出现「历史与问题状态不同步，请执行拓扑/状态重算」横幅，直接运行免 `sudo` 的 `python3 -B tools/topology_refresh.py -p <project>` 或 [`switch-status.py`](issue-tracker/switch-status.md) 即可重新对齐双文件 `generation` 消除告警。
+  - 同一组磁盘归档重复执行分块 `content_sha256` 恒等；若出现「历史与问题状态不同步」横幅或中断代次提示，执行一次 `python3 -B tools/topology_refresh.py -p <project>` 或本脚本即可前滚对齐。
 - **全仓统一 CLI 与执行追踪黑匣子契约（`D-01` / `D-03`）**：启用 `allow_abbrev=False` 严格参数匹配并显式拒绝已退役 `-v` / `--verbose`（退出码 `2`）；入口内置 [`tools/exec_trace.py`](../tools/exec_trace.md) 可重入执行追踪钩子（默认 `off` 零开销，开启 `HTTP_TRACE`、`.trace-mode` 或 `01-global.yaml` `execution-trace` 后自动采集脱敏耗时、阶段轨迹与异常现场）。

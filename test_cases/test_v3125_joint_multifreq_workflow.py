@@ -1,0 +1,1320 @@
+#!/usr/bin/env python3
+"""WT-25-1F (`v3.1.25`) joint multi-frequency workflow, 5-slot category matrix, and shared-lock parity tests.
+
+Covers:
+1. `FiveSlotCategoryMatrixWorkflowTests`:
+   - Exercises `--category device`, `--category link`, and `--category all` end-to-end across
+     pure ETH (`type=eth`), ETH+SPX (`type=eth` + `type=eth_spx`), IB (`type=ib` + `server_ufm`),
+     NVLink (`type=nvl`), and AIR (`type=air`) topologies via `monitor/collector-cron.py` ->
+     `cron.sh` -> `sw-info.sh` / `sw-link.sh` / `ufm-info.sh` -> `collection_v2_emitter.py`.
+   - Verifies ordinary ETH runs ONLY in `device` (never contacted in `link`), `link` runs ONLY
+     SPX/IB/NVL, `device`-only emits zero fake `.link` files/directories, and
+     `auto_schedule_contract.validate_v2_category_roles` passes on both emitter and
+     `switch-collection-worker.py` consumer sides (including cross-round digest non-borrowing).
+2. `Joint1000And1030MultiFreqWorkflowTests` (`T0..T8`):
+   - Drives the multi-frequency timeline (`10:00` Device+Link, `10:30` Link + `ufm_slow`,
+     `T3` `10:32` Link paused while `ufm_slow` still running ->
+     `inspect_auto_worker_busy_and_credentials` reports `busy`, `T5` `Stop` clears pending
+     `ufm_slow` and re-`Apply` binds `bound_link_seq == 3`, `T8` 4th round partial success
+     records `published_seq == 3` and `effective_observed_seq == 4` while surfacing round-4
+     new warning & unverified device without regressing mixed domains).
+3. `SharedLockCrossProjectAndEndToEndHtmlWorkflowTests`:
+   - Runs `01-a-setup.py` -> `generate-monitor-html.py` -> `02-unsetup.py` across projects,
+     verifying `activation_epoch` increments, shared `.summary-publish.lock` stale-epoch fencing,
+     `summary.json` & `monitor.html` shared `bundle_generation_id`, and `http-doctor.py` +
+     `tar-for-download.py` bundle parity validation.
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+for _candidate in (ROOT, ROOT / "tools", ROOT / "monitor/tools"):
+    if str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from monitor.tools import (  # noqa: E402
+    auto_schedule_contract as asc,
+    collection_v2_emitter as v2_emitter,
+    domain_bundle_store as dbs,
+    health_classifier as hc,
+)
+
+
+def _owned_tmp_base() -> Path | None:
+    raw = os.environ.get("HTTP_TEST_OWNED_ROOT") or os.environ.get("TMPDIR")
+    if raw:
+        cand = Path(raw)
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _load_script_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.modules.get(name)
+    saved_path = list(sys.path)
+    sys.modules[name] = mod
+    sys.path.insert(0, str(path.parent))
+    try:
+        with mock.patch.dict(os.environ, {"MONITOR_TIMEZONE": "UTC"}):
+            spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved_path
+        if prev is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = prev
+    return mod
+
+
+WORKER_MOD = _load_script_module("v3125_wt25_1f_worker", ROOT / "monitor/switch-collection-worker.py")
+SETUP_MOD = _load_script_module("v3125_wt25_1f_setup", ROOT / "DAY0-Prepare/01-a-setup.py")
+UNSETUP_MOD = _load_script_module("v3125_wt25_1f_unsetup", ROOT / "DAY0-Prepare/02-unsetup.py")
+HTTP_DOCTOR_MOD = _load_script_module("v3125_wt25_1f_doctor", ROOT / "tools/http-doctor.py")
+TAR_DOWNLOAD_MOD = _load_script_module("v3125_wt25_1f_tar", ROOT / "tools/tar-for-download.py")
+
+SEP = "#" * 52
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _write_tar_gz(path: Path, members: dict[str, str], *, mtime: int = 1766656800) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tf:
+        for name, content in sorted(members.items()):
+            raw = content.encode("utf-8")
+            info = tarfile.TarInfo(name=name)
+            info.size = len(raw)
+            info.mtime = mtime
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(raw))
+    os.utime(path, (mtime, mtime))
+
+
+def _write_minimal_xlsx(path: Path, sheets: list[tuple[str, list[list[str]]]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def col_letters(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(65 + rem) + out
+        return out
+
+    def esc(text: str) -> str:
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+
+    ctypes = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+        '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+        '  <Default Extension="xml" ContentType="application/xml"/>',
+        '  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    ]
+    wb_sheets: list[str] = []
+    wb_rels: list[str] = []
+    sheet_xmls: dict[str, str] = {}
+    for idx, (sname, rows) in enumerate(sheets, start=1):
+        part = f"worksheets/sheet{idx}.xml"
+        rid = f"rId{idx}"
+        ctypes.append(
+            f'  <Override PartName="/xl/{part}" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        )
+        wb_sheets.append(f'    <sheet name="{esc(sname)}" sheetId="{idx}" r:id="{rid}"/>')
+        wb_rels.append(
+            f'  <Relationship Id="{rid}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="{part}"/>'
+        )
+        srows = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells = "".join(
+                f'<c r="{col_letters(c_idx)}{r_idx}" t="inlineStr"><is><t>{esc(v)}</t></is></c>'
+                for c_idx, v in enumerate(row)
+            )
+            srows.append(f'<row r="{r_idx}">{cells}</row>')
+        sheet_xmls[f"xl/{part}"] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>" + "".join(srows) + "</sheetData></worksheet>"
+        )
+    ctypes.append("</Types>")
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "\n".join(ctypes))
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            "<sheets>" + "\n".join(wb_sheets) + "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "\n".join(wb_rels)
+            + "</Relationships>",
+        )
+        for arc, xml_body in sheet_xmls.items():
+            zf.writestr(arc, xml_body)
+
+
+def _cycle_identity(project_key: str, scope: str, sequence: int) -> dict[str, object]:
+    body: dict[str, object] = {
+        "project_key": project_key,
+        "run_token": f"12345678123442348123{sequence:012x}",
+        "scope": scope,
+        "sequence": sequence,
+        "source": "switch_collection",
+    }
+    body["cycle_id"] = hashlib.sha256(
+        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return body
+
+
+def _stage_collector_repo(base: Path) -> tuple[Path, Path]:
+    root = base / "repo"
+    bin_dir = base / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    for rel in (
+        "monitor/collector-cron.py",
+        "monitor/tools/auto_schedule_contract.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "monitor/tools/collection_ufm_run_binding.py",
+        "monitor/tools/issue_tracker_activity_source.py",
+        "monitor/tools/switch_collection_gate.py",
+        "ethernet/monitor/cron.sh",
+        "ethernet/monitor/sw-info.sh",
+        "ethernet/monitor/sw-link.sh",
+        "infiniband/monitor/ufm-info.sh",
+        "infiniband/monitor/ufm-ibdiagnet.sh",
+        "ztp/tools/dynamic_air_inventory.py",
+        "ztp/tools/dhcp_runtime_inventory.py",
+        "ztp/tools/environment_probe.py",
+        "tools/cli_args.py",
+        "tools/devices_csv.py",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py",
+        "tools/credentials_fd.py",
+        "tools/operator_identity.py",
+        "tools/project_contract.py",
+        "tools/project_pointer.py",
+        "tools/bringup_state.py",
+        "tools/collection_archive.py",
+        "tools/log_rotation.py",
+    ):
+        src = ROOT / rel
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    for area in ("infiniband", "nvlink"):
+        mon = root / area / "monitor"
+        mon.mkdir(parents=True, exist_ok=True)
+        for name in ("cron.sh", "sw-info.sh", "sw-link.sh"):
+            link = mon / name
+            if not os.path.lexists(link):
+                link.symlink_to(f"../../ethernet/monitor/{name}")
+
+    key_base = base / "mgmt-key"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "wt25-1f-test", "-f", str(key_base)],
+        check=True,
+        capture_output=True,
+    )
+    pub_bytes = key_base.with_suffix(".pub").read_bytes()
+    for area in ("ethernet", "infiniband", "nvlink"):
+        pk = root / area / "publickey"
+        pk.mkdir(parents=True, exist_ok=True)
+        (pk / "mgmt-server.pub").write_bytes(pub_bytes)
+
+    _write_exec(root / "monitor/generate-monitor-html.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+    for area in ("ethernet", "infiniband", "nvlink"):
+        _write_exec(root / area / "monitor/post-collect.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+    _write_exec(root / "monitor/issue-tracker/switch-status.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+    _write_exec(root / "monitor/issue-tracker/issue-tracker-sync.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+    (root / "ztp/config/isc-dhcp-server").mkdir(parents=True, exist_ok=True)
+    (root / "ztp/config/isc-dhcp-server/p2p-air.json").write_text('{"nodes":{}}\n', encoding="utf-8")
+
+    _write_exec(bin_dir / "sleep", "#!/bin/sh\nexit 0\n")
+    _write_exec(
+        bin_dir / "ssh",
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "target = next((a for a in args if '@' in a and not a.startswith('-')), '')\n"
+        "host = target.split('@', 1)[1] if '@' in target else ''\n"
+        "cmd = args[-1] if args else ''\n"
+        "p = os.environ.get('FAKE_SSH_LOG')\n"
+        "if p:\n    open(p, 'a', encoding='utf-8').write(json.dumps({'host': host, 'cmd': cmd}) + '\\n')\n"
+        "if 'system-type' in cmd:\n    print('SN5600'); sys.exit(0)\n"
+        "if 'ls ' in cmd and '.ufm-obs.tgz' in cmd:\n    sys.exit(1)\n"
+        "sys.exit(0)\n",
+    )
+    _write_exec(
+        bin_dir / "scp",
+        f"#!{sys.executable}\nimport os, pathlib, sys\n"
+        "src, dst = sys.argv[-2], sys.argv[-1]\n"
+        "seq = os.environ.get('FAKE_COLLECT_SEQ', '1')\n"
+        "if ':' not in dst:\n"
+        "    dp = pathlib.Path(dst)\n"
+        "    dp.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    if dst.endswith('.info'):\n"
+        "        mac = os.environ.get('FAKE_UFM_MAC', '02:00:00:00:aa:01')\n"
+        "        dp.write_text(f'Device: {dp.stem}\\nSeq: {seq}\\neth0 {mac}\\n# Collect complete\\n', encoding='utf-8')\n"
+        "    elif dst.endswith('.link'):\n"
+        "        dp.write_text(f'Hostname,Interface,Oper-Status\\n{dp.stem},swp{seq}s0,up\\n', encoding='utf-8')\n"
+        "    elif dst.endswith('.ha'):\n"
+        "        dp.write_text(f'Role: Master\\nSeq: {seq}\\n', encoding='utf-8')\n"
+        "sys.exit(0)\n",
+    )
+    _write_exec(bin_dir / "ssh-keygen", "#!/bin/sh\nexit 0\n")
+    _write_exec(bin_dir / "ssh-keyscan", "#!/bin/sh\nexit 0\n")
+    return root, bin_dir
+
+
+def _setup_monitor_project_workspace(
+    http_root: Path,
+    *,
+    project_name: str,
+    inventory_csv: str,
+) -> tuple[Path, Path]:
+    mon_dir = http_root / "monitor"
+    proj_dir = http_root / "DAY0-Prepare" / project_name
+    out_mon = proj_dir / "99-output-monitor"
+    p2p_out = proj_dir / "99-output-p2p"
+
+    for sub in (
+        mon_dir / "data",
+        mon_dir / "status",
+        out_mon / "ethernet/eth-info",
+        out_mon / "ethernet/spx-link",
+        out_mon / "infiniband/ib-info",
+        out_mon / "infiniband/ib-link",
+        out_mon / "infiniband/ufm-info",
+        out_mon / "nvlink/nvsw-info",
+        out_mon / "nvlink/nvsw-link",
+        p2p_out,
+        proj_dir / "99-output-ztp/prod",
+        proj_dir / "99-output-bringup",
+        http_root / "infiniband/monitor",
+    ):
+        sub.mkdir(parents=True, exist_ok=True)
+
+    # Ensure repo code/templates exist under staged `http_root`:
+    if not (mon_dir / "templates").exists():
+        shutil.copytree(ROOT / "monitor/templates", mon_dir / "templates")
+    if not (mon_dir / "tools").exists():
+        shutil.copytree(ROOT / "monitor/tools", mon_dir / "tools", symlinks=True)
+    if not (http_root / "tools").exists():
+        shutil.copytree(ROOT / "tools", http_root / "tools", symlinks=True)
+    if not (http_root / "ztp/tools").exists():
+        shutil.copytree(ROOT / "ztp/tools", http_root / "ztp/tools", symlinks=True)
+    if not (mon_dir / "generate-monitor-html.py").exists():
+        shutil.copy2(ROOT / "monitor/generate-monitor-html.py", mon_dir / "generate-monitor-html.py")
+
+    (proj_dir / "01-global.yaml").write_text(
+        "common:\n  mgmt:\n    timezone: UTC\n  switch:\n    ber-threshold: 1.5e-12\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "02-devices_config.csv").write_text(inventory_csv, encoding="utf-8")
+    (proj_dir / "04-device-aliases.csv").write_text(
+        "Source,P2P Device Name,Alias\np2p,gpu-node01,R01-GPU01\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "04-host-interfaces.csv").write_text(
+        "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+        "oem,gpu-node01,SN01,lom,aa:bb:cc:dd:ee:01,10.1.0.1,,2026-12-25T00:00:00Z,\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "99-output-ztp/prod/report.json").write_text(
+        json.dumps(
+            {
+                "project": project_name,
+                "scope": "prod",
+                "generated_at": "2026-12-25T10:00:00Z",
+                "release_id": f"rel-{project_name}",
+                "release_generated_at": "2026-12-25T09:50:00Z",
+                "devices": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj_dir / "99-output-bringup/device-state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "config_mode": "patch",
+                "updated_at": "2026-12-25T10:00:00Z",
+                "devices": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return mon_dir, proj_dir
+
+
+def _rebind_monitor_symlinks_to_project(http_root: Path, proj_dir: Path) -> None:
+    mon_dir = http_root / "monitor"
+    out_mon = proj_dir / "99-output-monitor"
+    act_ptr = http_root / "DAY0-Prepare/activate-project"
+    if os.path.lexists(act_ptr):
+        act_ptr.unlink()
+    act_ptr.symlink_to(proj_dir.name)
+
+    for link_path, target in (
+        (mon_dir / "01-global.yaml", proj_dir / "01-global.yaml"),
+        (mon_dir / "02-devices_config.csv", proj_dir / "02-devices_config.csv"),
+        (http_root / "infiniband/monitor/ib.csv", proj_dir / "02-devices_config.csv"),
+        (mon_dir / "ethernet", out_mon / "ethernet"),
+        (mon_dir / "infiniband", out_mon / "infiniband"),
+        (mon_dir / "nvlink", out_mon / "nvlink"),
+        (mon_dir / "99-output-p2p", proj_dir / "99-output-p2p"),
+        (mon_dir / "ztp-status", proj_dir / "99-output-ztp"),
+    ):
+        if os.path.lexists(link_path):
+            link_path.unlink()
+        link_path.symlink_to(target)
+
+
+def _decode_embedded_bundles_from_html(html_text: str) -> dict[str, dict[str, object]]:
+    out: dict[str, dict[str, object]] = {}
+    for m in re.finditer(
+        r'<script type="application/x-mdb1-base64" id="bundle-([a-z0-9_]+)" '
+        r'data-encoding="mdb1-deflate-raw-base64" data-content-sha256="([0-9a-f]{64})">'
+        r"([^<]+)</script>",
+        html_text,
+    ):
+        dom, sha_hex, b64_payload = m.group(1), m.group(2), m.group(3)
+        out[dom] = dbs.decode_mdb1_bundle(base64.b64decode(b64_payload), expected_content_sha256=sha_hex)
+    return out
+
+
+class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
+    """Exercise `device`, `link`, and `all` across pure ETH, ETH+SPX, IB, NVLink, and AIR topologies."""
+
+    def _make_worker_context(
+        self,
+        root: Path,
+        *,
+        slot: str,
+        csv_bytes: bytes,
+        sequence: int,
+        category: str,
+    ) -> tuple[Path, Path]:
+        scope = slot.split("/", 1)[1]
+        proj_key = hashlib.sha256(str(root / "DAY0-Prepare/site").encode("utf-8")).hexdigest()
+        ident = _cycle_identity(proj_key, scope=scope, sequence=sequence)
+        leaf = (
+            root
+            / "monitor/status/collection-cycles"
+            / str(ident["project_key"])
+            / scope
+            / "switch_collection/artifacts"
+            / f"{sequence:020d}"
+        )
+        sidecar = leaf / slot.replace("/", "-")
+        inv_path = leaf / "inputs" / f"{slot.replace('/', '-')}.csv"
+        inv_path.parent.mkdir(parents=True, exist_ok=True)
+        inv_path.write_bytes(csv_bytes)
+        rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+        area = slot.split("/", 1)[0]
+        plan: dict[str, list[str]] = {
+            "eth": [],
+            "spx": [],
+            "ib": [],
+            "nv": [],
+            "dynamic_identities": [],
+            "ufm": [],
+        }
+        for r in rows:
+            h = r["hostname"].strip()
+            t = r["type"].strip().lower()
+            ip = r["eth0_ip"].strip()
+            ep = f"{h}|{ip}"
+            if area == "ethernet":
+                if scope == "air" and t == "air":
+                    plan["eth"].append(ep)
+                elif scope != "air" and t in {"eth", "eth_spx", "spx"}:
+                    plan["eth"].append(ep)
+                    if t in {"eth_spx", "spx"}:
+                        plan["spx"].append(ep)
+            elif area == "infiniband":
+                if t == "ib":
+                    plan["ib"].append(ep)
+                elif t == "server_ufm":
+                    plan["ufm"].append(ep)
+            elif area == "nvlink" and t == "nvl":
+                plan["nv"].append(ep)
+        ctx: dict[str, object] = {
+            "identity": ident,
+            "source_slot": slot,
+            "category": category,
+            "artifacts": {
+                "evidence": str(sidecar / "evidence-manifest.json"),
+                "envelope": str(sidecar / "identity-envelope.json"),
+                "input_inventory": str(inv_path),
+            },
+            "input_inventory_sha256": hashlib.sha256(csv_bytes).hexdigest(),
+            "target_plan": plan,
+            "target_plan_sha256": hashlib.sha256(v2_emitter.canonical(plan)).hexdigest(),
+            "air_dynamic_rows": [],
+            "prod_runtime_rows": [],
+            "runtime_input_hashes": {},
+        }
+        ctx_file = root / f"ctx-{sequence}.json"
+        ctx_file.write_bytes(v2_emitter.canonical(ctx))
+        return ctx_file, sidecar
+
+    def test_five_topologies_across_device_link_and_all_with_emitter_and_worker_role_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wt25-1f-5slot-", dir=_owned_tmp_base()) as td:
+            base = Path(td).resolve()
+            root, bin_dir = _stage_collector_repo(base)
+            project = root / "DAY0-Prepare/site"
+            (project / "99-output-p2p").mkdir(parents=True)
+            (project / "99-output-monitor/infiniband/ufm-info").mkdir(parents=True)
+            (project / "99-output-monitor/infiniband/ufm-ibdiagnet").mkdir(parents=True)
+            (root / "DAY0-Prepare/activate-project").symlink_to("site")
+            (project / "01-global.yaml").write_text("schema_version: 2\nservers: []\n", encoding="utf-8")
+
+            csv_path = project / "02-devices_config.csv"
+            csv_path.write_text("hostname,type,eth0_ip,eth0_mac\n", encoding="utf-8")
+            (root / "ethernet/monitor/eth.csv").symlink_to(csv_path)
+            (root / "infiniband/monitor/ib.csv").symlink_to(csv_path)
+            (root / "infiniband/monitor/01-global.yaml").symlink_to(project / "01-global.yaml")
+            (root / "infiniband/monitor/ufm-info").symlink_to(project / "99-output-monitor/infiniband/ufm-info")
+            (root / "infiniband/monitor/ufm-ibdiagnet").symlink_to(project / "99-output-monitor/infiniband/ufm-ibdiagnet")
+            (root / "nvlink/monitor/nvsw.csv").symlink_to(csv_path)
+
+            home_dir = base / "home"
+            home_dir.mkdir(mode=0o700)
+            ssh_log = base / "ssh.jsonl"
+            (base / "empty.leases").write_text("", encoding="utf-8")
+            (base / "empty.dhcp.log").write_text("", encoding="utf-8")
+            env_base = {
+                **os.environ,
+                "HOME": str(home_dir),
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "TMPDIR": str(base),
+                "HTTP_ZTP_RUNTIME_BACKEND": "supervisor",
+                "HTTP_COLLECTOR_NO_SLEEP": "1",
+                "FAKE_SSH_LOG": str(ssh_log),
+                "DHCP_LEASES_FILE": str(base / "empty.leases"),
+                "DHCP_RUNTIME_LOG_FILE": str(base / "empty.dhcp.log"),
+            }
+
+            topologies = (
+                {
+                    "name": "pure_eth",
+                    "network": "ethernet",
+                    "slot": "ethernet/prod",
+                    "extra_cli": ["--scope", "prod"],
+                    "link_dir": root / "ethernet/monitor/spx-link",
+                    "has_link_targets": False,
+                    "csv": (
+                        "hostname,type,eth0_ip,eth0_mac\n"
+                        "eth-oob01,eth,192.0.2.10,02:00:00:00:00:10\n"
+                    ),
+                    "expected_device_ips": {"192.0.2.10"},
+                    "expected_link_ips": set(),
+                },
+                {
+                    "name": "eth_spx",
+                    "network": "ethernet",
+                    "slot": "ethernet/prod",
+                    "extra_cli": ["--scope", "prod"],
+                    "link_dir": root / "ethernet/monitor/spx-link",
+                    "has_link_targets": True,
+                    "csv": (
+                        "hostname,type,eth0_ip,eth0_mac\n"
+                        "eth-oob01,eth,192.0.2.10,02:00:00:00:00:10\n"
+                        "spx-leaf01,eth_spx,192.0.2.11,02:00:00:00:00:11\n"
+                    ),
+                    "expected_device_ips": {"192.0.2.10", "192.0.2.11"},
+                    "expected_link_ips": {"192.0.2.11"},
+                },
+                {
+                    "name": "ib",
+                    "network": "infiniband",
+                    "slot": "infiniband/prod",
+                    "extra_cli": [],
+                    "link_dir": root / "infiniband/monitor/ib-link",
+                    "has_link_targets": True,
+                    "csv": (
+                        "hostname,type,eth0_ip,eth0_mac\n"
+                        "ib-sw01,ib,192.0.2.21,02:00:00:00:00:21\n"
+                        "ufm01,server_ufm,198.51.100.31,02:00:00:00:aa:01\n"
+                    ),
+                    "expected_device_ips": {"192.0.2.21"},
+                    "expected_link_ips": {"192.0.2.21", "198.51.100.31"},
+                    "expected_all_ips": {"192.0.2.21", "198.51.100.31"},
+                },
+                {
+                    "name": "nvlink",
+                    "network": "nvlink",
+                    "slot": "nvlink/prod",
+                    "extra_cli": [],
+                    "link_dir": root / "nvlink/monitor/nvsw-link",
+                    "has_link_targets": True,
+                    "csv": (
+                        "hostname,type,eth0_ip,eth0_mac\n"
+                        "nvl-sw01,nvl,192.0.2.41,02:00:00:00:00:41\n"
+                    ),
+                    "expected_device_ips": {"192.0.2.41"},
+                    "expected_link_ips": {"192.0.2.41"},
+                },
+                {
+                    "name": "air",
+                    "network": "ethernet",
+                    "slot": "ethernet/air",
+                    "extra_cli": ["--air"],
+                    "link_dir": root / "ethernet/monitor/spx-link",
+                    "has_link_targets": False,
+                    "csv": (
+                        "hostname,type,eth0_ip,eth0_mac\n"
+                        "air-leaf01,air,192.0.2.50,02:00:00:00:00:50\n"
+                    ),
+                    "expected_device_ips": {"192.0.2.50"},
+                    "expected_link_ips": set(),
+                },
+            )
+
+            seen_hashes_by_slot: dict[str, set[str]] = {}
+            seq = 0
+            for topo in topologies:
+                slot = str(topo["slot"])
+                link_dir: Path = topo["link_dir"]  # type: ignore[assignment]
+                has_link = bool(topo["has_link_targets"])
+                csv_raw = str(topo["csv"]).encode("utf-8")
+                csv_path.write_bytes(csv_raw)
+
+                # Run `device` first (must NEVER create link_dir or fake `.link` files!), then `link`, then `all`:
+                shutil.rmtree(link_dir, ignore_errors=True)
+                for cat in ("device", "link", "all"):
+                    seq += 1
+                    fake_epoch = 1766650000 + seq * 300
+                    ssh_log.unlink(missing_ok=True)
+                    ctx_file, sidecar = self._make_worker_context(
+                        root,
+                        slot=slot,
+                        csv_bytes=csv_raw,
+                        sequence=seq,
+                        category=cat,
+                    )
+                    ctx_fd = os.open(ctx_file, os.O_RDONLY)
+                    try:
+                        proc = subprocess.run(
+                            [
+                                sys.executable,
+                                "-B",
+                                str(root / "monitor/collector-cron.py"),
+                                "--network",
+                                str(topo["network"]),
+                                "--category",
+                                cat,
+                                "--worker-context-fd",
+                                str(ctx_fd),
+                                *topo["extra_cli"],  # type: ignore[misc]
+                            ],
+                            cwd=root,
+                            env={
+                                **env_base,
+                                "FAKE_UTC_EPOCH": str(fake_epoch),
+                                "FAKE_COLLECT_SEQ": str(seq),
+                            },
+                            pass_fds=(ctx_fd,),
+                            capture_output=True,
+                            text=True,
+                            timeout=45,
+                            check=False,
+                        )
+                    finally:
+                        os.close(ctx_fd)
+
+                    with self.subTest(topology=topo["name"], category=cat):
+                        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+                        ev = json.loads((sidecar / "evidence-manifest.json").read_text(encoding="utf-8"))
+                        ctx_out = json.loads((sidecar / "context.json").read_text(encoding="utf-8"))
+                        self.assertEqual(cat, ev["category"])
+                        self.assertEqual(cat, ctx_out["category"])
+                        self.assertEqual(ev["category_target_plan"], ctx_out["category_target_plan"])
+
+                        ssh_records = (
+                            [json.loads(ln) for ln in ssh_log.read_text(encoding="utf-8").splitlines()]
+                            if ssh_log.exists()
+                            else []
+                        )
+                        contacted = {rec["host"] for rec in ssh_records}
+
+                        if cat == "device":
+                            self.assertFalse(
+                                link_dir.exists(),
+                                f"{topo['name']} device-only run must emit zero fake .link files/dirs",
+                            )
+                            self.assertFalse(any("sw-link.sh" in rec["cmd"] for rec in ssh_records))
+                            self.assertEqual(topo["expected_device_ips"], contacted)
+                            exp_states = ["present", "not_applicable", "not_applicable"]
+                        elif cat == "link":
+                            self.assertEqual(
+                                topo["expected_link_ips"],
+                                contacted,
+                                f"{topo['name']} link run must only contact SPX/IB/NVL targets",
+                            )
+                            self.assertFalse(any("sw-info.sh" in rec["cmd"] for rec in ssh_records))
+                            if has_link:
+                                self.assertTrue(any("sw-link.sh" in rec["cmd"] for rec in ssh_records))
+                                exp_states = ["not_applicable", "present", "present"]
+                            else:
+                                self.assertEqual("not_applicable", ev["category_target_plan"]["state"])
+                                self.assertFalse(link_dir.exists())
+                                exp_states = ["not_applicable", "not_applicable", "not_applicable"]
+                        else:  # cat == "all"
+                            self.assertEqual(topo.get("expected_all_ips", topo["expected_device_ips"]), contacted)
+                            # Ordinary ETH (`192.0.2.10`) and AIR (`192.0.2.50`) must NEVER run sw-link.sh even in `all`!
+                            link_hosts = {rec["host"] for rec in ssh_records if "sw-link.sh" in rec["cmd"]}
+                            self.assertNotIn("192.0.2.10", link_hosts)
+                            self.assertNotIn("192.0.2.50", link_hosts)
+                            if has_link:
+                                exp_states = ["present", "present", "present"]
+                            else:
+                                self.assertFalse(link_dir.exists())
+                                exp_states = ["present", "not_applicable", "not_applicable"]
+
+                        self.assertEqual(exp_states, [r["state"] for r in ev["roles"]])
+
+                        # Validate v2 roles on BOTH shared producer contract AND worker consumer gate:
+                        prev_hashes = seen_hashes_by_slot.setdefault(slot, set())
+                        emitter_validated = asc.validate_v2_category_roles(
+                            ev["roles"],
+                            category=cat,
+                            slot=slot,
+                            has_link_targets=has_link,
+                            http_root=root,
+                            previous_artifact_hashes=prev_hashes,
+                        )
+                        worker_validated = WORKER_MOD.validate_consumed_v2_roles(
+                            ev["roles"],
+                            category=cat,
+                            slot=slot,
+                            has_link_targets=has_link,
+                            http_root=root,
+                            previous_artifact_hashes=prev_hashes,
+                        )
+                        self.assertEqual(emitter_validated, worker_validated)
+                        for role_item in worker_validated:
+                            if role_item["sha256"] is not None:
+                                prev_hashes.add(str(role_item["sha256"]))
+
+
+class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
+    """Drive the `T0..T8` multi-frequency timeline across scheduler, worker busy inspector, and HTML/MDB1 publication."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="wt25-1f-timeline-", dir=_owned_tmp_base())
+        self.addCleanup(self._tmp.cleanup)
+        self.http_root = Path(self._tmp.name).resolve() / "http-root"
+        self.inv_csv = (
+            "hostname,type,eth0_ip,eth0_mac,template\n"
+            "eth-oob01,eth,10.0.0.10,aa:bb:cc:00:00:10,oob\n"
+            "spx-leaf01,eth_spx,10.0.0.11,aa:bb:cc:00:00:11,spx\n"
+            "spx-leaf02,eth_spx,10.0.0.12,aa:bb:cc:00:00:12,spx\n"
+            "ib-sw01,ib,10.0.0.21,aa:bb:cc:00:00:21,ib\n"
+            "ufm01,server_ufm,10.0.0.31,aa:bb:cc:00:00:31,NA\n"
+            "nvl-sw01,nvl,10.0.0.41,aa:bb:cc:00:00:41,nvl\n"
+        )
+        self.mon_dir, self.proj_dir = _setup_monitor_project_workspace(
+            self.http_root,
+            project_name="proj-multifreq",
+            inventory_csv=self.inv_csv,
+        )
+        _rebind_monitor_symlinks_to_project(self.http_root, self.proj_dir)
+
+        WORKER_MOD._AUTO_SCHEDULE_STATE = None
+        WORKER_MOD._REQUEST_ACK_CACHE.clear()
+        WORKER_MOD._ATTEMPT_OUTCOMES.clear()
+        WORKER_MOD._LINK_RUN_SEQ = 0
+        WORKER_MOD._clear_all_ram_passwords()
+
+    def tearDown(self) -> None:
+        WORKER_MOD._clear_all_ram_passwords()
+        WORKER_MOD._AUTO_SCHEDULE_STATE = None
+
+    def _run_generate_html(self) -> tuple[dict[str, object], str, dict[str, dict[str, object]]]:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(self.mon_dir / "generate-monitor-html.py"),
+                "--scope",
+                "prod",
+                "--no-p2p-convert",
+            ],
+            cwd=self.http_root,
+            env={**os.environ, "MONITOR_TIMEZONE": "UTC"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        summary_doc = json.loads((self.mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+        html_text = (self.mon_dir / "monitor.html").read_text(encoding="utf-8")
+        self.assertIn(
+            f'<meta name="monitor-bundle-generation" content="{summary_doc["bundle_generation_id"]}">',
+            html_text,
+        )
+        bundles = _decode_embedded_bundles_from_html(html_text)
+        return summary_doc, html_text, bundles
+
+    def test_t0_through_t8_joint_1000_and_1030_timeline_and_round4_partial_publication(self) -> None:
+        out_mon = self.proj_dir / "99-output-monitor"
+        p2p_out = self.proj_dir / "99-output-p2p"
+        status_dir = self.mon_dir / "status"
+
+        # Seed static topology validation workbooks so mixed domains (`eth_val`, `ib_val`, `topology`) are `ready`:
+        eth_hdrs = [
+            "ID", "SU/POD", "Link Type", "Status", "Device A", "Interface A", "A Oper",
+            "Expected Device B", "Expected_DstDevice_Alias", "Expected Interface B",
+            "A Remote Host", "A Remote Port", "B Oper", "B Remote Host", "B Remote Port",
+            "Detail", "Fix_Group", "Suggested_Action", "Source Ref",
+        ]
+        _write_minimal_xlsx(
+            p2p_out / "20261225-1000-prod-ethernet-topology-validation.xlsx",
+            [("Matching_Links", [eth_hdrs, ["100001", "SU1", "SW-HOST", "PASS", "eth-oob01", "swp1", "up", "gpu-node01", "R01-GPU01", "lom", "gpu-node01", "lom", "", "", "", "ok", "", "", "DOT:1"]])],
+        )
+        ib_hdrs = [
+            "ID", "SU/POD", "SrcDevice", "Plan SrcPort", "SrcPort", "DstDevice",
+            "Expected_DstDevice_Alias", "Plan DstPort", "DstPort", "ActualPeer",
+            "ActualPeerPort", "ActualPeerPortGUID", "Status", "Fix_Group", "Suggested_Action", "SheetRef",
+        ]
+        _write_minimal_xlsx(
+            p2p_out / "20261225-1000-infiniband-topology-validation.xlsx",
+            [("Matching_Links", [ib_hdrs, ["200001", "SU1", "ib-sw01", "P1", "sw1p1", "gpu-node01", "R01-GPU01", "IB0", "mlx5_0", "gpu-node01", "1", "0x0002c90300aabb01", "PASS", "", "", "IB!1"]])],
+        )
+        (p2p_out / "fabric-prod-lldpq.html").write_text("<html><body>diagram</body></html>\n", encoding="utf-8")
+
+        base_epoch_1000 = int(datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+        spx_hdr = "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+        ib_hdr = "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Down-Count,QP1-Drops-Receive,QP1-Drops-Transmit,State\n"
+        nvl_hdr = "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State\n"
+
+        # Bind active publication identity at epoch=1 via `01-a-setup`:
+        with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(self.http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+            SETUP_MOD._advance_monitor_publication_identity(str(self.proj_dir))
+
+        with (
+            mock.patch.object(WORKER_MOD, "HTTP_ROOT", self.http_root),
+            mock.patch.object(WORKER_MOD, "STATUS_DIR", status_dir),
+        ):
+            # ── T0 (`10:00`): Apply multi-frequency Auto schedule (`device=1h`, `link=30m`)
+            apply_resp, apply_code = WORKER_MOD.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "wt25-1f-t0-apply",
+                    "selected_categories": ["device", "link"],
+                    "intervals": {"device": 1, "link": 30},
+                },
+                "prod",
+                now_mono=0.0,
+                now_epoch=float(base_epoch_1000),
+                dispatch_async=False,
+            )
+            self.assertEqual("200 OK", apply_code)
+            self.assertTrue(apply_resp.get("confirmed", True))
+            self.assertEqual("Scheduled", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["device"]["status"])
+            self.assertEqual("Scheduled", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
+
+            # ── T1 (`10:00`): Joint Device + Link round #1 (`link` 30m wins tie-break first & binds `bound_link_seq == 1`, then `device` 1h runs)
+            first_winner = WORKER_MOD.tick_auto_scheduler(
+                "prod", 60, 0, now_mono=0.0, now_epoch=float(base_epoch_1000), dispatch_async=False
+            )
+            self.assertEqual("link", first_winner)
+            link_r1_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+            self.assertEqual("running", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            WORKER_MOD.complete_auto_category_run("link", link_r1_id, now_mono=60.0, now_epoch=float(base_epoch_1000 + 60))
+
+            second_winner = WORKER_MOD.tick_auto_scheduler(
+                "prod", 60, 0, now_mono=60.0, now_epoch=float(base_epoch_1000 + 60), dispatch_async=False
+            )
+            self.assertEqual("device", second_winner)
+            dev_r1_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["device"]["in_flight_run_id"])
+            WORKER_MOD.complete_auto_category_run("device", dev_r1_id, now_mono=120.0, now_epoch=float(base_epoch_1000 + 120))
+            # Note: `ufm_slow` #1 stays `running` across `10:30`!
+
+            info_body = (
+                f"Switch Type: ETH (SN5600)\nCollect Time: 2026-12-25 10:00:00\n"
+                f"\n{SEP}\n# Execute Command: nv show platform\n{SEP}\nsystem-type  SN5600\nserial-number  SN-1000\n"
+                f"\n{SEP}\n# Execute Command: nv show system health\n{SEP}\nstatus  OK\n"
+                f"\n{SEP}\n# Execute Command: uptime -p\n{SEP}\nup 10 days, 1 hour\n"
+            )
+            _write_tar_gz(
+                out_mon / "ethernet/eth-info/20261225-1000-prod.tar.gz",
+                {"eth-oob01.info": info_body, "spx-leaf01.info": info_body, "spx-leaf02.info": info_body},
+                mtime=base_epoch_1000,
+            )
+            _write_tar_gz(
+                out_mon / "infiniband/ib-info/20261225-1000.tar.gz",
+                {"ib-sw01.info": info_body.replace("ETH", "IB")},
+                mtime=base_epoch_1000,
+            )
+            _write_tar_gz(
+                out_mon / "infiniband/ufm-info/20261225-1000.tar.gz",
+                {"ufm01.info": f"Hostname: ufm01\n{SEP}\n# Execute Command: ip -o link\n{SEP}\n2: eth0: link/ether aa:bb:cc:00:00:31\n"},
+                mtime=base_epoch_1000,
+            )
+            _write_tar_gz(
+                out_mon / "nvlink/nvsw-info/20261225-1000.tar.gz",
+                {"nvl-sw01.info": info_body.replace("ETH", "NVLINK")},
+                mtime=base_epoch_1000,
+            )
+            (out_mon / "ethernet/spx-link/20261225-1000.csv").write_text(
+                spx_hdr
+                + "spx-leaf01,swp1,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,peer1,eth0\n"
+                + "spx-leaf01,swp2,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,peer1,eth1\n"
+                + "spx-leaf02,swp1,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,peer2,eth0\n",
+                encoding="utf-8",
+            )
+            (out_mon / "infiniband/ib-link/20261225-1000.csv").write_text(
+                ib_hdr + "ib-sw01,sw1p1,1E-254,0,0,0,0,up\n",
+                encoding="utf-8",
+            )
+            (out_mon / "nvlink/nvsw-link/20261225-1000.csv").write_text(
+                nvl_hdr + "nvl-sw01,acp1,1E-254,0,0,0,up\n",
+                encoding="utf-8",
+            )
+            sum_r1, _html_r1, _bundles_r1 = self._run_generate_html()
+            self.assertEqual((1, 1, "ok"), (sum_r1["sources"]["device"]["published_seq"], sum_r1["sources"]["device"]["effective_observed_seq"], sum_r1["sources"]["device"]["status"]))
+            self.assertEqual((1, 1, "ok"), (sum_r1["sources"]["link"]["published_seq"], sum_r1["sources"]["link"]["effective_observed_seq"], sum_r1["sources"]["link"]["status"]))
+            self.assertEqual((1, 1, 1), (sum_r1["sources"]["ufm_slow"]["published_seq"], sum_r1["sources"]["ufm_slow"]["effective_observed_seq"], sum_r1["sources"]["ufm_slow"]["bound_link_seq"]))
+
+            # ── T2 (`10:30`): Link due (`+1800s`), Device NOT due (`+3600s`); `ufm_slow` #1 still running -> `pending=True, pending_bound_link_seq=2`
+            t1030_mono = 1860.0
+            t1030_epoch = float(base_epoch_1000 + 1860)
+            winner_1030 = WORKER_MOD.tick_auto_scheduler(
+                "prod", 60, 0, now_mono=t1030_mono, now_epoch=t1030_epoch, dispatch_async=False
+            )
+            self.assertEqual("link", winner_1030, "at 10:30 only Link (30m) is due; Device (1h) must stay Scheduled")
+            self.assertIsNone(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["device"]["in_flight_run_id"])
+            link_r2_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+            self.assertEqual("running", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertTrue(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+            self.assertEqual(2, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
+
+            # Fast `link` #2 completes at `10:31` and publishes Round-2 Link snapshot:
+            WORKER_MOD.complete_auto_category_run("link", link_r2_id, now_mono=1900.0, now_epoch=float(base_epoch_1000 + 1900))
+            self.assertIsNone(
+                WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1901.0, now_epoch=float(base_epoch_1000 + 1901), dispatch_async=False),
+                "Device is not due until 11:00",
+            )
+            (out_mon / "ethernet/spx-link/20261225-1030.csv").write_text(
+                spx_hdr
+                + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,10:30:00,0,0,0,up,peer1,eth0\n"
+                + "spx-leaf01,swp2,1E-254,0,0,2026-12-25,10:30:00,0,0,0,up,peer1,eth1\n"
+                + "spx-leaf02,swp1,1E-254,0,0,2026-12-25,10:30:00,0,0,0,up,peer2,eth0\n",
+                encoding="utf-8",
+            )
+            sum_r2, _html_r2, _bundles_r2 = self._run_generate_html()
+            self.assertEqual((1, 1), (sum_r2["sources"]["device"]["published_seq"], sum_r2["sources"]["device"]["effective_observed_seq"]))
+            self.assertEqual((2, 2, "ok"), (sum_r2["sources"]["link"]["published_seq"], sum_r2["sources"]["link"]["effective_observed_seq"], sum_r2["sources"]["link"]["status"]))
+            self.assertEqual({"config": 0, "device": 1, "link": 2}, sum_r2["domains"]["switch_status"]["effective_observed_seq"])
+
+            # ── T3 (`10:32`): Link paused while `ufm_slow` is still running -> `inspect_auto_worker_busy_and_credentials` reports `busy`!
+            # Also verify `T5` Stop clears pending `ufm_slow`:
+            self.assertTrue(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+            stop_resp, stop_code = WORKER_MOD.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_stop",
+                    "request_id": "wt25-1f-t3-t5-stop",
+                    "selected_categories": ["link"],
+                },
+                "prod",
+                now_mono=1920.0,
+                now_epoch=float(base_epoch_1000 + 1920),
+                dispatch_async=False,
+            )
+            self.assertEqual("200 OK", stop_code)
+            self.assertTrue(stop_resp.get("confirmed", True))
+            self.assertEqual("Paused", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
+            # T5 guarantee: Stop immediately clears `ufm_slow.pending` & `pending_bound_link_seq`!
+            self.assertFalse(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+            self.assertIsNone(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
+            # T3 guarantee: `link` is `Paused` on disk while `ufm_slow` is still `running` -> inspector reports `busy`!
+            busy_at_1032 = asc.inspect_auto_worker_busy_and_credentials(status_dir)
+            self.assertTrue(busy_at_1032.busy)
+            self.assertTrue(busy_at_1032.ufm_slow_running)
+            self.assertIn("ufm_slow:running", busy_at_1032.busy_reasons)
+
+            # ── T4/T5 completion: `ufm_slow` #1 finishes cleanly to `idle` without promoting purged pending #2!
+            WORKER_MOD.complete_ufm_slow_run(succeeded=True)
+            self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            idle_after_ufm = asc.inspect_auto_worker_busy_and_credentials(status_dir)
+            self.assertFalse(idle_after_ufm.busy)
+            self.assertFalse(idle_after_ufm.ufm_slow_running)
+
+            # ── T6 (`10:40`): Re-`Apply(["link"])` + dispatch Link round #3 -> binds strictly new `bound_link_seq == 3`!
+            WORKER_MOD.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "wt25-1f-t6-reapply",
+                    "selected_categories": ["link"],
+                    "intervals": {"link": 30},
+                },
+                "prod",
+                now_mono=2400.0,
+                now_epoch=float(base_epoch_1000 + 2400),
+                dispatch_async=False,
+            )
+            winner_r3 = WORKER_MOD.tick_auto_scheduler(
+                "prod", 60, 0, now_mono=2400.0, now_epoch=float(base_epoch_1000 + 2400), dispatch_async=False
+            )
+            self.assertEqual("link", winner_r3)
+            self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            link_r3_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+
+            # ── T7 (`10:42`): Complete Link round #3 + `ufm_slow` #3 & publish Round-3 full success (`published_seq == 3, effective_observed_seq == 3`)
+            WORKER_MOD.complete_auto_category_run("link", link_r3_id, now_mono=2520.0, now_epoch=float(base_epoch_1000 + 2520))
+            WORKER_MOD.complete_ufm_slow_run(succeeded=True)
+            (out_mon / "ethernet/spx-link/20261225-1042.csv").write_text(
+                spx_hdr
+                + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,10:42:00,0,0,0,up,peer1,eth0\n"
+                + "spx-leaf01,swp2,1E-254,0,0,2026-12-25,10:42:00,0,0,0,up,peer1,eth1\n"
+                + "spx-leaf02,swp1,1E-254,0,1,2026-12-25,10:42:00,0,0,0,up,peer2,eth0\n",
+                encoding="utf-8",
+            )
+            sum_r3, _html_r3, _bundles_r3 = self._run_generate_html()
+            self.assertEqual(
+                (3, 3, 3, "ok"),
+                (
+                    sum_r3["sources"]["link"]["attempt_seq"],
+                    sum_r3["sources"]["link"]["published_seq"],
+                    sum_r3["sources"]["link"]["effective_observed_seq"],
+                    sum_r3["sources"]["link"]["status"],
+                ),
+            )
+            self.assertEqual({"config": 0, "device": 1, "link": 3}, sum_r3["domains"]["switch_status"]["bound_seq"])
+            self.assertEqual({"config": 0, "device": 1, "link": 3}, sum_r3["domains"]["switch_status"]["effective_observed_seq"])
+
+            # ── T8 (`11:12`): 4th Link round partial success:
+            #    - `spx-leaf02` drops out of Round-4 Link CSV (`due_but_missing` -> `UNVERIFIED`!)
+            #    - `spx-leaf01:swp2` develops a new `Warning` (`Effective-Error` `0 -> 6`, `SEVERITY_WARNING == 1`)!
+            #    -> `published_seq == 3`, `effective_observed_seq == 4`, `status == "partial"`, mixed domains never regress!
+            (out_mon / "ethernet/spx-link/20261225-1112.csv").write_text(
+                spx_hdr
+                + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,11:12:00,0,0,0,up,peer1,eth0\n"
+                + "spx-leaf01,swp2,1E-254,6,0,2026-12-25,11:12:00,0,0,0,up,peer1,eth1\n",
+                encoding="utf-8",
+            )
+            sum_r4, _html_r4, bundles_r4 = self._run_generate_html()
+            self.assertEqual(
+                (4, 3, 4, "partial"),
+                (
+                    sum_r4["sources"]["link"]["attempt_seq"],
+                    sum_r4["sources"]["link"]["published_seq"],
+                    sum_r4["sources"]["link"]["effective_observed_seq"],
+                    sum_r4["sources"]["link"]["status"],
+                ),
+            )
+            # Round-4 new Warning (`spx-leaf01:swp2`) + UNVERIFIED device (`spx-leaf02`) surfaced in summary & SPX bundle:
+            self.assertGreaterEqual(sum_r4["domains"]["spx"]["unverified"], 1)
+            self.assertGreaterEqual(sum_r4["domains"]["spx"]["attention"], 1)
+            spx_b4 = bundles_r4["spx"]
+            spx_s4 = spx_b4["strings"]
+            self.assertEqual(1, spx_b4["summary"]["warning_ports"])
+            self.assertGreaterEqual(spx_b4["summary"]["unverified_zero_port_devices"], 1)
+            unv_hosts_r4 = [spx_s4[spx_b4["devices"]["hostname_s"][i]] for i in spx_b4["unverified_dev_indices"]]
+            self.assertEqual({"spx-leaf02"}, set(unv_hosts_r4))
+            port_sev_by_key = {
+                (spx_s4[spx_b4["devices"]["hostname_s"][d_i]], spx_s4[p_s]): sev
+                for d_i, p_s, sev in zip(spx_b4["ports"]["dev_idx"], spx_b4["ports"]["port_s"], spx_b4["ports"]["severity"])
+            }
+            self.assertEqual(hc.SEVERITY_WARNING, port_sev_by_key[("spx-leaf01", "swp2")])
+
+            # Mixed domains (`switch_status`, `ib_val`, `topology`) keep `bound_seq.link == 3`, advance `effective_observed_seq.link == 4`, and NEVER regress!
+            self.assertEqual({"config": 0, "device": 1, "link": 3}, sum_r4["domains"]["switch_status"]["bound_seq"])
+            self.assertEqual({"config": 0, "device": 1, "link": 4}, sum_r4["domains"]["switch_status"]["effective_observed_seq"])
+            self.assertEqual({"device": 1, "ufm_slow": 1}, sum_r4["domains"]["ib_val"]["effective_observed_seq"])
+            self.assertEqual({"device": 1, "link": 3, "ufm_slow": 1}, sum_r4["domains"]["topology"]["bound_seq"])
+            self.assertEqual({"device": 1, "link": 4, "ufm_slow": 1}, sum_r4["domains"]["topology"]["effective_observed_seq"])
+            for dom in dbs.CANONICAL_DOMAINS:
+                for dep, prev_seq in sum_r3["domains"][dom]["effective_observed_seq"].items():
+                    self.assertGreaterEqual(
+                        sum_r4["domains"][dom]["effective_observed_seq"][dep],
+                        prev_seq,
+                        f"mixed/domain {dom} regressed on {dep}",
+                    )
+
+    def test_inflight_stop_purges_queued_ufm_slow_and_reapply_binds_seq_3(self) -> None:
+        status_dir = self.mon_dir / "status"
+        with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(self.http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+            SETUP_MOD._advance_monitor_publication_identity(str(self.proj_dir))
+
+        with (
+            mock.patch.object(WORKER_MOD, "HTTP_ROOT", self.http_root),
+            mock.patch.object(WORKER_MOD, "STATUS_DIR", status_dir),
+        ):
+            WORKER_MOD.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "inflight-apply-1",
+                    "selected_categories": ["link"],
+                    "intervals": {"link": 20},
+                },
+                "prod",
+                now_mono=10.0,
+                now_epoch=10000.0,
+                dispatch_async=False,
+            )
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=10000.0, dispatch_async=False))
+            r1 = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+            self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            WORKER_MOD.complete_auto_category_run("link", r1, now_mono=20.0, now_epoch=10010.0)
+
+            # Start Link #2 while `ufm_slow` #1 is still running -> `pending=True, pending_bound_link_seq=2`:
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1220.0, now_epoch=11210.0, dispatch_async=False))
+            r2 = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+            self.assertTrue(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+            self.assertEqual(2, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
+
+            # In-flight `Stop(["link"])` while Link #2 is `Running` -> purges pending `ufm_slow`, transitions to `Paused` after r2 completes:
+            WORKER_MOD.handle_auto_schedule_request(
+                {"action": "auto_schedule_stop", "request_id": "inflight-stop", "selected_categories": ["link"]},
+                "prod",
+                now_mono=1225.0,
+                now_epoch=11215.0,
+                dispatch_async=False,
+            )
+            self.assertEqual("Running", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
+            self.assertFalse(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+            self.assertIsNone(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
+            WORKER_MOD.complete_auto_category_run("link", r2, now_mono=1230.0, now_epoch=11220.0)
+            self.assertEqual("Paused", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
+            self.assertTrue(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
+            WORKER_MOD.complete_ufm_slow_run(succeeded=True)
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
+
+            # Re-Apply binds `bound_link_seq == 3`:
+            WORKER_MOD.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "inflight-reapply",
+                    "selected_categories": ["link"],
+                    "intervals": {"link": 30},
+                },
+                "prod",
+                now_mono=1300.0,
+                now_epoch=11290.0,
+                dispatch_async=False,
+            )
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1300.0, now_epoch=11290.0, dispatch_async=False))
+            self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+
+
+class SharedLockCrossProjectAndEndToEndHtmlWorkflowTests(unittest.TestCase):
+    """Run `01-a-setup.py` -> `generate-monitor-html.py` -> `02-unsetup.py` with `http-doctor` & `tar-for-download` parity."""
+
+    def test_setup_generate_html_cross_project_fencing_unsetup_and_doctor_tar_parity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wt25-1f-sharedlock-", dir=_owned_tmp_base()) as td:
+            http_root = Path(td).resolve() / "http-root"
+            inv_alpha = (
+                "hostname,type,eth0_ip,eth0_mac,template\n"
+                "alpha-oob01,eth,10.10.0.11,aa:bb:cc:10:00:01,oob\n"
+                "alpha-spx01,eth_spx,10.10.0.12,aa:bb:cc:10:00:02,spx\n"
+            )
+            inv_beta = (
+                "hostname,type,eth0_ip,eth0_mac,template\n"
+                "beta-oob01,eth,10.20.0.11,aa:bb:cc:20:00:01,oob\n"
+                "beta-ib01,ib,10.20.0.21,aa:bb:cc:20:00:21,ib\n"
+            )
+            mon_dir, proj_alpha = _setup_monitor_project_workspace(
+                http_root, project_name="proj-alpha", inventory_csv=inv_alpha
+            )
+            _, proj_beta = _setup_monitor_project_workspace(
+                http_root, project_name="proj-beta", inventory_csv=inv_beta
+            )
+
+            info_a = (
+                f"Switch Type: ETH (SN5600)\nCollect Time: 2026-12-25 10:00:00\n"
+                f"\n{SEP}\n# Execute Command: nv show platform\n{SEP}\nsystem-type  SN5600\nserial-number  SN-A1\n"
+                f"\n{SEP}\n# Execute Command: nv show system health\n{SEP}\nstatus  OK\n"
+            )
+            _write_tar_gz(
+                proj_alpha / "99-output-monitor/ethernet/eth-info/20261225-1000-prod.tar.gz",
+                {"alpha-oob01.info": info_a, "alpha-spx01.info": info_a},
+            )
+            (proj_alpha / "99-output-monitor/ethernet/spx-link/20261225-1000.csv").write_text(
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+                "alpha-spx01,swp1,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,hostA,eth0\n",
+                encoding="utf-8",
+            )
+            _write_tar_gz(
+                proj_beta / "99-output-monitor/ethernet/eth-info/20261225-1010-prod.tar.gz",
+                {"beta-oob01.info": info_a.replace("SN-A1", "SN-B1")},
+            )
+            _write_tar_gz(
+                proj_beta / "99-output-monitor/infiniband/ib-info/20261225-1010.tar.gz",
+                {"beta-ib01.info": info_a.replace("ETH", "IB").replace("SN-A1", "SN-B2")},
+            )
+
+            # 1) `01-a-setup.py` activates `proj-alpha` -> `activation_epoch == 1`:
+            _rebind_monitor_symlinks_to_project(http_root, proj_alpha)
+            with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+                SETUP_MOD._advance_monitor_publication_identity(str(proj_alpha))
+            id_ep1 = dbs.read_active_identity(mon_dir)
+            assert id_ep1 is not None
+            self.assertEqual(("proj-alpha", "prod", 1, "active"), (id_ep1.project, id_ep1.scope, id_ep1.activation_epoch, id_ep1.state))
+
+            # Run `generate-monitor-html.py` for `proj-alpha`:
+            gen_a = subprocess.run(
+                [sys.executable, "-B", str(mon_dir / "generate-monitor-html.py"), "--scope", "prod", "--no-p2p-convert"],
+                cwd=http_root,
+                env={**os.environ, "MONITOR_TIMEZONE": "UTC"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(0, gen_a.returncode, gen_a.stdout + gen_a.stderr)
+            sum_ep1 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            html_ep1 = (mon_dir / "monitor.html").read_text(encoding="utf-8")
+            self.assertEqual(1, sum_ep1["activation_epoch"])
+            self.assertTrue(str(sum_ep1["bundle_generation_id"]).startswith("00000001-00000001-"))
+            self.assertIn(f'<meta name="monitor-bundle-generation" content="{sum_ep1["bundle_generation_id"]}">', html_ep1)
+            alpha_bins = sorted(p.name for p in (mon_dir / "data").glob("*.bin"))
+            self.assertGreaterEqual(len(alpha_bins), 6)
+
+            # Validate parity via `http-doctor.py` (100% read-only) and `tar-for-download.py`:
+            snap_before = {p.relative_to(mon_dir).as_posix(): p.read_bytes() for p in mon_dir.rglob("*") if p.is_file() and not p.is_symlink()}
+            doc_ep1 = HTTP_DOCTOR_MOD._inspect_monitor_bundle_parity(http_root)
+            snap_after = {p.relative_to(mon_dir).as_posix(): p.read_bytes() for p in mon_dir.rglob("*") if p.is_file() and not p.is_symlink()}
+            self.assertEqual(snap_before, snap_after)
+            self.assertEqual(("OK", "synced"), (doc_ep1["status"], doc_ep1["parity_state"]))
+
+            notes_ep1: dict[str, list[dict[str, str]]] = {"unreadable_paths": [], "skipped_special": []}
+            collected_ep1 = {arc: data for arc, data, _m in TAR_DOWNLOAD_MOD._collect_runtime_tree_files(http_root, notes_ep1)}
+            self.assertIn("runtime-tree/monitor/data/summary.json", collected_ep1)
+            self.assertIn("runtime-tree/monitor/monitor.html", collected_ep1)
+            for bname in alpha_bins:
+                self.assertIn(f"runtime-tree/monitor/data/{bname}", collected_ep1)
+
+            # Tamper `monitor.html` generation meta -> both `http-doctor` and `tar-for-download` fail closed!
+            orig_ep1_html = (mon_dir / "monitor.html").read_bytes()
+            (mon_dir / "monitor.html").write_bytes(orig_ep1_html.replace(b'content="00000001-', b'content="00000001-99999999-', 1))
+            doc_mismatch = HTTP_DOCTOR_MOD._inspect_monitor_bundle_parity(http_root)
+            self.assertEqual(("ERROR", "generation_mismatch"), (doc_mismatch["status"], doc_mismatch["parity_state"]))
+            with self.assertRaisesRegex(ValueError, "校验未通过|不一致"):
+                TAR_DOWNLOAD_MOD._collect_runtime_tree_files(http_root, notes_ep1)
+            (mon_dir / "monitor.html").write_bytes(orig_ep1_html)
+
+            # 2) Switch active project to `proj-beta` via `01-a-setup.py` -> `activation_epoch == 2` & purges `proj-alpha` `.bin`s!
+            _rebind_monitor_symlinks_to_project(http_root, proj_beta)
+            with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+                SETUP_MOD._advance_monitor_publication_identity(str(proj_beta))
+            id_ep2 = dbs.read_active_identity(mon_dir)
+            assert id_ep2 is not None
+            self.assertEqual(("proj-beta", "prod", 2, "active"), (id_ep2.project, id_ep2.scope, id_ep2.activation_epoch, id_ep2.state))
+            self.assertEqual([], list((mon_dir / "data").glob("*.bin")))
+
+            # Late stale `proj-alpha` (`epoch == 1`) writer under `.summary-publish.lock` is fenced with zero disk mutation:
+            snap_ep2_init = {p.relative_to(mon_dir).as_posix(): p.read_bytes() for p in mon_dir.rglob("*") if p.is_file() and not p.is_symlink()}
+            stale_outcome = dbs.publish_domain_updates_locked(
+                mon_dir,
+                project_dir=proj_alpha,
+                bound_identity=id_ep1,
+                owned_sources={"link": {"attempt_seq": 5, "published_seq": 5, "effective_observed_seq": 5, "status": "ok"}},
+            )
+            self.assertEqual("discarded_inactive_identity", stale_outcome.outcome)
+            self.assertEqual(
+                snap_ep2_init,
+                {p.relative_to(mon_dir).as_posix(): p.read_bytes() for p in mon_dir.rglob("*") if p.is_file() and not p.is_symlink()},
+            )
+
+            # Run `generate-monitor-html.py` for `proj-beta` at `epoch == 2`:
+            gen_b = subprocess.run(
+                [sys.executable, "-B", str(mon_dir / "generate-monitor-html.py"), "--scope", "prod", "--no-p2p-convert"],
+                cwd=http_root,
+                env={**os.environ, "MONITOR_TIMEZONE": "UTC"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(0, gen_b.returncode, gen_b.stdout + gen_b.stderr)
+            sum_ep2 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            html_ep2 = (mon_dir / "monitor.html").read_text(encoding="utf-8")
+            self.assertEqual("proj-beta", sum_ep2["project"])
+            self.assertEqual(2, sum_ep2["activation_epoch"])
+            self.assertTrue(str(sum_ep2["bundle_generation_id"]).startswith("00000002-00000001-"))
+            self.assertIn(f'<meta name="monitor-bundle-generation" content="{sum_ep2["bundle_generation_id"]}">', html_ep2)
+            self.assertEqual(("OK", "synced"), (HTTP_DOCTOR_MOD._inspect_monitor_bundle_parity(http_root)["status"], HTTP_DOCTOR_MOD._inspect_monitor_bundle_parity(http_root)["parity_state"]))
+
+            # 3) Run `02-unsetup.py` -> `activation_epoch == 3`, `state == "unbound"`, `.bin`s purged, parity still valid!
+            act_ptr = http_root / "DAY0-Prepare/activate-project"
+            if os.path.lexists(act_ptr):
+                act_ptr.unlink()
+            with mock.patch.multiple(UNSETUP_MOD, HTTP_BASE=str(http_root), _DRY_RUN=False):
+                UNSETUP_MOD._unbind_monitor_publication_identity(None)
+            id_ep3 = dbs.read_active_identity(mon_dir)
+            assert id_ep3 is not None
+            self.assertEqual((None, None, 3, "unbound"), (id_ep3.project, id_ep3.scope, id_ep3.activation_epoch, id_ep3.state))
+            self.assertEqual([], list((mon_dir / "data").glob("*.bin")))
+
+            sum_ep3 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            html_ep3 = (mon_dir / "monitor.html").read_text(encoding="utf-8")
+            self.assertEqual("unbound", sum_ep3["state"])
+            self.assertEqual(3, sum_ep3["activation_epoch"])
+            self.assertIn(f'<meta name="monitor-bundle-generation" content="{sum_ep3["bundle_generation_id"]}">', html_ep3)
+
+            doc_ep3 = HTTP_DOCTOR_MOD._inspect_monitor_bundle_parity(http_root)
+            self.assertEqual(("OK", "synced"), (doc_ep3["status"], doc_ep3["parity_state"]))
+            notes_ep3: dict[str, list[dict[str, str]]] = {"unreadable_paths": [], "skipped_special": []}
+            collected_ep3 = {arc: data for arc, data, _m in TAR_DOWNLOAD_MOD._collect_runtime_tree_files(http_root, notes_ep3)}
+            self.assertIn("runtime-tree/monitor/data/summary.json", collected_ep3)
+            self.assertIn("runtime-tree/monitor/monitor.html", collected_ep3)
+
+
+if __name__ == "__main__":
+    unittest.main()
