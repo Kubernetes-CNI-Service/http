@@ -296,6 +296,9 @@ def parse_aports_file(
                     cur_aport["planes"].append(m_pl.group(1))
                     in_diag = False
                     continue
+                if ln.upper() in ("N/A", "NA") and not in_diag:
+                    cur_aport["planes"].append("N/A")
+                    continue
                 if ln in ("Errors:", "Warnings:"):
                     in_diag = True
                     continue
