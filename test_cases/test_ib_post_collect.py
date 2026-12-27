@@ -313,7 +313,7 @@ class IbUncheckedPageTest(unittest.TestCase):
                         sheet.write_row(0, 0, ("SrcDevice", "DstDevice"))
                         sheet.write_row(1, 0, ("leaf01", "other01"))
                 tab = page.load_topology_validation(out, network, "prod")
-                self.assertEqual(["Matching", "Miswired", "Missing", "Undefined"], list(tab["counts"]))
+                self.assertEqual(["Matching", "Loose_Matching", "Miswired", "Down", "Undefined"], list(tab["counts"]))
                 self.assertEqual("PASS", tab["result"])
                 self.assertNotIn("Unchecked", page.render_topology_panel(tab, "topo", network))
 
@@ -433,6 +433,8 @@ class IbPostCollectRealAnalyzerWorkflowTest(unittest.TestCase):
             active = root / "DAY0-Prepare/activate-project"
             eth = root / "ztp/config/cumulus/template/P2P"
             for rel in ("monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
+                        "monitor/tools/domain_bundle_store.py", "monitor/tools/health_classifier.py",
+                        "monitor/tools/nvue_json_normalizer.py", "monitor/tools/legacy_projection_adapter.py",
                         "monitor/templates/monitor_app.js", "monitor/templates/monitor_shell.html",
                         "monitor/templates/monitor_styles.css", "monitor/templates/topology_viewer.html",
                         "infiniband/monitor/post-collect.py",
@@ -815,7 +817,7 @@ sys.setprofile(observe)
             tab = page.load_topology_validation(output, "infiniband", "prod")
             self.assertEqual(f"Production: {report_name}", tab["source"])
             self.assertEqual(1, tab["counts"]["Matching"], tab["counts"])
-            self.assertEqual(0, tab["counts"]["Missing"] + tab["counts"]["Miswired"] + tab["counts"]["Undefined"])
+            self.assertEqual(0, tab["counts"]["Down"] + tab["counts"]["Miswired"] + tab["counts"]["Undefined"])
             self.assertEqual("PASS", tab["result"])
             # Owner 2026-10-22: the IB Link Validation page names the run, the UFM and whether it degraded.
             self.assertEqual(f"UFM ufm01 | ibdiagnet | run-id {RUN_ID}", tab["collection"])

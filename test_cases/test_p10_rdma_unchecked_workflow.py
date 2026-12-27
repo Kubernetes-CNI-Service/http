@@ -117,14 +117,14 @@ class RdmaUncheckedWorkflowTests(unittest.TestCase):
                 totals = {row[0]: row[1] for row in book["Summary"].values}
                 self.assertEqual((9, 1, 8, 1, 8, 0, 0), tuple(totals[key] for key in (
                     "P2P Raw Links", "P2P Valid Links", "P2P Mapping Failed",
-                    "Miswired", "Unchecked Links", "Missing", "Undefined")))
+                    "Miswired", "Unchecked Links", "Down", "Undefined")))
                 wrong = [{"CL links!2", "leaf01", "sw1p1", "amber", "mlx5_1", "mlx5_99"}]
                 rest = [{f"CL links!{n}", leaf, "sw1p1", host, alias}
                         for n, (leaf, host, alias) in enumerate(LINKS[1:], 3)]
                 for category, expected in (("Miswired", wrong), ("Unchecked", rest)):
                     self.assertRegex(visible(html), rf"\b{category} {len(expected)}\b")
                     rows = [set(row) for row in list(book[category + "_Links"].values)[1:]]
-                    body = re.findall(rf'<tr\b[^>]*\bdata-category="{category.lower()}"[^>]*>(.*?)</tr>', html, re.S)
+                    body = re.findall(rf'<tr\b[^>]*\bclass="[^"]*\btopo-row\b[^"]*"[^>]*\bdata-category="{category.lower()}"[^>]*>(.*?)</tr>', html, re.S)
                     rendered = [{visible(cell) for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)}
                                 for row in body]
                     for projection in (rows, rendered):
@@ -221,7 +221,7 @@ class RdmaUncheckedWorkflowTests(unittest.TestCase):
                                 extra = case == "extra-live-port"
                                 self.assertEqual(2 if extra else 1, summary["Actual Logical Links"])
                                 self.assertEqual((9, 9, 0, 0), tuple(summary[k] for k in
-                                    ("P2P Raw Links", "Unchecked Links", "Missing", "Matching")))
+                                    ("P2P Raw Links", "Unchecked Links", "Down", "Matching")))
                                 self.assertEqual(1 if extra else 0, summary["Undefined"])
                                 self.assertEqual(1 if extra else 0, tab["counts"]["Undefined"])
                                 self.assertEqual("FAIL" if extra else "INCOMPLETE", tab["result"])
@@ -236,15 +236,15 @@ class RdmaUncheckedWorkflowTests(unittest.TestCase):
     def check_mixed_projection(self, summary, html, book):
         # Only the first cable uses IB1. All other raw rows still lack a mapping,
         # including birch/IB2 which uses the same shared profile as amber/IB2.
-        self.assertEqual((1, 8, 0), (summary["Miswired"], summary["Unchecked Links"], summary["Missing"]))
-        for label in ("Miswired 1", "Unchecked 8", "Missing 0"):
-            self.assertRegex(visible(html), rf"\b{label}\b")
+        self.assertEqual((1, 8, 0), (summary["Miswired"], summary["Unchecked Links"], summary["Down"]))
+        for label in (r"Miswired\s*\(?1\)?", r"Unchecked\s*\(?8\)?", r"Down\s*\(?0\)?"):
+            self.assertRegex(visible(html), rf"\b{label}")
 
         workbook_rows = {}
         html_rows = {}
         for category in ("Miswired", "Unchecked"):
             workbook_rows[category] = [set(row) for row in list(book[category + "_Links"].values)[1:]]
-            body = re.findall(rf'<tr\b[^>]*\bdata-category="{category.lower()}"[^>]*>(.*?)</tr>', html, re.S)
+            body = re.findall(rf'<tr\b[^>]*\bclass="[^"]*\btopo-row\b[^"]*"[^>]*\bdata-category="{category.lower()}"[^>]*>(.*?)</tr>', html, re.S)
             html_rows[category] = [{visible(cell) for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)}
                                    for row in body]
 
@@ -262,8 +262,8 @@ class RdmaUncheckedWorkflowTests(unittest.TestCase):
     def check_projection(self, mapped, summary, tab, html, book):
         totals = " ".join(f"{k} {v}" for k, v in summary.items())
         if mapped:
-            self.assertEqual((1, 8), (summary["Miswired"], summary["Missing"]))
-            self.assertEqual((1, 8), (tab["counts"]["Miswired"], tab["counts"]["Missing"]))
+            self.assertEqual((1, 8), (summary["Miswired"], summary["Down"]))
+            self.assertEqual((1, 8), (tab["counts"]["Miswired"], tab["counts"]["Down"]))
             bad = list(book["Miswired_Links"].values)
             self.assertEqual(2, len(bad))
             for term in ("leaf01", "amber", "mlx5_1", "mlx5_99"):

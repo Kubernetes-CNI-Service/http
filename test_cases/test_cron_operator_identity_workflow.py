@@ -180,10 +180,12 @@ stem = re.sub(r"\\.(?:tar\\.gz|tgz)$", "", pathlib.Path(arguments.archive).name)
 (pathlib.Path(arguments.output_dir) / f"{stem}-ethernet-topology-validation.xlsx").write_bytes(b"fixture report\\n")
 '''
 PAGE_FILES = ("ethernet/monitor/post-collect.py", "monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
+              "monitor/tools/domain_bundle_store.py", "monitor/tools/health_classifier.py",
+              "monitor/tools/nvue_json_normalizer.py", "monitor/tools/legacy_projection_adapter.py",
               "monitor/templates/monitor_app.js", "monitor/templates/monitor_shell.html",
               "monitor/templates/monitor_styles.css", "monitor/templates/topology_viewer.html",
               "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py",
-              "tools/device_identity.py", "tools/operator_identity.py")
+              "tools/device_identity.py", "tools/exec_trace.py", "tools/operator_identity.py")
 PAGE_END = "=== generate-monitor-html end ==="
 
 

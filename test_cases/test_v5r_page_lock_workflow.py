@@ -12,6 +12,7 @@ from test_cases import test_monitor_switch_status_eth_dot_workflow as eth
 
 
 LOAD_FILES = ("DAY0-Prepare/11-load.py", "tools/generation_report.py",
+              "tools/release_publisher.py", "tools/exec_trace.py",
               "tools/infra_components.py", "tools/ssh_key_preparation.py",
               "tools/operator_identity.py", "tools/_package_common.py")
 BUSY = "另一个 load 或人工 ZTP/重置操作正在使用部署 release；请等待其完成后重试"

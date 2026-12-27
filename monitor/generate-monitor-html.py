@@ -4836,8 +4836,13 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     )
     upgrade = bool(comparison["diff"])
     problem = upgrade or bucket != "ok"
+    avail_fold = avail.strip().casefold()
+    sw_verdict = (
+        3 if (avail_fold in {"missing", "never collected"} or str(sw.get("health") or "").casefold() == "missing")
+        else (2 if bucket != "ok" else (1 if upgrade else 0))
+    )
     row_attrs += (
-        f' data-bucket="{bucket}" data-diff="{" ".join(comparison["diff"])}"'
+        f' data-bucket="{bucket}" data-verdict="{sw_verdict}" data-diff="{" ".join(comparison["diff"])}"'
         f' data-upgrade="{int(upgrade)}" data-problem="{int(problem)}"'
     )
     hn_class = " hn-problem" if problem else ""

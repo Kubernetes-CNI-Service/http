@@ -19,12 +19,14 @@ from test_cases import test_xlsx_zero_row_fail_closed as direct_fixture
 ROOT = Path(__file__).resolve().parents[1]
 # Only public source modules; artifacts and rule bytes are made by prepare_runtime.
 FILES = ("monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
+         "monitor/tools/domain_bundle_store.py", "monitor/tools/health_classifier.py",
+         "monitor/tools/nvue_json_normalizer.py", "monitor/tools/legacy_projection_adapter.py",
          "monitor/templates/monitor_app.js", "monitor/templates/monitor_shell.html",
          "monitor/templates/monitor_styles.css", "monitor/templates/topology_viewer.html",
          "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py", "ztp/tools/dynamic_air_inventory.py",
          "ztp/tools/config_sync_authority.py", "ztp/tools/topology_rules.py", "ztp/tools/ib_topology_provenance.py",
          "tools/project_contract.py", "tools/project_pointer.py", "tools/p2p_project_rules.py",
-         "tools/device_identity.py", "tools/log_rotation.py", "tools/deployment_lock.py",
+         "tools/device_identity.py", "tools/exec_trace.py", "tools/log_rotation.py", "tools/deployment_lock.py",
          "tools/ztp_service_runtime.py", "tools/operator_identity.py",
          "tools/cli_args.py", "tools/devices_csv.py", "tools/project_loader.py",
          "tools/topology_miswire_attribution.py",
