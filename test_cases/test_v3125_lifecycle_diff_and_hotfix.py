@@ -94,6 +94,7 @@ ZTP_MONITOR_MOD = _load_script_module("v3125_ztp_monitor_under_test", "DAY0-Prep
 MANUAL_ZTP_MOD = _load_script_module("v3125_manual_ztp_under_test", "ztp/manual-ztp.py")
 HOTFIX_MOD = _load_script_module("v3125_hotfix_under_test", "tools/hotfix.py")
 DOCTOR_MOD = _load_script_module("v3125_doctor_under_test", "tools/http-doctor.py")
+YAML_COLLECT_MOD = _load_script_module("v3125_yaml_collect_under_test", "ztp/backup/yaml-collect.py")
 
 
 def _safe_owned_temp_root() -> Path:
@@ -1068,6 +1069,172 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
         self.assertIn("02:00:00:00:06:11", (etc_dhcp_en / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
         self.assertNotEqual(en_rid_before, json.loads(out_en.getvalue())["release_id"])
 
+    def test_dhcp_reload_failure_rollback_retry_reinstalls_system_dhcp_and_third_csv_conflict_blocks(self) -> None:
+        rid_init = self._seed_sealed_release(
+            [{"hostname": "eth-leaf-01", "type": "eth", "eth0_ip": "192.0.2.11", "eth0_mac": "02:00:00:00:01:11", "sn": "MT2401ETH001"}],
+            dhcp_status="enabled",
+            child_stamp="20261225_070000",
+        )
+        clean_leases = self.base / "clean-retry.leases"
+        clean_leases.write_text("", encoding="utf-8")
+        etc_dhcp = self.base / "etc-dhcp-retry"
+        etc_dhcp.mkdir(parents=True, mode=0o755)
+        for dname in ("dhcpd.conf", "dhcpd_eth.hosts", "dhcpd_ib.hosts", "dhcpd_nvl.hosts"):
+            shutil.copy2(self.proj / "99-output-dhcp" / dname, etc_dhcp / dname)
+        self.assertIn("02:00:00:00:01:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+
+        # Case A: 1st run fails DHCP reload (`CompletedProcess(returncode=1)`) -> system `/etc/dhcp` rolls back to old MAC,
+        # active CSV already has new MAC, `.replace-journal.json` stays `failed_retryable` (`dhcp_installed_and_reloaded=False`),
+        # and `current` remains on `rid_init`; 2nd run retries identical command -> re-runs `dhcpd -t` + install + reload!
+        syntax_calls_a: list[str] = []
+        reload_calls_a: list[str] = []
+
+        def reloader_a(svc: str = "isc-dhcp-server") -> subprocess.CompletedProcess:
+            reload_calls_a.append(svc)
+            if len(reload_calls_a) == 1:
+                return subprocess.CompletedProcess(["systemctl", "reload-or-restart", svc], 1, "", "reload failed")
+            return subprocess.CompletedProcess(["systemctl", "reload-or-restart", svc], 0, "", "")
+
+        out_a1, err_a1 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_a1), redirect_stderr(err_a1):
+            rc_a1 = LIFECYCLE_MOD.run_replace_device(
+                devices="eth-leaf-01",
+                project=self.proj,
+                auto_yes=True,
+                as_json=True,
+                new_mac="02:00:00:00:06:11",
+                new_sn="MT2401ETH611",
+                operator_known_hosts=self.operator_kh,
+                leases_path=clean_leases,
+                etc_dhcp_dir=etc_dhcp,
+                dhcp_syntax_checker=lambda p: syntax_calls_a.append(str(p)) or 0,
+                dhcp_service_reloader=reloader_a,
+                now="2026-12-25T07:01:00Z",
+            )
+        self.assertEqual(1, rc_a1)
+        self.assertEqual(1, len(syntax_calls_a))
+        self.assertEqual(1, len(reload_calls_a))
+        self.assertIn("02:00:00:00:01:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+        self.assertNotIn("02:00:00:00:06:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+        self.assertIn("02:00:00:00:06:11", (self.proj / "02-devices_config.csv").read_text(encoding="utf-8"))
+        self.assertEqual(f"generations/{rid_init}", os.readlink(self.proj / "99-output-ztp/current"))
+        txn_after_a1 = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+        self.assertEqual("failed_retryable", txn_after_a1["status"])
+        self.assertFalse(txn_after_a1["steps"]["dhcp_installed_and_reloaded"])
+
+        out_a2 = io.StringIO()
+        with redirect_stdout(out_a2):
+            rc_a2 = LIFECYCLE_MOD.run_replace_device(
+                devices="eth-leaf-01",
+                project=self.proj,
+                auto_yes=True,
+                as_json=True,
+                new_mac="02:00:00:00:06:11",
+                new_sn="MT2401ETH611",
+                operator_known_hosts=self.operator_kh,
+                leases_path=clean_leases,
+                etc_dhcp_dir=etc_dhcp,
+                dhcp_syntax_checker=lambda p: syntax_calls_a.append(str(p)) or 0,
+                dhcp_service_reloader=reloader_a,
+                now="2026-12-25T07:02:00Z",
+            )
+        self.assertEqual(0, rc_a2, out_a2.getvalue())
+        self.assertEqual(2, len(syntax_calls_a))
+        self.assertEqual(2, len(reload_calls_a))
+        eth_hosts_after_a2 = (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8")
+        self.assertIn("02:00:00:00:06:11", eth_hosts_after_a2)
+        self.assertNotIn("02:00:00:00:01:11", eth_hosts_after_a2)
+        rid_after_a2 = json.loads(out_a2.getvalue())["release_id"]
+        self.assertNotEqual(rid_init, rid_after_a2)
+        self.assertEqual(f"generations/{rid_after_a2}", os.readlink(self.proj / "99-output-ztp/current"))
+        txn_after_a2 = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+        self.assertEqual("completed", txn_after_a2["status"])
+        self.assertTrue(txn_after_a2["steps"]["dhcp_installed_and_reloaded"])
+
+        # Case B: Hook returning non-bool integer `1` is rejected as failure + external 3rd-version CSV edit during
+        # interruption is blocked without overwriting!
+        syntax_calls_b: list[str] = []
+        reload_calls_b: list[str] = []
+
+        def reloader_b(svc: str = "isc-dhcp-server") -> int:
+            reload_calls_b.append(svc)
+            return 1 if len(reload_calls_b) == 1 else 0
+
+        out_b1, err_b1 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_b1), redirect_stderr(err_b1):
+            rc_b1 = LIFECYCLE_MOD.run_replace_device(
+                devices="eth-leaf-01",
+                project=self.proj,
+                auto_yes=True,
+                as_json=True,
+                new_mac="02:00:00:00:07:11",
+                new_sn="MT2401ETH711",
+                operator_known_hosts=self.operator_kh,
+                leases_path=clean_leases,
+                etc_dhcp_dir=etc_dhcp,
+                dhcp_syntax_checker=lambda p: syntax_calls_b.append(str(p)) or 0,
+                dhcp_service_reloader=reloader_b,
+                now="2026-12-25T07:05:00Z",
+            )
+        self.assertEqual(1, rc_b1)
+        self.assertEqual(1, len(syntax_calls_b))
+        self.assertEqual(1, len(reload_calls_b))
+        self.assertIn("02:00:00:00:06:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+        self.assertNotIn("02:00:00:00:07:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+
+        cand_csv_b_bytes = (self.proj / "02-devices_config.csv").read_bytes()
+        third_csv_text = _serialize_73col_csv(
+            [{"hostname": "eth-leaf-01", "type": "eth", "eth0_ip": "192.0.2.11", "eth0_mac": "02:00:00:00:09:99", "sn": "MT2401ETH999"}]
+        )
+        (self.proj / "02-devices_config.csv").write_text(third_csv_text, encoding="utf-8")
+        third_csv_bytes = (self.proj / "02-devices_config.csv").read_bytes()
+
+        out_conf3, err_conf3 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_conf3), redirect_stderr(err_conf3):
+            rc_conf3 = LIFECYCLE_MOD.run_replace_device(
+                devices="eth-leaf-01",
+                project=self.proj,
+                auto_yes=True,
+                as_json=True,
+                new_mac="02:00:00:00:07:11",
+                new_sn="MT2401ETH711",
+                operator_known_hosts=self.operator_kh,
+                leases_path=clean_leases,
+                etc_dhcp_dir=etc_dhcp,
+                dhcp_syntax_checker=lambda p: syntax_calls_b.append(str(p)) or 0,
+                dhcp_service_reloader=reloader_b,
+                now="2026-12-25T07:06:00Z",
+            )
+        self.assertEqual(1, rc_conf3)
+        self.assertRegex(out_conf3.getvalue() + err_conf3.getvalue(), "第三版|original_csv_sha256|冲突")
+        self.assertEqual(third_csv_bytes, (self.proj / "02-devices_config.csv").read_bytes())
+        self.assertEqual(1, len(syntax_calls_b))
+        self.assertEqual(1, len(reload_calls_b))
+
+        # Restoring `02-devices_config.csv` to candidate bytes allows clean retry completion
+        (self.proj / "02-devices_config.csv").write_bytes(cand_csv_b_bytes)
+        out_b2 = io.StringIO()
+        with redirect_stdout(out_b2):
+            rc_b2 = LIFECYCLE_MOD.run_replace_device(
+                devices="eth-leaf-01",
+                project=self.proj,
+                auto_yes=True,
+                as_json=True,
+                new_mac="02:00:00:00:07:11",
+                new_sn="MT2401ETH711",
+                operator_known_hosts=self.operator_kh,
+                leases_path=clean_leases,
+                etc_dhcp_dir=etc_dhcp,
+                dhcp_syntax_checker=lambda p: syntax_calls_b.append(str(p)) or 0,
+                dhcp_service_reloader=reloader_b,
+                now="2026-12-25T07:07:00Z",
+            )
+        self.assertEqual(0, rc_b2, out_b2.getvalue())
+        self.assertEqual(2, len(syntax_calls_b))
+        self.assertEqual(2, len(reload_calls_b))
+        self.assertIn("02:00:00:00:07:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+        self.assertNotIn("02:00:00:00:06:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+
 
 class LoadDiffFourDeviationsRegressionTests(unittest.TestCase):
     """`R25-30` & `R25-14` regression tests for `11-load.py --diff` four deviations."""
@@ -1600,7 +1767,7 @@ class HotfixSevenHardeningTests(unittest.TestCase):
                 "--switch", "eth",
                 "--no-upgrade",
                 "--mini=fabric",
-                "--p2p", "p2p/site-p2p-v1.0.xlsx",
+                "--p2p-file", "p2p/site-p2p-v1.0.xlsx",
             ],
             rebuilt,
         )
@@ -1616,7 +1783,99 @@ class HotfixSevenHardeningTests(unittest.TestCase):
                 state_root=self.state_root,
             )
         self.assertEqual(0, rc)
-        self.assertIn("--host-role management-server --scope prod --switch eth --no-upgrade --mini=fabric --p2p p2p/site-p2p-v1.0.xlsx", out_hint.getvalue())
+        self.assertIn(
+            "--host-role management-server --scope prod --switch eth --no-upgrade --mini=fabric --p2p-file p2p/site-p2p-v1.0.xlsx",
+            out_hint.getvalue(),
+        )
+
+        # Case A2: Real SharonAI receipt shape (`invocation.argv=None`, `upgrade_enabled=False`, `p2p.value` with spaces)
+        # fed directly to real `11-load.py` `parse_args`, plus shell-quoted display & list[str] execution!
+        sharon_p2p_rel = "p2p/SharonAI GB300 P2P_v1.4.xlsx"
+        (self.proj / sharon_p2p_rel).write_bytes(b"PK\x03\x04sharon-p2p")
+        rec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project": self.proj.name,
+                    "result": "committed_serving",
+                    "release_manifest_sha256": hashlib.sha256(rel_bytes).hexdigest(),
+                    "invocation": {"argv": None},
+                    "effective": {
+                        "host_role": "management-server",
+                        "scope": "prod",
+                        "upgrade_enabled": False,
+                        "p2p": {"source": "flag", "value": sharon_p2p_rel},
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rebuilt_sharon = HOTFIX_MOD._read_matching_load_receipt(self.proj)
+        self.assertIsNotNone(rebuilt_sharon)
+        assert rebuilt_sharon is not None
+        parsed_sharon = LOAD_MOD.parse_args(rebuilt_sharon)
+        self.assertTrue(parsed_sharon.no_upgrade)
+        self.assertEqual(sharon_p2p_rel, parsed_sharon.p2p_file)
+        self.assertEqual("prod", parsed_sharon.deployment_scope)
+        self.assertEqual("management-server", parsed_sharon.host_role)
+
+        patch_dhcp_v3 = self.stage / "c1-generate_dhcp_v3.py"
+        patch_dhcp_v3.write_text("#!/usr/bin/env python3\n# dhcp-v3\n", encoding="utf-8")
+        captured_load_cmds: list[list[str]] = []
+
+        def verify_and_run_load(cmd, **_kw):
+            argv_list = list(cmd)
+            captured_load_cmds.append(argv_list)
+            # Feed the replayed CLI tail directly to real `11-load.py` `parse_args`
+            reparsed = LOAD_MOD.parse_args(argv_list[3:])
+            self.assertTrue(reparsed.no_upgrade)
+            self.assertEqual(sharon_p2p_rel, reparsed.p2p_file)
+            return subprocess.CompletedProcess(argv_list, 0, "", "")
+
+        out_sharon = io.StringIO()
+        with mock.patch("sys.stdin.isatty", return_value=True), redirect_stdout(out_sharon):
+            rc_sharon = HOTFIX_MOD.main(
+                [f"{patch_dhcp_v3}:ztp/config/isc-dhcp-server/c1-generate_dhcp.py"],
+                http_root=self.http_root,
+                state_root=self.state_root,
+                input_fn=lambda _p: "y",
+                command_runner=verify_and_run_load,
+            )
+        self.assertEqual(0, rc_sharon)
+        self.assertIn(
+            "--host-role management-server --scope prod --no-upgrade --p2p-file 'p2p/SharonAI GB300 P2P_v1.4.xlsx'",
+            out_sharon.getvalue(),
+        )
+        self.assertEqual(1, len(captured_load_cmds))
+        self.assertEqual(
+            ["-p", self.proj.name, "--host-role", "management-server", "--scope", "prod", "--no-upgrade", "--p2p-file", sharon_p2p_rel],
+            captured_load_cmds[0][3:],
+        )
+
+        # Case A3: Contradictory `upgrade_enabled=True` + `no_upgrade=True` returns `None`!
+        rec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project": self.proj.name,
+                    "result": "committed_serving",
+                    "release_manifest_sha256": hashlib.sha256(rel_bytes).hexdigest(),
+                    "invocation": {"argv": None},
+                    "effective": {
+                        "host_role": "management-server",
+                        "scope": "prod",
+                        "upgrade_enabled": True,
+                        "no_upgrade": True,
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(HOTFIX_MOD._read_matching_load_receipt(self.proj))
 
         # Case B: `effective.p2p.source == "flag"` pointing to missing file -> returns `None`!
         rec_path.write_text(
@@ -2123,6 +2382,155 @@ class HotfixSevenHardeningTests(unittest.TestCase):
             )
         self.assertEqual(v1_bytes, target.read_bytes())
         self._assert_doctor_ok()
+
+
+class YamlCollectMidflightIdentityRecheckTests(unittest.TestCase):
+    """`yaml-collect.py` secondary `(sn, eth0_mac, eth1_mac)` check before writing/publishing `startup.yaml`."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=_safe_owned_temp_root(), prefix="r25-yc-id-")
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name).resolve()
+        os.chmod(self.base, 0o700)
+        exec_trace.reset_trace_for_testing()
+        self.addCleanup(exec_trace.reset_trace_for_testing)
+
+    def test_mid_backup_identity_swap_isolates_old_yaml_with_identity_changed_during_backup_while_publishing_unchanged(self) -> None:
+        http_root = self.base / "http"
+        proj = http_root / "DAY0-Prepare/pure-mon-site"
+        script_dir = http_root / "ztp/backup"
+        backup_root = proj / "99-output-ztp/yaml-backup"
+        for d in (proj, script_dir, backup_root):
+            d.mkdir(parents=True, mode=0o700)
+            os.chmod(d, 0o700)
+
+        csv_path = proj / "02-devices_config.csv"
+        csv_path.write_text(
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,sn\n"
+            "leaf01,eth,NA,192.0.2.11,24,192.0.2.254,02:00:00:00:00:11,OLD_SN_001\n"
+            "leaf02,eth,NA,192.0.2.12,24,192.0.2.254,02:00:00:00:00:22,STAY_SN_002\n",
+            encoding="utf-8",
+        )
+        (script_dir / "02-devices_config.csv").symlink_to(csv_path)
+        (script_dir / "yaml-backup").symlink_to(backup_root)
+
+        def fake_ssh(_user, _pw, ip, cmd, **_kw):
+            is_leaf01 = ip == "192.0.2.11"
+            if cmd.startswith("hostname"):
+                return ("leaf01\n" if is_leaf01 else "leaf02\n", "", 0)
+            if "eth0/address" in cmd:
+                return ("02:00:00:00:00:11\n" if is_leaf01 else "02:00:00:00:00:22\n", "", 0)
+            if cmd == YAML_COLLECT_MOD.SN_CMD:
+                return ("OLD_SN_001\n" if is_leaf01 else "STAY_SN_002\n", "", 0)
+            if cmd.startswith("sudo "):
+                if is_leaf01:
+                    # Simulate operator replacing `leaf01` MAC+SN in `02-devices_config.csv` mid-collection!
+                    csv_path.write_text(
+                        "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,sn\n"
+                        "leaf01,eth,NA,192.0.2.11,24,192.0.2.254,02:00:00:00:00:99,NEW_SN_999\n"
+                        "leaf02,eth,NA,192.0.2.12,24,192.0.2.254,02:00:00:00:00:22,STAY_SN_002\n",
+                        encoding="utf-8",
+                    )
+                    return ("- set:\n    system:\n      hostname: leaf01-old-hw\n", "", 0)
+                return ("- set:\n    system:\n      hostname: leaf02\n", "", 0)
+            return ("__HTTP_NET_META_BEGIN__\n__HTTP_NET_META_END__\n", "", 0)
+
+        out_buf = io.StringIO()
+        with (
+            mock.patch.object(YAML_COLLECT_MOD, "HTTP_ROOT", str(http_root)),
+            mock.patch.object(YAML_COLLECT_MOD, "SCRIPT_DIR", str(script_dir)),
+            mock.patch.object(YAML_COLLECT_MOD, "_ssh", side_effect=fake_ssh),
+            mock.patch.object(YAML_COLLECT_MOD, "_resolve_backup_passwords", return_value=(None, "", "")),
+            mock.patch.object(sys, "argv", ["yaml-collect.py", "-y", "--prod"]),
+            redirect_stdout(out_buf),
+        ):
+            YAML_COLLECT_MOD.main()
+
+        stdout_txt = out_buf.getvalue()
+        marker_lines = [
+            ln[len("[HTTP_ZTP_TASK_RESULT] "):]
+            for ln in stdout_txt.splitlines()
+            if ln.startswith("[HTTP_ZTP_TASK_RESULT] ")
+        ]
+        self.assertEqual(1, len(marker_lines), stdout_txt)
+        task_res = json.loads(marker_lines[0])
+        self.assertEqual("partial", task_res["state"])
+        self.assertEqual(2, task_res["planned"])
+        self.assertEqual(1, task_res["succeeded"])
+        self.assertEqual(1, task_res["failed_count"])
+        self.assertEqual(
+            [{"hostname": "leaf01", "operation": "yaml_backup", "reason": "identity_changed_during_backup"}],
+            task_res["failed_devices"],
+        )
+
+        published_batches = [p for p in backup_root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        self.assertEqual(1, len(published_batches))
+        batch_dir = published_batches[0]
+        self.assertTrue((batch_dir / "eth/leaf02.yaml").is_file())
+        self.assertFalse((batch_dir / "eth/leaf01.yaml").exists())
+
+        # Also test late swap AFTER `leaf01` finished staging `.partial-*/eth/leaf01.yaml` (while `leaf02` is still running)
+        backup_root_late = proj / "99-output-ztp/yaml-backup-late"
+        backup_root_late.mkdir(parents=True, mode=0o700)
+        os.chmod(backup_root_late, 0o700)
+        (script_dir / "yaml-backup").unlink()
+        (script_dir / "yaml-backup").symlink_to(backup_root_late)
+        csv_path.write_text(
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,sn\n"
+            "leaf01,eth,NA,192.0.2.11,24,192.0.2.254,02:00:00:00:00:11,OLD_SN_001\n"
+            "leaf02,eth,NA,192.0.2.12,24,192.0.2.254,02:00:00:00:00:22,STAY_SN_002\n",
+            encoding="utf-8",
+        )
+
+        def fake_ssh_late(_user, _pw, ip, cmd, **_kw):
+            is_leaf01 = ip == "192.0.2.11"
+            if cmd.startswith("hostname"):
+                return ("leaf01\n" if is_leaf01 else "leaf02\n", "", 0)
+            if "eth0/address" in cmd:
+                return ("02:00:00:00:00:11\n" if is_leaf01 else "02:00:00:00:00:22\n", "", 0)
+            if cmd == YAML_COLLECT_MOD.SN_CMD:
+                return ("OLD_SN_001\n" if is_leaf01 else "STAY_SN_002\n", "", 0)
+            if cmd.startswith("sudo "):
+                if not is_leaf01:
+                    # `leaf01` already finished when `max_workers=1`; swap `leaf01` in CSV while `leaf02` runs!
+                    csv_path.write_text(
+                        "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,sn\n"
+                        "leaf01,eth,NA,192.0.2.11,24,192.0.2.254,02:00:00:00:00:88,NEW_SN_888\n"
+                        "leaf02,eth,NA,192.0.2.12,24,192.0.2.254,02:00:00:00:00:22,STAY_SN_002\n",
+                        encoding="utf-8",
+                    )
+                    return ("- set:\n    system:\n      hostname: leaf02\n", "", 0)
+                return ("- set:\n    system:\n      hostname: leaf01-old-hw\n", "", 0)
+            return ("__HTTP_NET_META_BEGIN__\n__HTTP_NET_META_END__\n", "", 0)
+
+        out_late = io.StringIO()
+        with (
+            mock.patch.object(YAML_COLLECT_MOD, "HTTP_ROOT", str(http_root)),
+            mock.patch.object(YAML_COLLECT_MOD, "SCRIPT_DIR", str(script_dir)),
+            mock.patch.object(YAML_COLLECT_MOD, "_ssh", side_effect=fake_ssh_late),
+            mock.patch.object(YAML_COLLECT_MOD, "_resolve_backup_passwords", return_value=(None, "", "")),
+            mock.patch.object(YAML_COLLECT_MOD, "_resolve_backup_max_workers", return_value=1),
+            mock.patch.object(sys, "argv", ["yaml-collect.py", "-y", "--prod"]),
+            redirect_stdout(out_late),
+        ):
+            YAML_COLLECT_MOD.main()
+
+        late_markers = [
+            ln[len("[HTTP_ZTP_TASK_RESULT] "):]
+            for ln in out_late.getvalue().splitlines()
+            if ln.startswith("[HTTP_ZTP_TASK_RESULT] ")
+        ]
+        self.assertEqual(1, len(late_markers))
+        late_res = json.loads(late_markers[0])
+        self.assertEqual("partial", late_res["state"])
+        self.assertEqual(
+            [{"hostname": "leaf01", "operation": "yaml_backup", "reason": "identity_changed_during_backup"}],
+            late_res["failed_devices"],
+        )
+        late_batches = [p for p in backup_root_late.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        self.assertEqual(1, len(late_batches))
+        self.assertTrue((late_batches[0] / "eth/leaf02.yaml").is_file())
+        self.assertFalse((late_batches[0] / "eth/leaf01.yaml").exists())
 
 
 if __name__ == "__main__":

@@ -2095,6 +2095,7 @@ def _verify_step1_postconditions(
     plan: _DeviceReplacePlan,
     *,
     target_csv_sha256: str,
+    etc_dhcp_dir: Path | None = None,
 ) -> None:
     """Independently verify on disk that Step 1 mappings, `.id` digests, DHCP hosts, and `current-release.json` match."""
     from tools import device_identity
@@ -2187,31 +2188,34 @@ def _verify_step1_postconditions(
         raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——generation-report.json 严禁写入 generations/{cur_rid}/ 内部")
 
     pub_dhcp_enabled = str(cur_rel.get("dhcp_status") or "enabled").strip().casefold() != "disabled"
-    dhcp_hosts = project_dir / f"99-output-dhcp/dhcpd_{plan.dhcp_family}.hosts"
-    if pub_dhcp_enabled and dhcp_hosts.is_file():
-        dtxt = dhcp_hosts.read_text(encoding="utf-8")
-        new_macs_set = {m for m in (plan.new_mac, plan.new_eth1_mac) if m}
-        if plan.old_mac and plan.old_mac not in new_macs_set and plan.old_mac in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 eth0 MAC {plan.old_mac}")
-        if plan.old_eth1_mac and plan.old_eth1_mac not in new_macs_set and plan.old_eth1_mac in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 eth1 MAC {plan.old_eth1_mac}")
-        if plan.old_sn and plan.old_sn != plan.new_sn and f"NVOS##{plan.old_sn}" in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 SN {plan.old_sn}")
-        if plan.new_mac and plan.new_mac not in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 未写入新 eth0 MAC {plan.new_mac}")
-        eth0_ip_chk = str(plan.dev_row.eth0_ip or "").strip()
-        if plan.eth0_dhcp_assignment != "fixed" and eth0_ip_chk and f"fixed-address {eth0_ip_chk};" in dtxt:
-            raise DeviceLifecycleError(
-                f"{plan.hostname}: Step 1 复核失败——非固定地址策略 ({plan.eth0_dhcp_assignment}) 不得写入 fixed-address {eth0_ip_chk}"
-            )
-        eth1_ip_chk = str(getattr(plan.dev_row, "eth1_ip", "") or "").strip()
-        if plan.new_eth1_mac and eth1_ip_chk and eth1_ip_chk.casefold() not in {"na", "n/a", "-"}:
-            if plan.new_eth1_mac not in dtxt or (plan.eth1_dhcp_assignment == "fixed" and eth1_ip_chk not in dtxt):
+    dhcp_check_paths = [project_dir / f"99-output-dhcp/dhcpd_{plan.dhcp_family}.hosts"]
+    if etc_dhcp_dir is not None:
+        dhcp_check_paths.append(etc_dhcp_dir / f"dhcpd_{plan.dhcp_family}.hosts")
+    for dhcp_hosts in dhcp_check_paths:
+        if pub_dhcp_enabled and dhcp_hosts.is_file():
+            dtxt = dhcp_hosts.read_text(encoding="utf-8")
+            new_macs_set = {m for m in (plan.new_mac, plan.new_eth1_mac) if m}
+            if plan.old_mac and plan.old_mac not in new_macs_set and plan.old_mac in dtxt:
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP ({dhcp_hosts}) 仍残留旧 eth0 MAC {plan.old_mac}")
+            if plan.old_eth1_mac and plan.old_eth1_mac not in new_macs_set and plan.old_eth1_mac in dtxt:
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP ({dhcp_hosts}) 仍残留旧 eth1 MAC {plan.old_eth1_mac}")
+            if plan.old_sn and plan.old_sn != plan.new_sn and f"NVOS##{plan.old_sn}" in dtxt:
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP ({dhcp_hosts}) 仍残留旧 SN {plan.old_sn}")
+            if plan.new_mac and plan.new_mac not in dtxt:
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP ({dhcp_hosts}) 未写入新 eth0 MAC {plan.new_mac}")
+            eth0_ip_chk = str(plan.dev_row.eth0_ip or "").strip()
+            if plan.eth0_dhcp_assignment != "fixed" and eth0_ip_chk and f"fixed-address {eth0_ip_chk};" in dtxt:
                 raise DeviceLifecycleError(
-                    f"{plan.hostname}: Step 1 复核失败——DHCP 未完整写入新 eth1 ({eth1_ip_chk} / {plan.new_eth1_mac})"
+                    f"{plan.hostname}: Step 1 复核失败——非固定地址策略 ({plan.eth0_dhcp_assignment}) 不得写入 fixed-address {eth0_ip_chk}"
                 )
-        if not plan.new_mac and plan.new_sn and plan.dhcp_family in {"ib", "nvl"} and f"NVOS##{plan.new_sn}" not in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 未写入新 SN {plan.new_sn}")
+            eth1_ip_chk = str(getattr(plan.dev_row, "eth1_ip", "") or "").strip()
+            if plan.new_eth1_mac and eth1_ip_chk and eth1_ip_chk.casefold() not in {"na", "n/a", "-"}:
+                if plan.new_eth1_mac not in dtxt or (plan.eth1_dhcp_assignment == "fixed" and eth1_ip_chk not in dtxt):
+                    raise DeviceLifecycleError(
+                        f"{plan.hostname}: Step 1 复核失败——DHCP ({dhcp_hosts}) 未完整写入新 eth1 ({eth1_ip_chk} / {plan.new_eth1_mac})"
+                    )
+            if not plan.new_mac and plan.new_sn and plan.dhcp_family in {"ib", "nvl"} and f"NVOS##{plan.new_sn}" not in dtxt:
+                raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP ({dhcp_hosts}) 未写入新 SN {plan.new_sn}")
     target_scoped = _scoped_device_key(plan.dev_row.type, plan.hostname)
     matched_inv = [
         item
@@ -4389,11 +4393,22 @@ def run_replace_device(
                 http_root=HTTP_ROOT,
             )
 
-        _verify_expected_input_digest_gate(
-            project_dir,
-            expected_input_digest,
-            p2p_file=p2p_file,
-        )
+        resolved_etc_dhcp_dir = Path(etc_dhcp_dir) if etc_dhcp_dir is not None else None
+        incomplete_pre = _release_publisher.read_incomplete_replace_journal(project_dir)
+        if incomplete_pre is not None:
+            _release_publisher.verify_incomplete_cutover_csv_guard(
+                project_dir,
+                incomplete_pre[1],
+                etc_dhcp_dir=resolved_etc_dhcp_dir,
+                dhcp_syntax_checker=dhcp_syntax_checker,
+                dhcp_service_reloader=dhcp_service_reloader,
+            )
+        else:
+            _verify_expected_input_digest_gate(
+                project_dir,
+                expected_input_digest,
+                p2p_file=p2p_file,
+            )
 
         local_kh_paths: list[Path] = []
         if operator_known_hosts is not None:
@@ -4403,8 +4418,6 @@ def run_replace_device(
         proj_kh = project_dir / "99-output-ztp/ztp-known-hosts"
         if proj_kh not in local_kh_paths:
             local_kh_paths.append(proj_kh)
-
-        incomplete_pre = _release_publisher.read_incomplete_replace_journal(project_dir)
 
         with _trace_stage("precheck_and_classify", devices=cleaned_devices):
             plans, _pre_parent, _pre_global, pre_csv_sha, pre_csv_bytes, _pre_jumps = _prepare_and_validate_plans(
@@ -4537,10 +4550,39 @@ def run_replace_device(
             inc_in_lock = _release_publisher.read_incomplete_replace_journal(project_dir)
             resumed_rel_id: str | None = None
             if inc_in_lock is not None:
+                inc_doc = inc_in_lock[1]
+                if not _release_publisher.is_cutover_complete(
+                    project_dir,
+                    inc_doc,
+                    etc_dhcp_dir=resolved_etc_dhcp_dir,
+                    dhcp_syntax_checker=dhcp_syntax_checker,
+                    dhcp_service_reloader=dhcp_service_reloader,
+                ):
+                    _release_publisher.verify_incomplete_cutover_csv_guard(
+                        project_dir,
+                        inc_doc,
+                        etc_dhcp_dir=resolved_etc_dhcp_dir,
+                        dhcp_syntax_checker=dhcp_syntax_checker,
+                        dhcp_service_reloader=dhcp_service_reloader,
+                    )
+                    inc_rel_id = str(inc_doc.get("target_release_id") or "").strip()
+                    inc_frozen_csv = project_dir / "99-output-ztp/generations" / inc_rel_id / "inputs/devices"
+                    if inc_doc.get("dhcp_enabled") and inc_frozen_csv.is_file():
+                        with _trace_stage("dhcp_lease_conflict_gate_resume"):
+                            _enforce_replace_dhcp_lease_gate(
+                                project_dir,
+                                global_doc=_pre_global,
+                                parent_doc=_pre_parent or {"dhcp_status": "enabled"},
+                                candidate_csv_bytes=inc_frozen_csv.read_bytes(),
+                                leases_path=leases_path,
+                            )
                 resumed_rel_id = _release_publisher.resume_incomplete_cutover_if_needed(
                     project_dir,
-                    inc_in_lock[1],
+                    inc_doc,
                     eff_iso=eff_iso,
+                    etc_dhcp_dir=resolved_etc_dhcp_dir,
+                    dhcp_syntax_checker=dhcp_syntax_checker,
+                    dhcp_service_reloader=dhcp_service_reloader,
                 )
 
             # Re-verify expected input digest & full semantic plan inside `deployment_lock` BEFORE any write (`FB13-M10`)
@@ -4611,8 +4653,16 @@ def run_replace_device(
                     if jdoc.get("status") == "failed_retryable":
                         jdoc["status"] = "in_progress"
                     prev_trid = str(jdoc.get("target_release_id") or "")
-                    if _release_publisher.RELEASE_ID_20_RE.fullmatch(prev_trid):
+                    if (
+                        resumed_rel_id is None
+                        and bool(jdoc.get("published_mapping"))
+                        and _release_publisher.RELEASE_ID_20_RE.fullmatch(prev_trid)
+                    ):
                         target_release_id = prev_trid
+                    elif _release_publisher.RELEASE_ID_20_RE.fullmatch(target_release_id):
+                        jdoc["target_release_id"] = target_release_id
+                        if isinstance(jdoc.get("target"), dict):
+                            jdoc["target"]["target_release_id"] = target_release_id
                 else:
                     jpath = _allocate_journal_path(project_dir, compact_ts, p.hostname)
                     jdoc = _build_initial_journal_doc(
@@ -4632,9 +4682,12 @@ def run_replace_device(
                     plans_needing_step1: list[_DeviceReplacePlan] = []
                     for p in plans:
                         already_pub = bool(
-                            p.hostname in active_journals
-                            and active_journals[p.hostname][1].get("published_mapping")
-                            and not reset_state
+                            (
+                                p.hostname in active_journals
+                                and active_journals[p.hostname][1].get("published_mapping")
+                                and not reset_state
+                            )
+                            or resumed_rel_id is not None
                         )
                         if already_pub:
                             try:
@@ -4642,6 +4695,7 @@ def run_replace_device(
                                     project_dir,
                                     p,
                                     target_csv_sha256=target_csv_sha256,
+                                    etc_dhcp_dir=resolved_etc_dhcp_dir,
                                 )
                                 continue
                             except DeviceLifecycleError:
@@ -4657,6 +4711,7 @@ def run_replace_device(
                                     project_dir,
                                     p,
                                     target_csv_sha256=target_csv_sha256,
+                                    etc_dhcp_dir=resolved_etc_dhcp_dir,
                                 )
                                 continue
                             except DeviceLifecycleError:
@@ -4678,7 +4733,7 @@ def run_replace_device(
                                     update_dhcp_hosts_fn=_update_dhcp_hosts_file_for_plan,
                                     refresh_dhcp_manifest_fn=_refresh_dhcp_manifest,
                                     nvos_bootfile_url=nvos_boot_url,
-                                    etc_dhcp_dir=Path(etc_dhcp_dir) if etc_dhcp_dir is not None else None,
+                                    etc_dhcp_dir=resolved_etc_dhcp_dir,
                                     dhcp_syntax_checker=dhcp_syntax_checker,
                                     dhcp_service_reloader=dhcp_service_reloader,
                                     pre_cutover_hook=pre_cutover_hook,
@@ -4688,6 +4743,8 @@ def run_replace_device(
                             target_release_id = pub_res.release_id
                         else:
                             # Pre-load project without `current-release.json`: journal + atomic CSV update
+                            orig_pre_csv = project_dir / "02-devices_config.csv"
+                            orig_pre_sha = _sha256_file(orig_pre_csv) if orig_pre_csv.is_file() else ""
                             txn_pre = {
                                 "schema_version": 1,
                                 "project": project_dir.name,
@@ -4696,6 +4753,8 @@ def run_replace_device(
                                 "sealed_generation": False,
                                 "dhcp_enabled": False,
                                 "dhcp_bindings_changed": False,
+                                "original_csv_sha256": orig_pre_sha,
+                                "candidate_csv_sha256": target_csv_sha256,
                                 "target_csv_sha256": target_csv_sha256,
                                 "effective_at": eff_iso,
                                 "status": "in_progress",
@@ -4717,6 +4776,7 @@ def run_replace_device(
                             project_dir,
                             p,
                             target_csv_sha256=target_csv_sha256,
+                            etc_dhcp_dir=resolved_etc_dhcp_dir,
                         )
                         if p.hostname in active_journals:
                             jpath, jdoc = active_journals[p.hostname]
@@ -4909,8 +4969,13 @@ def run_replace_device(
                     _release_publisher.write_replace_transaction_journal(project_dir, tdoc)
 
             except BaseException as step_exc:
-                if current_active_host and current_active_host in active_journals:
-                    jpath, jdoc = active_journals[current_active_host]
+                err_hosts = (
+                    [current_active_host]
+                    if (current_active_host and current_active_host in active_journals)
+                    else [h for h, (_, jd) in active_journals.items() if jd.get("status") == "in_progress"]
+                )
+                for err_h in err_hosts:
+                    jpath, jdoc = active_journals[err_h]
                     jdoc["status"] = "failed_retryable"
                     jdoc["last_error"] = str(step_exc)
                     jdoc["updated_at"] = eff_iso

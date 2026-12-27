@@ -1440,6 +1440,59 @@ def newest_archive(directory: Path) -> Path:
     return max(candidates, key=lambda path: (path.name[:13], path.stat().st_mtime_ns, path.name))
 
 
+def _maybe_warm_ib_fact_cache(
+    project: Optional[Path],
+    scope: str,
+    archive: Optional[Path] = None,
+) -> None:
+    if project is None:
+        return
+    try:
+        import tarfile as _tarfile
+        from monitor.tools import nvue_json_normalizer
+    except ImportError:
+        return
+    eff_scope = scope or "prod"
+    candidates: list[Path] = []
+    if archive is not None and archive.is_file() and re.search(r"\.(?:tar\.gz|tgz)$", archive.name, re.IGNORECASE):
+        candidates.append(archive)
+    for rel_sub in ("99-output-monitor/infiniband/ib-info", "99-output-monitor/infiniband/ufm-info"):
+        info_dir = project / rel_sub
+        if not info_dir.is_dir():
+            continue
+        try:
+            dir_archs = [
+                p for p in info_dir.iterdir()
+                if p.is_file()
+                and not p.is_symlink()
+                and re.search(r"\.(?:tar\.gz|tgz)$", p.name, re.IGNORECASE)
+                and not re.search(r"-daily\.(?:tar\.gz|tgz)$", p.name, re.IGNORECASE)
+                and (
+                    f"-{eff_scope}." in p.name.casefold()
+                    or (eff_scope == "prod" and "-air." not in p.name.casefold())
+                )
+            ]
+        except OSError:
+            continue
+        if dir_archs:
+            newest_info = max(dir_archs, key=lambda p: (p.name[:13], p.stat().st_mtime_ns, p.name))
+            candidates.append(newest_info)
+
+    seen_real: set[Path] = set()
+    for cand in candidates:
+        try:
+            real_c = cand.resolve()
+            if real_c in seen_real:
+                continue
+            seen_real.add(real_c)
+            with _tarfile.open(real_c, "r:*") as tf:
+                has_info = any(m.isfile() and m.name.casefold().endswith(".info") for m in tf.getmembers())
+            if has_info:
+                nvue_json_normalizer.load_or_build_fact_cache(project, eff_scope, real_c)
+        except Exception as exc:
+            log(f"[FACT-CACHE] WARN: {exc}")
+
+
 def check_provenance(report: Path, actual: Path, cvt: Path) -> Path:
     """Owner 2026-10-22: provenance must name this run's input, CVT, and report bytes by sha256."""
     sidecar = report.with_name(report.name + ".provenance.json")
@@ -1449,6 +1502,12 @@ def check_provenance(report: Path, actual: Path, cvt: Path) -> Path:
         raise ValueError(f"report provenance is missing or unreadable: {sidecar.name}: {exc}") from exc
     if not isinstance(record, dict) or record.get("schema") != PROVENANCE_SCHEMA:
         raise ValueError(f"report provenance has an unexpected schema: {sidecar.name}")
+    if "allow_sim_sources" in record:
+        eff_sim = os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+        if record.get("allow_sim_sources") is not eff_sim:
+            raise ValueError(
+                f"report provenance allow_sim_sources={record.get('allow_sim_sources')!r} disagrees with current mode ({eff_sim})"
+            )
     for label, path, key in (("report", report, "report"), ("input", actual, "actual"), ("CVT", cvt, "cvt")):
         identity = record.get(key)
         if (not isinstance(identity, dict) or identity.get("sha256") != sha256(path)
@@ -1627,6 +1686,7 @@ def _execute_ib_round(
 
         resolved_cvt = cvt.resolve()
         report = output_dir.resolve() / f"{named.group('stem')}-{kind}-topology-validation.xlsx"
+        _maybe_warm_ib_fact_cache(project, named.group("env"), archive)
 
         if Path(str(resolved_cvt) + ".provenance.json").is_file():
             if str(HTTP_ROOT) not in sys.path:

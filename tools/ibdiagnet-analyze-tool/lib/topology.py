@@ -21,6 +21,7 @@ from decimal import Decimal
 import hashlib
 import io
 import math
+import os
 import posixpath
 import re
 import tarfile
@@ -543,6 +544,27 @@ _EMPTY_HOST_GUID_REGISTRY = HostGuidRegistry(
 )
 
 
+HOST_INTERFACES_TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
+HOST_INTERFACES_SIM_SOURCES = frozenset({"oem_lom_sim"})
+_SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
+
+
+def _effective_allow_sim_sources(allow_sim_sources: bool | None = None) -> bool:
+    if allow_sim_sources is not None:
+        return bool(allow_sim_sources)
+    return os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+
+
+def _is_sim_host_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s and (s in HOST_INTERFACES_SIM_SOURCES or s.endswith("_sim")))
+
+
+def _is_valid_sim_host_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s in HOST_INTERFACES_SIM_SOURCES or _SIM_HOST_SOURCE_RE.fullmatch(s))
+
+
 def load_host_interface_guids(
     source: Any,
     *,
@@ -552,6 +574,7 @@ def load_host_interface_guids(
     resolve_dev: Callable[[object], str] | None = None,
     normalize_hca_port: Callable[..., str] | None = None,
     switch_guids: Iterable[str] = (),
+    allow_sim_sources: bool = False,
 ) -> HostGuidRegistry:
     """Load and validate optional `guid` column from `04-host-interfaces.csv` (`R25-35`)."""
     if source is None:
@@ -613,7 +636,7 @@ def load_host_interface_guids(
 
     sw_guid_set = {_normalize_guid(g) for g in switch_guids if clean_text(g)}
 
-    raw_rows: list[tuple[int, str, str, str]] = []
+    raw_rows: list[tuple[int, str, str, str, str, bool]] = []
     has_guid_col = False
     from pathlib import Path as _Path
 
@@ -635,36 +658,44 @@ def load_host_interface_guids(
         if "guid" not in hdr_cells or "hostname" not in hdr_cells or "interface" not in hdr_cells:
             return _EMPTY_HOST_GUID_REGISTRY
         has_guid_col = True
+        s_idx = hdr_cells.index("source") if "source" in hdr_cells else -1
         h_idx = hdr_cells.index("hostname")
         i_idx = hdr_cells.index("interface")
         g_idx = hdr_cells.index("guid")
         for lineno, ln in active_lines[1:]:
             cells = next(csv.reader([ln]), [])
+            s_raw = cells[s_idx].strip() if (s_idx >= 0 and s_idx < len(cells)) else ""
             h_raw = cells[h_idx].strip() if h_idx < len(cells) else ""
             i_raw = cells[i_idx].strip() if i_idx < len(cells) else ""
             g_raw = cells[g_idx].strip() if g_idx < len(cells) else ""
-            raw_rows.append((lineno, h_raw, i_raw, g_raw))
+            raw_rows.append((lineno, s_raw, h_raw, i_raw, g_raw, s_idx >= 0))
     elif isinstance(source, pd.DataFrame):
         cols_cf = {str(c).strip().casefold(): c for c in source.columns}
         if {"hostname", "interface", "guid"}.issubset(cols_cf):
             has_guid_col = True
+            has_src = "source" in cols_cf
             for idx, r in enumerate(source.to_dict("records"), start=2):
                 raw_rows.append((
                     idx,
+                    clean_text(r.get(cols_cf["source"])) if has_src else "",
                     clean_text(r.get(cols_cf["hostname"])),
                     clean_text(r.get(cols_cf["interface"])),
                     clean_text(r.get(cols_cf["guid"])),
+                    has_src,
                 ))
     elif isinstance(source, Sequence):
         has_guid_col = True
         for idx, r in enumerate(source, start=2):
             if isinstance(r, Mapping):
                 cols_cf = {str(k).strip().casefold(): k for k in r.keys()}
+                has_src = "source" in cols_cf
                 raw_rows.append((
                     idx,
+                    clean_text(r.get(cols_cf["source"])) if has_src else "",
                     clean_text(r.get(cols_cf.get("hostname", "hostname"))),
                     clean_text(r.get(cols_cf.get("interface", "interface"))),
                     clean_text(r.get(cols_cf.get("guid", "guid"))),
+                    has_src,
                 ))
 
     if not has_guid_col:
@@ -675,7 +706,19 @@ def load_host_interface_guids(
     claims_by_guid: dict[str, dict[tuple[str, str], tuple[str, str]]] = defaultdict(dict)
     claims_by_ep: dict[tuple[str, str], set[str]] = defaultdict(set)
 
-    for lineno, h_raw, i_raw, g_raw in raw_rows:
+    for lineno, s_raw, h_raw, i_raw, g_raw, has_src_col in raw_rows:
+        if has_src_col:
+            s_cf = s_raw.casefold()
+            if _is_sim_host_source(s_cf):
+                if not allow_sim_sources:
+                    diagnostics.append(f"L{lineno}: [sim_source_ignored] skipped simulation source {s_raw!r}")
+                    continue
+                if not _is_valid_sim_host_source(s_cf):
+                    diagnostics.append(f"L{lineno}: invalid source {s_raw!r}")
+                    continue
+            elif s_cf not in HOST_INTERFACES_TRUSTED_SOURCES:
+                diagnostics.append(f"L{lineno}: invalid source {s_raw!r}")
+                continue
         if not g_raw or g_raw.casefold() in {"na", "n/a", "none", "null", "-"}:
             continue
         if not h_raw or not i_raw:
@@ -1659,7 +1702,8 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
                   aliases: Any = None,
                   cvt_data: CvtPlanMetadata | None = None,
                   host_interfaces: Any = None,
-                  switch_guids: Iterable[str] = ()) -> CompareResult:
+                  switch_guids: Iterable[str] = (),
+                  allow_sim_sources: bool = False) -> CompareResult:
     result = _compare_mapped_links(
         actual,
         planned,
@@ -1667,6 +1711,7 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
         cvt_data=cvt_data,
         host_interfaces=host_interfaces,
         switch_guids=switch_guids,
+        allow_sim_sources=allow_sim_sources,
     )
     if mapping_failed is None or mapping_failed.empty or result.undefined.empty:
         return result
@@ -1701,7 +1746,8 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
                           aliases: Any = None,
                           cvt_data: CvtPlanMetadata | None = None,
                           host_interfaces: Any = None,
-                          switch_guids: Iterable[str] = ()) -> CompareResult:
+                          switch_guids: Iterable[str] = (),
+                          allow_sim_sources: bool = False) -> CompareResult:
     sw_guid_set: set[str] = {_normalize_guid(g) for g in switch_guids if clean_text(g)}
     if hasattr(actual, "attrs") and isinstance(actual.attrs.get("switch_guids"), (set, frozenset)):
         sw_guid_set.update(_normalize_guid(g) for g in actual.attrs["switch_guids"] if clean_text(g))
@@ -1786,6 +1832,7 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
         resolve_dev=resolve_actual_device,
         normalize_hca_port=normalize_hca_port,
         switch_guids=sw_guid_set,
+        allow_sim_sources=allow_sim_sources,
     )
 
     planned_sw_keys: set[str] = set()
@@ -2945,6 +2992,7 @@ def _evaluate_cvt_circuits(
     switch_guids: Iterable[str] = (),
     counter_source: str = "unavailable",
     raw_archive_sha256: str | None = None,
+    allow_sim_sources: bool = False,
 ) -> list[dict[str, Any]]:
     thresholds = _WireThresholds()
     circuits: list[dict[str, Any]] = []
@@ -2959,6 +3007,7 @@ def _evaluate_cvt_circuits(
         resolve_dev=resolve_dev,
         normalize_hca_port=normalize_hca_port,
         switch_guids=sw_guid_set,
+        allow_sim_sources=allow_sim_sources,
     )
 
     # Pre-scan planned SW-HCA circuits for ConnectX-8 dual-port `NodeGUID + 0x30` cross-wires
@@ -3434,6 +3483,7 @@ def build_cvt_payload_from_ibdiagnet(
     aliases: Any = None,
     location_payload: Mapping[str, object] | None = None,
     host_interfaces: Any = None,
+    allow_sim_sources: bool = False,
 ) -> list[dict[str, Any]]:
     from pathlib import Path as _Path
     if plan.format_name != "cvt" or plan.cvt_data is None:
@@ -3720,6 +3770,7 @@ def build_cvt_payload_from_ibdiagnet(
         switch_guids=sw_guid_set,
         counter_source=counter_source,
         raw_archive_sha256=raw_sha,
+        allow_sim_sources=allow_sim_sources,
     )
 
 
@@ -3731,6 +3782,7 @@ def build_cvt_payload_from_iblinkinfo(
     aliases: Any = None,
     location_payload: Mapping[str, object] | None = None,
     host_interfaces: Any = None,
+    allow_sim_sources: bool = False,
 ) -> list[dict[str, Any]]:
     from pathlib import Path as _Path
     if plan.format_name != "cvt" or plan.cvt_data is None:
@@ -3760,6 +3812,7 @@ def build_cvt_payload_from_iblinkinfo(
         location_payload=eff_loc,
         host_interfaces=host_interfaces,
         counter_source="unavailable",
+        allow_sim_sources=allow_sim_sources,
     )
 
 

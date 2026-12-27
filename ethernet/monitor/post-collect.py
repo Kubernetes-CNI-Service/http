@@ -280,6 +280,40 @@ def _round_order_key(payload: dict) -> tuple[str, int, str]:
     return (rkey, seq, arch)
 
 
+def _apply_eth_sim_provenance_policy(prov: Optional[dict], *, allow_sim: Optional[bool] = None) -> Optional[dict]:
+    if not isinstance(prov, dict) or not isinstance(prov.get("provenance_sha256"), str):
+        return prov
+    eff_sim = bool(allow_sim) if allow_sim is not None else (os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1")
+    out = dict(prov)
+    base_sha = str(out["provenance_sha256"])
+    eff_sha = (
+        hashlib.sha256(f"{base_sha}:allow_sim_sources=true".encode("ascii")).hexdigest()
+        if eff_sim
+        else base_sha
+    )
+    out["allow_sim_sources"] = eff_sim
+    out["provenance_sha256"] = eff_sha
+    if isinstance(out.get("report_properties"), dict):
+        props = dict(out["report_properties"])
+        props["lldp_prov_digest"] = eff_sha
+        props["lldp_prov_allow_sim_sources"] = "true" if eff_sim else "false"
+        out["report_properties"] = props
+    return out
+
+
+def _maybe_warm_eth_fact_cache(project: Optional[Path], scope: str, archive: Path) -> None:
+    if project is None or not archive.is_file():
+        return
+    try:
+        from monitor.tools import nvue_json_normalizer
+    except ImportError:
+        return
+    try:
+        nvue_json_normalizer.load_or_build_fact_cache(project, scope or "prod", archive)
+    except Exception as exc:
+        log(f"[FACT-CACHE] WARN: {exc}")
+
+
 def _compute_round_input_digest(status_dir: Path, candidate: dict, archive_sha256: Optional[str]) -> str:
     """Compute immutable 5-input / round provenance digest persisted across retries (`K3` + `N9`)."""
     proj_cand: Optional[Path] = None
@@ -302,12 +336,14 @@ def _compute_round_input_digest(status_dir: Path, candidate: dict, archive_sha25
                 exp_dot = select_expected_dot(proj_cand / "99-output-p2p", env_name)
             except Exception:
                 exp_dot = None
-            prov = compute_eth_validation_provenance(
-                archive_sha256=archive_sha256 or "missing",
-                dot=exp_dot,
-                project_dir=proj_cand,
+            prov = _apply_eth_sim_provenance_policy(
+                compute_eth_validation_provenance(
+                    archive_sha256=archive_sha256 or "missing",
+                    dot=exp_dot,
+                    project_dir=proj_cand,
+                )
             )
-            if isinstance(prov.get("provenance_sha256"), str):
+            if isinstance(prov, dict) and isinstance(prov.get("provenance_sha256"), str):
                 return str(prov["provenance_sha256"])
         except Exception:
             pass
@@ -1977,14 +2013,16 @@ def _publish_eth_point_b(
     if eth_provenance is None:
         try:
             from tools.project_contract import compute_eth_validation_provenance
-            eth_provenance = compute_eth_validation_provenance(
-                archive=archive,
-                archive_sha256=archive_sha,
-                dot=expected_dot,
-                dot_sha256=dot_sha or "missing",
-                project_dir=project,
-                aliases_sha256=alias_sha or "missing",
-                location=loc_path,
+            eth_provenance = _apply_eth_sim_provenance_policy(
+                compute_eth_validation_provenance(
+                    archive=archive,
+                    archive_sha256=archive_sha,
+                    dot=expected_dot,
+                    dot_sha256=dot_sha or "missing",
+                    project_dir=project,
+                    aliases_sha256=alias_sha or "missing",
+                    location=loc_path,
+                )
             )
         except ImportError:
             eth_provenance = None
@@ -2400,6 +2438,8 @@ def _execute_eth_round(
         effective_epoch = (
             archive_epoch if archive_epoch is not None else float(int(archive.stat().st_mtime))
         )
+        if qualified_archive and project is not None:
+            _maybe_warm_eth_fact_cache(project, environment, archive)
 
         plan_ok, plan_meta, plan_err = _extract_and_verify_eth_plan(
             archive,
@@ -2625,12 +2665,14 @@ def _execute_eth_round(
         if project is not None and qualified_archive and worker_context_fd is None:
             try:
                 from tools.project_contract import compute_eth_validation_provenance
-                live_eth_prov = compute_eth_validation_provenance(
-                    archive=archive,
-                    dot=expected_dot,
-                    project_dir=project,
-                    aliases_sha256=str(aliases_info.get("sha256") or "") or "missing",
-                    location=loc_path,
+                live_eth_prov = _apply_eth_sim_provenance_policy(
+                    compute_eth_validation_provenance(
+                        archive=archive,
+                        dot=expected_dot,
+                        project_dir=project,
+                        aliases_sha256=str(aliases_info.get("sha256") or "") or "missing",
+                        location=loc_path,
+                    )
                 )
             except ImportError:
                 live_eth_prov = None

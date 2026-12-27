@@ -109,6 +109,17 @@ HOST_INTERFACES_HEADERS = (
 HOST_INTERFACES_HEADERS_9 = (*HOST_INTERFACES_HEADERS, "guid")
 HOST_INTERFACES_TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 HOST_INTERFACES_SIM_SOURCES = frozenset({"oem_lom_sim"})
+_SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
+
+
+def _is_sim_host_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s and (s in HOST_INTERFACES_SIM_SOURCES or s.endswith("_sim")))
+
+
+def _is_valid_sim_host_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s in HOST_INTERFACES_SIM_SOURCES or _SIM_HOST_SOURCE_RE.fullmatch(s))
 _EMPTY_GUID_WORDS = frozenset({"", "na", "n/a", "none", "null", "-"})
 _HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 _COLON_GUID_RE = re.compile(r"^[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4}){3}$")
@@ -2133,7 +2144,7 @@ def load_host_interfaces_index(
     inventory_order: Sequence[str] | None = None,
     port_mapping_rules: Mapping[str, Mapping[str, str]] | None = None,
     aliases: Mapping[str, frozenset[str]] | None = None,
-    allow_sim_sources: bool = True,
+    allow_sim_sources: bool = False,
 ) -> tuple[HostInterfacesIndex, list[str]]:
     """Read optional `04-host-interfaces.csv` (8-col or 9-col with `guid`) tolerating omitted trailing commas and missing file."""
     idx = HostInterfacesIndex()
@@ -2179,11 +2190,6 @@ def load_host_interfaces_index(
             f"expected {list(HOST_INTERFACES_HEADERS)!r} or {list(HOST_INTERFACES_HEADERS_9)!r}"
         )
 
-    allowed_sources = (
-        HOST_INTERFACES_TRUSTED_SOURCES | HOST_INTERFACES_SIM_SOURCES
-        if allow_sim_sources
-        else HOST_INTERFACES_TRUSTED_SOURCES
-    )
     pats = dict(inventory_patterns or {})
     ord_list = list(inventory_order or [])
 
@@ -2205,9 +2211,17 @@ def load_host_interfaces_index(
         ts = padded[7]
         guid_raw = padded[8] if has_guid_col else ""
 
-        if not allow_sim_sources and src in HOST_INTERFACES_SIM_SOURCES:
-            continue
-        if src not in allowed_sources or not host or not iface:
+        if _is_sim_host_source(src):
+            if not allow_sim_sources:
+                warnings.append(
+                    f"{path.name}:{lineno} [sim_source_ignored] skipped simulation source {src!r} "
+                    f"(pass --allow-sim-sources or HTTP_ALLOW_SIM_SOURCES=1 to enable)"
+                )
+                continue
+            if not _is_valid_sim_host_source(src) or not host or not iface:
+                warnings.append(f"{path.name}:{lineno} [invalid_row] skipped malformed host row")
+                continue
+        elif src not in HOST_INTERFACES_TRUSTED_SOURCES or not host or not iface:
             warnings.append(f"{path.name}:{lineno} [invalid_row] skipped malformed host row")
             continue
 
@@ -3624,7 +3638,33 @@ EXPECTED_PROVENANCE_KEYS = frozenset({
 OPTIONAL_XLSX_PROVENANCE_KEYS = frozenset({
     "lldp_prov_fault_map_sha256",
     "lldp_prov_intra_rack_sha256",
+    "lldp_prov_allow_sim_sources",
 })
+
+
+def _decorate_eth_provenance_with_sim_mode(
+    base_bundle: Mapping[str, object],
+    *,
+    allow_sim_sources: bool = False,
+) -> dict[str, object]:
+    sim_flag = bool(allow_sim_sources)
+    base_digest = str(base_bundle["provenance_sha256"])
+    eff_digest = (
+        hashlib.sha256(f"{base_digest}:allow_sim_sources=true".encode("ascii")).hexdigest()
+        if sim_flag
+        else base_digest
+    )
+    raw_props = dict(base_bundle["report_properties"])  # type: ignore[arg-type]
+    raw_props["lldp_prov_digest"] = eff_digest
+    raw_props["lldp_prov_allow_sim_sources"] = "true" if sim_flag else "false"
+    raw_inputs = dict(base_bundle["inputs"])  # type: ignore[arg-type]
+    return {
+        "schema": base_bundle["schema"],
+        "inputs": raw_inputs,
+        "allow_sim_sources": sim_flag,
+        "report_properties": raw_props,
+        "provenance_sha256": eff_digest,
+    }
 
 
 def _compute_eth_provenance_bundle(
@@ -3642,11 +3682,12 @@ def _compute_eth_provenance_bundle(
     host_interfaces: Path | None = None,
     host_interfaces_sha256: str | None = None,
     location_sha256: str | None = None,
+    allow_sim_sources: bool = False,
 ) -> dict[str, object]:
     """Compute shared 5-input `eth-validation-provenance-v2` digest (`REQ26`)."""
     try:
         from tools.project_contract import compute_eth_validation_provenance
-        return compute_eth_validation_provenance(
+        base = compute_eth_validation_provenance(
             archive=archive,
             archive_sha256=archive_sha256,
             dot=dot,
@@ -3661,6 +3702,7 @@ def _compute_eth_provenance_bundle(
             host_interfaces_sha256=host_interfaces_sha256,
             location_sha256=location_sha256,
         )
+        return _decorate_eth_provenance_with_sim_mode(base, allow_sim_sources=allow_sim_sources)
     except ImportError:
         pass
 
@@ -3719,7 +3761,8 @@ def _compute_eth_provenance_bundle(
         "lldp_prov_location_sha256": loc_sha,
         "lldp_prov_digest": digest,
     }
-    return {"schema": REPORT_PROVENANCE_SCHEMA, "inputs": inputs_obj, "report_properties": props, "provenance_sha256": digest}
+    base_fallback = {"schema": REPORT_PROVENANCE_SCHEMA, "inputs": inputs_obj, "report_properties": props, "provenance_sha256": digest}
+    return _decorate_eth_provenance_with_sim_mode(base_fallback, allow_sim_sources=allow_sim_sources)
 
 
 def read_eth_report_provenance(
@@ -4079,6 +4122,7 @@ def write_report(
     intra_rack_sha256: str | None = None,
     intra_rack_binding: dict[str, object] | None = None,
     project_dir: Path | None = None,
+    allow_sim_sources: bool = False,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_base = re.sub(r"\.tar\.gz$|\.tgz$", "", archive.name, flags=re.I)
@@ -4285,6 +4329,7 @@ def write_report(
         "collection_archive": str(display_archive or archive),
         "output": str(output_path),
         "collected_ethernet_switches": len(snapshots),
+        "allow_sim_sources": bool(allow_sim_sources),
     }
     if intra_rack_binding is not None:
         metadata["intra_rack_binding"] = intra_rack_binding
@@ -4634,6 +4679,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         action=_ExplicitTrackAction,
         help="explicit UTC collection timestamp (seconds) for --payload-json",
+    )
+    parser.add_argument(
+        "--allow-sim-sources",
+        dest="allow_sim_sources",
+        action="store_true",
+        default=False,
+        help=(
+            "允许启用 04-host-interfaces.csv 中的 oem_lom_sim / *_sim 仿真来源行。"
+            "取值格式：布尔开关。默认关闭（生产严格跳过仿真行并记录 [sim_source_ignored] 告警）；"
+            "亦可通过环境变量 HTTP_ALLOW_SIM_SOURCES=1 显式启用。"
+        ),
     )
     return parser
 
@@ -5077,6 +5133,10 @@ def main(argv: Iterable[str] | None = None) -> int:
                 alias_label = consumed_aliases.name if consumed_aliases is not None else "04-device-aliases.csv"
                 warnings.append(f"{alias_label}:{diag.lineno} [{diag.reason}] {diag.message}")
 
+            eff_allow_sim_sources = bool(
+                getattr(args, "allow_sim_sources", False)
+                or os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+            )
             patterns, order = load_inventory(consumed_inventory)
             port_map_rules = load_port_mapping_rules(port_map_path)
             host_index, hi_warnings = load_host_interfaces_index(
@@ -5085,6 +5145,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 inventory_order=order,
                 port_mapping_rules=port_map_rules,
                 aliases=base_aliases,
+                allow_sim_sources=eff_allow_sim_sources,
             )
             warnings.extend(hi_warnings)
             arp_mac_map = _build_fabric_arp_mac_to_entries(host_index, switch_l2_states)
@@ -5203,6 +5264,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 host_interfaces=host_ifaces_path,
                 host_interfaces_sha256=host_index.sha256 if host_index.present else "missing",
                 location_sha256=location_sha256,
+                allow_sim_sources=eff_allow_sim_sources,
             )
             report_provenance = dict(provenance_bundle["report_properties"])  # type: ignore[arg-type]
 
@@ -5241,6 +5303,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 intra_rack_sha256=intra_rack_sha256,
                 intra_rack_binding=intra_rack_binding,
                 project_dir=effective_project_dir,
+                allow_sim_sources=eff_allow_sim_sources,
             )
     except (OSError, ValueError, tarfile.TarError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

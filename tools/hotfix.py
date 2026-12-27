@@ -6,15 +6,20 @@ from __future__ import annotations
 import argparse
 import ast
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from datetime import datetime
 import hashlib
+import importlib.machinery
+import importlib.util
 import inspect
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import pwd
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
@@ -985,21 +990,79 @@ def _verify_safe_rel_regular_file(base_dir: Path, rel_str: str) -> bool:
         return False
 
 
+_LOAD_PARSE_ARGS_CACHE: dict[tuple[str, int, int], Callable[[list[str]], argparse.Namespace]] = {}
+
+
+def _resolve_load_parse_args_fn(project: Path) -> Callable[[list[str]], argparse.Namespace] | None:
+    candidates: list[Path] = []
+    if project.parent.name == "DAY0-Prepare":
+        candidates.append(project.parent / "11-load.py")
+    candidates.append(REPO_ROOT / "DAY0-Prepare/11-load.py")
+
+    seen_resolved: set[Path] = set()
+    for cand in candidates:
+        try:
+            if not cand.is_file() or cand.is_symlink():
+                continue
+            resolved = cand.resolve(strict=True)
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            st = resolved.stat()
+            cache_key = (os.fspath(resolved), st.st_mtime_ns, st.st_size)
+            cached = _LOAD_PARSE_ARGS_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            raw = resolved.read_bytes()
+            if b"def parse_args" not in raw:
+                continue
+            mod_name = f"_hotfix_load_parser_{hashlib.sha256(os.fsencode(resolved)).hexdigest()[:12]}"
+            loader = importlib.machinery.SourceFileLoader(mod_name, os.fspath(resolved))
+            spec = importlib.util.spec_from_loader(mod_name, loader)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            prev = sys.modules.get(mod_name)
+            sys.modules[mod_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                if prev is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = prev
+            fn = getattr(mod, "parse_args", None)
+            if callable(fn):
+                _LOAD_PARSE_ARGS_CACHE[cache_key] = fn
+                return fn
+        except Exception:
+            continue
+    return None
+
+
 def _reconstruct_argv_from_effective(project: Path, effective: Mapping[str, object]) -> list[str] | None:
+    if effective.get("import_source_timestamp") is not None or effective.get("import_output_timestamp") is not None:
+        return None
+
     rebuilt: list[str] = ["-p", project.name]
 
+    exp_host_role: str | None = None
     host_role = effective.get("host_role")
     if isinstance(host_role, Mapping):
         host_role = host_role.get("value") or host_role.get("role")
     if isinstance(host_role, str) and host_role.strip():
-        rebuilt.extend(["--host-role", host_role.strip()])
+        exp_host_role = host_role.strip()
+        rebuilt.extend(["--host-role", exp_host_role])
 
+    exp_scope: str | None = None
     scope = effective.get("scope")
     if isinstance(scope, Mapping):
         scope = scope.get("value") or scope.get("scope")
     if isinstance(scope, str) and scope.strip():
-        rebuilt.extend(["--scope", scope.strip()])
+        exp_scope = scope.strip()
+        rebuilt.extend(["--scope", exp_scope])
 
+    exp_switch: str | None = None
     sw = effective.get("switch")
     if sw is None:
         sw = effective.get("switch_filter") if "switch_filter" in effective else effective.get("switches")
@@ -1007,31 +1070,64 @@ def _reconstruct_argv_from_effective(project: Path, effective: Mapping[str, obje
         sw = sw.get("value") or sw.get("raw") or sw.get("switch") or sw.get("mode")
     if isinstance(sw, str):
         if sw.strip() and sw.strip().lower() != "all":
-            rebuilt.extend(["--switch", sw.strip()])
+            exp_switch = sw.strip()
+            rebuilt.extend(["--switch", exp_switch])
     elif isinstance(sw, (list, tuple)):
         sw_items = [str(x).strip() for x in sw if isinstance(x, str) and str(x).strip()]
         if sw_items and [x.lower() for x in sw_items] != ["all"]:
-            rebuilt.extend(["--switch", ",".join(sw_items)])
+            exp_switch = ",".join(sw_items)
+            rebuilt.extend(["--switch", exp_switch])
 
+    upg_enabled = effective.get("upgrade_enabled")
     no_upg = effective.get("no_upgrade")
-    if no_upg is True or (no_upg is None and effective.get("upgrade") is False):
-        rebuilt.append("--no-upgrade")
-    elif isinstance(effective.get("upgrade"), Mapping) and effective["upgrade"].get("enabled") is False:  # type: ignore[index]
+    if upg_enabled is not None and not isinstance(upg_enabled, bool):
+        return None
+    if no_upg is not None and not isinstance(no_upg, bool):
+        return None
+
+    upg_legacy = effective.get("upgrade")
+    upg_legacy_enabled: bool | None = None
+    if isinstance(upg_legacy, bool):
+        upg_legacy_enabled = upg_legacy
+    elif isinstance(upg_legacy, Mapping) and upg_legacy.get("enabled") is not None:
+        if not isinstance(upg_legacy.get("enabled"), bool):
+            return None
+        upg_legacy_enabled = bool(upg_legacy.get("enabled"))
+
+    # Reject contradictory upgrade / no_upgrade flags in receipt
+    if (upg_enabled is True and no_upg is True) or (upg_enabled is False and no_upg is False):
+        return None
+    if upg_legacy_enabled is True and (no_upg is True or upg_enabled is False):
+        return None
+    if upg_legacy_enabled is False and (no_upg is False or upg_enabled is True):
+        return None
+
+    exp_no_upgrade = bool(upg_enabled is False or no_upg is True or upg_legacy_enabled is False)
+    if exp_no_upgrade:
         rebuilt.append("--no-upgrade")
 
+    exp_mini_mode: str = "none"
+    exp_mini_val: str | None = None
     mini = effective.get("mini")
     if isinstance(mini, Mapping):
         if mini.get("enabled") is not False and mini.get("active") is not False:
             m_val = mini.get("value") or mini.get("mode") or mini.get("profile") or mini.get("level")
             if isinstance(m_val, str) and m_val.strip() and m_val.strip().lower() not in {"none", "off", "false", "disabled"}:
-                rebuilt.append(f"--mini={m_val.strip()}")
+                exp_mini_mode = "value"
+                exp_mini_val = m_val.strip()
+                rebuilt.append(f"--mini={exp_mini_val}")
             elif mini.get("enabled") is True:
+                exp_mini_mode = "bare"
                 rebuilt.append("--mini")
     elif mini is True:
+        exp_mini_mode = "bare"
         rebuilt.append("--mini")
     elif isinstance(mini, str) and mini.strip() and mini.strip().lower() not in {"none", "off", "false", "disabled"}:
-        rebuilt.append(f"--mini={mini.strip()}")
+        exp_mini_mode = "value"
+        exp_mini_val = mini.strip()
+        rebuilt.append(f"--mini={exp_mini_val}")
 
+    exp_p2p_file: str | None = None
     p2p_blk = effective.get("p2p")
     if isinstance(p2p_blk, Mapping) and p2p_blk.get("source") == "flag":
         raw_p2p: object = None
@@ -1049,7 +1145,36 @@ def _reconstruct_argv_from_effective(project: Path, effective: Mapping[str, obje
             pass
         else:
             return None
-        rebuilt.extend(["--p2p", p2p_rel])
+        exp_p2p_file = p2p_rel
+        rebuilt.extend(["--p2p-file", p2p_rel])
+
+    parse_fn = _resolve_load_parse_args_fn(project)
+    if parse_fn is None:
+        return None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            parsed = parse_fn(list(rebuilt))
+    except (SystemExit, Exception):
+        return None
+
+    if getattr(parsed, "project", None) != project.name:
+        return None
+    if getattr(parsed, "host_role", None) != exp_host_role:
+        return None
+    if getattr(parsed, "deployment_scope", None) != (exp_scope or "all"):
+        return None
+    if getattr(parsed, "switch_scope", None) != exp_switch:
+        return None
+    if bool(getattr(parsed, "no_upgrade", False)) is not exp_no_upgrade:
+        return None
+    if getattr(parsed, "p2p_file", None) != exp_p2p_file:
+        return None
+    if exp_mini_mode == "none" and getattr(parsed, "mini", None) is not None:
+        return None
+    if exp_mini_mode == "value" and getattr(parsed, "mini", None) != exp_mini_val:
+        return None
+    if exp_mini_mode == "bare" and getattr(parsed, "mini", None) is None:
+        return None
 
     return rebuilt
 
@@ -1484,7 +1609,7 @@ def _post_swap_consumer_guidance(
     if needs_load:
         recorded_argv = _read_matching_load_receipt(active_proj)
         if recorded_argv is not None and active_proj is not None:
-            cmd_disp = " ".join(["python3", "DAY0-Prepare/11-load.py", *recorded_argv])
+            cmd_disp = shlex.join(["python3", "DAY0-Prepare/11-load.py", *recorded_argv])
             print(f"[LOAD-HINT] 检测到匹配当前项目的上次成功 load 参数：{cmd_disp}")
             if not args.yes and sys.stdin.isatty():
                 ans_l = input_fn("是否按当前活动项目参数执行一次 11-load.py? [y/N]: ").strip().lower()
@@ -1495,8 +1620,10 @@ def _post_swap_consumer_guidance(
                     )
                     return int(load_res.returncode)
         else:
-            proj_hint = f" -p {active_proj.name}" if active_proj else ""
-            print(f"[LOAD-HINT] 未找到可直接重放的匹配 load 回执；请人工执行：sudo python3 DAY0-Prepare/11-load.py{proj_hint}")
+            fallback_cmd = ["sudo", "python3", "DAY0-Prepare/11-load.py"]
+            if active_proj is not None:
+                fallback_cmd.extend(["-p", active_proj.name])
+            print(f"[LOAD-HINT] 未找到可直接重放的匹配 load 回执；请人工执行：{shlex.join(fallback_cmd)}")
     return 0
 
 

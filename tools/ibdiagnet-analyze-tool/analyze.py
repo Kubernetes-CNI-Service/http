@@ -398,6 +398,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--host-interfaces", metavar="CSV", default=None,
         help="optional project 04-host-interfaces.csv for HCA PortGUID loose matching",
     )
+    parser.add_argument(
+        "--allow-sim-sources", dest="allow_sim_sources", action="store_true", default=False,
+        help=(
+            "允许启用 04-host-interfaces.csv 中的 oem_lom_sim / *_sim 仿真来源行。"
+            "取值格式：布尔开关。默认关闭（生产严格忽略仿真来源）；亦可通过 HTTP_ALLOW_SIM_SOURCES=1 显式启用。"
+        ),
+    )
     args = parser.parse_args(argv)
     args.batch_dir = None
     args.managed_entry = False
@@ -463,6 +470,7 @@ def forwarded_args(
     device_aliases: Path | str | None = None,
     location_json: Path | str | None = None,
     host_interfaces: Path | str | None = None,
+    allow_sim_sources: bool = False,
 ) -> list[str]:
     if iblinkinfo is None:
         iblinkinfo = is_iblinkinfo_file(snapshot)
@@ -482,6 +490,8 @@ def forwarded_args(
         forwarded.extend(["--location-json", str(location_json)])
     if host_interfaces is not None:
         forwarded.extend(["--host-interfaces", str(host_interfaces)])
+    if allow_sim_sources:
+        forwarded.append("--allow-sim-sources")
     return forwarded
 
 
@@ -547,6 +557,10 @@ def run_batch(args: argparse.Namespace) -> None:
         if payload_dir.suffix.casefold() == ".json":
             raise SystemExit("ERROR: --payload-json must be a directory in batch mode")
 
+    eff_allow_sim = bool(
+        getattr(args, "allow_sim_sources", False)
+        or os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+    )
     print(f"Batch directory: {args.batch_dir}")
     print(f"CVT workbook:    {workbook}")
     print(f"Snapshots:       {len(snapshots)}")
@@ -581,6 +595,7 @@ def run_batch(args: argparse.Namespace) -> None:
                 existing = read_report_provenance(
                     output,
                     host_interfaces=Path(eff_host_interfaces) if eff_host_interfaces else None,
+                    allow_sim_sources=eff_allow_sim,
                 )
                 wanted_profile = Path(args.port_profiles or DEFAULT_PROFILE_CATALOG).resolve()
                 if (
@@ -611,6 +626,7 @@ def run_batch(args: argparse.Namespace) -> None:
                     device_aliases=eff_aliases,
                     location_json=eff_location,
                     host_interfaces=eff_host_interfaces,
+                    allow_sim_sources=eff_allow_sim,
                 )
             )
         except SystemExit as exc:
@@ -640,6 +656,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.batch_dir:
         run_batch(args)
         return
+    eff_allow_sim = bool(
+        getattr(args, "allow_sim_sources", False)
+        or os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+    )
     workbook = Path(args.p2p)
     eff_aliases, eff_location, eff_host_interfaces = _discover_project_p2p_sidecars(
         workbook,
@@ -659,6 +679,7 @@ def main(argv: list[str] | None = None) -> None:
             device_aliases=eff_aliases,
             location_json=eff_location,
             host_interfaces=eff_host_interfaces,
+            allow_sim_sources=eff_allow_sim,
         )
     )
 

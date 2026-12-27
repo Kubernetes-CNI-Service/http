@@ -1370,6 +1370,19 @@ def _refresh_html(environment: str, *, no_p2p_convert: bool, topology_only: bool
     return 0
 
 
+def _maybe_warm_nvl_fact_cache(project: Optional[Path], scope: str, archive: Path) -> None:
+    if project is None or not archive.is_file():
+        return
+    try:
+        from monitor.tools import nvue_json_normalizer
+    except ImportError:
+        return
+    try:
+        nvue_json_normalizer.load_or_build_fact_cache(project, scope or "prod", archive)
+    except Exception as exc:
+        log(f"[FACT-CACHE] WARN: {exc}")
+
+
 def _execute_nvl_round(
     *,
     archive: Path,
@@ -1394,6 +1407,9 @@ def _execute_nvl_round(
         if not qualified:
             log(f"ERROR: unqualified NVLink collection archive ({reason}): {archive}")
             return 2
+
+        if project is not None:
+            _maybe_warm_nvl_fact_cache(project, environment, archive)
 
         resolved_link = _resolve_optional_link_csv(canonical_archive, link_csv)
         if link_csv is not None and (resolved_link is None or not resolved_link.is_file()):

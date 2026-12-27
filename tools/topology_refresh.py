@@ -70,6 +70,13 @@ IB_ARCHIVE_NAME_RE = re.compile(
     r"_(?P<file>ibdiagnet2\.tgz|iblinkinfo\.log)$"
 )
 CL_CS_SHEET_RE = re.compile(r"CL|CS", re.IGNORECASE)
+TRUSTED_HOST_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
+SIM_HOST_SOURCES = frozenset({"oem_lom_sim"})
+_SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
+_EMPTY_GUID_WORDS = frozenset({"", "na", "n/a", "none", "null", "-"})
+_GUID_HEX16_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]{16})$")
+_GUID_COLON4_RE = re.compile(r"^[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4}){3}$")
+_GUID_COLON8_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7}$")
 
 HELP_EPILOG = """
 示例：
@@ -271,7 +278,180 @@ def _acquire_refresh_locks(out_p2p_dir: Path):
         os.close(topo_fd)
 
 
-def _validate_aliases_and_host_interfaces(ctx: project_loader.ProjectContext) -> dict[str, object]:
+def _validate_host_interfaces_precheck(
+    host_csv: Path,
+    *,
+    aliases: device_identity.DeviceAliasSnapshot | None = None,
+    allow_sim_sources: bool | None = None,
+) -> dict[str, object]:
+    eff_sim = (
+        bool(allow_sim_sources)
+        if allow_sim_sources is not None
+        else (os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1")
+    )
+    host_info: dict[str, object] = {
+        "path": None,
+        "state": "missing",
+        "sha256": None,
+        "row_count": 0,
+        "has_guid_column": False,
+        "column_count": 0,
+        "allow_sim_sources": eff_sim,
+    }
+    if not os.path.lexists(host_csv):
+        return host_info
+
+    hst = host_csv.lstat()
+    if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
+        raise TopologyRefreshError(f"{project_contract.HOST_INTERFACES_FILENAME} 必须是普通文件：{host_csv}")
+    raw_text = host_csv.read_text(encoding="utf-8-sig")
+    row_cnt = 0
+    has_guid_col = False
+    col_cnt = 0
+    active_lines = [
+        (lineno, line)
+        for lineno, line in enumerate(raw_text.splitlines(), start=1)
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+    def _resolve_host_dev_key(raw_host: str) -> str:
+        h_cf = raw_host.strip().rstrip(".").casefold()
+        if aliases is not None and getattr(aliases, "alias_to_canonical", None):
+            mapped = aliases.alias_to_canonical.get(h_cf)
+            if mapped:
+                return mapped.strip().rstrip(".").casefold()
+            if "." in h_cf:
+                mapped_short = aliases.alias_to_canonical.get(h_cf.split(".", 1)[0])
+                if mapped_short:
+                    return mapped_short.strip().rstrip(".").casefold()
+        return h_cf
+
+    if active_lines:
+        hdr_lineno, hdr_line = active_lines[0]
+        hdr_cells = [str(f or "").strip().casefold() for f in next(csv.reader([hdr_line]), [])]
+        col_cnt = len(hdr_cells)
+        fields = set(hdr_cells)
+        if len(fields) != col_cnt:
+            raise TopologyRefreshError(f"{host_csv.name} 第 {hdr_lineno} 行存在重复表头列：{hdr_cells!r}")
+        has_guid_col = "guid" in fields
+        if (
+            "source" not in fields
+            or not ({"hostname", "interface", "mac"}.issubset(fields) or {"hostname", "interface", "guid"}.issubset(fields))
+        ):
+            raise TopologyRefreshError(
+                f"{host_csv.name} 第 {hdr_lineno} 行缺少必需表头列（需含 source, hostname, interface 及 mac 或 guid）"
+            )
+        src_idx = hdr_cells.index("source")
+        host_idx = hdr_cells.index("hostname")
+        iface_idx = hdr_cells.index("interface")
+        mac_idx = hdr_cells.index("mac") if "mac" in fields else -1
+        guid_idx = hdr_cells.index("guid") if has_guid_col else -1
+
+        mac_owner: dict[str, tuple[str, str, int]] = {}
+        guid_owner: dict[str, tuple[str, str, int]] = {}
+
+        for lineno, data_line in active_lines[1:]:
+            cells = next(csv.reader([data_line]), [])
+            if not any(str(c).strip() for c in cells):
+                continue
+            if len(cells) > col_cnt:
+                raise TopologyRefreshError(
+                    f"{host_csv.name} 第 {lineno} 行列数超出表头（期望至多 {col_cnt} 列，实得 {len(cells)} 列）"
+                )
+            padded = [str(c).strip() for c in cells] + [""] * (col_cnt - len(cells))
+            src_raw = padded[src_idx]
+            src_cf = src_raw.casefold()
+            host_raw = padded[host_idx]
+            iface_raw = padded[iface_idx]
+            mac_raw = padded[mac_idx] if mac_idx >= 0 else ""
+            guid_raw = padded[guid_idx] if guid_idx >= 0 else ""
+
+            if not host_raw or not iface_raw:
+                raise TopologyRefreshError(
+                    f"{host_csv.name} 第 {lineno} 行缺少必需字段 hostname 或 interface"
+                )
+
+            if src_cf in SIM_HOST_SOURCES or src_cf.endswith("_sim"):
+                if not eff_sim:
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行未授权仿真来源 source={src_raw!r}"
+                        f"（生产默认禁止 oem_lom_sim / *_sim，需显式传入 --allow-sim-sources）"
+                    )
+                if not (src_cf in SIM_HOST_SOURCES or _SIM_HOST_SOURCE_RE.fullmatch(src_cf)):
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行非法仿真来源 source={src_raw!r}"
+                    )
+            elif src_cf not in TRUSTED_HOST_SOURCES:
+                raise TopologyRefreshError(
+                    f"{host_csv.name} 第 {lineno} 行未授权 source={src_raw!r}（仅允许 {sorted(TRUSTED_HOST_SOURCES)}）"
+                )
+
+            dev_key = _resolve_host_dev_key(host_raw)
+
+            if mac_raw and mac_raw.casefold() not in device_identity.MAC_NA_WORDS:
+                try:
+                    norm_mac = device_identity.normalize_mac(mac_raw)
+                except ValueError as exc:
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行非法 MAC 地址 {mac_raw!r}"
+                    ) from exc
+                if (
+                    not norm_mac
+                    or norm_mac in {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}
+                    or (int(norm_mac[:2], 16) & 1) != 0
+                ):
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行非法全零/广播/组播 MAC 地址 {mac_raw!r}"
+                    )
+                if norm_mac in mac_owner and mac_owner[norm_mac][0] != dev_key:
+                    _, prev_host, prev_line = mac_owner[norm_mac]
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行跨设备重复 MAC {norm_mac}"
+                        f"（设备 {host_raw} 与第 {prev_line} 行设备 {prev_host} 冲突）"
+                    )
+                mac_owner.setdefault(norm_mac, (dev_key, host_raw, lineno))
+
+            if guid_raw and guid_raw.casefold() not in _EMPTY_GUID_WORDS:
+                if _GUID_COLON4_RE.fullmatch(guid_raw) or _GUID_COLON8_RE.fullmatch(guid_raw):
+                    hex_body = guid_raw.replace(":", "")
+                elif (gm := _GUID_HEX16_RE.fullmatch(guid_raw)) is not None:
+                    hex_body = gm.group(1)
+                else:
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行非法 PortGUID 格式 {guid_raw!r}（期望 0x + 16 位十六进制）"
+                    )
+                if int(hex_body, 16) == 0:
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行严禁全零 PortGUID {guid_raw!r}"
+                    )
+                norm_guid = f"0x{hex_body.lower()}"
+                if norm_guid in guid_owner and guid_owner[norm_guid][0] != dev_key:
+                    _, prev_host, prev_line = guid_owner[norm_guid]
+                    raise TopologyRefreshError(
+                        f"{host_csv.name} 第 {lineno} 行跨设备重复 PortGUID {norm_guid}"
+                        f"（设备 {host_raw} 与第 {prev_line} 行设备 {prev_host} 冲突）"
+                    )
+                guid_owner.setdefault(norm_guid, (dev_key, host_raw, lineno))
+
+            row_cnt += 1
+
+    host_info = {
+        "path": str(host_csv.resolve()),
+        "state": "present",
+        "sha256": _sha256_file(host_csv),
+        "row_count": row_cnt,
+        "has_guid_column": has_guid_col,
+        "column_count": col_cnt,
+        "allow_sim_sources": eff_sim,
+    }
+    return host_info
+
+
+def _validate_aliases_and_host_interfaces(
+    ctx: project_loader.ProjectContext,
+    *,
+    allow_sim_sources: bool | None = None,
+) -> dict[str, object]:
     fatal_reasons = {
         "invalid_header",
         "wrong_column_count",
@@ -292,53 +472,11 @@ def _validate_aliases_and_host_interfaces(ctx: project_loader.ProjectContext) ->
         )
 
     host_csv = ctx.project_dir / project_contract.HOST_INTERFACES_FILENAME
-    host_info: dict[str, object] = {
-        "path": None,
-        "state": "missing",
-        "sha256": None,
-        "row_count": 0,
-        "has_guid_column": False,
-        "column_count": 0,
-    }
-    if os.path.lexists(host_csv):
-        hst = host_csv.lstat()
-        if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
-            raise TopologyRefreshError(f"{project_contract.HOST_INTERFACES_FILENAME} 必须是普通文件：{host_csv}")
-        raw_text = host_csv.read_text(encoding="utf-8-sig")
-        row_cnt = 0
-        has_guid_col = False
-        col_cnt = 0
-        active_lines = [
-            (lineno, line)
-            for lineno, line in enumerate(raw_text.splitlines(), start=1)
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        if active_lines:
-            _hdr_lineno, hdr_line = active_lines[0]
-            hdr_cells = [str(f or "").strip().casefold() for f in next(csv.reader([hdr_line]), [])]
-            col_cnt = len(hdr_cells)
-            fields = set(hdr_cells)
-            has_guid_col = "guid" in fields
-            if not ({"hostname", "interface", "mac"}.issubset(fields) or {"hostname", "interface", "guid"}.issubset(fields)):
-                raise TopologyRefreshError(
-                    f"{host_csv.name} 缺少必需表头列（至少需含 hostname, interface, mac 或 guid）"
-                )
-            for lineno, data_line in active_lines[1:]:
-                cells = next(csv.reader([data_line]), [])
-                if len(cells) > col_cnt:
-                    raise TopologyRefreshError(
-                        f"{host_csv.name} 第 {lineno} 行列数超出表头（期望至多 {col_cnt} 列，实得 {len(cells)} 列）"
-                    )
-                row_cnt += 1
-        host_info = {
-            "path": str(host_csv.resolve()),
-            "state": "present",
-            "sha256": _sha256_file(host_csv),
-            "row_count": row_cnt,
-            "has_guid_column": has_guid_col,
-            "column_count": col_cnt,
-        }
-    return host_info
+    return _validate_host_interfaces_precheck(
+        host_csv,
+        aliases=ctx.aliases,
+        allow_sim_sources=allow_sim_sources,
+    )
 
 
 def _resolve_effective_scope(
@@ -1608,6 +1746,8 @@ def _run_local_post_collect(
     cwd: Path,
     label: str,
     record_trace: bool = True,
+    allow_sim_sources: bool = False,
+    raise_on_nonzero: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
     child_env = {
         **os.environ,
@@ -1616,6 +1756,10 @@ def _run_local_post_collect(
         "HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY": "1",
         "HTTP_TOPOLOGY_REFRESH_DEFER_HTML": "1",
     }
+    if allow_sim_sources:
+        child_env["HTTP_ALLOW_SIM_SOURCES"] = "1"
+    else:
+        child_env.pop("HTTP_ALLOW_SIM_SOURCES", None)
     t0 = time.monotonic()
     try:
         completed = subprocess.run(
@@ -1652,7 +1796,7 @@ def _run_local_post_collect(
     }
     if record_trace:
         _record_trace_subprocess(cmd, returncode=completed.returncode, elapsed_ms=elapsed_ms, name=label)
-    if completed.returncode != 0:
+    if raise_on_nonzero and completed.returncode != 0:
         tail = "\n".join((completed.stderr or completed.stdout or "").splitlines()[-12:])
         raise TopologyRefreshError(f"{label} 返回退出码 {completed.returncode}：\n{tail}")
     return completed, trace_ev
@@ -1728,7 +1872,9 @@ def _refresh_local_validation_reports(
     target_envs: Sequence[str],
     discovered_targets: Mapping[str, Sequence[tuple[str, Path]]] | None = None,
     status_dirs: Mapping[str, Path] | None = None,
-) -> dict[str, list[dict[str, object]]]:
+    allow_sim_sources: bool = False,
+    defer_raise: bool = False,
+) -> dict[str, list[dict[str, object]]] | tuple[dict[str, list[dict[str, object]]], list[str], dict[str, str], bool]:
     project_dir = ctx.project_dir
     if discovered_targets is None or status_dirs is None:
         discovered_targets, status_dirs = _discover_validation_targets(
@@ -1739,9 +1885,10 @@ def _refresh_local_validation_reports(
     ib_post_script = http_root / "infiniband/monitor/post-collect.py"
     nvl_post_script = http_root / "nvlink/monitor/post-collect.py"
 
-    def _run_domain(dom: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    def _run_domain(dom: str) -> tuple[list[dict[str, object]], list[dict[str, object]], str | None]:
         dom_reports: list[dict[str, object]] = []
         dom_traces: list[dict[str, object]] = []
+        dom_errs: list[str] = []
         st_dir = status_dirs[dom]
         for env_name, arch_path in discovered_targets.get(dom, ()):
             if dom == "eth":
@@ -1773,20 +1920,31 @@ def _refresh_local_validation_reports(
                     "--topology-only",
                 ]
             label = f"{dom}-post-collect({env_name})"
-            _comp, trace_ev = _run_local_post_collect(
-                cmd, cwd=http_root, label=label, record_trace=False
+            comp, trace_ev = _run_local_post_collect(
+                cmd,
+                cwd=http_root,
+                label=label,
+                record_trace=False,
+                allow_sim_sources=allow_sim_sources,
+                raise_on_nonzero=False,
             )
             dom_traces.append(trace_ev)
+            if comp.returncode != 0:
+                tail = "\n".join((comp.stderr or comp.stdout or "").splitlines()[-12:])
+                dom_errs.append(f"{label} 返回退出码 {comp.returncode}：\n{tail}".rstrip())
             dom_reports.append({
                 "environment": env_name,
                 "archive": str(arch_path),
+                "returncode": int(comp.returncode),
                 "latest_b": str(st_dir / "latest-b.json") if (st_dir / "latest-b.json").is_file() else None,
             })
-        return dom_reports, dom_traces
+        return dom_reports, dom_traces, ("; ".join(dom_errs) if dom_errs else None)
 
     reports: dict[str, list[dict[str, object]]] = {"eth": [], "ib": [], "nvl": []}
     active_domains = [d for d in ("eth", "ib", "nvl") if discovered_targets.get(d)]
     if not active_domains:
+        if defer_raise:
+            return reports, [], {}, True
         return reports
 
     succeeded_domains: list[str] = []
@@ -1798,10 +1956,13 @@ def _refresh_local_validation_reports(
         for dom in active_domains:
             fut = future_by_dom[dom]
             try:
-                dom_reps, dom_tr = fut.result()
-                reports[dom] = dom_reps
+                dom_reps, dom_tr, dom_err = fut.result()
                 all_traces.extend(dom_tr)
-                succeeded_domains.append(dom)
+                if dom_err is not None or any(int(r.get("returncode", 1)) != 0 for r in dom_reps):
+                    failed_errors[dom] = dom_err or f"{dom} child exited non-zero"
+                else:
+                    reports[dom] = dom_reps
+                    succeeded_domains.append(dom)
             except Exception as exc:
                 failed_errors[dom] = str(exc)
 
@@ -1815,7 +1976,11 @@ def _refresh_local_validation_reports(
             name=str(tr["name"]),
         )
 
-    if failed_errors:
+    all_rc_zero = (not failed_errors) and all(int(tr.get("returncode", 1)) == 0 for tr in all_traces)
+    if defer_raise:
+        return reports, succeeded_domains, failed_errors, all_rc_zero
+
+    if not all_rc_zero:
         err_summary = "; ".join(f"{d}: {msg}" for d, msg in failed_errors.items())
         raise PartialRefreshError(
             f"[partial_refresh_failed] 三网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
@@ -2033,11 +2198,13 @@ def run_topology_refresh(
     as_json: bool = False,
     argv: list[str] | None = None,
     http_root: str | Path | None = None,
+    allow_sim_sources: bool = False,
 ) -> int:
     """Execute sudo-free topology & host validation baseline hot refresh (`DYN-1`)."""
     started_mono = time.monotonic()
     root = Path(http_root).resolve() if http_root is not None else HTTP_ROOT.resolve()
     eff_argv = list(argv) if argv is not None else [str(Path(__file__).resolve())]
+    eff_allow_sim = bool(allow_sim_sources or os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1")
 
     try:
         resolved_proj = project_loader.resolve_project_dir(
@@ -2054,7 +2221,10 @@ def run_topology_refresh(
                 http_root=root,
                 allow_missing_subnets=True,
             )
-            host_ifaces_info = _validate_aliases_and_host_interfaces(ctx)
+            host_ifaces_info = _validate_aliases_and_host_interfaces(
+                ctx,
+                allow_sim_sources=eff_allow_sim,
+            )
             rel_doc, rel_stat = _read_current_release_readonly(ctx.project_dir)
             effective_scope, target_envs = _resolve_effective_scope(scope, ctx, rel_doc)
 
@@ -2100,26 +2270,39 @@ def run_topology_refresh(
 
             with _trace_stage("recompute_validation_reports", scope=effective_scope):
                 _emit_progress(as_json, 3, 4, "冻结输入快照并三网并行重算验证报告 (--topology-only)...")
-                validation_reports = _refresh_local_validation_reports(
+                join_result = _refresh_local_validation_reports(
                     ctx=ctx,
                     http_root=root,
                     target_envs=target_envs,
                     discovered_targets=discovered_targets,
                     status_dirs=status_dirs,
+                    allow_sim_sources=eff_allow_sim,
+                    defer_raise=True,
                 )
+                assert isinstance(join_result, tuple)
+                validation_reports, succeeded_domains, failed_errors, all_rc_zero = join_result
 
-            # Post-recompute recheck: reject mid-flight input mutation before rendering HTML or committing snapshot!
-            frozen_mid, frozen_mid_digest, aliases_after = _capture_frozen_input_snapshot(
-                project_dir=ctx.project_dir,
-                target_archives=discovered_targets,
-            )
-            if frozen_mid != frozen_before or frozen_mid_digest != frozen_digest:
-                raise PartialRefreshError(
-                    "[partial_refresh_failed] 刷新期间检测到项目拓扑/采集输入被并发修改，拒绝发布跨代混杂快照",
-                    failed_domains=[],
-                    succeeded_domains=[d for d in ("eth", "ib", "nvl") if validation_reports.get(d)],
-                    reason="inputs_mutated_during_refresh",
+                # Post-join gate: FIRST verify frozen input snapshot did not mutate AND all child rcs == 0
+                # BEFORE invoking generate-monitor-html.py or committing active-topology-snapshot.json!
+                frozen_mid, frozen_mid_digest, aliases_after = _capture_frozen_input_snapshot(
+                    project_dir=ctx.project_dir,
+                    target_archives=discovered_targets,
                 )
+                if frozen_mid != frozen_before or frozen_mid_digest != frozen_digest:
+                    raise PartialRefreshError(
+                        "[partial_refresh_failed] 刷新期间检测到项目拓扑/采集输入被并发修改，拒绝刷新 monitor.html 或发布跨代混杂快照",
+                        failed_domains=list(failed_errors),
+                        succeeded_domains=succeeded_domains,
+                        reason="inputs_mutated_during_refresh",
+                    )
+                if failed_errors or not all_rc_zero:
+                    err_summary = "; ".join(f"{d}: {msg}" for d, msg in failed_errors.items())
+                    raise PartialRefreshError(
+                        f"[partial_refresh_failed] 三网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
+                        failed_domains=list(failed_errors),
+                        succeeded_domains=succeeded_domains,
+                        reason="domain_post_collect_failed",
+                    )
 
             with _trace_stage("refresh_monitor_html", scope=effective_scope):
                 _emit_progress(as_json, 4, 4, "刷新监控面板 monitor.html 并提交同代拓扑快照...")
@@ -2266,6 +2449,18 @@ def build_parser() -> argparse.ArgumentParser:
     cli_args.reject_retired_flag(parser, "--type", "--scope")
     cli_args.add_project_arg(parser)
     cli_args.add_scope_arg(parser, choices=("auto", "all", "prod", "air"), default="auto")
+    parser.add_argument(
+        "--allow-sim-sources",
+        dest="allow_sim_sources",
+        action="store_true",
+        default=False,
+        help=(
+            "允许启用 04-host-interfaces.csv 中的 oem_lom_sim / *_sim 仿真来源行并透传 HTTP_ALLOW_SIM_SOURCES=1 给子进程。 "
+            "取值格式：布尔开关（无参数值）。 "
+            "默认行为：默认关闭，生产预检与三网重算严格拒绝仿真来源。 "
+            "约束：仅用于离线仿真测试环境，严禁在生产物理环境启用。"
+        ),
+    )
     cli_args.add_json_arg(parser)
     return parser
 
@@ -2279,6 +2474,7 @@ def main(argv: list[str] | None = None) -> int:
         scope=args.scope or "auto",
         as_json=bool(args.json),
         argv=["topology_refresh.py", *effective_argv],
+        allow_sim_sources=bool(args.allow_sim_sources),
     )
 
 

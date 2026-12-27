@@ -15,10 +15,12 @@ from pathlib import Path
 from typing import Any
 import copy, hashlib, json, math, os, re, secrets, tarfile
 
-NORMALIZER_VERSION = "v3.1.25-fact-1"
+NORMALIZER_VERSION = "v3.1.25-fact-2"
 SCHEMA_VERSION = 1
 _SCOPE_RE, _SHA256_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"), re.compile(r"^[0-9a-f]{64}$")
 _CMD_SEC_RE, _SHELL_TAIL_RE = re.compile(r"^# Execute Command:\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\s*2>/dev/null\s*(?:\|\|\s*true)?\s*$")
+_SEP_BORDER_LINE_RE = re.compile(r"^#{10,}\s*$")
+_COLLECT_FOOTER_RE = re.compile(r"(?:^|\r?\n)(?:={10,}\s*\r?\n)?#\s*Collect complete\b[\s\S]*$")
 _DEV_HDR_RE, _SW_TYPE_RE = re.compile(r"^Device:\s*(\S+)\s*$", re.MULTILINE), re.compile(r"^Switch Type:\s*([A-Za-z0-9_-]+)(?:\s*\(([^)]+)\))?", re.MULTILINE)
 _CTIME_RE = re.compile(r"^Collect Time:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s*$", re.MULTILINE)
 _MAC_SEP_RE, _MAC_HEX_RE, _NAT_RE = re.compile(r"[.:-]"), re.compile(r"^[0-9a-fA-F]{12}$"), re.compile(r"(\d+)")
@@ -418,6 +420,128 @@ def _parse_cli_if_table(text: str) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _clean_info_section_body(raw_slice: str) -> str:
+    s = _COLLECT_FOOTER_RE.sub("", raw_slice)
+    lines = s.splitlines()
+    while lines and (not lines[0].strip() or _SEP_BORDER_LINE_RE.fullmatch(lines[0].lstrip())):
+        lines.pop(0)
+    while lines and (not lines[-1].strip() or _SEP_BORDER_LINE_RE.fullmatch(lines[-1].lstrip())):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def _parse_yaml_cfg_safe(text: str) -> dict[str, Any]:
+    vrf_rts: dict[str, set[str]] = {}
+    port_fec: dict[str, str] = {}
+    nvue_if: dict[str, dict[str, Any]] = {}
+    stack: list[tuple[int, str]] = []
+    for raw_ln in text.splitlines():
+        if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
+            continue
+        nv_m = re.match(r"^\s*nv\s+set\s+(.+?)\s*$", raw_ln)
+        if nv_m:
+            toks = nv_m.group(1).split()
+            if len(toks) >= 4 and toks[0] == "interface" and "fec" in toks:
+                fi = toks.index("fec")
+                if fi + 1 < len(toks):
+                    fs = _norm_fec(toks[fi + 1])
+                    nvue_if.setdefault(toks[1], {}).setdefault("link", {})["fec"] = fs
+                    for p in _expand_sel(toks[1]):
+                        port_fec[p] = fs
+            elif len(toks) >= 5 and toks[0] == "interface" and toks[2] == "bond" and toks[3] == "member":
+                nvue_if.setdefault(toks[1], {}).setdefault("bond", {}).setdefault("member", {})[toks[4]] = {}
+            elif len(toks) >= 4 and toks[0] == "vrf" and "route-target" in toks:
+                ri = toks.index("route-target")
+                if ri + 1 < len(toks):
+                    rk = toks[ri + 1].strip("'\"")
+                    rt_s = f"{int(rk) // 60}:{int(rk) % 60}" if rk.isdigit() else rk
+                    vrf_rts.setdefault(toks[1], set()).add(rt_s)
+            continue
+        ind = len(raw_ln) - len(raw_ln.lstrip(" "))
+        stripped = re.sub(r"^-\s+", "", raw_ln.strip())
+        if ":" not in stripped:
+            continue
+        k_part, v_part = stripped.split(":", 1)
+        k_clean = k_part.strip().strip("'\"")
+        v_clean = v_part.strip()
+        while stack and stack[-1][0] >= ind:
+            stack.pop()
+        path_keys = [k for _, k in stack]
+        if k_clean == "fec" and v_clean and v_clean != "{}" and "interface" in path_keys:
+            ii = path_keys.index("interface")
+            if ii + 1 < len(path_keys):
+                sel = path_keys[ii + 1]
+                raw_v: Any = False if v_clean.casefold() == "false" else (True if v_clean.casefold() == "true" else v_clean.strip("'\""))
+                fs = _norm_fec(raw_v)
+                nvue_if.setdefault(sel, {}).setdefault("link", {})["fec"] = fs
+                for p in _expand_sel(sel):
+                    port_fec[p] = fs
+        elif "vrf" in path_keys and "route-target" in path_keys and path_keys[-1] == "route-target":
+            vi = path_keys.index("vrf")
+            if vi + 1 < len(path_keys) and k_clean:
+                rt_s = f"{int(k_clean) // 60}:{int(k_clean) % 60}" if k_clean.isdigit() else k_clean
+                vrf_rts.setdefault(path_keys[vi + 1], set()).add(rt_s)
+        elif "interface" in path_keys and "bond" in path_keys and path_keys[-1] == "member" and k_clean:
+            ii = path_keys.index("interface")
+            if ii + 1 < len(path_keys):
+                nvue_if.setdefault(path_keys[ii + 1], {}).setdefault("bond", {}).setdefault("member", {})[k_clean] = {}
+        if not v_clean or v_clean == "{}":
+            stack.append((ind, k_clean))
+    nvue_set: dict[str, Any] = {}
+    if nvue_if:
+        nvue_set["interface"] = nvue_if
+    return {
+        "vrf_route_targets_str_keys": {vn: sorted(rts, key=_nat_key) for vn, rts in vrf_rts.items() if rts},
+        "port_fec_mode": dict(sorted(port_fec.items(), key=lambda kv: _nat_key(kv[0]))),
+        "nvue_set": nvue_set,
+    }
+
+
+def _parse_cli_xcvr_detail(text: str) -> dict[str, dict[str, Any]]:
+    mods: dict[str, dict[str, Any]] = {}
+    cur_mod, cur_ch, cur_dir = "", "", ""
+    for raw_ln in text.splitlines():
+        if not raw_ln.strip() or raw_ln.lstrip().startswith(("#", "$", "=")):
+            continue
+        ind = len(raw_ln) - len(raw_ln.lstrip(" "))
+        s = raw_ln.strip()
+        if ind == 0:
+            hm = re.match(r"^(?:Port\s+)?(swp\d+(?:s\d+)?|sw\d+(?:p\d+)?|acp\d+(?:p\d+)?)\s*:?\s*$", s, re.IGNORECASE)
+            cur_mod = _mod_for_if(hm.group(1)) if hm else ""
+            cur_ch = cur_dir = ""
+            if cur_mod:
+                mods.setdefault(cur_mod, {})
+            continue
+        if not cur_mod:
+            continue
+        cm = re.match(r"^(channel[-_]\d+)\s*:?\s*$", s, re.IGNORECASE)
+        if cm:
+            cur_ch, cur_dir = cm.group(1).lower().replace("_", "-"), ""
+            mods[cur_mod].setdefault(cur_ch, {})
+            continue
+        dm = re.match(r"^(rx-power|tx-power)\s*:?\s*$", s, re.IGNORECASE)
+        if dm and cur_ch:
+            cur_dir = dm.group(1).lower()
+            mods[cur_mod][cur_ch].setdefault(cur_dir, {})
+            continue
+        if ":" not in s:
+            continue
+        k_raw, v_raw = s.split(":", 1)
+        k, v = k_raw.strip().lower(), v_raw.strip()
+        if not v:
+            if k == "temperature":
+                cur_ch = cur_dir = ""
+            continue
+        k_norm = re.sub(r"-thresh$", "-threshold", k)
+        if cur_ch and cur_dir:
+            mods[cur_mod][cur_ch][cur_dir][k_norm] = v
+        elif cur_ch:
+            mods[cur_mod][cur_ch][k_norm] = v
+        else:
+            mods[cur_mod][k_norm] = v
+    return mods
+
+
 def normalize_switch_facts(
     raw_input: str | bytes | Mapping[str, Any],
     *,
@@ -470,7 +594,12 @@ def normalize_switch_facts(
                 except ValueError:
                     pass
             ms_all = list(_CMD_SEC_RE.finditer(raw_input))
-            raw_map = {m.group(1).strip(): re.sub(r"^#{4,}\s*", "", re.sub(r"(?:\r?\n)={10,}\s*\r?\n#\s*Collect complete[\s\S]*$", "", raw_input[m.end():(ms_all[i + 1].start() if i + 1 < len(ms_all) else len(raw_input))]).strip()).strip() for i, m in enumerate(ms_all)}
+            raw_map = {
+                m.group(1).strip(): _clean_info_section_body(
+                    raw_input[m.end():(ms_all[i + 1].start() if i + 1 < len(ms_all) else len(raw_input))]
+                )
+                for i, m in enumerate(ms_all)
+            }
     elif isinstance(raw_input, Mapping):
         if raw_input.get("schema_version") == SCHEMA_VERSION and "interfaces" in raw_input and "device" in raw_input:
             return SwitchFactSnapshot.from_dict(raw_input)
@@ -510,15 +639,25 @@ def normalize_switch_facts(
     boot_ep = (eff_ep - up_s) if (boot_ep is None and eff_ep is not None and up_s is not None and eff_ep >= up_s) else boot_ep
 
     rcfg = pick("nv config show -o json", "nv config show", "config")
-    cfg_safe = _extract_cfg_safe(rcfg) if rcfg is not None else {"vrf_route_targets_str_keys": {}, "port_fec_mode": {}, "nvue_set": {}}
+    cfg_safe = (
+        _extract_cfg_safe(rcfg)
+        if rcfg is not None
+        else (_parse_yaml_cfg_safe(cmd_text["nv config show"]) if "nv config show" in cmd_text else {"vrf_route_targets_str_keys": {}, "port_fec_mode": {}, "nvue_set": {}})
+    )
 
     bonds: dict[str, list[str]] = {}
     for lk in (pick("ip -j -d link show", "ip_link") or ()) if isinstance(pick("ip -j -d link show", "ip_link"), list) else ():
         if isinstance(lk, Mapping) and lk.get("master") and lk.get("ifname"):
-            bonds.setdefault(str(lk["master"]).casefold(), []).append(str(lk["ifname"]))
+            m_cf, if_s = str(lk["master"]).casefold(), str(lk["ifname"]).strip()
+            if if_s and not any(x.casefold() == if_s.casefold() for x in bonds.setdefault(m_cf, [])):
+                bonds[m_cf].append(if_s)
     for bn, bc in (cfg_safe["nvue_set"]["interface"].items() if isinstance(cfg_safe["nvue_set"].get("interface"), Mapping) else ()):
         if isinstance(bc, Mapping) and isinstance(bc.get("bond"), Mapping) and isinstance(bc["bond"].get("member"), Mapping):
-            bonds.setdefault(str(bn).casefold(), []).extend(str(m) for m in bc["bond"]["member"].keys())
+            m_cf = str(bn).casefold()
+            for m in bc["bond"]["member"].keys():
+                if_s = str(m).strip()
+                if if_s and not any(x.casefold() == if_s.casefold() for x in bonds.setdefault(m_cf, [])):
+                    bonds[m_cf].append(if_s)
 
     mtbl = pick("nv show bridge domain br_default mac-table -o json", "mac_table") or next((cv for ck, cv in cmd_json.items() if "bridge domain" in ck and "mac-table" in ck), None)
     fdb = _extract_fdb(pick("bridge -j fdb show", "bridge_fdb"), mtbl, bonds)
@@ -529,7 +668,9 @@ def normalize_switch_facts(
             for ifn, nl in _parse_lldp_map(cmd_json[lkey]).items():
                 lldp_if.setdefault(ifn, []).extend(nl)
 
-    xr = pick("nv show platform transceiver detail -o json", "nv show platform transceiver -o json", "transceivers", "transceiver")
+    xr = pick("nv show platform transceiver detail -o json", "nv show platform transceiver -o json", "nv show platform transceiver detail", "nv show platform transceiver", "transceivers", "transceiver")
+    if xr is None and "nv show platform transceiver detail" in cmd_text:
+        xr = _parse_cli_xcvr_detail(cmd_text["nv show platform transceiver detail"]) or None
     xmods = {str(mn).strip().lower(): _parse_xcvr_mod(str(mn).strip().lower(), mb) for mn, mb in xr.items() if isinstance(mb, Mapping)} if isinstance(xr, Mapping) else {}
     rif_obj = pick("nv show interface -o json", "interfaces")
     rif_obj = _parse_cli_if_table(cmd_text["nv show interface"]) if (rif_obj is None and "nv show interface" in cmd_text) else rif_obj
@@ -635,9 +776,15 @@ def load_or_build_fact_cache(project_dir: Path | str, scope: str, archive_path: 
                 except (ValueError, TypeError):
                     pass
             for m in sorted(ms, key=lambda it: it.name.casefold()):
+                m_parts = [p.casefold() for p in Path(m.name).parts]
                 lf = Path(m.name).name
-                if lf != "collection.json" and lf.casefold().endswith((".json", ".info")) and (st := tf.extractfile(m)) is not None:
-                    sn = normalize_switch_facts(st.read(), canonical_id=re.sub(r"\.(?:json|info)$", "", lf, flags=re.IGNORECASE), collected_epoch=cep)
+                if lf.casefold() in {"collection.json", "obs-manifest.json"} or "ufm-obs" in m_parts:
+                    continue
+                if lf.casefold().endswith((".json", ".info")) and (st := tf.extractfile(m)) is not None:
+                    raw_member = st.read()
+                    if lf.casefold().endswith(".json") and not raw_member.lstrip().startswith(b"{"):
+                        continue
+                    sn = normalize_switch_facts(raw_member, canonical_id=re.sub(r"\.(?:json|info)$", "", lf, flags=re.IGNORECASE), collected_epoch=cep)
                     devs_built[sn.device["canonical_id"]] = sn
     else:
         sn = normalize_switch_facts(abytes, canonical_id=re.sub(r"\.(?:json|info)$", "", arch.name, flags=re.IGNORECASE))

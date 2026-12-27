@@ -58,7 +58,19 @@ CSV_HEADERS_9 = (*CSV_HEADERS_8, "guid")
 CSV_HEADERS = CSV_HEADERS_8
 TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 SIM_SOURCES = frozenset({"oem_lom_sim"})
-VALID_SOURCES = TRUSTED_SOURCES | SIM_SOURCES
+VALID_SOURCES = TRUSTED_SOURCES
+_SIM_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
+
+
+def _effective_allow_sim_sources(allow_sim_sources: Optional[bool] = None) -> bool:
+    if allow_sim_sources is not None:
+        return bool(allow_sim_sources)
+    return os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+
+
+def _is_sim_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s in SIM_SOURCES or _SIM_SOURCE_RE.fullmatch(s))
 
 _ZERO_MACS = frozenset({"00:00:00:00:00:00", "000000000000", "ff:ff:ff:ff:ff:ff"})
 _ZERO_IPS = frozenset({"", "0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", "na", "n/a", "none", "null", "-"})
@@ -195,10 +207,17 @@ def _validate_and_normalize_row(
     timestamp: str,
     guid: str = "",
     strict_required: bool,
+    allow_sim_sources: Optional[bool] = None,
 ) -> Optional[HostInterfaceRow]:
     src = str(source or "").strip().casefold()
-    if src not in VALID_SOURCES:
-        allowed_disp = ", ".join(sorted(VALID_SOURCES))
+    eff_allow_sim = _effective_allow_sim_sources(allow_sim_sources)
+    if src not in VALID_SOURCES and not (eff_allow_sim and _is_sim_source(src)):
+        allowed_disp = ", ".join(sorted(VALID_SOURCES | (SIM_SOURCES if eff_allow_sim else frozenset())))
+        if _is_sim_source(src) or src.endswith("_sim"):
+            raise BcmSyncError(
+                f"source 列值非法：{source!r}（生产默认禁止仿真来源 oem_lom_sim / *_sim；仅支持 {allowed_disp}，"
+                f"需显式传入 --allow-sim-sources 或 HTTP_ALLOW_SIM_SOURCES=1）"
+            )
         raise BcmSyncError(f"source 列值非法：{source!r}（仅支持 {allowed_disp}）")
     host = str(hostname or "").strip()
     iface = str(interface or "").strip()
@@ -242,6 +261,7 @@ def _parse_host_interfaces_csv_with_meta(
     text: str,
     *,
     source_label: str = HOST_INTERFACES_FILENAME,
+    allow_sim_sources: Optional[bool] = None,
 ) -> tuple[list[HostInterfaceRow], bool]:
     """Parse `04-host-interfaces.csv` (8-col or 9-col with `guid`) returning `(rows, has_guid_header)`."""
     cleaned_text = text.lstrip("\ufeff")
@@ -293,6 +313,7 @@ def _parse_host_interfaces_csv_with_meta(
                 timestamp=padded[7],
                 guid=padded[8] if has_guid_col else "",
                 strict_required=True,
+                allow_sim_sources=allow_sim_sources,
             )
         except (BcmSyncError, ValueError) as exc:
             raise BcmSyncError(f"{source_label}:{lineno}: {exc}") from exc
@@ -305,9 +326,14 @@ def parse_host_interfaces_csv_text(
     text: str,
     *,
     source_label: str = HOST_INTERFACES_FILENAME,
+    allow_sim_sources: Optional[bool] = None,
 ) -> list[HostInterfaceRow]:
     """Parse `04-host-interfaces.csv` tolerating UTF-8 BOM, comments, omitted trailing commas, and 8/9-col headers."""
-    rows, _has_guid = _parse_host_interfaces_csv_with_meta(text, source_label=source_label)
+    rows, _has_guid = _parse_host_interfaces_csv_with_meta(
+        text,
+        source_label=source_label,
+        allow_sim_sources=allow_sim_sources,
+    )
     return rows
 
 
@@ -421,7 +447,11 @@ def bcm_entities_to_rows(entities: Iterable[dict]) -> list[HostInterfaceRow]:
     )
 
 
-def _load_incoming_from_file(path: Path) -> tuple[list[HostInterfaceRow], bool, bool]:
+def _load_incoming_from_file(
+    path: Path,
+    *,
+    allow_sim_sources: Optional[bool] = None,
+) -> tuple[list[HostInterfaceRow], bool, bool]:
     """Return `(incoming_rows, is_full_bcm_snapshot, incoming_has_guid_col)`."""
     if not path.is_file():
         raise BcmSyncError(f"--from-file 指定文件不存在：{path}")
@@ -432,7 +462,11 @@ def _load_incoming_from_file(path: Path) -> tuple[list[HostInterfaceRow], bool, 
         "",
     )
     if first_non_comment.casefold().startswith("source,hostname,"):
-        csv_rows, has_guid_col = _parse_host_interfaces_csv_with_meta(raw_text, source_label=str(path))
+        csv_rows, has_guid_col = _parse_host_interfaces_csv_with_meta(
+            raw_text,
+            source_label=str(path),
+            allow_sim_sources=allow_sim_sources,
+        )
         has_only_bcm = all(r.source == "bcm" for r in csv_rows)
         return csv_rows, has_only_bcm, has_guid_col
 
@@ -715,6 +749,18 @@ def build_parser() -> argparse.ArgumentParser:
             "约束：与 --json 组合时输出结构化预演统计结果。"
         ),
     )
+    parser.add_argument(
+        "--allow-sim-sources",
+        dest="allow_sim_sources",
+        action="store_true",
+        default=False,
+        help=(
+            "允许导入或保留 oem_lom_sim / *_sim 仿真来源主机接口行。 "
+            "取值格式：布尔开关（无参数值）。 "
+            "默认行为：默认关闭，生产严格拒绝仿真来源并报 BcmSyncError。 "
+            "约束：亦可通过环境变量 HTTP_ALLOW_SIM_SOURCES=1 显式启用，仅用于离线仿真环境。"
+        ),
+    )
     cli_args.add_json_arg(parser)
     return parser
 
@@ -722,6 +768,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    eff_allow_sim = bool(args.allow_sim_sources or os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1")
 
     cli_proj = args.project_dir if args.project_dir is not None else args.project
     try:
@@ -753,12 +800,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             existing_rows, existing_has_guid_col = _parse_host_interfaces_csv_with_meta(
                 target_csv.read_text(encoding="utf-8", errors="replace"),
                 source_label=str(target_csv),
+                allow_sim_sources=eff_allow_sim,
             )
 
         incoming_has_guid_col = False
         if args.from_file is not None:
             incoming_rows, full_snapshot, incoming_has_guid_col = _load_incoming_from_file(
-                Path(args.from_file).expanduser()
+                Path(args.from_file).expanduser(),
+                allow_sim_sources=eff_allow_sim,
             )
             mode = "from-file"
         else:

@@ -1213,9 +1213,18 @@ def _invoke_hook_result_ok(result: object, *, label: str) -> None:
         return
     if result is False:
         raise ReleasePublishError(f"{label} 失败")
+    if isinstance(result, int) and not isinstance(result, bool):
+        if result != 0:
+            raise ReleasePublishError(f"{label} 失败：exit {result}")
+        return
     if isinstance(result, tuple) and len(result) >= 1 and isinstance(result[0], bool):
         if not result[0]:
             detail = str(result[1]) if len(result) > 1 else label
+            raise ReleasePublishError(f"{label} 失败：{detail}")
+        return
+    if isinstance(result, tuple) and len(result) >= 1 and isinstance(result[0], int) and not isinstance(result[0], bool):
+        if result[0] != 0:
+            detail = str(result[1]) if len(result) > 1 else f"exit {result[0]}"
             raise ReleasePublishError(f"{label} 失败：{detail}")
         return
     if isinstance(result, subprocess.CompletedProcess):
@@ -1285,6 +1294,62 @@ def _run_dhcp_syntax_precheck(
             pass
 
 
+def _resolve_authoritative_system_dhcp(
+    project_dir: Path,
+    *,
+    dhcp_enabled: bool,
+    etc_dhcp_dir: Path | None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None,
+    dhcp_service_reloader: Callable[..., Any] | None,
+) -> bool:
+    return bool(
+        dhcp_enabled
+        and etc_dhcp_dir is None
+        and dhcp_syntax_checker is None
+        and dhcp_service_reloader is None
+        and sys.platform.startswith("linux")
+        and os.geteuid() == 0
+        and project_dir.resolve().is_relative_to(HTTP_ROOT.resolve())
+        and Path("/etc/dhcp/dhcpd.conf").is_file()
+    )
+
+
+def _resolve_target_etc_dhcp_dir(
+    *,
+    etc_dhcp_dir: Path | None,
+    authoritative_system_dhcp: bool,
+) -> Path | None:
+    if etc_dhcp_dir is not None:
+        return etc_dhcp_dir
+    if authoritative_system_dhcp:
+        sys_etc = Path("/etc/dhcp")
+        if sys_etc.is_dir():
+            return sys_etc
+    return None
+
+
+def _system_dhcp_matches_candidate(
+    candidate_dhcp_dir: Path,
+    target_etc: Path | None,
+) -> bool:
+    """Verify every `DHCP_OUTPUT_NAMES` file in `target_etc` exists as a regular file matching `candidate_dhcp_dir`."""
+    if target_etc is None:
+        return True
+    if not target_etc.is_dir() or target_etc.is_symlink():
+        return False
+    for name in DHCP_OUTPUT_NAMES:
+        src = candidate_dhcp_dir / name
+        dst = target_etc / name
+        if not src.is_file() or not dst.is_file() or dst.is_symlink():
+            return False
+        try:
+            if dst.read_bytes() != src.read_bytes():
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _install_and_reload_system_dhcp(
     staged_dhcp_dir: Path,
     *,
@@ -1292,15 +1357,15 @@ def _install_and_reload_system_dhcp(
     dhcp_service_reloader: Callable[..., Any] | None,
     authoritative_system_dhcp: bool,
 ) -> bool:
-    """Atomically install DHCP outputs into `etc_dhcp_dir` (if active) and reload `isc-dhcp-server`."""
-    target_etc = etc_dhcp_dir
-    if target_etc is None and authoritative_system_dhcp:
-        sys_etc = Path("/etc/dhcp")
-        if sys_etc.is_dir():
-            target_etc = sys_etc
+    """Atomically install DHCP outputs into `etc_dhcp_dir` (if active), reload `isc-dhcp-server`, and post-verify bytes."""
+    target_etc = _resolve_target_etc_dhcp_dir(
+        etc_dhcp_dir=etc_dhcp_dir,
+        authoritative_system_dhcp=authoritative_system_dhcp,
+    )
 
     backups: dict[Path, bytes | None] = {}
     installed_any = False
+    reloaded_confirmed = False
     try:
         if target_etc is not None:
             target_etc.mkdir(parents=True, exist_ok=True)
@@ -1323,29 +1388,46 @@ def _install_and_reload_system_dhcp(
             else:
                 res = dhcp_service_reloader()
             _invoke_hook_result_ok(res, label="isc-dhcp-server 服务重载")
-            return True
-
-        if authoritative_system_dhcp and shutil.which("systemctl"):
+            reloaded_confirmed = True
+        elif authoritative_system_dhcp:
+            systemctl_bin = shutil.which("systemctl")
+            if not systemctl_bin:
+                raise ReleasePublishError("管理服务器未找到 systemctl，无法重载 isc-dhcp-server")
             active_proc = subprocess.run(
-                ["systemctl", "is-active", "--quiet", "isc-dhcp-server"],
+                [systemctl_bin, "is-active", "--quiet", "isc-dhcp-server"],
                 capture_output=True,
                 text=True,
                 timeout=15,
                 check=False,
             )
-            if active_proc.returncode == 0:
+            failed_proc = (
+                subprocess.CompletedProcess(["systemctl", "is-failed"], 1, "", "")
+                if active_proc.returncode == 0
+                else subprocess.run(
+                    [systemctl_bin, "is-failed", "--quiet", "isc-dhcp-server"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            )
+            if active_proc.returncode == 0 or failed_proc.returncode == 0:
                 reload_proc = subprocess.run(
-                    ["systemctl", "reload-or-restart", "isc-dhcp-server"],
+                    [systemctl_bin, "reload-or-restart", "isc-dhcp-server"],
                     capture_output=True,
                     text=True,
                     timeout=30,
                     check=False,
                 )
                 _invoke_hook_result_ok(reload_proc, label="systemctl reload-or-restart isc-dhcp-server")
-                return True
-        return installed_any
+                reloaded_confirmed = True
+
+        if target_etc is not None and not _system_dhcp_matches_candidate(staged_dhcp_dir, target_etc):
+            raise ReleasePublishError(f"系统 DHCP 写后校验失败：{target_etc} 文件内容与候选版本不一致")
+
+        return reloaded_confirmed or installed_any
     except BaseException:
-        # Roll back `/etc/dhcp` files on reload failure
+        # Roll back `/etc/dhcp` files on reload or post-check failure
         for dst, prev_bytes in backups.items():
             try:
                 if prev_bytes is None:
@@ -1356,6 +1438,76 @@ def _install_and_reload_system_dhcp(
             except OSError:
                 pass
         raise
+
+
+def _execute_dhcp_cutover_step(
+    project_dir: Path,
+    candidate_dhcp_dir: Path,
+    *,
+    need_system_install_reload: bool,
+    run_syntax_precheck: bool,
+    etc_dhcp_dir: Path | None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None,
+    dhcp_service_reloader: Callable[..., Any] | None,
+    authoritative_system_dhcp: bool,
+) -> bool:
+    """Shared DHCP cutover step for both initial commit and interrupted retry recovery."""
+    target_etc = _resolve_target_etc_dhcp_dir(
+        etc_dhcp_dir=etc_dhcp_dir,
+        authoritative_system_dhcp=authoritative_system_dhcp,
+    )
+    dhcp_reloaded = False
+    if need_system_install_reload:
+        if run_syntax_precheck:
+            _run_dhcp_syntax_precheck(
+                candidate_dhcp_dir,
+                dhcp_syntax_checker=dhcp_syntax_checker,
+                authoritative_system_dhcp=authoritative_system_dhcp,
+            )
+        dhcp_reloaded = _install_and_reload_system_dhcp(
+            candidate_dhcp_dir,
+            etc_dhcp_dir=etc_dhcp_dir,
+            dhcp_service_reloader=dhcp_service_reloader,
+            authoritative_system_dhcp=authoritative_system_dhcp,
+        )
+        if not _system_dhcp_matches_candidate(candidate_dhcp_dir, target_etc):
+            raise ReleasePublishError(f"系统 DHCP 写后校验失败：{target_etc} 未更新为候选新绑定")
+        if dhcp_service_reloader is not None and not dhcp_reloaded:
+            raise ReleasePublishError("isc-dhcp-server 服务重载未确认成功")
+
+    flat_dhcp = project_dir / "99-output-dhcp"
+    if flat_dhcp.is_dir() and not flat_dhcp.is_symlink():
+        for dname in DHCP_ALL_NAMES:
+            src_d = candidate_dhcp_dir / dname
+            if src_d.is_file():
+                _copy_single_link_regular(src_d, flat_dhcp / dname, mode=0o644, owner_ref=project_dir)
+    return dhcp_reloaded
+
+
+def _switch_child_latest_links(
+    project_dir: Path,
+    child_dirs_by_family: Mapping[str, Path],
+) -> None:
+    for fam, new_cdir in sorted(child_dirs_by_family.items()):
+        if not new_cdir.is_dir():
+            continue
+        sub_name = "99-output-eth" if fam == "cumulus" else "99-output-ib_nvl"
+        latest_link = project_dir / sub_name / "latest"
+        _atomic_symlink(latest_link, new_cdir.name, owner_ref=project_dir)
+
+        svc_sub = "ztp/config/cumulus/latest_yaml" if fam == "cumulus" else "ztp/config/nvos/latest_yaml"
+        for cand_root in (
+            [project_dir.parent.parent] if project_dir.parent.name == "DAY0-Prepare" else []
+        ) + [HTTP_ROOT]:
+            svc_link = cand_root / svc_sub
+            if os.path.lexists(svc_link) and svc_link.is_symlink():
+                raw_target = os.readlink(svc_link)
+                if Path(raw_target).name != "latest":
+                    try:
+                        if svc_link.resolve(strict=False).parent == new_cdir.parent:
+                            _atomic_symlink(svc_link, os.fspath(new_cdir))
+                    except OSError:
+                        pass
 
 
 def _stage_sealed_generation_dir(
@@ -1739,15 +1891,12 @@ def stage_and_publish_identity_release(
     sealed_mode = has_sealed_generation_layout(project_dir, parent_doc)
     dhcp_enabled = str(parent_doc.get("dhcp_status") or "enabled").strip().casefold() != "disabled"
 
-    authoritative_system_dhcp = bool(
-        dhcp_enabled
-        and etc_dhcp_dir is None
-        and dhcp_syntax_checker is None
-        and dhcp_service_reloader is None
-        and sys.platform.startswith("linux")
-        and os.geteuid() == 0
-        and project_dir.is_relative_to(HTTP_ROOT.resolve())
-        and Path("/etc/dhcp/dhcpd.conf").is_file()
+    authoritative_system_dhcp = _resolve_authoritative_system_dhcp(
+        project_dir,
+        dhcp_enabled=dhcp_enabled,
+        etc_dhcp_dir=etc_dhcp_dir,
+        dhcp_syntax_checker=dhcp_syntax_checker,
+        dhcp_service_reloader=dhcp_service_reloader,
     )
 
     old_rel_id = str(parent_doc.get("release_id") or "").strip()
@@ -2091,6 +2240,12 @@ def stage_and_publish_identity_release(
             )
 
         # 6) Write `0600` `99-output-ztp/.replace-journal.json` BEFORE mutating any live pointer!
+        active_csv_path = project_dir / "02-devices_config.csv"
+        original_csv_sha256 = (
+            _sha256_file(active_csv_path)
+            if active_csv_path.is_file() and not active_csv_path.is_symlink()
+            else str(((parent_doc.get("inputs") or {}).get("devices")) or "")
+        )
         txn_doc: dict[str, Any] = {
             "schema_version": 1,
             "project": project_dir.name,
@@ -2099,6 +2254,8 @@ def stage_and_publish_identity_release(
             "sealed_generation": sealed_mode,
             "dhcp_enabled": dhcp_enabled,
             "dhcp_bindings_changed": dhcp_bindings_changed,
+            "original_csv_sha256": original_csv_sha256,
+            "candidate_csv_sha256": target_csv_sha256,
             "target_csv_sha256": target_csv_sha256,
             "effective_at": eff_iso,
             "devices": [
@@ -2140,53 +2297,32 @@ def stage_and_publish_identity_release(
         cutover_started = True
 
         # Step A: Atomically replace active `02-devices_config.csv`
-        active_csv_path = project_dir / "02-devices_config.csv"
         if not active_csv_path.is_file() or active_csv_path.read_bytes() != candidate_csv_bytes:
             _atomic_write_bytes(active_csv_path, candidate_csv_bytes, mode=0o644, preserve_owner_of=active_csv_path)
         txn_doc["steps"]["devices_csv_replaced"] = True
         txn_doc["updated_at"] = eff_iso
         write_replace_transaction_journal(project_dir, txn_doc)
 
-        # Step B: DHCP flat output update + `/etc/dhcp` atomic install + `isc-dhcp-server` reload (ONLY when DHCP enabled)
+        # Step B: `/etc/dhcp` atomic install + `isc-dhcp-server` reload + post-write verify + DHCP flat output update
         dhcp_reloaded = False
         if dhcp_enabled and staged_dhcp_dir is not None and (staged_dhcp_dir / "dhcp-release-manifest.json").is_file():
-            flat_dhcp = project_dir / "99-output-dhcp"
-            if flat_dhcp.is_dir() and not flat_dhcp.is_symlink():
-                for dname in DHCP_ALL_NAMES:
-                    src_d = staged_dhcp_dir / dname
-                    if src_d.is_file():
-                        _copy_single_link_regular(src_d, flat_dhcp / dname, mode=0o644, owner_ref=project_dir)
-            if dhcp_bindings_changed:
-                dhcp_reloaded = _install_and_reload_system_dhcp(
-                    staged_dhcp_dir,
-                    etc_dhcp_dir=etc_dhcp_dir,
-                    dhcp_service_reloader=dhcp_service_reloader,
-                    authoritative_system_dhcp=authoritative_system_dhcp,
-                )
+            dhcp_reloaded = _execute_dhcp_cutover_step(
+                project_dir,
+                staged_dhcp_dir,
+                need_system_install_reload=dhcp_bindings_changed,
+                run_syntax_precheck=False,
+                etc_dhcp_dir=etc_dhcp_dir,
+                dhcp_syntax_checker=dhcp_syntax_checker,
+                dhcp_service_reloader=dhcp_service_reloader,
+                authoritative_system_dhcp=authoritative_system_dhcp,
+            )
             txn_doc["steps"]["dhcp_installed_and_reloaded"] = True
             txn_doc["updated_at"] = eff_iso
             write_replace_transaction_journal(project_dir, txn_doc)
 
         # Step C: Atomically switch child `latest` symlinks (and direct `ztp/config/*/latest_yaml` if applicable)
         if sealed_mode:
-            for fam, new_cdir in sorted(new_child_dirs.items()):
-                sub_name = "99-output-eth" if fam == "cumulus" else "99-output-ib_nvl"
-                latest_link = project_dir / sub_name / "latest"
-                _atomic_symlink(latest_link, new_cdir.name, owner_ref=project_dir)
-
-                svc_sub = "ztp/config/cumulus/latest_yaml" if fam == "cumulus" else "ztp/config/nvos/latest_yaml"
-                for cand_root in (
-                    [project_dir.parent.parent] if project_dir.parent.name == "DAY0-Prepare" else []
-                ) + [HTTP_ROOT]:
-                    svc_link = cand_root / svc_sub
-                    if os.path.lexists(svc_link) and svc_link.is_symlink():
-                        raw_target = os.readlink(svc_link)
-                        if Path(raw_target).name != "latest":
-                            try:
-                                if svc_link.resolve(strict=False).parent == new_cdir.parent:
-                                    _atomic_symlink(svc_link, os.fspath(new_cdir))
-                            except OSError:
-                                pass
+            _switch_child_latest_links(project_dir, new_child_dirs)
         txn_doc["steps"]["child_latest_switched"] = True
         txn_doc["updated_at"] = eff_iso
         write_replace_transaction_journal(project_dir, txn_doc)
@@ -2254,49 +2390,219 @@ def stage_and_publish_identity_release(
             staged_dhcp_tmp.cleanup()
 
 
+_CUTOVER_STEP_KEYS: tuple[str, ...] = (
+    "devices_csv_replaced",
+    "dhcp_installed_and_reloaded",
+    "child_latest_switched",
+    "current_selector_switched",
+    "current_release_replaced",
+    "generation_report_replaced",
+)
+
+
+def is_cutover_complete(
+    project_dir: Path,
+    txn_doc: Mapping[str, Any],
+    *,
+    etc_dhcp_dir: Path | None = None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None = None,
+    dhcp_service_reloader: Callable[..., Any] | None = None,
+) -> bool:
+    """Return True iff every Step 1 cutover step (incl. system DHCP bytes & `current` selector) is already committed."""
+    target_rel_id = str(txn_doc.get("target_release_id") or "").strip()
+    if not RELEASE_ID_20_RE.fullmatch(target_rel_id):
+        return True
+    steps = txn_doc.get("steps")
+    if not isinstance(steps, Mapping) or not all(bool(steps.get(k)) for k in _CUTOVER_STEP_KEYS):
+        return False
+
+    ztp_out = project_dir / "99-output-ztp"
+    cur_rel_path = ztp_out / "current-release.json"
+    if not cur_rel_path.is_file() or cur_rel_path.is_symlink():
+        return False
+    try:
+        cur_rel_obj = json.loads(cur_rel_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(cur_rel_obj, Mapping) or str(cur_rel_obj.get("release_id") or "") != target_rel_id:
+        return False
+
+    if txn_doc.get("sealed_generation"):
+        cur_link = ztp_out / "current"
+        if not cur_link.is_symlink() or os.readlink(cur_link) != f"generations/{target_rel_id}":
+            return False
+
+    dhcp_enabled = bool(txn_doc.get("dhcp_enabled"))
+    gen_dhcp_dir = ztp_out / "generations" / target_rel_id / "dhcp"
+    if dhcp_enabled and bool(txn_doc.get("dhcp_bindings_changed", True)) and gen_dhcp_dir.is_dir():
+        auth_dhcp = _resolve_authoritative_system_dhcp(
+            project_dir,
+            dhcp_enabled=dhcp_enabled,
+            etc_dhcp_dir=etc_dhcp_dir,
+            dhcp_syntax_checker=dhcp_syntax_checker,
+            dhcp_service_reloader=dhcp_service_reloader,
+        )
+        target_etc = _resolve_target_etc_dhcp_dir(
+            etc_dhcp_dir=etc_dhcp_dir,
+            authoritative_system_dhcp=auth_dhcp,
+        )
+        if not _system_dhcp_matches_candidate(gen_dhcp_dir, target_etc):
+            return False
+
+    return True
+
+
+def verify_incomplete_cutover_csv_guard(
+    project_dir: Path,
+    txn_doc: Mapping[str, Any],
+    *,
+    etc_dhcp_dir: Path | None = None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None = None,
+    dhcp_service_reloader: Callable[..., Any] | None = None,
+) -> None:
+    """Block retry if an interrupted cutover's active `02-devices_config.csv` was externally modified to a 3rd version."""
+    target_rel_id = str(txn_doc.get("target_release_id") or "").strip()
+    if not RELEASE_ID_20_RE.fullmatch(target_rel_id):
+        return
+    if is_cutover_complete(
+        project_dir,
+        txn_doc,
+        etc_dhcp_dir=etc_dhcp_dir,
+        dhcp_syntax_checker=dhcp_syntax_checker,
+        dhcp_service_reloader=dhcp_service_reloader,
+    ):
+        return
+
+    ztp_out = project_dir / "99-output-ztp"
+    gen_dir = ztp_out / "generations" / target_rel_id
+    frozen_csv = gen_dir / "inputs/devices"
+
+    orig_sha = str(txn_doc.get("original_csv_sha256") or "").strip().lower()
+    cand_sha = str(txn_doc.get("candidate_csv_sha256") or txn_doc.get("target_csv_sha256") or "").strip().lower()
+    if not cand_sha and frozen_csv.is_file():
+        cand_sha = _sha256_file(frozen_csv)
+    if not orig_sha:
+        old_rel_id = str(txn_doc.get("old_release_id") or "").strip()
+        old_frozen_csv = ztp_out / "generations" / old_rel_id / "inputs/devices" if old_rel_id else None
+        if old_frozen_csv is not None and old_frozen_csv.is_file():
+            orig_sha = _sha256_file(old_frozen_csv)
+
+    allowed_shas = {s for s in (orig_sha, cand_sha) if HEX64_RE.fullmatch(s)}
+    if not allowed_shas:
+        return
+
+    active_csv = project_dir / "02-devices_config.csv"
+    if not active_csv.is_file() or active_csv.is_symlink():
+        raise ReleasePublishError(f"续跑恢复冲突阻断：活动设备清单缺失或不是普通文件：{active_csv}")
+
+    live_sha = _sha256_bytes(active_csv.read_bytes())
+    if live_sha not in allowed_shas:
+        raise ReleasePublishError(
+            "续跑恢复冲突阻断：中断期间活动 02-devices_config.csv 已被外部修改为第三版内容 "
+            f"(live_sha256={live_sha[:16]}..., original_csv_sha256={orig_sha[:16] or '-'}..., "
+            f"candidate_csv_sha256={cand_sha[:16] or '-'}...)，禁止静默覆盖；请先恢复 02-devices_config.csv 后重试"
+        )
+
+
 def resume_incomplete_cutover_if_needed(
     project_dir: Path,
     txn_doc: dict[str, Any],
     *,
     eff_iso: str,
+    etc_dhcp_dir: Path | None = None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None = None,
+    dhcp_service_reloader: Callable[..., Any] | None = None,
 ) -> str | None:
     """Finish any partially-committed cutover pointers from an interrupted `.replace-journal.json`."""
+    project_dir = project_dir.resolve()
     target_rel_id = str(txn_doc.get("target_release_id") or "").strip()
     if not RELEASE_ID_20_RE.fullmatch(target_rel_id):
         return None
+    if is_cutover_complete(
+        project_dir,
+        txn_doc,
+        etc_dhcp_dir=etc_dhcp_dir,
+        dhcp_syntax_checker=dhcp_syntax_checker,
+        dhcp_service_reloader=dhcp_service_reloader,
+    ):
+        return None
+
+    verify_incomplete_cutover_csv_guard(
+        project_dir,
+        txn_doc,
+        etc_dhcp_dir=etc_dhcp_dir,
+        dhcp_syntax_checker=dhcp_syntax_checker,
+        dhcp_service_reloader=dhcp_service_reloader,
+    )
+
     ztp_out = project_dir / "99-output-ztp"
     gen_dir = ztp_out / "generations" / target_rel_id
     steps = txn_doc.setdefault("steps", {})
+    if not (txn_doc.get("sealed_generation") and gen_dir.is_dir()):
+        return None
 
-    if txn_doc.get("sealed_generation") and gen_dir.is_dir():
+    dhcp_enabled = bool(txn_doc.get("dhcp_enabled"))
+    authoritative_system_dhcp = _resolve_authoritative_system_dhcp(
+        project_dir,
+        dhcp_enabled=dhcp_enabled,
+        etc_dhcp_dir=etc_dhcp_dir,
+        dhcp_syntax_checker=dhcp_syntax_checker,
+        dhcp_service_reloader=dhcp_service_reloader,
+    )
+    target_etc = _resolve_target_etc_dhcp_dir(
+        etc_dhcp_dir=etc_dhcp_dir,
+        authoritative_system_dhcp=authoritative_system_dhcp,
+    )
+
+    try:
         frozen_csv = gen_dir / "inputs/devices"
         active_csv = project_dir / "02-devices_config.csv"
         if frozen_csv.is_file() and (not active_csv.is_file() or active_csv.read_bytes() != frozen_csv.read_bytes()):
             _copy_single_link_regular(frozen_csv, active_csv, mode=0o644, owner_ref=active_csv)
         steps["devices_csv_replaced"] = True
+        txn_doc["updated_at"] = eff_iso
+        write_replace_transaction_journal(project_dir, txn_doc)
 
-        if txn_doc.get("dhcp_enabled") and (gen_dir / "dhcp").is_dir():
-            flat_dhcp = project_dir / "99-output-dhcp"
-            if flat_dhcp.is_dir() and not flat_dhcp.is_symlink():
-                for dname in DHCP_ALL_NAMES:
-                    src_d = gen_dir / "dhcp" / dname
-                    if src_d.is_file():
-                        _copy_single_link_regular(src_d, flat_dhcp / dname, mode=0o644, owner_ref=project_dir)
+        gen_dhcp_dir = gen_dir / "dhcp"
+        if dhcp_enabled and gen_dhcp_dir.is_dir():
+            dhcp_bindings_changed = bool(txn_doc.get("dhcp_bindings_changed", True))
+            need_sys_dhcp = dhcp_bindings_changed and (
+                not bool(steps.get("dhcp_installed_and_reloaded"))
+                or not _system_dhcp_matches_candidate(gen_dhcp_dir, target_etc)
+            )
+            _execute_dhcp_cutover_step(
+                project_dir,
+                gen_dhcp_dir,
+                need_system_install_reload=need_sys_dhcp,
+                run_syntax_precheck=need_sys_dhcp,
+                etc_dhcp_dir=etc_dhcp_dir,
+                dhcp_syntax_checker=dhcp_syntax_checker,
+                dhcp_service_reloader=dhcp_service_reloader,
+                authoritative_system_dhcp=authoritative_system_dhcp,
+            )
             steps["dhcp_installed_and_reloaded"] = True
+            txn_doc["updated_at"] = eff_iso
+            write_replace_transaction_journal(project_dir, txn_doc)
 
-        for fam, rel_cdir in (txn_doc.get("new_child_dirs") or {}).items():
-            cdir = project_dir / str(rel_cdir)
-            if cdir.is_dir():
-                sub_name = "99-output-eth" if fam == "cumulus" else "99-output-ib_nvl"
-                _atomic_symlink(project_dir / sub_name / "latest", cdir.name, owner_ref=project_dir)
+        child_map = {
+            fam: project_dir / str(rel_cdir)
+            for fam, rel_cdir in (txn_doc.get("new_child_dirs") or {}).items()
+        }
+        _switch_child_latest_links(project_dir, child_map)
         steps["child_latest_switched"] = True
+        txn_doc["updated_at"] = eff_iso
+        write_replace_transaction_journal(project_dir, txn_doc)
 
         _atomic_symlink(ztp_out / "current", f"generations/{target_rel_id}", owner_ref=project_dir)
         steps["current_selector_switched"] = True
+        txn_doc["updated_at"] = eff_iso
+        write_replace_transaction_journal(project_dir, txn_doc)
 
         frozen_parent = (gen_dir / "current-release.json").read_bytes()
         _atomic_write_bytes(ztp_out / "current-release.json", frozen_parent, mode=0o644, preserve_owner_of=project_dir)
         steps["current_release_replaced"] = True
+        txn_doc["updated_at"] = eff_iso
+        write_replace_transaction_journal(project_dir, txn_doc)
 
         parent_obj = json.loads(frozen_parent.decode("utf-8"), parse_constant=_reject_json_nan)
         outer_rep_b, _ = _prepare_outer_generation_report_bytes(project_dir, parent_doc=parent_obj)
@@ -2304,6 +2610,19 @@ def resume_incomplete_cutover_if_needed(
             _atomic_write_bytes(ztp_out / "generation-report.json", outer_rep_b, mode=0o644, preserve_owner_of=project_dir)
             steps["generation_report_replaced"] = True
 
+        txn_doc.pop("last_error", None)
+        if bool(steps.get("post_cutover_cleanup_completed")):
+            txn_doc["status"] = "completed"
+            txn_doc["completed_at"] = eff_iso
         txn_doc["updated_at"] = eff_iso
         write_replace_transaction_journal(project_dir, txn_doc)
-    return target_rel_id
+        return target_rel_id
+    except BaseException as exc:
+        txn_doc["status"] = "failed_retryable"
+        txn_doc["last_error"] = str(exc)
+        txn_doc["updated_at"] = eff_iso
+        try:
+            write_replace_transaction_journal(project_dir, txn_doc)
+        except OSError:
+            pass
+        raise

@@ -213,6 +213,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--host-interfaces", metavar="CSV", default=None,
         help="optional project 04-host-interfaces.csv for HCA PortGUID loose matching",
     )
+    parser.add_argument(
+        "--allow-sim-sources", dest="allow_sim_sources", action="store_true", default=False,
+        help=(
+            "允许启用 04-host-interfaces.csv 中的 oem_lom_sim / *_sim 仿真来源行。"
+            "取值格式：布尔开关。默认关闭（生产严格忽略仿真来源）；亦可通过 HTTP_ALLOW_SIM_SOURCES=1 显式启用。"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.collected_epoch is not None and not math.isfinite(args.collected_epoch):
         parser.error("--collected-epoch must be a finite number")
@@ -683,6 +690,10 @@ def _warn_if_unpacked_xdr_missing_aports(actual_input: Path, ibdir: Path, plan: 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    eff_allow_sim = bool(
+        getattr(args, "allow_sim_sources", False)
+        or os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+    )
     actual_input = Path(args.iblinkinfo or args.ibdiagnet).expanduser().resolve()
     actual_format = "iblinkinfo" if args.iblinkinfo else "ibdiagnet"
     p2p_path = Path(args.p2p)
@@ -727,6 +738,7 @@ def main(argv: list[str] | None = None) -> None:
                 profile_catalog,
                 cvt=p2p_path,
                 host_interfaces=host_interfaces_path,
+                allow_sim_sources=eff_allow_sim,
             )
             from topology_rules import load_inventory_sections, resolve_inventory_device_type
             sections = load_inventory_sections(Path(cvt_record["sources"]["inventory"]["resolved_path"]))
@@ -789,6 +801,7 @@ def main(argv: list[str] | None = None) -> None:
                     collected_epoch=args.collected_epoch,
                     aliases=aliases,
                     host_interfaces=eff_hi_for_match,
+                    allow_sim_sources=eff_allow_sim,
                 )
         else:
             print(f"Loading ibdiagnet input: {actual_input} ...")
@@ -805,6 +818,7 @@ def main(argv: list[str] | None = None) -> None:
                         collected_epoch=args.collected_epoch,
                         aliases=aliases,
                         host_interfaces=eff_hi_for_match,
+                        allow_sim_sources=eff_allow_sim,
                     )
 
         compared = compare_links(
@@ -815,6 +829,7 @@ def main(argv: list[str] | None = None) -> None:
             cvt_data=plan.cvt_data,
             host_interfaces=eff_hi_for_match,
             switch_guids=actual.switch_guids,
+            allow_sim_sources=eff_allow_sim,
         )
         if payload_records is not None:
             enrich_cvt_circuits_with_attribution(payload_records, plan, compared, aliases=aliases)
@@ -875,6 +890,7 @@ def main(argv: list[str] | None = None) -> None:
                     profile_catalog,
                     expected_inputs=expected_inputs,
                     host_interfaces=host_interfaces_path,
+                    allow_sim_sources=eff_allow_sim,
                 )
         except BaseException:
             if not output_existed:

@@ -358,6 +358,264 @@ class V3125NormalizerAndProjectionLayerTests(unittest.TestCase):
             self.assertTrue(hit.cache_hit)
             self.assertEqual(["65000:3"], hit.devices["eth-leaf01"].config_projection_safe["vrf_route_targets_str_keys"]["TENANT_A"])
 
+    def test_real_sw_info_sh_multisection_border_stripping_fact_cache_post_collect_and_projection_closed_loop(self) -> None:
+        """Codex R27 §四.2: Real `sw-info.sh` `.info` -> `.tar.gz` -> `load_or_build_fact_cache` + `post-collect.py` -> 0 JSON failures -> `legacy_projection_adapter`."""
+        sw_info_sh = ROOT / "ethernet/monitor/sw-info.sh"
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base(), prefix="v3125-swinfo-e2e-") as tmp:
+            base = Path(tmp).resolve()
+            stub_bin = base / "stub-bin"
+            tmp_run = base / "tmp-run"
+            bond_dir = base / "bonding"
+            work_sw = base / "work-sw"
+            for d in (stub_bin, tmp_run, bond_dir, work_sw):
+                d.mkdir(parents=True, exist_ok=True)
+
+            def _write_stub(path: Path, body: str) -> None:
+                path.write_text(body, encoding="utf-8")
+                path.chmod(0o755)
+
+            if_json = json.dumps({
+                "swp1": {
+                    "type": "swp",
+                    "link": {
+                        "admin-status": "up",
+                        "oper-status": "up",
+                        "speed": "400G",
+                        "mtu": 9216,
+                        "carrier-transitions": 1,
+                        "oper-status-last-change": "2026-12-27 01:00:00",
+                        "phy": {"effective-ber": "1e-16", "effective-errors": 0},
+                        "stats": {"ecn-marked-packets": 3, "pfc-rx": 0, "pfc-tx": 2},
+                    },
+                },
+                "swp2": {
+                    "type": "swp",
+                    "link": {"admin-status": "up", "oper-status": "down", "speed": "400G", "mtu": 9216},
+                },
+                "swp3": {
+                    "type": "swp",
+                    "link": {"admin-status": "up", "oper-status": "up", "speed": "100G", "mtu": 9216},
+                },
+            })
+            cfg_json = json.dumps([
+                {
+                    "set": {
+                        "vrf": {
+                            "TENANT_A": {
+                                "router": {
+                                    "bgp": {
+                                        "address-family": {
+                                            "ipv4-unicast": {
+                                                "route-export": {"to-evpn": {"route-target": {"65000:3": {}}}}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "interface": {
+                            "swp1-2": {"link": {"fec": False}},
+                            "bond1": {"bond": {"member": {"swp3": {}}}},
+                        },
+                    }
+                }
+            ])
+            xcvr_text = (
+                "swp2:\n"
+                "  vendor: NVIDIA\n"
+                "  part-number: MMA4Z00-NS400\n"
+                "  serial-number: MT2612X00999\n"
+                "  status: Inserted\n"
+                "  temperature: 61.5 C\n"
+                "  high-alarm-threshold: 75.0 C\n"
+                "  channel-1:\n"
+                "    rx-power:\n"
+                "      power: 0.00 mW / -inf dBm\n"
+                "      rx-los: true\n"
+                "      low-alarm-threshold: 0.10 mW / -10.0 dBm\n"
+                "    tx-power:\n"
+                "      power: 1.25 mW / 0.97 dBm\n"
+            )
+            lldp_json = json.dumps({
+                "lldp": {
+                    "interface": [
+                        {
+                            "swp1": {
+                                "chassis": {"gpu-sharon-01": {"id": {"type": "mac", "value": "02:11:22:33:44:11"}, "descr": "Ubuntu"}},
+                                "port": {"id": {"type": "ifname", "value": "eth0"}},
+                                "rid": "1",
+                            }
+                        }
+                    ]
+                }
+            })
+            fdb_json = json.dumps([
+                {"ifname": "swp1", "mac": "02:aa:bb:cc:dd:11", "vlan": 100, "state": "reachable"},
+                {"ifname": "bond1", "mac": "02:aa:bb:cc:dd:33", "vlan": 200, "state": "reachable"},
+                {"ifname": "swp1", "mac": "01:00:5e:00:00:01", "vlan": 100, "state": "reachable"},
+                {"ifname": "vxlan48", "mac": "02:aa:bb:cc:dd:88", "dst": "10.0.0.9"},
+            ])
+            ip_link_json = json.dumps([
+                {"ifname": "swp3", "master": "bond1", "operstate": "UP"},
+            ])
+
+            payloads_dir = base / "payloads"
+            payloads_dir.mkdir()
+            (payloads_dir / "if.json").write_text(if_json + "\n", encoding="utf-8")
+            (payloads_dir / "cfg.json").write_text(cfg_json + "\n", encoding="utf-8")
+            (payloads_dir / "xcvr.txt").write_text(xcvr_text, encoding="utf-8")
+            (payloads_dir / "lldp.json").write_text(lldp_json + "\n", encoding="utf-8")
+            (payloads_dir / "fdb.json").write_text(fdb_json + "\n", encoding="utf-8")
+            (payloads_dir / "ip_link.json").write_text(ip_link_json + "\n", encoding="utf-8")
+
+            _write_stub(stub_bin / "hostname", "#!/bin/sh\necho eth-sharon-leaf01\n")
+            _write_stub(
+                stub_bin / "nv",
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                '  "show platform") printf "system-type  SN5600\\nserial-number  MT2600SHARON01\\n" ;;\n'
+                '  "show platform -o json") printf "{\\"system-type\\":\\"SN5600\\",\\"product-name\\":\\"SN5600\\",\\"software-version\\":\\"5.11.0\\"}\\n" ;;\n'
+                '  "show system version -o json") printf "{\\"os-version\\":\\"5.11.0\\",\\"uptime\\":7200}\\n" ;;\n'
+                f'  "show interface -o json") cat "{payloads_dir / "if.json"}" ;;\n'
+                f'  "config show") cat "{payloads_dir / "cfg.json"}" ;;\n'
+                f'  "show platform transceiver detail") cat "{payloads_dir / "xcvr.txt"}" ;;\n'
+                '  "show lldp -o json") printf "{\\"interface\\":{}}\\n" ;;\n'
+                '  "show bridge domain br_default mac-table -o json") printf "{}\\n" ;;\n'
+                '  *"-o json") printf "{\\"ok\\":true}\\n" ;;\n'
+                '  *) printf "Interface       Admin Status  Oper Status   Speed  MTU   Type  Remote Host      Remote Port  Summary\\n--------------  ------------  ------------  -----  ----  ----  ---------------  -----------  -------\\nswp1            up            up            400G   9216  swp   gpu-sharon-01    eth0         \\n" ;;\n'
+                'esac\n',
+            )
+            _write_stub(
+                stub_bin / "ip",
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                f'  "-j -d link show") cat "{payloads_dir / "ip_link.json"}" ;;\n'
+                '  "-o link show type vrf") printf "4: TENANT_A: <UP>\\n" ;;\n'
+                '  "vrf list") printf "Name      Table\\n--------  -----\\nTENANT_A  1001\\n" ;;\n'
+                '  *"-j"*) printf "[]\\n" ;;\n'
+                '  *) printf "eth0             UP             02:00:00:10:00:11 <BROADCAST,MULTICAST,UP,LOWER_UP>\\n" ;;\n'
+                'esac\n',
+            )
+            _write_stub(
+                stub_bin / "bridge",
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                f'  "-j fdb show") cat "{payloads_dir / "fdb.json"}" ;;\n'
+                '  *) printf "02:aa:bb:cc:dd:11 dev swp1 vlan 100 master br_default\\n" ;;\n'
+                'esac\n',
+            )
+            _write_stub(stub_bin / "lldpcli", f'#!/bin/sh\ncat "{payloads_dir / "lldp.json"}"\n')
+            for simple_cmd in ("clagctl", "timedatectl", "df", "free", "top", "uptime"):
+                _write_stub(stub_bin / simple_cmd, "#!/bin/sh\necho 'up 2 hours'\n")
+
+            run_res = subprocess.run(
+                ["/bin/bash", str(sw_info_sh), "--category", "all", "--json-fast"],
+                cwd=work_sw,
+                env={
+                    "PATH": f"{stub_bin}:/usr/bin:/bin",
+                    "TMPDIR": str(tmp_run),
+                    "PROC_NET_BONDING_DIR": str(bond_dir),
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, run_res.returncode, run_res.stderr)
+            info_file = work_sw / "monitor/eth-sharon-leaf01.info"
+            self.assertTrue(info_file.is_file())
+            raw_info_bytes = info_file.read_bytes()
+            self.assertIn(b"####################################################\n# Execute Command: bridge -j fdb show\n####################################################", raw_info_bytes)
+
+            proj = base / "proj"
+            eth_arch = _write_tar_gz(
+                proj / "99-output-monitor/ethernet/eth-info/20261227-0100-prod.tar.gz",
+                {
+                    "collection.json": json.dumps({
+                        "environment": "prod",
+                        "collected_at": "2026-12-27T01:00:00Z",
+                        "device_count": 1,
+                        "planned_devices": ["eth-sharon-leaf01"],
+                    }).encode("utf-8"),
+                    "eth-sharon-leaf01.info": raw_info_bytes,
+                },
+            )
+
+            # 1st load_or_build_fact_cache builds 0600 cache; 2nd call hits cache!
+            built = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", eth_arch)
+            self.assertFalse(built.cache_hit)
+            self.assertTrue(built.cache_path.is_file())
+            self.assertEqual(0o600, stat.S_IMODE(built.cache_path.stat().st_mode))
+
+            hit = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", eth_arch)
+            self.assertTrue(hit.cache_hit)
+
+            snap = hit.devices["eth-sharon-leaf01"]
+            # ZERO false-positive JSON failures across all 11+ JSON sections and `bridge -j fdb show`!
+            self.assertEqual([], snap.collection_quality["failed_commands"])
+            self.assertIn("swp1", snap.interfaces)
+            self.assertIn("swp2", snap.interfaces)
+            self.assertEqual("400G", snap.interfaces["swp1"]["speed"])
+            self.assertEqual("gpu-sharon-01", snap.interfaces["swp1"]["lldp_neighbors"][0]["remote_host"])
+            # Optical transceiver DOM extracted from `nv show platform transceiver detail`
+            self.assertTrue(snap.interfaces["swp2"]["transceiver"]["present"])
+            self.assertEqual(61.5, snap.interfaces["swp2"]["transceiver"]["temperature_c"])
+            self.assertTrue(snap.interfaces["swp2"]["transceiver"]["native_flags"]["alarm"])
+            # Config & SharonAI-style `bridge -j fdb show` extracted cleanly
+            self.assertEqual({"TENANT_A": ["65000:3"]}, snap.config_projection_safe["vrf_route_targets_str_keys"])
+            self.assertEqual({"swp1": "off", "swp2": "off"}, snap.config_projection_safe["port_fec_mode"])
+            self.assertEqual(
+                [
+                    {"port": "swp1", "mac": "02:aa:bb:cc:dd:11", "vlan": 100, "source": "bridge_fdb_json"},
+                    {"port": "swp3", "mac": "02:aa:bb:cc:dd:33", "vlan": 200, "source": "bridge_fdb_json"},
+                ],
+                snap.bridge_fdb,
+            )
+
+            # Layer-3 `legacy_projection_adapter` closed loop + rendered `.info` round-trip!
+            lldp_obs = legacy_projection_adapter.project_to_lldp_observations(snap)
+            self.assertEqual(1, len(lldp_obs))
+            self.assertEqual("gpu-sharon-01", lldp_obs[0]["remote_host"])
+            fb_map = legacy_projection_adapter.project_to_feedback_config_map(snap)
+            self.assertEqual("off", fb_map["interface"]["swp1"]["link"]["fec"])
+            link_rows = legacy_projection_adapter.project_to_legacy_link_csv_rows(snap)
+            self.assertTrue(any(r["Interface"] == "swp1" and r["Peer"] == "gpu-sharon-01" for r in link_rows))
+            rendered_info = legacy_projection_adapter.project_to_legacy_info_sections(snap).render_info_text()
+            roundtrip_snap = nvue_json_normalizer.normalize_switch_facts(rendered_info, canonical_id="eth-sharon-leaf01")
+            self.assertEqual([], roundtrip_snap.collection_quality["failed_commands"])
+
+            # Verify `{ethernet,infiniband,nvlink}/monitor/post-collect.py` fact-cache wiring (including pure legacy text `.info` without JSON!)
+            eth_post_mod = _load_script_module("v3125_eth_post_fc", ROOT / "ethernet/monitor/post-collect.py")
+            ib_post_mod = _load_script_module("v3125_ib_post_fc", ROOT / "infiniband/monitor/post-collect.py")
+            nvl_post_mod = _load_script_module("v3125_nvl_post_fc", ROOT / "nvlink/monitor/post-collect.py")
+
+            proj2 = base / "proj-legacy-and-3net"
+            pure_legacy_info = (
+                "====================================================\n"
+                "Device:       legacy-sw01\n"
+                "Switch Type:  NVLINK (MNV3100)\n"
+                "Collect Time: 2026-12-27 01:05:00\n"
+                "====================================================\n\n"
+                "####################################################\n"
+                "# Execute Command: nv show platform\n"
+                "####################################################\n"
+                "system-type  MNV3100\n\n"
+                "====================================================\n"
+                "# Collect complete\n"
+                "====================================================\n"
+            ).encode("utf-8")
+            e_arch = _write_tar_gz(proj2 / "99-output-monitor/ethernet/eth-info/20261227-0105-prod.tar.gz", {"eth-sharon-leaf01.info": raw_info_bytes})
+            i_arch = _write_tar_gz(proj2 / "99-output-monitor/infiniband/ib-info/20261227-0105.tar.gz", {"ib-leaf01.info": pure_legacy_info})
+            n_arch = _write_tar_gz(proj2 / "99-output-monitor/nvlink/nvsw-info/20261227-0105-prod.tar.gz", {"legacy-sw01.info": pure_legacy_info})
+
+            eth_post_mod._maybe_warm_eth_fact_cache(proj2, "prod", e_arch)
+            ib_post_mod._maybe_warm_ib_fact_cache(proj2, "prod", None)
+            nvl_post_mod._maybe_warm_nvl_fact_cache(proj2, "prod", n_arch)
+
+            for check_arch in (e_arch, i_arch, n_arch):
+                cached = nvue_json_normalizer.load_or_build_fact_cache(proj2, "prod", check_arch)
+                self.assertTrue(cached.cache_hit, f"expected post-collect fact-cache hit for {check_arch.name}")
+
 
 class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
     """Contract 2 (`R25-20`, `R25-35`, `R25-36`, Codex R26 §二.1): IB `.aports`/`.pm_agg` guards & PortGUID `Loose_Matching_Links`."""
@@ -722,6 +980,342 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
         self.assertEqual(0, batch_recompute.returncode, batch_recompute.stdout + batch_recompute.stderr)
         self.assertIn("[STALE]", batch_recompute.stdout)
         self.assertNotIn("[SKIPPED]", batch_recompute.stdout)
+
+    def test_ib_new_format_down_links_missing_loose_matching_links_rejected_by_provenance(self) -> None:
+        """Codex R27 §五.1: IB workbook with `Down_Links` MUST carry `Loose_Matching_Links` (with header row); legacy `Missing_Links` stays allowed."""
+        cvt_path = self.workdir / "prov-sheet-cvt.xlsx"
+        _write_xlsx_workbook(cvt_path, [("Nodes", [("NodeName",)]), ("Links", [("A-Node",)])])
+        _write_cvt_sidecar(cvt_path, self.workdir, inventory_text="[IB-SW]\new-*\n")
+        actual_log = self.workdir / "sample_iblinkinfo.log"
+        actual_log.write_text("Switch: 0x0200000000001001 ew-leaf01:\n", encoding="utf-8")
+        profile_csv = ROOT / "tools/ibdiagnet-analyze-tool/config/port_profiles.csv"
+
+        # 1) Valid new-format workbook (`Down_Links` + `Loose_Matching_Links` with header and 0 data rows) passes!
+        valid_new = self.workdir / "valid-new-report.xlsx"
+        _write_xlsx_workbook(
+            valid_new,
+            [
+                ("Summary", [("Metric", "Value"), ("Down", 0)]),
+                ("Loose_Matching_Links", [("ID", "SU/POD", "SrcDevice", "SrcPort", "Expected_DstDevice", "Expected_DstPort")]),
+                ("Down_Links", [("ID", "SU/POD", "SrcDevice", "SrcPort", "Expected_DstDevice", "Expected_DstPort")]),
+                ("Miswired_Links", [("ID", "SU/POD", "SrcDevice", "SrcPort", "Expected_DstDevice", "Expected_DstPort")]),
+            ],
+        )
+        ib_topology_provenance._check_report_sheets(valid_new)
+        ib_topology_provenance.write_report_provenance(valid_new, cvt_path, actual_log, profile_csv)
+        self.assertEqual("ib-report-provenance-v1", ib_topology_provenance.read_report_provenance(valid_new)["schema"])
+
+        # 2) Delete `Loose_Matching_Links` from a new-format workbook with `Down_Links` -> MUST raise `ProvenanceError`!
+        wb_tampered = openpyxl.load_workbook(valid_new)
+        try:
+            del wb_tampered["Loose_Matching_Links"]
+            wb_tampered.save(valid_new)
+        finally:
+            wb_tampered.close()
+        with self.assertRaises(ib_topology_provenance.ProvenanceError):
+            ib_topology_provenance._check_report_sheets(valid_new)
+        with self.assertRaises(ib_topology_provenance.ProvenanceError):
+            ib_topology_provenance.read_report_provenance(valid_new)
+        no_loose = self.workdir / "missing-loose-sheet-report.xlsx"
+        shutil.copy2(valid_new, no_loose)
+        with self.assertRaises(ib_topology_provenance.ProvenanceError):
+            ib_topology_provenance.write_report_provenance(no_loose, cvt_path, actual_log, profile_csv)
+
+        # 3) `Loose_Matching_Links` exists as an empty worksheet with NO header row -> MUST raise `ProvenanceError`!
+        headerless_loose = self.workdir / "headerless-loose-report.xlsx"
+        _write_xlsx_workbook(
+            headerless_loose,
+            [
+                ("Summary", [("Metric", "Value")]),
+                ("Loose_Matching_Links", []),
+                ("Down_Links", [("ID", "SrcDevice")]),
+                ("Miswired_Links", [("ID", "SrcDevice")]),
+            ],
+        )
+        with self.assertRaises(ib_topology_provenance.ProvenanceError):
+            ib_topology_provenance._check_report_sheets(headerless_loose)
+
+        # 4) Both `Down_Links` and `Missing_Links` present simultaneously -> MUST raise `ProvenanceError`!
+        both_sheets = self.workdir / "both-down-and-missing.xlsx"
+        _write_xlsx_workbook(
+            both_sheets,
+            [
+                ("Summary", [("Metric", "Value")]),
+                ("Loose_Matching_Links", [("ID", "SrcDevice")]),
+                ("Down_Links", [("ID", "SrcDevice")]),
+                ("Missing_Links", [("ID", "SrcDevice")]),
+                ("Miswired_Links", [("ID", "SrcDevice")]),
+            ],
+        )
+        with self.assertRaises(ib_topology_provenance.ProvenanceError):
+            ib_topology_provenance._check_report_sheets(both_sheets)
+
+        # 5) Legacy format (`Missing_Links` without `Down_Links` and without `Loose_Matching_Links`) -> passes!
+        legacy_only = self.workdir / "legacy-only-missing.xlsx"
+        _write_xlsx_workbook(
+            legacy_only,
+            [
+                ("Summary", [("Metric", "Value")]),
+                ("Missing_Links", [("ID", "SrcDevice")]),
+                ("Miswired_Links", [("ID", "SrcDevice")]),
+            ],
+        )
+        ib_topology_provenance._check_report_sheets(legacy_only)
+
+    def test_r25_35_sim_sources_default_off_across_eth_bcm_and_ib_without_stale_cache_reuse(self) -> None:
+        """Codex R27 §三.2 & R28 §五: `oem_lom_sim` / `*_sim` strictly off by default across ETH, BCM sync & IB, zero sim cache reuse."""
+        lldp_mod = _load_script_module("v3125_analyze_lldp_sim", ROOT / "tools/lldp-analyze-tool/analyze_lldp.py")
+        bcm_mod = _load_script_module("v3125_bcm_sync_sim", ROOT / "tools/bcm-device-sync.py")
+
+        # --- Part A: `bcm-device-sync.py` default `VALID_SOURCES` rejects `oem_lom_sim` / `*_sim` unless explicitly enabled ---
+        self.assertEqual(frozenset({"bcm", "manual", "oem", "redfish", "ufm"}), bcm_mod.VALID_SOURCES)
+        sim_csv_text = (
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            "bcm,gpu-trusted-01,SN01,eth0,02:00:00:aa:00:01,192.0.2.11,,2026-12-27T00:00:00Z,0x4813890300111111\n"
+            "oem_lom_sim,gpu-sim-02,SN02,eth0,02:00:00:bb:00:02,192.0.2.12,,2026-12-27T00:00:00Z,0x4813890300222222\n"
+            "redfish_sim,gpu-sim-03,SN03,rf0,02:00:00:cc:00:03,192.0.2.13,,2026-12-27T00:00:00Z,\n"
+        )
+        with self.assertRaises(bcm_mod.BcmSyncError):
+            bcm_mod.parse_host_interfaces_csv_text(sim_csv_text)
+        parsed_sim = bcm_mod.parse_host_interfaces_csv_text(sim_csv_text, allow_sim_sources=True)
+        self.assertEqual(3, len(parsed_sim))
+
+        bcm_proj = self.workdir / "bcm-sim-proj"
+        bcm_proj.mkdir(parents=True)
+        (bcm_proj / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        sim_import_file = self.workdir / "incoming-sim.csv"
+        sim_import_file.write_text(sim_csv_text, encoding="utf-8")
+        bcm_script = ROOT / "tools/bcm-device-sync.py"
+        bcm_deny = subprocess.run(
+            [sys.executable, "-B", str(bcm_script), "--project-dir", str(bcm_proj), "--from-file", str(sim_import_file)],
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(0, bcm_deny.returncode)
+        bcm_allow = subprocess.run(
+            [sys.executable, "-B", str(bcm_script), "--project-dir", str(bcm_proj), "--from-file", str(sim_import_file), "--allow-sim-sources"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(0, bcm_allow.returncode, bcm_allow.stdout + bcm_allow.stderr)
+
+        # --- Part B: `analyze_lldp.py` default skips `oem_lom_sim`, warns `[sim_source_ignored]`, enables on `--allow-sim-sources`,
+        #             and NEVER reuses simulation XLSX when switched back to production mode! ---
+        eth_proj = self.workdir / "eth-sim-proj"
+        (eth_proj / "p2p-rules").mkdir(parents=True)
+        (eth_proj / "99-output-p2p").mkdir(parents=True)
+        (eth_proj / "p2p-rules/01-inventory.log").write_text("[Eth-SW]\noob-sw*\n[Server]\ngpu-*\n", encoding="utf-8")
+        (eth_proj / "p2p-rules/02-port-mapping.log").write_text("[Eth-SW]\nswp#,swp#\n[Server]\neth0,eth0\n", encoding="utf-8")
+        (eth_proj / "p2p-rules/03-splitter.log").write_text("# splitter\n", encoding="utf-8")
+        eth_host_csv = eth_proj / "04-host-interfaces.csv"
+        eth_host_csv.write_text(sim_csv_text, encoding="utf-8")
+
+        idx_prod, warns_prod = lldp_mod.load_host_interfaces_index(eth_host_csv)
+        self.assertEqual({"gpu-trusted-01"}, set(idx_prod.by_host.keys()))
+        self.assertEqual(2, sum(1 for w in warns_prod if "[sim_source_ignored]" in w), warns_prod)
+
+        idx_sim, warns_sim = lldp_mod.load_host_interfaces_index(eth_host_csv, allow_sim_sources=True)
+        self.assertIn("gpu-sim-02", idx_sim.by_host)
+        self.assertEqual([], [w for w in warns_sim if "[sim_source_ignored]" in w])
+
+        dot_file = eth_proj / "99-output-p2p/simcheck-lldpq.dot"
+        dot_file.write_text('"oob-sw01":"swp1" -- "gpu-sim-02":"eth0"\n', encoding="utf-8")
+        eth_sw_info = (
+            "====================================================\n"
+            "Device:       oob-sw01\n"
+            "Switch Type:  ETH (SN2201)\n"
+            "Collect Time: 2026-12-27 02:00:00\n"
+            "====================================================\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show interface\n"
+            "####################################################\n"
+            "Interface  Admin Status  Oper Status  Speed  MTU   Type  Remote Host  Remote Port  Summary\n"
+            "---------  ------------  -----------  -----  ----  ----  -----------  -----------  -------\n"
+            "swp1       up            up           1G     9216  swp                             \n\n"
+            "####################################################\n"
+            "# Execute Command: bridge fdb show\n"
+            "####################################################\n"
+            "02:00:00:bb:00:02 dev swp1 vlan 10 master br_default\n\n"
+            "====================================================\n"
+            "# Collect complete\n"
+            "====================================================\n"
+        ).encode("utf-8")
+        eth_arch = _write_tar_gz(eth_proj / "20261227-0200-prod.tar.gz", {"oob-sw01.info": eth_sw_info})
+        eth_payload = eth_proj / "eth-payload.json"
+        eth_xlsx = eth_proj / "99-output-p2p/20261227-0200-prod-ethernet-topology-validation.xlsx"
+        lldp_py = ROOT / "tools/lldp-analyze-tool/analyze_lldp.py"
+
+        # 1) Default production mode: `oem_lom_sim` ignored -> 0 Loose_Matching_Links, 1 Undefined_Links
+        r_eth_prod1 = subprocess.run(
+            [
+                sys.executable, "-B", str(lldp_py),
+                "--project-dir", str(eth_proj),
+                "--archive", str(eth_arch),
+                "--dot", str(dot_file),
+                "--output-dir", str(eth_proj / "99-output-p2p"),
+                "--payload-json", str(eth_payload),
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertIn(r_eth_prod1.returncode, (0, 1), r_eth_prod1.stdout + r_eth_prod1.stderr)
+        doc_prod1 = json.loads(eth_payload.read_text(encoding="utf-8"))
+        self.assertIs(False, doc_prod1["provenance"]["allow_sim_sources"])
+        self.assertEqual("false", lldp_mod.read_eth_report_provenance(eth_xlsx)["lldp_prov_allow_sim_sources"])
+        wb_ep1 = openpyxl.load_workbook(eth_xlsx, data_only=True)
+        try:
+            self.assertEqual(1, wb_ep1["Loose_Matching_Links"].max_row)
+            self.assertEqual(2, wb_ep1["Undefined_Links"].max_row)
+        finally:
+            wb_ep1.close()
+
+        # 2) `--allow-sim-sources`: `oem_lom_sim` enabled -> 1 Loose_Matching_Links, provenance marks `allow_sim_sources=True`
+        r_eth_sim = subprocess.run(
+            [
+                sys.executable, "-B", str(lldp_py),
+                "--project-dir", str(eth_proj),
+                "--archive", str(eth_arch),
+                "--dot", str(dot_file),
+                "--output-dir", str(eth_proj / "99-output-p2p"),
+                "--payload-json", str(eth_payload),
+                "--allow-sim-sources",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(0, r_eth_sim.returncode, r_eth_sim.stdout + r_eth_sim.stderr)
+        self.assertNotIn("[SKIPPED]", r_eth_sim.stdout)
+        doc_sim = json.loads(eth_payload.read_text(encoding="utf-8"))
+        self.assertIs(True, doc_sim["provenance"]["allow_sim_sources"])
+        self.assertNotEqual(doc_prod1["provenance"]["provenance_sha256"], doc_sim["provenance"]["provenance_sha256"])
+        self.assertEqual("true", lldp_mod.read_eth_report_provenance(eth_xlsx)["lldp_prov_allow_sim_sources"])
+        wb_esim = openpyxl.load_workbook(eth_xlsx, data_only=True)
+        try:
+            self.assertEqual(2, wb_esim["Loose_Matching_Links"].max_row)
+        finally:
+            wb_esim.close()
+
+        # 3) Switch back to default production mode: MUST NOT reuse simulation XLSX (`[SKIPPED]` absent)!
+        r_eth_prod2 = subprocess.run(
+            [
+                sys.executable, "-B", str(lldp_py),
+                "--project-dir", str(eth_proj),
+                "--archive", str(eth_arch),
+                "--dot", str(dot_file),
+                "--output-dir", str(eth_proj / "99-output-p2p"),
+                "--payload-json", str(eth_payload),
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertIn(r_eth_prod2.returncode, (0, 1), r_eth_prod2.stdout + r_eth_prod2.stderr)
+        self.assertNotIn("[SKIPPED]", r_eth_prod2.stdout)
+        self.assertEqual("false", lldp_mod.read_eth_report_provenance(eth_xlsx)["lldp_prov_allow_sim_sources"])
+        wb_ep2 = openpyxl.load_workbook(eth_xlsx, data_only=True)
+        try:
+            self.assertEqual(1, wb_ep2["Loose_Matching_Links"].max_row)
+        finally:
+            wb_ep2.close()
+
+        # --- Part C: IB `analyze.py` + `ib_topology_provenance.py` default-off -> `--allow-sim-sources` -> default-off `[STALE]` recompute! ---
+        ib_proj = self.workdir / "ib-sim-proj"
+        ib_out = ib_proj / "99-output-p2p"
+        ib_out.mkdir(parents=True)
+        (ib_proj / "04-host-interfaces.csv").write_text(sim_csv_text, encoding="utf-8")
+        ib_cvt = ib_out / "sim-cvt.xlsx"
+        _write_xlsx_workbook(
+            ib_cvt,
+            [
+                (
+                    "Nodes",
+                    [
+                        ("FabricId", "Rack", "Unit", "NodeName", "NodeType", "NodeModel", "ServerProfile", "Managed"),
+                        ("fab1", "R01", 40, "ew-leaf01", "switch", "Q3400_RA", "", "yes"),
+                        ("fab1", "R02", 11, "gpu-sim-02", "host", "GB300", "GB300_CX8", "no"),
+                    ],
+                ),
+                ("DC Floor Layout", [("DataHall", "ScalableUnit", "Rack"), ("DH1", "SU1", "R01"), ("DH1", "SU1", "R02")]),
+                (
+                    "Links",
+                    [
+                        ("Protocol", "A-Node", "A-Port", "Z-Node", "Z-Port", "Source-Ref"),
+                        ("ib", "ew-leaf01", "sw1p1", "gpu-sim-02", "G1", "SIM!1"),
+                    ],
+                ),
+                (
+                    "Server Profile",
+                    [
+                        ("ServerProfile", "PhysicalPort", "RDMAName", "CustomNICName", "NICOSName", "PCIAddress"),
+                        ("GB300_CX8", "G1", "eth0", "", "eth0", "0000:03:00.0"),
+                    ],
+                ),
+            ],
+        )
+        _write_cvt_sidecar(ib_cvt, self.workdir, inventory_text="[IB-SW]\new-*\n[GB300]\ngpu-*\n")
+        g_sw = "0x0200000000001001"
+        ib_tgz = _write_tar_gz(
+            ib_out / "20261227-0200-prod-0123456789abcdef_ufm01_ibdiagnet2.tgz",
+            {
+                "ibdiagnet2/ibdiagnet2.aports": b"APort=1 Host=ew-leaf01 Label=sw1p1\n",
+                "ibdiagnet2/ibdiagnet2.db_csv": (
+                    "START_NODES\nNodeGUID,NodeType,NodeDesc,SystemImageGUID\n"
+                    f"{g_sw},2,MF0;ew-leaf01:Q3400_RA/U1,{g_sw}\n"
+                    "0x4813890300222222,1,scout eth0,0x4813890300222222\nEND_NODES\n"
+                ).encode("utf-8"),
+                "ibdiagnet2/ibdiagnet2.net_dump": (
+                    f'"MF0;ew-leaf01:Q3400_RA/U1", Mellanox, {g_sw}, LID 11\n'
+                    "# : IB# : Sta : PhysSta : MTU : LWA : LSA : FEC mode : Retran : Neighbor Guid : N# : NLID : Neighbor Description\n"
+                    'sw1p1 : 1 : ACT : LINK UP : 5 : 4x : 200 : RS : NO-RTR : 0x4813890300222222 : 1 : 101 : "scout eth0"\n'
+                ).encode("utf-8"),
+                "ibdiagnet2/ibdiagnet2.net_dump_ext": (
+                    "Ty : # : #IB : GUID : LID : Sta : PhysSta : LWA : LSA : Conn LID (#) : "
+                    "FEC mode : RTR : Raw BER : Effective BER : Symbol BER : Symbol Err : Effective Err : Node Desc\n"
+                    f'SW : sw1p1 : 1 : {g_sw} : 11 : ACT : LINK UP : 4x : 200 : 101 : RS : NO-RTR : 1e-12 : 1e-17 : 1e-18 : 0 : 0 : "MF0;ew-leaf01:Q3400_RA/U1"\n'
+                ).encode("utf-8"),
+            },
+        )
+        _ = ib_tgz
+        ib_report = ib_out / "20261227-0200-prod-0123456789abcdef_ufm01-ibdiagnet-topology-validation.xlsx"
+        analyzer_py = ROOT / "tools/ibdiagnet-analyze-tool/analyze.py"
+
+        # 1) Default production mode: `oem_lom_sim` skipped -> 0 Loose_Matching_Links
+        ib_r_prod1 = subprocess.run(
+            [sys.executable, "-B", str(analyzer_py), str(ib_out)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(0, ib_r_prod1.returncode, ib_r_prod1.stdout + ib_r_prod1.stderr)
+        wb_ib1 = openpyxl.load_workbook(ib_report, data_only=True)
+        try:
+            self.assertEqual(1, wb_ib1["Loose_Matching_Links"].max_row)
+            self.assertEqual(2, wb_ib1["Undefined_Links"].max_row)
+        finally:
+            wb_ib1.close()
+
+        # 2) `--allow-sim-sources`: `oem_lom_sim` enabled -> 1 Loose_Matching_Links; default `read_report_provenance` rejects it!
+        ib_r_sim = subprocess.run(
+            [sys.executable, "-B", str(analyzer_py), str(ib_out), "--allow-sim-sources"],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(0, ib_r_sim.returncode, ib_r_sim.stdout + ib_r_sim.stderr)
+        self.assertIn("[STALE]", ib_r_sim.stdout)
+        wb_ib_sim = openpyxl.load_workbook(ib_report, data_only=True)
+        try:
+            self.assertEqual(2, wb_ib_sim["Loose_Matching_Links"].max_row)
+        finally:
+            wb_ib_sim.close()
+        self.assertIs(True, ib_topology_provenance.read_report_provenance(ib_report, allow_sim_sources=True)["allow_sim_sources"])
+        with self.assertRaises(ib_topology_provenance.ProvenanceError):
+            ib_topology_provenance.read_report_provenance(ib_report)
+
+        # 3) Switch back to default production mode -> `[STALE]` recompute (NOT `[SKIPPED]`!), Loose_Matching_Links cleared!
+        ib_r_prod2 = subprocess.run(
+            [sys.executable, "-B", str(analyzer_py), str(ib_out)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(0, ib_r_prod2.returncode, ib_r_prod2.stdout + ib_r_prod2.stderr)
+        self.assertIn("[STALE]", ib_r_prod2.stdout)
+        self.assertNotIn("[SKIPPED]", ib_r_prod2.stdout)
+        self.assertIs(False, ib_topology_provenance.read_report_provenance(ib_report)["allow_sim_sources"])
+        wb_ib2 = openpyxl.load_workbook(ib_report, data_only=True)
+        try:
+            self.assertEqual(1, wb_ib2["Loose_Matching_Links"].max_row)
+        finally:
+            wb_ib2.close()
 
 
 class V3125IssueTrackerSyncCompatibilityAndAsuTests(unittest.TestCase):
@@ -1283,7 +1877,8 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
         self.assertEqual(html_count_before_fail, len(html_calls.read_text(encoding="utf-8").splitlines()))
 
         # 4) Round 4: Mid-flight input mutation (`TEST_MUTATE_HOST_CSV`) -> exit 1 `partial_refresh_failed`,
-        #    previous `active-topology-snapshot.json` preserved!
+        #    `generate-monitor-html.py` NOT called, and previous `active-topology-snapshot.json` preserved!
+        html_count_before_mut = len(html_calls.read_text(encoding="utf-8").splitlines())
         out_buf4 = io.StringIO()
         os.environ["TEST_MUTATE_HOST_CSV"] = str(proj / "04-host-interfaces.csv")
         try:
@@ -1297,7 +1892,120 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
         self.assertFalse(j4["ok"])
         self.assertEqual("partial_refresh_failed", j4["status"])
         self.assertEqual("inputs_mutated_during_refresh", j4["reason"])
+        self.assertEqual(html_count_before_mut, len(html_calls.read_text(encoding="utf-8").splitlines()), "monitor.html must NOT be regenerated when inputs mutated mid-flight!")
         self.assertEqual(snap2_bytes, snap_path.read_bytes())
+
+    def test_topology_refresh_host_interfaces_strict_precheck_and_allow_sim_forwarding(self) -> None:
+        """Codex R27 §五.2–3: `_validate_host_interfaces_precheck` blocks unauthorized source, bad MAC/GUID & cross-device dupes with exact line numbers."""
+        from contextlib import redirect_stderr, redirect_stdout
+
+        repo, proj = self._create_mini_project()
+        host_csv = proj / "04-host-interfaces.csv"
+
+        # Same-device shared MAC (e.g. `bond0` + active slave `eth0` on `gpu01`) is valid!
+        host_csv.write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            "bcm,gpu01,SN01,bond0,02:00:00:00:01:01,192.0.2.10,,2026-12-27T00:00:00Z,\n"
+            "bcm,gpu01,SN01,eth0,02:00:00:00:01:01,,bond0,2026-12-27T00:00:00Z,0x4813890300111111\n",
+            encoding="utf-8",
+        )
+        ok_info = self.topo_mod._validate_host_interfaces_precheck(host_csv)
+        self.assertEqual(2, ok_info["row_count"])
+
+        # Each malformed / conflicting row must raise `TopologyRefreshError` naming its exact physical line number!
+        invalid_cases = [
+            (
+                "sim_source_rejected_by_default",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "# comment on line 2\n"
+                "oem_lom_sim,gpu01,SN01,eth0,02:00:00:00:01:01,,,2026-12-27T00:00:00Z,\n",
+                3,
+            ),
+            (
+                "unauthorized_source",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "rogue_source,gpu01,SN01,eth0,02:00:00:00:01:01,,,2026-12-27T00:00:00Z,\n",
+                2,
+            ),
+            (
+                "malformed_mac",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,gpu01,SN01,eth0,zz:11:22:33:44:55,,,2026-12-27T00:00:00Z,\n",
+                2,
+            ),
+            (
+                "multicast_mac",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,gpu01,SN01,eth0,01:00:5e:00:00:01,,,2026-12-27T00:00:00Z,\n",
+                2,
+            ),
+            (
+                "zero_guid",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,gpu01,SN01,mlx5_0,,,,2026-12-27T00:00:00Z,0x0000000000000000\n",
+                2,
+            ),
+            (
+                "malformed_guid",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,gpu01,SN01,mlx5_0,,,,2026-12-27T00:00:00Z,0x1234\n",
+                2,
+            ),
+            (
+                "cross_device_duplicate_mac",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,gpu01,SN01,eth0,02:00:00:aa:bb:01,,,2026-12-27T00:00:00Z,\n"
+                "# blank/comment line 3\n"
+                "manual,gpu02,SN02,eth0,02:00:00:aa:bb:01,,,2026-12-27T00:00:00Z,\n",
+                4,
+            ),
+            (
+                "cross_device_duplicate_guid",
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,gpu01,SN01,mlx5_0,,,,2026-12-27T00:00:00Z,0x4813890300111111\n"
+                "ufm,gpu02,SN02,mlx5_0,,,,2026-12-27T00:00:00Z,0x4813890300111111\n",
+                3,
+            ),
+        ]
+        for label, csv_body, expected_lineno in invalid_cases:
+            with self.subTest(case=label):
+                host_csv.write_text(csv_body, encoding="utf-8")
+                with self.assertRaises(self.topo_mod.TopologyRefreshError) as err_ctx:
+                    self.topo_mod._validate_host_interfaces_precheck(host_csv)
+                self.assertIn(f"第 {expected_lineno} 行", str(err_ctx.exception))
+
+        # Verify `--allow-sim-sources` passes precheck on `oem_lom_sim` AND forwards `HTTP_ALLOW_SIM_SOURCES=1` to child `--topology-only` subprocesses!
+        host_csv.write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            "oem_lom_sim,gpu01,SN01,eth0,02:00:00:00:01:01,,,2026-12-27T00:00:00Z,0x4813890300111111\n",
+            encoding="utf-8",
+        )
+        eth_arch = _write_tar_gz(proj / "99-output-monitor/ethernet/eth-info/20261227-0300-prod.tar.gz", {"collection.json": b"{}"})
+        env_seen_file = self.workdir / "child-sim-env.txt"
+        (repo / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
+        (repo / "ethernet/monitor/post-collect.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"ARCH = Path({str(eth_arch)!r})\n"
+            "def discover_newest_eth_archive(d, env): return ARCH, env\n"
+            "if __name__ == '__main__':\n"
+            f"    Path({str(env_seen_file)!r}).write_text(os.environ.get('HTTP_ALLOW_SIM_SOURCES', 'unset'), encoding='utf-8')\n"
+            "    sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        out_sim = io.StringIO()
+        with redirect_stdout(out_sim), redirect_stderr(io.StringIO()):
+            rc_sim = self.topo_mod.main(["-p", str(proj), "--scope", "prod", "--allow-sim-sources", "--json"])
+        # Note: `main` resolves against `HTTP_ROOT`, so also verify `run_topology_refresh(..., allow_sim_sources=True, http_root=repo)`
+        _ = rc_sim
+        out_sim2 = io.StringIO()
+        with redirect_stdout(out_sim2), redirect_stderr(io.StringIO()):
+            rc_sim2 = self.topo_mod.run_topology_refresh(
+                project=proj, scope="prod", as_json=True, http_root=repo, allow_sim_sources=True
+            )
+        self.assertEqual(0, rc_sim2, out_sim2.getvalue())
+        self.assertEqual("1", env_seen_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

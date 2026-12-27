@@ -53,6 +53,25 @@ PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _GUID_COLON8_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7}$")
 _GUID_COLON4_RE = re.compile(r"^[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4}){3}$")
 _GUID_HEX_RE = re.compile(r"^(?:0[xX]([0-9a-fA-F]{1,16})|([0-9a-fA-F]{16}))$")
+TRUSTED_HOST_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
+SIM_HOST_SOURCES = frozenset({"oem_lom_sim"})
+_SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
+
+
+def _effective_allow_sim_sources(allow_sim_sources: bool | None = None) -> bool:
+    if allow_sim_sources is not None:
+        return bool(allow_sim_sources)
+    return os.environ.get("HTTP_ALLOW_SIM_SOURCES") == "1"
+
+
+def _is_sim_host_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s and (s in SIM_HOST_SOURCES or s.endswith("_sim")))
+
+
+def _is_valid_sim_host_source(src: str) -> bool:
+    s = str(src or "").strip().casefold()
+    return bool(s in SIM_HOST_SOURCES or _SIM_HOST_SOURCE_RE.fullmatch(s))
 
 
 class ProvenanceError(ValueError):
@@ -514,7 +533,7 @@ def _read_xlsx_sheet_rows_from_zip(archive: zipfile.ZipFile, target_sheet: str) 
 
 
 def _check_report_sheets(report: Path) -> None:
-    dual_conflict = False
+    loose_header_missing = False
     try:
         with _bound_parent(report) as parent_fd:
             before = os.stat(report.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -536,11 +555,10 @@ def _check_report_sheets(report: Path) -> None:
                         sheet.attrib.get("name", "")
                         for sheet in workbook.findall(f"{WORKBOOK_NS}sheets/{WORKBOOK_NS}sheet")
                     ]
-                    if "Missing_Links" in sheet_names and "Down_Links" in sheet_names:
-                        rows_missing = _read_xlsx_sheet_rows_from_zip(archive, "Missing_Links")
-                        rows_down = _read_xlsx_sheet_rows_from_zip(archive, "Down_Links")
-                        if rows_missing != rows_down:
-                            dual_conflict = True
+                    if "Down_Links" in sheet_names and "Missing_Links" not in sheet_names and "Loose_Matching_Links" in sheet_names:
+                        rows_loose = _read_xlsx_sheet_rows_from_zip(archive, "Loose_Matching_Links")
+                        if not rows_loose or not any(str(c).strip() for c in rows_loose[0]):
+                            loose_header_missing = True
                 after_fd = os.fstat(report_stream.fileno())
                 after_name = os.stat(report.name, dir_fd=parent_fd, follow_symlinks=False)
                 for current in (after_fd, after_name):
@@ -560,8 +578,13 @@ def _check_report_sheets(report: Path) -> None:
         raise ProvenanceError(f"IB report is missing required sheets: {sorted(missing_base)}")
     if "Down_Links" not in sheet_set and "Missing_Links" not in sheet_set:
         raise ProvenanceError("IB report is missing required sheets: ['Down_Links'] (or legacy ['Missing_Links'])")
-    if dual_conflict:
-        raise ProvenanceError("IB report contains both Down_Links and Missing_Links with conflicting contents")
+    if "Down_Links" in sheet_set and "Missing_Links" in sheet_set:
+        raise ProvenanceError("IB report must not contain both Down_Links and Missing_Links")
+    if "Down_Links" in sheet_set:
+        if "Loose_Matching_Links" not in sheet_set:
+            raise ProvenanceError("IB report with Down_Links is missing required sheet: ['Loose_Matching_Links']")
+        if loose_header_missing:
+            raise ProvenanceError("IB report Loose_Matching_Links sheet is missing its header row")
 
 
 def capture_sources(sources: Mapping[str, Path]) -> dict[str, dict[str, str]]:
@@ -853,7 +876,9 @@ def capture_host_interfaces_guid_summary(
     *,
     host_interfaces: Path | None = None,
     cvt_record: Mapping[str, object] | None = None,
+    allow_sim_sources: bool | None = None,
 ) -> dict[str, object] | None:
+    eff_sim = _effective_allow_sim_sources(allow_sim_sources)
     cand = resolve_project_host_interfaces_path(cvt, explicit=host_interfaces, cvt_record=cvt_record)
     if cand is None or not os.path.lexists(cand):
         return None
@@ -890,6 +915,12 @@ def capture_host_interfaces_guid_summary(
                 h_val = row[host_idx].strip().rstrip(".").casefold() if host_idx < len(row) else ""
                 i_val = row[iface_idx].strip().casefold() if iface_idx < len(row) else ""
                 s_val = row[src_idx].strip().casefold() if (src_idx >= 0 and src_idx < len(row)) else ""
+                if src_idx >= 0:
+                    if _is_sim_host_source(s_val):
+                        if not eff_sim or not _is_valid_sim_host_source(s_val):
+                            continue
+                    elif s_val not in TRUSTED_HOST_SOURCES:
+                        continue
                 g_raw = row[guid_idx] if guid_idx < len(row) else ""
                 g_tok = _normalize_guid_digest_token(g_raw)
                 if g_tok is not None:
@@ -898,6 +929,7 @@ def capture_host_interfaces_guid_summary(
     guid_entries.sort()
     h = hashlib.sha256(b"ib-host-interfaces-guid-v1\0")
     h.update(b"1\0" if has_guid_col else b"0\0")
+    h.update(b"sim=1\0" if eff_sim else b"sim=0\0")
     for h_val, i_val, s_val, g_tok in guid_entries:
         rec_bytes = f"{h_val}\t{i_val}\t{s_val}\t{g_tok}\n".encode("utf-8")
         h.update(len(rec_bytes).to_bytes(4, "big") + rec_bytes)
@@ -935,15 +967,17 @@ def compute_report_sources_sha256(
     profile_sha256: str,
     validation_rules_version: str = IB_VALIDATION_RULES_VERSION,
     host_guid_sha256: str | None = None,
+    allow_sim_sources: bool = False,
 ) -> str:
     payload = "|".join((
-        "ib-report-sources-v2",
+        "ib-report-sources-v3",
         expected_topology_sha256,
         cvt_provenance_sha256,
         actual_sha256,
         profile_sha256,
         validation_rules_version,
         host_guid_sha256 or "absent",
+        "allow_sim=1" if allow_sim_sources else "allow_sim=0",
     ))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -954,13 +988,17 @@ def capture_report_inputs(
     *,
     cvt: Path | None = None,
     host_interfaces: Path | None = None,
+    allow_sim_sources: bool | None = None,
 ) -> dict[str, dict[str, object]]:
+    eff_sim = _effective_allow_sim_sources(allow_sim_sources)
     captured: dict[str, dict[str, object]] = {
         "actual": _identity(actual, allow_directory=True),
         "profile": _identity(profile),
     }
     if cvt is not None or host_interfaces is not None:
-        host_guid = capture_host_interfaces_guid_summary(cvt, host_interfaces=host_interfaces)
+        host_guid = capture_host_interfaces_guid_summary(
+            cvt, host_interfaces=host_interfaces, allow_sim_sources=eff_sim
+        )
         if host_guid is not None:
             captured["host_interfaces_guid"] = host_guid
     return captured
@@ -970,13 +1008,18 @@ def write_report_provenance(
     report: Path, cvt: Path, actual: Path, profile: Path,
     *, expected_inputs: Mapping[str, dict[str, object]] | None = None,
     host_interfaces: Path | None = None,
+    allow_sim_sources: bool | None = None,
 ) -> dict[str, object]:
+    eff_sim = _effective_allow_sim_sources(allow_sim_sources)
     with _bound_parent(report) as parent_fd:
         cvt_record = read_cvt_provenance(cvt)
         _check_report_sheets(report)
         inputs = capture_report_inputs(actual, profile)
         host_guid = capture_host_interfaces_guid_summary(
-            cvt, host_interfaces=host_interfaces, cvt_record=cvt_record
+            cvt,
+            host_interfaces=host_interfaces,
+            cvt_record=cvt_record,
+            allow_sim_sources=eff_sim,
         )
         if expected_inputs is not None:
             if inputs["actual"] != expected_inputs.get("actual") or inputs["profile"] != expected_inputs.get("profile"):
@@ -991,6 +1034,7 @@ def write_report_provenance(
             profile_sha256=str(inputs["profile"]["sha256"]),
             validation_rules_version=IB_VALIDATION_RULES_VERSION,
             host_guid_sha256=str(host_guid["guid_sha256"]) if host_guid is not None else None,
+            allow_sim_sources=eff_sim,
         )
         record: dict[str, object] = {
             "schema": "ib-report-provenance-v1",
@@ -1001,6 +1045,7 @@ def write_report_provenance(
             "actual": inputs["actual"],
             "profile": inputs["profile"],
             "validation_rules_version": IB_VALIDATION_RULES_VERSION,
+            "allow_sim_sources": eff_sim,
             "sources_sha256": sources_sha,
         }
         if host_guid is not None:
@@ -1013,18 +1058,27 @@ def read_report_provenance(
     report: Path,
     *,
     host_interfaces: Path | None = None,
+    allow_sim_sources: bool | None = None,
 ) -> dict[str, object]:
+    eff_sim = _effective_allow_sim_sources(allow_sim_sources)
     record = _load(sidecar_path(report))
     required = {
         "schema", "report", "cvt", "expected_topology_sha256",
         "cvt_provenance_sha256", "actual", "profile",
         "validation_rules_version", "sources_sha256",
     }
-    optional = {"host_interfaces_guid"}
+    optional = {"host_interfaces_guid", "allow_sim_sources"}
     if not (required <= set(record) <= (required | optional)) or record["schema"] != "ib-report-provenance-v1":
         raise ProvenanceError("invalid IB report provenance schema")
     if record.get("validation_rules_version") != IB_VALIDATION_RULES_VERSION:
         raise ProvenanceError("IB report validation_rules_version changed; rerun validation")
+    rec_sim = record.get("allow_sim_sources", False)
+    if type(rec_sim) is not bool:
+        raise ProvenanceError("invalid IB report allow_sim_sources")
+    if rec_sim != eff_sim:
+        raise ProvenanceError(
+            f"IB report allow_sim_sources mode changed (recorded={rec_sim}, current={eff_sim}); rerun validation"
+        )
     if not isinstance(record.get("sources_sha256"), str) or not SHA256_RE.fullmatch(record["sources_sha256"]):
         raise ProvenanceError("invalid IB report sources_sha256")
     recorded_host_guid = record.get("host_interfaces_guid")
@@ -1052,7 +1106,10 @@ def read_report_provenance(
     if eff_hi is None and isinstance(recorded_host_guid, dict):
         eff_hi = Path(str(recorded_host_guid["path"]))
     live_host_guid = capture_host_interfaces_guid_summary(
-        cvt_path, host_interfaces=eff_hi, cvt_record=cvt_record
+        cvt_path,
+        host_interfaces=eff_hi,
+        cvt_record=cvt_record,
+        allow_sim_sources=eff_sim,
     )
     if live_host_guid != recorded_host_guid:
         raise ProvenanceError("04-host-interfaces.csv guid digest changed since IB report")
@@ -1064,6 +1121,7 @@ def read_report_provenance(
         profile_sha256=profile_sha,
         validation_rules_version=IB_VALIDATION_RULES_VERSION,
         host_guid_sha256=str(live_host_guid["guid_sha256"]) if live_host_guid is not None else None,
+        allow_sim_sources=eff_sim,
     )
     if record["sources_sha256"] != expected_sources_sha:
         raise ProvenanceError("IB report sources_sha256 mismatch")

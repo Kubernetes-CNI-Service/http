@@ -1727,6 +1727,41 @@ def _load_committed_inventory_selection(path):
     return selected.effective_payload, selected.identity_by_hostname
 
 
+class _InventoryDeviceRow(dict):
+    """Inventory device dict carrying start-of-round source CSV path & identity snapshot."""
+
+    __slots__ = ("_source_csv_path", "_initial_effective_id", "_initial_raw_id")
+
+
+def _canonical_identity_tuple(sn_value, eth0_mac_value, eth1_mac_value):
+    sn_clean = _normalize_strict_observed_sn(sn_value) if sn_value else ""
+    if not sn_clean and sn_value:
+        try:
+            sn_clean = device_identity.normalize_sn(str(sn_value or ""), allow_empty=True)
+        except ValueError:
+            sn_clean = str(sn_value or "").strip().upper()
+    return (
+        sn_clean,
+        normalize_mac(eth0_mac_value),
+        normalize_mac(eth1_mac_value),
+    )
+
+
+def _snapshot_raw_csv_identities(path):
+    if devices_csv is None or not os.path.isfile(path):
+        return None
+    try:
+        raw_map = {}
+        for drow in devices_csv.read_columns(path, strict_config_method=False):
+            is_air = str(drow.type or "").strip().casefold() == "air"
+            raw_map[(is_air, drow.hostname.casefold())] = _canonical_identity_tuple(
+                drow.sn, drow.eth0_mac, drow.eth1_mac,
+            )
+        return raw_map
+    except (OSError, ValueError, csv.Error):
+        return None
+
+
 def load_devices_csv(path):
     """
     返回设备列表，每条含所有字段用于后续输出 CSV。
@@ -1743,6 +1778,7 @@ def load_devices_csv(path):
     import io as _io
 
     effective_bytes, projected_identities = _load_committed_inventory_selection(path)
+    raw_identities_by_key = _snapshot_raw_csv_identities(path)
     sn_by_host = {}
     if devices_csv is not None:
         try:
@@ -1908,7 +1944,7 @@ def load_devices_csv(path):
             if not row_eth1_mac and isinstance(proj_ident, dict) and proj_ident.get("eth1_mac"):
                 row_eth1_mac = device_identity.normalize_mac(proj_ident["eth1_mac"])
 
-            devices.append({
+            dev_entry = _InventoryDeviceRow({
                 "hostname": hostname,
                 "fmt":      fmt,
                 "eth0_ip":  eth0_ip,
@@ -1923,6 +1959,14 @@ def load_devices_csv(path):
                 "has_eth1": bool(eth1_ip),
                 "alternate_ssh_ips": list(dict.fromkeys(alternate_ssh_ips)),
             })
+            dev_entry._source_csv_path = os.fspath(path)
+            dev_entry._initial_effective_id = _canonical_identity_tuple(sn_val, row_eth0_mac, row_eth1_mac)
+            dev_entry._initial_raw_id = (
+                raw_identities_by_key.get((fmt == "air", hostname_key))
+                if raw_identities_by_key is not None
+                else None
+            )
+            devices.append(dev_entry)
     # AIR rows contain identity/address data but intentionally omit generated
     # SVI configuration.  Pair by the shared eth0 IP and inherit the Production
     # row's same-subnet transport alternatives.
@@ -3482,6 +3526,58 @@ def _parse_batched_net_meta(text: str):
 
 # ── 单台设备收集 ──────────────────────────────────────────────────────────────
 
+def _has_device_identity_changed_since_start(dev, fallback_csv_paths=None):
+    """Re-verify `(sn, eth0_mac, eth1_mac)` in readable CSV / effective inventory before publishing backup."""
+    src_csv = getattr(dev, "_source_csv_path", None)
+    if not src_csv and fallback_csv_paths:
+        for cand in fallback_csv_paths:
+            if cand and os.path.isfile(cand):
+                src_csv = os.fspath(cand)
+                break
+    if not src_csv or not os.path.isfile(src_csv):
+        return False
+
+    hn_key = str(dev.get("hostname") or "").strip().casefold()
+    if not hn_key:
+        return False
+    is_air = str(dev.get("fmt") or "").strip().casefold() == "air"
+    init_eff = getattr(dev, "_initial_effective_id", None)
+    if init_eff is None:
+        init_eff = _canonical_identity_tuple(dev.get("sn"), dev.get("eth0_mac"), dev.get("eth1_mac"))
+
+    try:
+        latest_rows = load_devices_csv(src_csv)
+    except (OSError, ValueError, csv.Error, RuntimeError, StopIteration):
+        latest_rows = None
+
+    if latest_rows is not None:
+        matched = None
+        for r in latest_rows:
+            r_air = str(r.get("fmt") or "").strip().casefold() == "air"
+            if r_air == is_air and str(r.get("hostname") or "").strip().casefold() == hn_key:
+                matched = r
+                break
+        if matched is None:
+            # Dynamic AIR devices synthesized from DHCP leases are absent from CSV at start too;
+            # only treat absence as drift when `_source_csv_path` was bound by `load_devices_csv`.
+            if getattr(dev, "_source_csv_path", None):
+                return True
+        else:
+            cur_eff = _canonical_identity_tuple(matched.get("sn"), matched.get("eth0_mac"), matched.get("eth1_mac"))
+            if cur_eff != init_eff:
+                return True
+
+    init_raw = getattr(dev, "_initial_raw_id", None)
+    if init_raw is not None:
+        cur_raw_map = _snapshot_raw_csv_identities(src_csv)
+        if cur_raw_map is not None:
+            cur_raw = cur_raw_map.get((is_air, hn_key))
+            if cur_raw != init_raw:
+                return True
+
+    return False
+
+
 def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
     slot = _platform_password_slot(dev.get("fmt", "eth"))
     prev_slot = getattr(_SSH_TLS, "platform_slot", None)
@@ -3795,6 +3891,7 @@ def _collect_device_impl(dev, out_dir, eth_pass, ib_pass, nvl_pass, slot):
     yaml_ok = False
     yaml_error = ""
     yaml_receipt = None
+    identity_changed_during_backup = False
     yaml_cmd_nopass = f"sudo -n cat {shlex.quote(yaml_remote)}"
     yaml_out, yaml_err, yaml_rc = _ssh(
         user, password, connect_target, yaml_cmd_nopass, stdin_text=None,
@@ -3874,6 +3971,12 @@ def _collect_device_impl(dev, out_dir, eth_pass, ib_pass, nvl_pass, slot):
                 f"{yaml_error}；SSH 公钥可用，但 sudo 需要密码，请重新运行并输入 SSH/sudo 共用密码"
             )
         log.append(f"[WARN] 无法获取 startup.yaml：{yaml_error}")
+    elif _has_device_identity_changed_since_start(dev):
+        yaml_error = "identity_changed_during_backup"
+        identity_changed_during_backup = True
+        log.append(
+            f"[WARN] identity_changed_during_backup: {hostname} 采集中途设备身份 (SN/MAC) 已变更，隔离跳过落盘旧机配置"
+        )
     else:
         yaml_receipt = _write_sensitive_backup_yaml(
             sub_dir, f"{hostname}.yaml", yaml_out,
@@ -3959,6 +4062,8 @@ def _collect_device_impl(dev, out_dir, eth_pass, ib_pass, nvl_pass, slot):
         "yaml_error": yaml_error,
         "yaml_receipt": yaml_receipt,
     }
+    if identity_changed_during_backup:
+        result["identity_changed_during_backup"] = True
     return log, result
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
@@ -4535,6 +4640,43 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
                     "reason": reason,
                 })
 
+    # ── 正式备份目录发布前二次复核设备身份：隔离采集中途更换 MAC/SN 的旧机配置 ──
+    changed_during_backup_hosts = set()
+    info_by_hn = {r["hostname"].casefold(): r for r in info_rows}
+    for dev in all_devices:
+        hn_fold = dev["hostname"].casefold()
+        r_row = info_by_hn.get(hn_fold)
+        already_flagged = bool(r_row and r_row.get("identity_changed_during_backup"))
+        if already_flagged or _has_device_identity_changed_since_start(dev, fallback_csv_paths=csv_files):
+            changed_during_backup_hosts.add(hn_fold)
+            staged_yaml = os.path.join(out_dir, _backup_category(dev["fmt"]), f"{dev['hostname']}.yaml")
+            if os.path.lexists(staged_yaml):
+                try:
+                    os.unlink(staged_yaml)
+                except OSError:
+                    pass
+            if r_row is not None:
+                r_row["yaml_ok"] = False
+                r_row["yaml_error"] = "identity_changed_during_backup"
+                r_row["yaml_receipt"] = None
+                r_row["identity_changed_during_backup"] = True
+            if not already_flagged:
+                msg = (
+                    f"[WARN] identity_changed_during_backup: {dev['hostname']} "
+                    "正式发布前复核发现设备身份 (SN/MAC) 已变更，隔离跳过把旧机配置发布为新机最新备份"
+                )
+                all_log.append(msg)
+                print(msg)
+            failed_devices = [
+                item for item in failed_devices
+                if item["hostname"].casefold() != hn_fold
+            ]
+            failed_devices.append({
+                "hostname": dev["hostname"],
+                "operation": "yaml_backup",
+                "reason": "identity_changed_during_backup",
+            })
+
     all_log.append("##### Finish backup #######")
 
     # ── 写 backup.log ─────────────────────────────────────────────────────────
@@ -4552,6 +4694,8 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
                          "eth1_ip", "eth1_pfx", "eth1_gw", "eth1_mac"])
         order = {d["hostname"].lower(): i for i, d in enumerate(all_devices)}
         for r in sorted(info_rows, key=lambda x: order.get(x["hostname"].lower(), 9999)):
+            if r.get("identity_changed_during_backup"):
+                continue
             writer.writerow([
                 r["hostname"], r["fmt"], r["sn"],
                 r["eth0_ip"], r["eth0_pfx"], r["eth0_gw"], r["eth0_mac"],
@@ -4570,7 +4714,11 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
     print(f"设备信息：{final_out_dir / 'devices_config.csv'}")
 
     # ── 全部收集完成后，读取两个 CSV 文件进行比对 ────────────────────────────
-    compare_csv_files(csv_files, csv_file, out_dir, expected_devices=all_devices)
+    expected_unchanged = [
+        d for d in all_devices
+        if d["hostname"].casefold() not in changed_during_backup_hosts
+    ]
+    compare_csv_files(csv_files, csv_file, out_dir, expected_devices=expected_unchanged)
 
     failed_devices.sort(key=lambda item: item["hostname"].casefold())
     state = "success"
