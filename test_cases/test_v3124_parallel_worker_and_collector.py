@@ -1202,7 +1202,7 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
                     vals = list(st)
                     vals[4], vals[5] = 1007, 1008
                     return os.stat_result(vals)
-                if p == container_py:
+                if p == container_py or str(p).startswith(str(root / "opt")):
                     vals = list(st)
                     vals[4], vals[5] = 0, 0
                     return os.stat_result(vals)
@@ -1553,11 +1553,11 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
             self.assertEqual("2026-12-23T09:00:00+08:00", final_kw.get("last_success_at"))
 
     def test_codex_r23_51_issue_tracker_sync_stat_error_falls_back_to_python3_and_drops_uid(self) -> None:
-        """Verify Codex R23 §5.1: OSError or unsafe mode on user `engine_py` under euid==0 falls back to `python3` & `proj_uid`."""
+        """Verify v3.1.25 R25-07 (superseding R23 §5.1): OSError or unsafe mode on user `engine_py` under euid==0 fails closed without bare `python3` fallback."""
         with tempfile.TemporaryDirectory(prefix="v3124-r23-51-", dir=_owned_temp_dir()) as td:
             root = Path(td).resolve()
             (root / "ethernet/monitor").mkdir(parents=True)
-            sync_py = _write_exec(root / "monitor/issue-tracker/issue-tracker-sync.py", "#!/usr/bin/env python3\n")
+            _write_exec(root / "monitor/issue-tracker/issue-tracker-sync.py", "#!/usr/bin/env python3\n")
             proj = root / "DAY0-Prepare/site-op51"
             proj.mkdir(parents=True)
             (root / "DAY0-Prepare/activate-project").symlink_to("site-op51")
@@ -1581,7 +1581,7 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
 
             import pwd as _pwd_mod
 
-            # Case A: realpath/lstat on user `engine_py` raises OSError inside `issue_tracker_sync`
+            # Case A: realpath/lstat on user `engine_py` raises OSError inside `issue_tracker_sync` -> Fail-Closed!
             def _lstat_proj_ok_eng_oserror(self_p: Path) -> os.stat_result:
                 if self_p == proj:
                     st = orig_path_lstat(self_p)
@@ -1599,28 +1599,11 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
                 mock.patch.object(_pwd_mod, "getpwuid", return_value=fake_pw),
                 mock.patch.object(self.collector, "_run_cmd", side_effect=_capture_cmd),
             ):
-                runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
+                with self.assertRaises(self.collector.InterpreterIdentityError):
+                    runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
+            self.assertEqual([], captured_runs, "must fail closed without spawning bare python3")
 
-            self.assertEqual(1, len(captured_runs))
-            call_oserr = captured_runs[0]
-            self.assertIn(str(sync_py), call_oserr["argv"])
-            self.assertEqual("python3", call_oserr["argv"][call_oserr["argv"].index("--engine-python") + 1])
-            self.assertTrue(
-                any("engine interpreter identity check failed" in m and "falling back to python3" in m for m in logs),
-                logs,
-            )
-            preexec_a = call_oserr.get("preexec_fn")
-            self.assertTrue(callable(preexec_a), "must still drop privileges to proj_uid rather than running as root")
-            priv_ops_a: list[tuple[str, object]] = []
-            with (
-                mock.patch.object(os, "initgroups", side_effect=lambda u, g: priv_ops_a.append(("initgroups", (u, g))), create=True),
-                mock.patch.object(os, "setgid", side_effect=lambda g: priv_ops_a.append(("setgid", g))),
-                mock.patch.object(os, "setuid", side_effect=lambda u: priv_ops_a.append(("setuid", u))),
-            ):
-                preexec_a()
-            self.assertEqual([("initgroups", ("opuser", 1008)), ("setgid", 1008), ("setuid", 1007)], priv_ops_a)
-
-            # Case B: group-writable (`0o775`) interpreter race after `select_engine_python` -> also falls back to `python3` & drops to `proj_uid`!
+            # Case B: group-writable (`0o775`) interpreter race after `select_engine_python` -> also Fail-Closed!
             logs.clear()
             captured_runs.clear()
 
@@ -1640,12 +1623,9 @@ class CollectorProbeSnapshotAndSwInfoTests(unittest.TestCase):
                 mock.patch.object(_pwd_mod, "getpwuid", return_value=fake_pw),
                 mock.patch.object(self.collector, "_run_cmd", side_effect=_capture_cmd),
             ):
-                runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
-
-            self.assertEqual(1, len(captured_runs))
-            self.assertEqual("python3", captured_runs[0]["argv"][captured_runs[0]["argv"].index("--engine-python") + 1])
-            self.assertTrue(callable(captured_runs[0].get("preexec_fn")))
-            self.assertTrue(any("engine interpreter identity check failed" in m for m in logs), logs)
+                with self.assertRaises(self.collector.InterpreterIdentityError):
+                    runner.issue_tracker_sync("eth", container_python=str(root / "missing-container-py"))
+            self.assertEqual([], captured_runs, "must fail closed without spawning bare python3")
 
 
 class HelperNvVerifyGovernanceAndParityTests(unittest.TestCase):

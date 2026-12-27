@@ -35,7 +35,7 @@ from project_contract import (  # noqa: E402
 )
 
 try:
-    from monitor.tools import auto_schedule_contract as _auto_schedule_contract  # noqa: E402
+    import monitor.tools.auto_schedule_contract as _auto_schedule_contract  # noqa: E402
 except ModuleNotFoundError as _asc_exc:
     if _asc_exc.name not in {"monitor", "monitor.tools", "monitor.tools.auto_schedule_contract"}:
         raise

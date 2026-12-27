@@ -522,7 +522,7 @@ class Bug02AndColumnsTests(unittest.TestCase):
             try:
                 match_rows = list(wb["Matching_Links"].values)
                 miswire_rows = list(wb["Miswired_Links"].values)
-                missing_rows = list(wb["Missing_Links"].values)
+                missing_rows = list(wb["Down_Links"].values)
                 undef_rows = list(wb["Undefined_Links"].values)
 
                 # Matching_Links: ID at col 0, SU/POD at col 1, DstDevice_Alias right after DstDevice

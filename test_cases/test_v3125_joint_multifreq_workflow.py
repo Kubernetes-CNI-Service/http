@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import zipfile
@@ -222,6 +223,7 @@ def _stage_collector_repo(base: Path) -> tuple[Path, Path]:
 
     for rel in (
         "monitor/collector-cron.py",
+        "monitor/switch-collection-worker.py",
         "monitor/tools/auto_schedule_contract.py",
         "monitor/tools/collection_v2_emitter.py",
         "monitor/tools/collection_ufm_run_binding.py",
@@ -748,6 +750,230 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                             if role_item["sha256"] is not None:
                                 prev_hashes.add(str(role_item["sha256"]))
 
+    def test_ufm_slow_collector_category_and_nvlink_sw_link_json_fast_batch_mode(self) -> None:
+        """Codex R27 §三.3 & §四.1: Verify `collector-cron.py --category ufm_slow` closed loop & `sw-link.sh --json-fast` NVLink batch mode."""
+        with tempfile.TemporaryDirectory(prefix="wt25-1f-ufmslow-fast-", dir=_owned_tmp_base()) as td:
+            base = Path(td).resolve()
+            root, bin_dir = _stage_collector_repo(base)
+
+            # 1) CLI `--help` & `validate_v2_category_roles` support `ufm_slow`:
+            help_proc = subprocess.run(
+                [sys.executable, "-B", str(root / "monitor/collector-cron.py"), "--help"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(0, help_proc.returncode, help_proc.stderr)
+            self.assertIn("ufm_slow", help_proc.stdout)
+            na_roles = [
+                {"role": r, "state": "not_applicable", "relative_path": None, "sha256": None, "size_bytes": None}
+                for r in ("info_archive", "link_archive", "link_csv")
+            ]
+            self.assertEqual(
+                ["not_applicable", "not_applicable", "not_applicable"],
+                [r["state"] for r in asc.validate_v2_category_roles(na_roles, category="ufm_slow", slot="infiniband/prod", has_link_targets=False)],
+            )
+
+            # 2) Real `collector-cron.py --network infiniband --prod --category ufm_slow` closed loop:
+            project = root / "DAY0-Prepare/site"
+            p2p_dir = project / "99-output-p2p"
+            ibdiag_dir = project / "99-output-monitor/infiniband/ufm-ibdiagnet"
+            ufminfo_dir = project / "99-output-monitor/infiniband/ufm-info"
+            p2p_dir.mkdir(parents=True)
+            ibdiag_dir.mkdir(parents=True)
+            ufminfo_dir.mkdir(parents=True)
+            (root / "DAY0-Prepare/activate-project").symlink_to("site")
+            (project / "01-global.yaml").write_text(
+                "schema_version: 2\nservers:\n  - ufm:\n      vip: 198.51.100.30\n",
+                encoding="utf-8",
+            )
+            csv_path = project / "02-devices_config.csv"
+            csv_path.write_text(
+                "hostname,type,eth0_ip,eth0_mac,sn\n"
+                "ib-sw01,ib,192.0.2.21,02:00:00:00:00:21,SN_IB_01\n"
+                "ufm01,server_ufm,198.51.100.31,02:00:00:00:aa:01,SN_UFM_01\n"
+                "ufm02,server_ufm,198.51.100.32,02:00:00:00:aa:02,SN_UFM_02\n",
+                encoding="utf-8",
+            )
+            (root / "infiniband/monitor/ib.csv").symlink_to(csv_path)
+            (root / "infiniband/monitor/01-global.yaml").symlink_to(project / "01-global.yaml")
+            (root / "infiniband/monitor/ufm-info").symlink_to(ufminfo_dir)
+            (root / "infiniband/monitor/ufm-ibdiagnet").symlink_to(ibdiag_dir)
+            (root / "infiniband/monitor/99-output-p2p").symlink_to(p2p_dir)
+
+            # Fake IB `post-collect.py` writes topology validation `.xlsx` + `.receipt.json`:
+            _write_exec(
+                root / "infiniband/monitor/post-collect.py",
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "arch = pathlib.Path(sys.argv[sys.argv.index('--archive') + 1])\n"
+                "base_prefix = arch.name.rsplit('_', 1)[0]\n"
+                "stem = f'{base_prefix}-ibdiagnet-topology-validation'\n"
+                "out = pathlib.Path(__file__).resolve().parent / '99-output-p2p'\n"
+                "(out / f'{stem}.xlsx').write_bytes(b'PK-fake-ib-xlsx')\n"
+                "(out / f'{stem}.receipt.json').write_text('{\"status\":\"ok\"}\\n', encoding='utf-8')\n"
+                "sys.exit(0)\n",
+            )
+
+            # Build fake `ibdiagnet` archive with non-empty `ibdiagnet2.net_dump`:
+            fake_ibdiag_tar = base / "fake-ibdiag.tar.gz"
+            _write_tar_gz(fake_ibdiag_tar, {"ibdiagnet2/ibdiagnet2.net_dump": "Switch 24 \"S-0001\"\n"})
+            tar_bytes = fake_ibdiag_tar.read_bytes()
+            tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+            tar_sz = len(tar_bytes)
+
+            ssh_log = base / "ufm-slow-ssh.jsonl"
+            run_id_holder = base / "last_run_id.txt"
+            _write_exec(
+                bin_dir / "ssh",
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, re, sys\n"
+                "args = sys.argv[1:]\n"
+                "target = next((a for a in args if '@' in a and not a.startswith('-')), '')\n"
+                "host = target.split('@', 1)[1] if '@' in target else ''\n"
+                "cmd = args[-1] if args else ''\n"
+                f"open({str(ssh_log)!r}, 'a', encoding='utf-8').write(json.dumps({{'host': host, 'cmd': cmd}}) + '\\n')\n"
+                "if os.environ.get('FAKE_UFM_FAIL') == '1' and 'ufm-ibdiagnet.sh' in cmd:\n"
+                "    sys.exit(1)\n"
+                "m = re.search(r'ufm-ibdiagnet\\.sh\\s+([A-Za-z0-9._-]+)', cmd)\n"
+                "if m:\n"
+                f"    pathlib.Path({str(run_id_holder)!r}).write_text(m.group(1), encoding='utf-8')\n"
+                "if cmd.startswith('cat ') and cmd.endswith('.done'):\n"
+                f"    rid = pathlib.Path({str(run_id_holder)!r}).read_text(encoding='utf-8').strip()\n"
+                f"    print(f'result=ok\\nkind=ibdiagnet\\nrun_id={{rid}}\\nartifact=ibdiagnet2_{{rid}}.tgz\\nsha256={tar_sha}\\nsize={tar_sz}\\nrc=0')\n"
+                "    sys.exit(0)\n"
+                "if host in ('198.51.100.30', '198.51.100.31'):\n"
+                "    print('vip_hostname=ufm01\\nvip_short_hostname=ufm01\\nvip_serial=SN_UFM_01\\neth0 UP 02:00:00:00:aa:01')\n"
+                "elif host == '198.51.100.32':\n"
+                "    print('vip_hostname=ufm02\\nvip_short_hostname=ufm02\\nvip_serial=SN_UFM_02\\neth0 UP 02:00:00:00:aa:02')\n"
+                "sys.exit(0)\n",
+            )
+            _write_exec(
+                bin_dir / "scp",
+                f"#!{sys.executable}\n"
+                "import pathlib, shutil, sys\n"
+                "src, dst = sys.argv[-2], sys.argv[-1]\n"
+                "if ':' not in dst:\n"
+                "    dp = pathlib.Path(dst)\n"
+                "    dp.parent.mkdir(parents=True, exist_ok=True)\n"
+                f"    shutil.copy2({str(fake_ibdiag_tar)!r}, dp)\n"
+                "sys.exit(0)\n",
+            )
+
+            home_dir = base / "home"
+            home_dir.mkdir(mode=0o700)
+            slow_env = {
+                **os.environ,
+                "HOME": str(home_dir),
+                "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "TMPDIR": str(base),
+                "HTTP_ZTP_RUNTIME_BACKEND": "supervisor",
+                "HTTP_COLLECTOR_UFM_IBDIAG_FIRST_WAIT": "0",
+                "HTTP_COLLECTOR_UFM_IBDIAG_POLL": "1",
+                "HTTP_COLLECTOR_UFM_IBDIAG_WAIT": "5",
+            }
+            res_slow = subprocess.run(
+                [
+                    sys.executable, "-B", str(root / "monitor/collector-cron.py"),
+                    "--network", "infiniband", "--prod", "--category", "ufm_slow",
+                ],
+                cwd=root / "infiniband/monitor",
+                env=slow_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, res_slow.returncode, res_slow.stdout + res_slow.stderr)
+            ssh_entries = [json.loads(ln) for ln in ssh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            contacted_ips = {e["host"] for e in ssh_entries if e["host"]}
+            # Must ONLY contact UFM HA nodes + VIP; NEVER IB switch `192.0.2.21` and NEVER `ufm-info.sh`!
+            self.assertNotIn("192.0.2.21", contacted_ips)
+            self.assertFalse(any("ufm-info.sh" in e["cmd"] for e in ssh_entries))
+            self.assertTrue(any("ufm-ibdiagnet.sh" in e["cmd"] for e in ssh_entries), res_slow.stdout + res_slow.stderr)
+            run_records = list(ibdiag_dir.glob("*.ufm-run.json"))
+            self.assertEqual(1, len(run_records))
+            rec_doc = json.loads(run_records[0].read_text(encoding="utf-8"))
+            self.assertEqual("ok", rec_doc["outcome"])
+            self.assertEqual("ok", rec_doc["analysis"])
+
+            # Failure in `ufm-ibdiagnet.sh` returns non-zero (`rc == 1`) in `--category ufm_slow`:
+            res_slow_fail = subprocess.run(
+                [
+                    sys.executable, "-B", str(root / "monitor/collector-cron.py"),
+                    "--network", "infiniband", "--prod", "--category", "ufm_slow",
+                ],
+                cwd=root / "infiniband/monitor",
+                env={**slow_env, "FAKE_UFM_FAIL": "1"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(1, res_slow_fail.returncode)
+
+            # 3) `ethernet/monitor/sw-link.sh` on NVLink: default per-port vs `--json-fast` batch JSON mode:
+            nvl_bin = base / "nvl-bin"
+            nvl_bin.mkdir()
+            nv_log = base / "nv-cmds.log"
+            _write_exec(nvl_bin / "hostname", "#!/bin/sh\necho nvl-sw01\n")
+            _write_exec(
+                nvl_bin / "nv",
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "cmd = ' '.join(sys.argv[1:])\n"
+                f"open({str(nv_log)!r}, 'a', encoding='utf-8').write(cmd + '\\n')\n"
+                "if cmd == 'show platform':\n"
+                "    print('system-type  N5500_LD')\n"
+                "elif cmd == 'show interface':\n"
+                "    print('Interface  State  Logical-State  Speed  Type\\n---------  -----  -------------  -----  ----\\nacp1       up     Active         800G   nvl\\nacp2       down   Down           800G   nvl\\neth0       up     Active         1G     eth')\n"
+                "elif cmd == 'show interface --view detail -o json':\n"
+                "    print(json.dumps({\n"
+                "        'acp1': {'type': 'nvl', 'link': {'state': {'up': {}}, 'phy-detail': {'effective-ber': '1e-15', 'effective-errors': '0'}}, 'counters': {'link-downed': '1', 'qp1-drops': '2'}},\n"
+                "        'acp2': {'type': 'nvl', 'link': {'state': {'down': {}}, 'phy-detail': {'effective-ber': '2e-12', 'effective-errors': '5'}}, 'counters': {'link-downed': '3', 'qp1-drops': '4'}},\n"
+                "        'eth0': {'type': 'eth', 'link': {'oper-status': 'up'}},\n"
+                "    }))\n"
+                "elif cmd == 'show platform transceiver detail -o json':\n"
+                "    print(json.dumps({'acp1': {'temperature': '41.0'}, 'acp2': {'temperature': '42.0'}}))\n"
+                "elif cmd == 'show interface acp1 link phy-detail':\n"
+                "    print('effective-ber 1e-15\\neffective-errors 0')\n"
+                "elif cmd == 'show interface acp1 link counters':\n"
+                "    print('link-downed 1\\nqp1-drops 2')\n"
+                "elif cmd == 'show interface acp2 link phy-detail':\n"
+                "    print('effective-ber 2e-12\\neffective-errors 5')\n"
+                "elif cmd == 'show interface acp2 link counters':\n"
+                "    print('link-downed 3\\nqp1-drops 4')\n"
+                "sys.exit(0)\n",
+            )
+            nvl_env = {"PATH": f"{nvl_bin}:/usr/bin:/bin", "TMPDIR": str(base)}
+            work_def = base / "nvl-default"
+            work_fast = base / "nvl-fast"
+            work_def.mkdir()
+            work_fast.mkdir()
+
+            r_def = subprocess.run(
+                ["/bin/bash", str(ROOT / "ethernet/monitor/sw-link.sh"), "--category", "link"],
+                cwd=work_def, env=nvl_env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(0, r_def.returncode, r_def.stderr)
+            def_cmds = nv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("show interface acp1 link phy-detail", def_cmds)
+            self.assertIn("show interface acp1 link counters", def_cmds)
+
+            nv_log.write_text("", encoding="utf-8")
+            r_fast = subprocess.run(
+                ["/bin/bash", str(ROOT / "ethernet/monitor/sw-link.sh"), "--category", "link", "--json-fast"],
+                cwd=work_fast, env=nvl_env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(0, r_fast.returncode, r_fast.stderr)
+            fast_cmds = nv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("show interface --view detail -o json", fast_cmds)
+            self.assertIn("show platform transceiver detail -o json", fast_cmds)
+            self.assertFalse(any("link phy-detail" in c or "link counters" in c for c in fast_cmds), fast_cmds)
+            self.assertEqual(
+                (work_def / "monitor/nvl-sw01.link").read_text(encoding="utf-8"),
+                (work_fast / "monitor/nvl-sw01.link").read_text(encoding="utf-8"),
+            )
+
 
 class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
     """Drive the `T0..T8` multi-frequency timeline across scheduler, worker busy inspector, and HTML/MDB1 publication."""
@@ -779,6 +1005,8 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
         WORKER_MOD._clear_all_ram_passwords()
 
     def tearDown(self) -> None:
+        WORKER_MOD.stop_ufm_slow_task(timeout=5.0)
+        WORKER_MOD.join_lane_tasks(timeout=5.0)
         WORKER_MOD._clear_all_ram_passwords()
         WORKER_MOD._AUTO_SCHEDULE_STATE = None
 
@@ -849,6 +1077,23 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             mock.patch.object(WORKER_MOD, "HTTP_ROOT", self.http_root),
             mock.patch.object(WORKER_MOD, "STATUS_DIR", status_dir),
         ):
+            tl_r1_started = threading.Event()
+            tl_r1_release = threading.Event()
+            tl_r3_started = threading.Event()
+            tl_r3_release = threading.Event()
+
+            def _timeline_ufm_slow_runner(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
+                bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+                self.assertIn("--category", cmd)
+                self.assertEqual("ufm_slow", cmd[cmd.index("--category") + 1])
+                if bseq == 1:
+                    tl_r1_started.set()
+                    self.assertTrue(tl_r1_release.wait(timeout=5.0))
+                elif bseq == 3:
+                    tl_r3_started.set()
+                    self.assertTrue(tl_r3_release.wait(timeout=5.0))
+                return {"returncode": 0, "stdout": "", "stderr": ""}
+
             # ── T0 (`10:00`): Apply multi-frequency Auto schedule (`device=1h`, `link=30m`)
             apply_resp, apply_code = WORKER_MOD.handle_auto_schedule_request(
                 {
@@ -869,16 +1114,19 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
 
             # ── T1 (`10:00`): Joint Device + Link round #1 (`link` 30m wins tie-break first & binds `bound_link_seq == 1`, then `device` 1h runs)
             first_winner = WORKER_MOD.tick_auto_scheduler(
-                "prod", 60, 0, now_mono=0.0, now_epoch=float(base_epoch_1000), dispatch_async=False
+                "prod", 60, 0, now_mono=0.0, now_epoch=float(base_epoch_1000),
+                dispatch_async=False, ufm_slow_runner=_timeline_ufm_slow_runner,
             )
             self.assertEqual("link", first_winner)
+            self.assertTrue(tl_r1_started.wait(timeout=5.0))
             link_r1_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
             self.assertEqual("running", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
             self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
             WORKER_MOD.complete_auto_category_run("link", link_r1_id, now_mono=60.0, now_epoch=float(base_epoch_1000 + 60))
 
             second_winner = WORKER_MOD.tick_auto_scheduler(
-                "prod", 60, 0, now_mono=60.0, now_epoch=float(base_epoch_1000 + 60), dispatch_async=False
+                "prod", 60, 0, now_mono=60.0, now_epoch=float(base_epoch_1000 + 60),
+                dispatch_async=False, ufm_slow_runner=_timeline_ufm_slow_runner,
             )
             self.assertEqual("device", second_winner)
             dev_r1_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["device"]["in_flight_run_id"])
@@ -935,7 +1183,8 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             t1030_mono = 1860.0
             t1030_epoch = float(base_epoch_1000 + 1860)
             winner_1030 = WORKER_MOD.tick_auto_scheduler(
-                "prod", 60, 0, now_mono=t1030_mono, now_epoch=t1030_epoch, dispatch_async=False
+                "prod", 60, 0, now_mono=t1030_mono, now_epoch=t1030_epoch,
+                dispatch_async=False, ufm_slow_runner=_timeline_ufm_slow_runner,
             )
             self.assertEqual("link", winner_1030, "at 10:30 only Link (30m) is due; Device (1h) must stay Scheduled")
             self.assertIsNone(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["device"]["in_flight_run_id"])
@@ -988,8 +1237,10 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             self.assertTrue(busy_at_1032.ufm_slow_running)
             self.assertIn("ufm_slow:running", busy_at_1032.busy_reasons)
 
-            # ── T4/T5 completion: `ufm_slow` #1 finishes cleanly to `idle` without promoting purged pending #2!
-            WORKER_MOD.complete_ufm_slow_run(succeeded=True)
+            # ── T4/T5 completion: underlying `ufm_slow` #1 returns -> Worker `try/finally` finishes cleanly to `idle` without promoting purged pending #2!
+            tl_r1_release.set()
+            self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
             self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
             idle_after_ufm = asc.inspect_auto_worker_busy_and_credentials(status_dir)
             self.assertFalse(idle_after_ufm.busy)
@@ -1009,15 +1260,20 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                 dispatch_async=False,
             )
             winner_r3 = WORKER_MOD.tick_auto_scheduler(
-                "prod", 60, 0, now_mono=2400.0, now_epoch=float(base_epoch_1000 + 2400), dispatch_async=False
+                "prod", 60, 0, now_mono=2400.0, now_epoch=float(base_epoch_1000 + 2400),
+                dispatch_async=False, ufm_slow_runner=_timeline_ufm_slow_runner,
             )
             self.assertEqual("link", winner_r3)
+            self.assertTrue(tl_r3_started.wait(timeout=5.0))
             self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
             link_r3_id = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
 
-            # ── T7 (`10:42`): Complete Link round #3 + `ufm_slow` #3 & publish Round-3 full success (`published_seq == 3, effective_observed_seq == 3`)
+            # ── T7 (`10:42`): Complete Link round #3 + release underlying `ufm_slow` #3 -> auto-publishes `published_seq == 3`
             WORKER_MOD.complete_auto_category_run("link", link_r3_id, now_mono=2520.0, now_epoch=float(base_epoch_1000 + 2520))
-            WORKER_MOD.complete_ufm_slow_run(succeeded=True)
+            tl_r3_release.set()
+            self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
             (out_mon / "ethernet/spx-link/20261225-1042.csv").write_text(
                 spx_hdr
                 + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,10:42:00,0,0,0,up,peer1,eth0\n"
@@ -1088,14 +1344,120 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                     )
 
     def test_inflight_stop_purges_queued_ufm_slow_and_reapply_binds_seq_3(self) -> None:
+        """Drive real Worker (`dispatch_async=True`) across 2 `Auto Link` rounds, mid-flight `Stop`, and UFM-less `not_applicable`."""
         status_dir = self.mon_dir / "status"
         with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(self.http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
             SETUP_MOD._advance_monitor_publication_identity(str(self.proj_dir))
 
+        fake_scripts: dict[str, Path] = {}
+        for area in ("ethernet", "infiniband", "nvlink"):
+            mon = self.http_root / area / "monitor"
+            mon.mkdir(parents=True, exist_ok=True)
+            sh = mon / "cron.sh"
+            _write_exec(sh, "#!/bin/sh\nexit 0\n")
+            fake_scripts[area] = sh
+
+        class _LowLevelChildStandIn:
+            _next_pid = 61000
+
+            def __init__(self, argv, **kwargs):
+                type(self)._next_pid += 1
+                self.pid = type(self)._next_pid
+                self.args = list(argv)
+                self._argv = [str(a) for a in argv]
+                self.returncode: int | None = None
+                self._done = threading.Event()
+                if "--internal-cycle" in self._argv:
+                    ctx_fd = int(self._argv[self._argv.index("--internal-cycle-context-fd") + 1])
+                    res_fd = int(self._argv[self._argv.index("--internal-cycle-result-fd") + 1])
+
+                    def _drive_internal() -> None:
+                        try:
+                            ctx_doc = WORKER_MOD._read_collection_cycle_fd_json(ctx_fd)
+                            WORKER_MOD._write_collection_cycle_fd_json(
+                                res_fd,
+                                {
+                                    "kind": "ready",
+                                    "pid": self.pid,
+                                    "boot_id": WORKER_MOD._current_boot_identity(),
+                                    "process_start_time": WORKER_MOD._process_start_identity(os.getpid()),
+                                },
+                            )
+                            WORKER_MOD._wait_for_collection_cycle_go(ctx_fd)
+                            res = WORKER_MOD.run_collection_slots(
+                                ctx_doc["identity"],
+                                artifact_bindings={},
+                                timeout=30,
+                                lock_wait=0,
+                                category="link",
+                            )
+                            WORKER_MOD._write_collection_cycle_fd_json(res_fd, res)
+                            self.returncode = 0
+                        finally:
+                            self._done.set()
+
+                    threading.Thread(target=_drive_internal, daemon=True).start()
+                else:
+                    out_fh = kwargs.get("stdout")
+                    if out_fh is not None and hasattr(out_fh, "write"):
+                        out_fh.write(
+                            '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection",'
+                            '"state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[]}\n'
+                        )
+                        out_fh.flush()
+                    self.returncode = 0
+                    self._done.set()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def poll(self):
+                return self.returncode if self._done.is_set() else None
+
+            def wait(self, timeout=None):
+                self._done.wait(timeout=timeout)
+                return 0 if self.returncode is None else self.returncode
+
+            def communicate(self, input=None, timeout=None):
+                self._done.wait(timeout=timeout)
+                if self._argv and self._argv[0] in ("/usr/sbin/sysctl", "sysctl", "/bin/ps", "ps"):
+                    return ("boot-ident-test\n", "")
+                return ("", "")
+
+            def terminate(self):
+                self.returncode = -15
+                self._done.set()
+
+            def kill(self):
+                self.returncode = -9
+                self._done.set()
+
+        started_by_seq: dict[int, threading.Event] = {i: threading.Event() for i in range(1, 7)}
+        release_by_seq: dict[int, threading.Event] = {i: threading.Event() for i in range(1, 7)}
+        recorded_seqs: list[int] = []
+
+        def _ufm_slow_standin(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
+            bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+            self.assertIn("--category", cmd)
+            self.assertEqual("ufm_slow", cmd[cmd.index("--category") + 1])
+            recorded_seqs.append(bseq)
+            if bseq in started_by_seq:
+                started_by_seq[bseq].set()
+                self.assertTrue(release_by_seq[bseq].wait(timeout=5.0))
+            return {"returncode": 0, "stdout": "", "stderr": ""}
+
         with (
             mock.patch.object(WORKER_MOD, "HTTP_ROOT", self.http_root),
             mock.patch.object(WORKER_MOD, "STATUS_DIR", status_dir),
+            mock.patch.object(WORKER_MOD, "STATUS_FILE", status_dir / "switch-collection.status.json"),
+            mock.patch.object(WORKER_MOD, "SCRIPTS", fake_scripts),
+            mock.patch.object(WORKER_MOD.subprocess, "Popen", side_effect=_LowLevelChildStandIn),
+            mock.patch.object(WORKER_MOD, "ufm_slow_runner", side_effect=_ufm_slow_standin),
         ):
+            # ── Part A: Two consecutive `Auto Link` rounds auto-queue `pending(2)`, auto-finish #1 -> auto-launch #2 -> `published_seq=2, status=='idle'`
             WORKER_MOD.handle_auto_schedule_request(
                 {
                     "action": "auto_schedule_apply",
@@ -1106,37 +1468,64 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                 "prod",
                 now_mono=10.0,
                 now_epoch=10000.0,
-                dispatch_async=False,
+                dispatch_async=True,
             )
-            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=10000.0, dispatch_async=False))
-            r1 = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=10000.0, dispatch_async=True))
+            self.assertTrue(started_by_seq[1].wait(timeout=5.0))
+            WORKER_MOD.join_lane_tasks(timeout=5.0)
             self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
-            WORKER_MOD.complete_auto_category_run("link", r1, now_mono=20.0, now_epoch=10010.0)
 
             # Start Link #2 while `ufm_slow` #1 is still running -> `pending=True, pending_bound_link_seq=2`:
-            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1220.0, now_epoch=11210.0, dispatch_async=False))
-            r2 = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1220.0, now_epoch=11210.0, dispatch_async=True))
+            WORKER_MOD.join_lane_tasks(timeout=5.0)
             self.assertTrue(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
             self.assertEqual(2, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
 
-            # In-flight `Stop(["link"])` while Link #2 is `Running` -> purges pending `ufm_slow`, transitions to `Paused` after r2 completes:
+            # Release #1 -> Worker production loop auto-publishes `published_seq=1` AND auto-launches `bound_link_seq=2`!
+            release_by_seq[1].set()
+            self.assertTrue(started_by_seq[2].wait(timeout=5.0))
+            self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual(2, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            self.assertFalse(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+
+            # Release #2 -> Worker finishes to `published_seq=2, status=='idle'` (`!= 'running'`)!
+            release_by_seq[2].set()
+            self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(2, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
+
+            # ── Part B: Mid-flight `Stop(["link"])` purges `pending(4)`, returns `idle` after #3 exits (no hotfix deadlock), and re-Apply binds seq 5!
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=2500.0, now_epoch=12490.0, dispatch_async=True))
+            self.assertTrue(started_by_seq[3].wait(timeout=5.0))
+            WORKER_MOD.join_lane_tasks(timeout=5.0)
+
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=3750.0, now_epoch=13740.0, dispatch_async=True))
+            self.assertTrue(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
+            self.assertEqual(4, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
+
             WORKER_MOD.handle_auto_schedule_request(
                 {"action": "auto_schedule_stop", "request_id": "inflight-stop", "selected_categories": ["link"]},
                 "prod",
-                now_mono=1225.0,
-                now_epoch=11215.0,
-                dispatch_async=False,
+                now_mono=3755.0,
+                now_epoch=13745.0,
+                dispatch_async=True,
             )
-            self.assertEqual("Running", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
+            WORKER_MOD.join_lane_tasks(timeout=5.0)
+            self.assertEqual("Paused", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
             self.assertFalse(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
             self.assertIsNone(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
-            WORKER_MOD.complete_auto_category_run("link", r2, now_mono=1230.0, now_epoch=11220.0)
-            self.assertEqual("Paused", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
             self.assertTrue(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
-            WORKER_MOD.complete_ufm_slow_run(succeeded=True)
-            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
 
-            # Re-Apply binds `bound_link_seq == 3`:
+            release_by_seq[3].set()
+            self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
+            self.assertNotIn(4, recorded_seqs)
+
+            # Re-Apply binds strictly new `bound_link_seq == 5`:
+            release_by_seq[5].set()
             WORKER_MOD.handle_auto_schedule_request(
                 {
                     "action": "auto_schedule_apply",
@@ -1145,12 +1534,51 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                     "intervals": {"link": 30},
                 },
                 "prod",
-                now_mono=1300.0,
-                now_epoch=11290.0,
-                dispatch_async=False,
+                now_mono=3900.0,
+                now_epoch=13890.0,
+                dispatch_async=True,
             )
-            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1300.0, now_epoch=11290.0, dispatch_async=False))
-            self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=3900.0, now_epoch=13890.0, dispatch_async=True))
+            WORKER_MOD.join_lane_tasks(timeout=5.0)
+            self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(5, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            self.assertEqual(5, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+
+            # ── Part C: Project WITHOUT `server_ufm` nodes keeps `ufm_slow.status == 'not_applicable'` (zero fake `running`)
+            _no_ufm_mon, no_ufm_proj = _setup_monitor_project_workspace(
+                self.http_root,
+                project_name="proj-no-ufm",
+                inventory_csv=(
+                    "hostname,type,eth0_ip,eth0_mac,template\n"
+                    "eth-oob01,eth,10.0.0.10,aa:bb:cc:00:00:10,oob\n"
+                    "spx-leaf01,eth_spx,10.0.0.11,aa:bb:cc:00:00:11,spx\n"
+                    "nvl-sw01,nvl,10.0.0.41,aa:bb:cc:00:00:41,nvl\n"
+                ),
+            )
+            _rebind_monitor_symlinks_to_project(self.http_root, no_ufm_proj)
+            with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(self.http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+                SETUP_MOD._advance_monitor_publication_identity(str(no_ufm_proj))
+
+            before_cnt = len(recorded_seqs)
+            WORKER_MOD.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "no-ufm-apply",
+                    "selected_categories": ["link"],
+                    "intervals": {"link": 20},
+                },
+                "prod",
+                now_mono=5000.0,
+                now_epoch=15000.0,
+                dispatch_async=True,
+            )
+            self.assertEqual("link", WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=5000.0, now_epoch=15000.0, dispatch_async=True))
+            WORKER_MOD.join_lane_tasks(timeout=5.0)
+            self.assertEqual("not_applicable", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertEqual(0, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["attempt_seq"])
+            self.assertEqual(before_cnt, len(recorded_seqs))
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(status_dir).busy)
 
 
 class SharedLockCrossProjectAndEndToEndHtmlWorkflowTests(unittest.TestCase):

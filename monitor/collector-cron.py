@@ -159,7 +159,7 @@ UFM_ALIVE_OPTS: tuple[str, ...] = (
 CONTAINER_ENGINE_PYTHON = "/opt/http-ztp/venv/bin/python"
 TASK_RESULT_PREFIX = "[HTTP_ZTP_TASK_RESULT] "
 STAGE_STATUS_PREFIX = "[COLLECTOR_STAGE_STATUS] "
-VALID_COLLECTION_CATEGORIES: tuple[str, ...] = ("all", "device", "link")
+VALID_COLLECTION_CATEGORIES: tuple[str, ...] = ("all", "device", "link", "ufm_slow")
 
 
 class InterpreterIdentityError(RuntimeError):
@@ -487,7 +487,7 @@ def same_network(left: str, right: str, prefix: str) -> bool:
 
 
 # ── Usage & CLI Parsing (REQ23 + cron.sh Compatibility) ───────────────────────
-CRON_COMPAT_USAGE = """Usage: bash cron.sh [--air | --prod | --scope auto|prod|air] [--category all|device|link] [--device-type TYPE] [--devices LIST] [--wait-lock SECONDS] [--credentials-fd N] [-h|--help]
+CRON_COMPAT_USAGE = """Usage: bash cron.sh [--air | --prod | --scope auto|prod|air] [--category all|device|link|ufm_slow] [--device-type TYPE] [--devices LIST] [--wait-lock SECONDS] [--credentials-fd N] [-h|--help]
 
 Collect switch information from the CSV linked in this monitor directory.
 
@@ -497,7 +497,7 @@ Options:
   --prod        Collect Production devices (shorthand for --scope prod).
   --category CATEGORY
                 Select collection category: all (default), device (sw-info.sh only),
-                or link (sw-link.sh fast lane for SPX/IB/NVLink).
+                link (sw-link.sh fast lane for SPX/IB/NVLink), or ufm_slow (UFM ibdiagnet slow lane).
   --device-type TYPE
                 Filter by CSV device type (eth, eth_spx, spx, ethernet, ib, server_ufm, nvl, air).
                 Legacy --type is accepted only through the cron.sh compatibility shim;
@@ -558,7 +558,7 @@ def build_direct_parser() -> argparse.ArgumentParser:
         "--category",
         choices=VALID_COLLECTION_CATEGORIES,
         default=None,
-        help="指定采集任务分类。可选值：all（全量设备+链路）；device（仅设备信息 sw-info.sh）；link（仅高速链路 sw-link.sh，面向 SPX/IB/NVLink）。默认值：all。约束：保持既有 CLI 全量行为兼容。",
+        help="指定采集任务分类。可选值：all（全量设备+链路）；device（仅设备信息 sw-info.sh）；link（仅高速链路 sw-link.sh，面向 SPX/IB/NVLink）；ufm_slow（仅 UFM ibdiagnet 慢速采集与 IB 核线闭环）。默认值：all。约束：保持既有 CLI 全量行为兼容。",
     )
     parser.add_argument(
         "--network",
@@ -1228,7 +1228,7 @@ class CollectorRun:
         self.cron_operator_key: str = ""
 
         self.owned_lock_fd: Optional[int] = None
-        self.lock_file: Path = self.base / "cron.lock"
+        self.lock_file: Path = self._resolve_lock_file_for_category(self.category)
         self.log_file: Optional[Path] = None
         self.askpass_file: Optional[Path] = None
 
@@ -1328,6 +1328,17 @@ class CollectorRun:
             return cwd, cwd.parent.parent, cwd.parent.name, "collector-cron.py"
         http_root = SCRIPT_PATH.resolve().parents[1]
         return (http_root / "ethernet/monitor").resolve(), http_root, "ethernet", "collector-cron.py"
+
+    def _resolve_lock_file_for_category(self, category: str) -> Path:
+        if str(category or "").strip().casefold() == "ufm_slow":
+            ibdiag_dir = self.base / "ufm-ibdiagnet"
+            if ibdiag_dir.is_dir():
+                return ibdiag_dir / ".ufm-slow.lock"
+            if os.access(self.base, os.W_OK):
+                return self.base / ".ufm-slow.lock"
+            digest = hashlib.sha256(str(self.base).encode("utf-8")).hexdigest()[:12]
+            return Path(tempfile.gettempdir()) / f"http-ztp-ufm-slow-{digest}.lock"
+        return self.base / "cron.lock"
 
     def _mktemp_file(self, prefix: str = "collector-") -> Path:
         fd, raw = tempfile.mkstemp(prefix=prefix)
@@ -2118,6 +2129,10 @@ class CollectorRun:
         self.inventory_macs = load_inventory_macs_dict(actual_csv)
         self.inventory_sns = load_inventory_sns_dict(actual_csv)
 
+        if self.category == "ufm_slow" and mode == "ib" and self.type_filter == "prod":
+            self.type_filter = ""
+            self.collection_env = "prod"
+
         if self.type_filter:
             allowed_combos = {
                 ("eth", "ethernet"), ("eth", "eth"), ("eth", "eth_spx"), ("eth", "spx"), ("eth", "air"),
@@ -2401,9 +2416,29 @@ class CollectorRun:
         raise SystemExit(0)
 
     def apply_category_filter(self) -> None:
-        """Apply `R25-17` / `R25-18` category target filtering (`all`, `device`, `link`) and freeze `category_target_plan`."""
+        """Apply `R25-17` / `R25-18` category target filtering (`all`, `device`, `link`, `ufm_slow`) and freeze `category_target_plan`."""
         scope = self.collection_env or ("air" if self.type_filter == "air" else "prod")
         slot = f"{self.area}/{scope}"
+        if self.category == "ufm_slow":
+            self.eth_hosts = []
+            self.spx_hosts = []
+            self.ib_hosts = []
+            self.nv_hosts = []
+            if self.area != "infiniband" or scope == "air":
+                self.ufm_hosts = []
+            ufm_names = [u.split("|", 1)[0].strip() for u in self.ufm_hosts if u.strip() and not u.lstrip().startswith("#")]
+            applicable_slow = bool(ufm_names) and self.area == "infiniband" and scope != "air"
+            self.category_target_plan = {
+                "category": self.category,
+                "slot": slot,
+                "state": "present" if applicable_slow else "not_applicable",
+                "planned_devices": [],
+                "planned_count": 0,
+                "has_link_targets": False,
+            }
+            if applicable_slow:
+                self.category_target_plan["ufm_targets"] = list(ufm_names)
+            return
         if self.category == "device":
             # Device-only: ordinary ETH + SPX + IB + NVL run sw-info.sh; zero Link collection or UFM diagnostics.
             self.spx_hosts = []
@@ -2446,6 +2481,9 @@ class CollectorRun:
             self.category_target_plan["ufm_targets"] = [u.split("|", 1)[0] for u in self.ufm_hosts if u.strip()]
 
     def record_planned_devices(self) -> None:
+        if self.category == "ufm_slow":
+            self.planned_devices = []
+            return
         seen: set[str] = set()
         planned: list[str] = []
         source_lists = (
@@ -5121,9 +5159,6 @@ class CollectorRun:
             return str(cp)
 
         cand_homes: list[str] = []
-        for raw_h in (os.environ.get("HOME"), os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME")):
-            if raw_h and raw_h not in cand_homes:
-                cand_homes.append(raw_h)
         proj_link = self.http_root / "DAY0-Prepare/activate-project"
         if os.path.lexists(proj_link):
             try:
@@ -5141,6 +5176,17 @@ class CollectorRun:
                     cand_homes.append(op_home)
             except (ImportError, KeyError):
                 pass
+        ssh_home = os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME")
+        env_home = os.environ.get("HOME")
+        for raw_h in (ssh_home, env_home):
+            if raw_h and raw_h not in cand_homes:
+                if uid == 0 and raw_h == env_home and raw_h != ssh_home:
+                    try:
+                        if Path(raw_h).lstat().st_uid not in trusted_uids:
+                            continue
+                    except OSError:
+                        pass
+                cand_homes.append(raw_h)
 
         for home in cand_homes:
             home_p = Path(home)
@@ -5335,6 +5381,135 @@ class CollectorRun:
             flush=True,
         )
 
+    def _emit_ufm_slow_completion_result(
+        self,
+        *,
+        env_scope: str,
+        collection_failed: bool,
+        ufm_failed: bool,
+        ufm_keys_rejected: bool,
+    ) -> int:
+        slot = f"{self.area}/{env_scope if env_scope in {'prod', 'air'} else 'prod'}"
+        raw_roles = [
+            {"role": r, "state": "not_applicable", "relative_path": None, "sha256": None, "size_bytes": None}
+            for r in ("info_archive", "link_archive", "link_csv")
+        ]
+        try:
+            from monitor.tools import auto_schedule_contract as _asc
+
+            validated_roles = [
+                dict(r)
+                for r in _asc.validate_v2_category_roles(
+                    raw_roles,
+                    category="ufm_slow",
+                    slot=slot,
+                    has_link_targets=False,
+                )
+            ]
+        except Exception:
+            validated_roles = raw_roles
+
+        slow_failed = bool(
+            collection_failed
+            or ufm_failed
+            or ufm_keys_rejected
+            or self.ufm_run_status == "failed"
+            or self.postprocess_status == "failed"
+            or self.publication_status == "failed"
+        )
+        eff_ufm_status = (
+            "failed"
+            if slow_failed
+            else (self.ufm_run_status or ("not_applicable" if self.ufm_planned == 0 else "ok"))
+        )
+        planned_cnt = int(self.ufm_planned)
+        succeeded_cnt = 0 if slow_failed else (planned_cnt if eff_ufm_status == "ok" else 0)
+        failed_cnt = max(1, planned_cnt) if slow_failed else 0
+        failed_devs = (
+            [
+                {
+                    "hostname": (u.split("|", 1)[0].strip() or "ufm"),
+                    "operation": "ufm_slow",
+                    "reason": truncate_utf8(
+                        self.ufm_run_reason
+                        or "; ".join([*self.postprocess_errors, *self.publication_errors])
+                        or "ufm_slow ibdiagnet or post-collection failed",
+                        512,
+                    ),
+                }
+                for u in (self.ufm_candidates or ["ufm"])
+            ]
+            if slow_failed
+            else []
+        )
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "task": "switch_collection",
+            "category": "ufm_slow",
+            "state": "failed" if slow_failed else "success",
+            "planned": planned_cnt,
+            "succeeded": succeeded_cnt,
+            "failed_count": failed_cnt,
+            "failed_devices": failed_devs,
+            "ufm_run_status": eff_ufm_status,
+            "ufm_ib_analysis": self.ufm_ib_analysis,
+            "ufm_run_record": self.ufm_run_record_file or None,
+            "roles": validated_roles,
+        }
+        if self.context_data is not None and isinstance(self.context_data.get("artifacts"), Mapping):
+            arts = self.context_data["artifacts"]  # type: ignore[assignment]
+            ev_path_raw = arts.get("evidence")
+            env_path_raw = arts.get("envelope")
+            receipt_doc = {
+                "schema_version": 2,
+                "task": "ufm_slow",
+                "category": "ufm_slow",
+                "source_slot": slot,
+                "identity": self.context_data.get("identity"),
+                "category_target_plan": self.category_target_plan,
+                "roles": validated_roles,
+                "ufm_run_status": eff_ufm_status,
+                "ufm_ib_analysis": self.ufm_ib_analysis,
+                "ufm_run_record": self.ufm_run_record_file or None,
+                "state": payload["state"],
+            }
+            for target_raw in (ev_path_raw, env_path_raw):
+                if isinstance(target_raw, str) and target_raw:
+                    try:
+                        tp = Path(target_raw)
+                        tp.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_tp = tp.parent / f".{tp.name}.{secrets.token_hex(6)}.part"
+                        tmp_tp.write_text(json.dumps(receipt_doc, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+                        os.replace(tmp_tp, tp)
+                    except OSError:
+                        pass
+
+        print(
+            TASK_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            flush=True,
+        )
+        if slow_failed:
+            self.log("========== cron finish with errors and UFM warnings ==========")
+            return 1
+        self.log("========== cron finish ==========")
+        return 0
+
+    def _refresh_lock_file_from_context_if_needed(self) -> None:
+        if self.args.preheld_lock_fd is not None or self.args.worker_context_fd is None:
+            self.lock_file = self._resolve_lock_file_for_category(self.category)
+            return
+        if not self.args.category_explicit:
+            try:
+                raw_peek = os.pread(self.args.worker_context_fd, 65536, 0)
+                peek_doc = json.loads(raw_peek.decode("utf-8"))
+                if isinstance(peek_doc, dict):
+                    peek_cat = str(peek_doc.get("category") or "").strip().casefold()
+                    if peek_cat in VALID_COLLECTION_CATEGORIES:
+                        self.category = peek_cat
+            except Exception:
+                pass
+        self.lock_file = self._resolve_lock_file_for_category(self.category)
+
     # ── Top-Level Execution Flow ──────────────────────────────────────────────
     def install_periodic_trace(self) -> None:
         """Lazily hook `exec_trace.install_entrypoint_trace` (`EVO-012` fail-open safe)."""
@@ -5357,6 +5532,7 @@ class CollectorRun:
         self.read_and_close_credentials_fd()
         self.enforce_operator_identity()
         self.install_periodic_trace()
+        self._refresh_lock_file_from_context_if_needed()
         self.acquire_collection_lock()
         self.read_worker_context_and_preflight()
 
@@ -5390,12 +5566,27 @@ class CollectorRun:
         self.record_planned_devices()
         if self.category == "link" and not self.planned_devices and not self.ufm_hosts:
             self.log(f"[LINK] category=link has 0 link-capable targets in {self.area}/{self.collection_env or 'prod'} (not_applicable)")
+        if self.category == "ufm_slow" and not self.ufm_hosts:
+            self.log(
+                f"[UFM-IBDIAG] category=ufm_slow has 0 UFM targets in {self.area}/{self.collection_env or 'prod'} (not_applicable)"
+            )
 
         ufm_failed = False
         ufm_active = False
         ufm_keys_rejected = False
-        if self.ufm_hosts and self.category in {"all", "link"}:
-            if not (self.base / "ufm-info").is_dir() and not (self.base / "ufm-ibdiagnet").is_dir():
+        if self.ufm_hosts and self.category in {"all", "link", "ufm_slow"}:
+            if self.category == "ufm_slow":
+                if not (self.base / "ufm-ibdiagnet").is_dir():
+                    self.log(
+                        f"[UFM-IBDIAG] ERROR: {self.base}/ufm-ibdiagnet 不存在："
+                        "数据目录链接应由 setup 预先创建；本次不连接任何 UFM"
+                    )
+                    ufm_failed = True
+                else:
+                    ufm_active = True
+                    self.ufm_planned = len(self.ufm_hosts)
+                    self.ufm_candidates = list(self.ufm_hosts)
+            elif not (self.base / "ufm-info").is_dir() and not (self.base / "ufm-ibdiagnet").is_dir():
                 self.log(
                     f"[UFM] ERROR: {self.base}/ufm-info 与 ufm-ibdiagnet 都不存在："
                     "数据目录链接应由 setup 预先创建；本次不连接任何 UFM"
@@ -5464,19 +5655,19 @@ class CollectorRun:
             except Exception:
                 pass
 
-        if ufm_active and not self.ufm_info_start():
+        if ufm_active and self.category in {"all", "link"} and not self.ufm_info_start():
             ufm_failed = True
         if self.category in {"all", "device"} and self.ib_hosts and not self.collect_ib_info():
             collection_failed = True
-        if ufm_active and not self.ufm_info_fetch():
+        if ufm_active and self.category in {"all", "link"} and not self.ufm_info_fetch():
             ufm_failed = True
-        if ufm_active and self.category == "all" and not self.ufm_ibdiag_start():
+        if ufm_active and self.category in {"all", "ufm_slow"} and not self.ufm_ibdiag_start():
             ufm_failed = True
         if self.category in {"all", "link"} and self.ib_hosts and not self.collect_ib_link():
             collection_failed = True
-        if ufm_active and self.category == "all" and not self.ufm_ibdiag_fetch():
+        if ufm_active and self.category in {"all", "ufm_slow"} and not self.ufm_ibdiag_fetch():
             ufm_failed = True
-        if ufm_active and self.category == "all":
+        if ufm_active and self.category in {"all", "ufm_slow"}:
             self.ufm_ibdiag_record()
 
         if self.category in {"all", "device"} and self.nv_hosts and not self.collect_nv_info():
@@ -5701,7 +5892,7 @@ class CollectorRun:
                 if self._check_publish_every_cycles("ib", self.ufm_ibdiag_archive):
                     self.issue_tracker_sync("ib")
 
-        if (ufm_active or ufm_keys_rejected) and self.category == "all":
+        if (ufm_active or ufm_keys_rejected) and self.category in {"all", "ufm_slow"}:
             if not self.ufm_run_record_write():
                 ufm_failed = True
 
@@ -5721,6 +5912,14 @@ class CollectorRun:
 
         # Domain 12: Structured task result & v2 sidecar publication (strictly preserving frozen device counts!)
         ufm_note = " and UFM warnings" if ufm_failed else ""
+        if self.category == "ufm_slow":
+            return self._emit_ufm_slow_completion_result(
+                env_scope=env_scope,
+                collection_failed=collection_failed,
+                ufm_failed=ufm_failed,
+                ufm_keys_rejected=ufm_keys_rejected,
+            )
+
         if collection_failed:
             self.emit_failed_collection_result()
             self.log(f"========== cron finish with errors{ufm_note} ==========")

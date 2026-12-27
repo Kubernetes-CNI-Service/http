@@ -320,6 +320,8 @@ class V3125CgiContractAndCasTests(unittest.TestCase):
         self.worker._clear_all_ram_passwords()
 
     def tearDown(self) -> None:
+        self.worker.stop_ufm_slow_task(timeout=5.0)
+        self.worker.join_lane_tasks(timeout=5.0)
         self.worker._clear_all_ram_passwords()
         self.worker._AUTO_SCHEDULE_STATE = None
         self.worker._REQUEST_ACK_CACHE.clear()
@@ -804,6 +806,8 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
         self.worker._clear_all_ram_passwords()
 
     def tearDown(self) -> None:
+        self.worker.stop_ufm_slow_task(timeout=5.0)
+        self.worker.join_lane_tasks(timeout=5.0)
         self.worker._clear_all_ram_passwords()
         self.worker._AUTO_SCHEDULE_STATE = None
 
@@ -1009,6 +1013,30 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             self.worker._AUTO_SCHEDULE_STATE = None
             (self.status_dir / "auto-schedule.status.json").unlink(missing_ok=True)
             self.worker._LINK_RUN_SEQ = 0
+            (self.root / "DAY0-Prepare/proj-a/02-devices_config.csv").write_text(
+                "hostname,type,eth0_ip,eth0_mac\n"
+                "spx-leaf01,eth_spx,10.0.0.11,02:00:00:00:00:11\n"
+                "ib-sw01,ib,10.0.0.21,02:00:00:00:00:21\n"
+                "ufm01,server_ufm,10.0.0.31,02:00:00:00:00:31\n",
+                encoding="utf-8",
+            )
+            b34_r1_started = threading.Event()
+            b34_r1_release = threading.Event()
+            b34_r3_started = threading.Event()
+            b34_r3_release = threading.Event()
+            b34_slow_calls: list[tuple[int, list[str]]] = []
+
+            def _b34_ufm_slow_runner(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
+                bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+                b34_slow_calls.append((bseq, list(cmd)))
+                if bseq == 1:
+                    b34_r1_started.set()
+                    self.assertTrue(b34_r1_release.wait(timeout=5.0))
+                elif bseq == 3:
+                    b34_r3_started.set()
+                    self.assertTrue(b34_r3_release.wait(timeout=5.0))
+                return {"returncode": 0, "stdout": "", "stderr": ""}
+
             self.worker.handle_auto_schedule_request(
                 {
                     "action": "auto_schedule_apply",
@@ -1021,8 +1049,15 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 now_epoch=5000.0,
                 dispatch_async=False,
             )
-            # Start `link` #1 -> `ufm_slow` running with `bound_link_seq=1`:
-            self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=5000.0, dispatch_async=False))
+            # Start `link` #1 -> real Worker spawns `ufm_slow` thread with `bound_link_seq=1`:
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler(
+                    "prod", 60, 0, now_mono=10.0, now_epoch=5000.0,
+                    dispatch_async=False, ufm_slow_runner=_b34_ufm_slow_runner,
+                ),
+            )
+            self.assertTrue(b34_r1_started.wait(timeout=5.0))
             lnk1_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
             self.assertEqual(1, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
 
@@ -1042,15 +1077,24 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
 
             # Finish `link` #1 -> next tick dispatches missing `device` ONCE, then returns `device` to `Paused`!
             self.worker.complete_auto_category_run("link", lnk1_id, now_mono=20.0, now_epoch=5010.0)
-            missing_dispatched = self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=21.0, now_epoch=5011.0, dispatch_async=False)
+            missing_dispatched = self.worker.tick_auto_scheduler(
+                "prod", 60, 0, now_mono=21.0, now_epoch=5011.0,
+                dispatch_async=False, ufm_slow_runner=_b34_ufm_slow_runner,
+            )
             self.assertEqual("device", missing_dispatched)
             miss_dev_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"]["device"]["in_flight_run_id"])
             self.worker.complete_auto_category_run("device", miss_dev_id, now_mono=25.0, now_epoch=5015.0)
             self.assertEqual("Paused", self.worker._AUTO_SCHEDULE_STATE["categories"]["device"]["status"])
             self.assertEqual("idle", self.worker._AUTO_SCHEDULE_STATE["manual"]["collect"]["state"])
 
-            # Now `ufm_slow` #1 is STILL running; start `link` #2 at t=1220 -> sets `ufm_slow.pending=True, pending_bound_link_seq=2`:
-            self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=1220.0, now_epoch=6210.0, dispatch_async=False))
+            # Now `ufm_slow` #1 is STILL running in background thread; start `link` #2 at t=1220 -> sets `ufm_slow.pending=True, pending_bound_link_seq=2`:
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler(
+                    "prod", 60, 0, now_mono=1220.0, now_epoch=6210.0,
+                    dispatch_async=False, ufm_slow_runner=_b34_ufm_slow_runner,
+                ),
+            )
             lnk2_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
             self.assertTrue(self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending"])
             self.assertEqual(2, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
@@ -1068,8 +1112,14 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             self.assertIsNone(self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["pending_bound_link_seq"])
             self.worker.complete_auto_category_run("link", lnk2_id, now_mono=1230.0, now_epoch=6220.0)
             self.assertEqual("Paused", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
-            self.worker.complete_ufm_slow_run(succeeded=True)
+            self.assertTrue(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+
+            # Release underlying `ufm_slow` #1 subprocess -> Worker production `try/finally` auto-completes to `idle`!
+            b34_r1_release.set()
+            self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(1, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
             self.assertEqual("idle", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
 
             # Re-`Apply(["link"])` -> binds strictly NEW `bound_link_seq == 3` (> 2)!
             self.worker.handle_auto_schedule_request(
@@ -1084,8 +1134,20 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 now_epoch=6290.0,
                 dispatch_async=False,
             )
-            self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=1300.0, now_epoch=6290.0, dispatch_async=False))
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler(
+                    "prod", 60, 0, now_mono=1300.0, now_epoch=6290.0,
+                    dispatch_async=False, ufm_slow_runner=_b34_ufm_slow_runner,
+                ),
+            )
+            self.assertTrue(b34_r3_started.wait(timeout=5.0))
             self.assertEqual(3, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            b34_r3_release.set()
+            self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
+            self.assertEqual(3, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual("idle", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertEqual([1, 3], [seq for seq, _ in b34_slow_calls])
 
             # Also verify idle-branch `Stop(["link"])` purges `ufm_slow.pending`:
             lnk3_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["in_flight_run_id"])
@@ -1135,6 +1197,263 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 previous_artifact_hashes={info_sha},
             )
         self.assertEqual("borrowed_previous_artifact", ctx.exception.code)
+
+    def test_real_worker_async_ufm_slow_two_round_continuation_stop_and_no_ufm_not_applicable(self) -> None:
+        """Codex R27 §三.3 & R28 §六: Drive real `dispatch_async=True` Worker across 2 `Auto Link` rounds without manual completion."""
+        proj_a = self.root / "DAY0-Prepare/proj-a"
+        (proj_a / "01-global.yaml").write_text("schema_version: 2\nservers: []\n", encoding="utf-8")
+        (proj_a / "02-devices_config.csv").write_text(
+            "hostname,type,eth0_ip,eth0_mac,sn\n"
+            "spx-leaf01,eth_spx,10.0.0.11,02:00:00:00:00:11,SN_SPX_01\n"
+            "ib-sw01,ib,10.0.0.21,02:00:00:00:00:21,SN_IB_01\n"
+            "ufm01,server_ufm,10.0.0.31,02:00:00:00:00:31,SN_UFM_01\n",
+            encoding="utf-8",
+        )
+        fake_scripts: dict[str, Path] = {}
+        for area in ("ethernet", "infiniband", "nvlink"):
+            mon = self.root / area / "monitor"
+            mon.mkdir(parents=True, exist_ok=True)
+            sh = mon / "cron.sh"
+            sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sh.chmod(0o755)
+            fake_scripts[area] = sh
+
+        worker_mod = self.worker
+
+        class _LowLevelChildStandIn:
+            """Lowest-level `subprocess.Popen` stand-in for `--internal-cycle` & `cron.sh`."""
+
+            _next_pid = 51000
+
+            def __init__(self, argv, **kwargs):
+                type(self)._next_pid += 1
+                self.pid = type(self)._next_pid
+                self.args = list(argv)
+                self._argv = [str(a) for a in argv]
+                self.returncode: int | None = None
+                self._done = threading.Event()
+                if "--internal-cycle" in self._argv:
+                    ctx_fd = int(self._argv[self._argv.index("--internal-cycle-context-fd") + 1])
+                    res_fd = int(self._argv[self._argv.index("--internal-cycle-result-fd") + 1])
+
+                    def _drive_internal() -> None:
+                        try:
+                            ctx_doc = worker_mod._read_collection_cycle_fd_json(ctx_fd)
+                            worker_mod._write_collection_cycle_fd_json(
+                                res_fd,
+                                {
+                                    "kind": "ready",
+                                    "pid": self.pid,
+                                    "boot_id": worker_mod._current_boot_identity(),
+                                    "process_start_time": worker_mod._process_start_identity(os.getpid()),
+                                },
+                            )
+                            worker_mod._wait_for_collection_cycle_go(ctx_fd)
+                            res = worker_mod.run_collection_slots(
+                                ctx_doc["identity"],
+                                artifact_bindings={},
+                                timeout=30,
+                                lock_wait=0,
+                                category="link",
+                            )
+                            worker_mod._write_collection_cycle_fd_json(res_fd, res)
+                            self.returncode = 0
+                        finally:
+                            self._done.set()
+
+                    threading.Thread(target=_drive_internal, daemon=True).start()
+                else:
+                    out_fh = kwargs.get("stdout")
+                    if out_fh is not None and hasattr(out_fh, "write"):
+                        out_fh.write(
+                            '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection",'
+                            '"state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[]}\n'
+                        )
+                        out_fh.flush()
+                    self.returncode = 0
+                    self._done.set()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def poll(self):
+                return self.returncode if self._done.is_set() else None
+
+            def wait(self, timeout=None):
+                self._done.wait(timeout=timeout)
+                return 0 if self.returncode is None else self.returncode
+
+            def communicate(self, input=None, timeout=None):
+                self._done.wait(timeout=timeout)
+                if self._argv and self._argv[0] in ("/usr/sbin/sysctl", "sysctl", "/bin/ps", "ps"):
+                    return ("boot-ident-test\n", "")
+                return ("", "")
+
+            def terminate(self):
+                self.returncode = -15
+                self._done.set()
+
+            def kill(self):
+                self.returncode = -9
+                self._done.set()
+
+        r1_started = threading.Event()
+        r1_release = threading.Event()
+        r2_started = threading.Event()
+        r2_release = threading.Event()
+        slow_invocations: list[tuple[int, list[str]]] = []
+
+        def _low_level_ufm_slow(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
+            bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+            slow_invocations.append((bseq, list(cmd)))
+            if bseq == 1:
+                r1_started.set()
+                self.assertTrue(r1_release.wait(timeout=5.0))
+                return {
+                    "returncode": 0,
+                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stderr": "",
+                }
+            if bseq == 2:
+                r2_started.set()
+                self.assertTrue(r2_release.wait(timeout=5.0))
+                return {
+                    "returncode": 0,
+                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stderr": "",
+                }
+            if bseq == 3:
+                return {"returncode": 1, "stdout": "", "stderr": "ibdiagnet failed on VIP"}
+            raise subprocess.TimeoutExpired(cmd, 5)
+
+        with (
+            mock.patch.object(self.worker, "HTTP_ROOT", self.root),
+            mock.patch.object(self.worker, "STATUS_DIR", self.status_dir),
+            mock.patch.object(self.worker, "STATUS_FILE", self.status_dir / "switch-collection.status.json"),
+            mock.patch.object(self.worker, "SCRIPTS", fake_scripts),
+            mock.patch.object(self.worker.subprocess, "Popen", side_effect=_LowLevelChildStandIn),
+            mock.patch.object(self.worker, "ufm_slow_runner", side_effect=_low_level_ufm_slow),
+        ):
+            # 1) Two consecutive real `Auto Link` rounds: Round 1 slow in-flight -> Round 2 queues `pending(2)`
+            #    -> Round 1 exits -> auto-completes `published_seq=1` & auto-launches `bound_link_seq=2` -> `published_seq=2, status=='idle'`!
+            self.worker.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "real-2r-apply",
+                    "selected_categories": ["link"],
+                    "intervals": {"link": 20},
+                },
+                "prod",
+                now_mono=10.0,
+                now_epoch=10000.0,
+                dispatch_async=True,
+            )
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=10000.0, dispatch_async=True),
+            )
+            self.assertTrue(r1_started.wait(timeout=5.0))
+            self.worker.join_lane_tasks(timeout=5.0)
+            self.assertEqual("Scheduled", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
+            self.assertEqual("running", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+            self.assertEqual(1, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            self.assertEqual(0, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+
+            # Round 2 `Auto Link` due at +20m while `ufm_slow` #1 is STILL blocked in background:
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=1220.0, now_epoch=11210.0, dispatch_async=True),
+            )
+            self.worker.join_lane_tasks(timeout=5.0)
+            ufm_mid = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+            self.assertEqual("running", ufm_mid["status"])
+            self.assertTrue(ufm_mid["pending"])
+            self.assertEqual(2, ufm_mid["pending_bound_link_seq"])
+
+            # Release Round 1 subprocess -> Worker auto-publishes seq=1 AND auto-starts Round 2 (`bound_link_seq=2`)!
+            r1_release.set()
+            self.assertTrue(r2_started.wait(timeout=5.0))
+            ufm_r2_inflight = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+            self.assertEqual(1, ufm_r2_inflight["published_seq"])
+            self.assertEqual(2, ufm_r2_inflight["bound_link_seq"])
+            self.assertEqual(2, ufm_r2_inflight["attempt_seq"])
+            self.assertFalse(ufm_r2_inflight["pending"])
+
+            # Release Round 2 subprocess -> Worker auto-publishes seq=2 & transitions to `idle` (`!= 'running'`)!
+            r2_release.set()
+            self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
+            disk_sched = json.loads((self.status_dir / "auto-schedule.status.json").read_text(encoding="utf-8"))
+            self.assertEqual(2, disk_sched["categories"]["link"]["ufm_slow"]["published_seq"])
+            self.assertEqual(2, disk_sched["categories"]["link"]["ufm_slow"]["bound_link_seq"])
+            self.assertEqual("idle", disk_sched["categories"]["link"]["ufm_slow"]["status"])
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+            for _bseq, argv_cmd in slow_invocations:
+                self.assertIn("--category", argv_cmd)
+                self.assertEqual("ufm_slow", argv_cmd[argv_cmd.index("--category") + 1])
+
+            # 2) `rc != 0` failure & `TimeoutExpired` exception both auto-complete to `status == 'failed'` (`!= 'running'`)!
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=2500.0, now_epoch=12490.0, dispatch_async=True),
+            )
+            self.worker.join_lane_tasks(timeout=5.0)
+            self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
+            ufm_after_rc1 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+            self.assertEqual("failed", ufm_after_rc1["status"])
+            self.assertEqual(2, ufm_after_rc1["published_seq"])
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=3800.0, now_epoch=13790.0, dispatch_async=True),
+            )
+            self.worker.join_lane_tasks(timeout=5.0)
+            self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
+            ufm_after_timeout = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+            self.assertEqual("failed", ufm_after_timeout["status"])
+            self.assertEqual(2, ufm_after_timeout["published_seq"])
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+
+            # 3) Project WITHOUT `server_ufm` targets keeps `ufm_slow.status == 'not_applicable'` with ZERO fake `running`:
+            proj_b = self.root / "DAY0-Prepare/proj-b"
+            proj_b.mkdir(parents=True, exist_ok=True)
+            (proj_b / "01-global.yaml").write_text("schema_version: 2\nservers: []\n", encoding="utf-8")
+            (proj_b / "02-devices_config.csv").write_text(
+                "hostname,type,eth0_ip,eth0_mac,sn\n"
+                "spx-leaf01,eth_spx,10.0.0.11,02:00:00:00:00:11,SN_SPX_01\n"
+                "nvl-sw01,nvl,10.0.0.41,02:00:00:00:00:41,SN_NVL_01\n",
+                encoding="utf-8",
+            )
+            (self.root / "DAY0-Prepare/activate-project").unlink()
+            (self.root / "DAY0-Prepare/activate-project").symlink_to("proj-b")
+            _write_active_identity(self.status_dir, "proj-b", "prod", 2)
+            prev_slow_count = len(slow_invocations)
+
+            self.worker.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "proj-b-no-ufm-apply",
+                    "selected_categories": ["link"],
+                    "intervals": {"link": 20},
+                },
+                "prod",
+                now_mono=5000.0,
+                now_epoch=15000.0,
+                dispatch_async=True,
+            )
+            self.assertEqual(
+                "link",
+                self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=5000.0, now_epoch=15000.0, dispatch_async=True),
+            )
+            self.worker.join_lane_tasks(timeout=5.0)
+            ufm_no_target = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+            self.assertEqual("not_applicable", ufm_no_target["status"])
+            self.assertEqual(0, ufm_no_target["attempt_seq"])
+            self.assertEqual(prev_slow_count, len(slow_invocations), "no ufm_slow process may spawn when project has 0 server_ufm")
+            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
 
 
 class V3125RamAuthPoolHaltAndRmaIsolationTests(unittest.TestCase):

@@ -924,7 +924,7 @@ def compute_effective_switch_health(
         )
     txt = str(raw_health or "").strip()
     folded = txt.casefold()
-    if not folded or folded in {"-", "unknown", "n/a", "na", "no data", "unverified"}:
+    if not folded or folded in {"-", "unknown", "n/a", "na", "no data", "unverified", "missing", "never collected", "uncollected"}:
         return EffectiveHealthResult(
             effective_health_ok=False,
             health_observed=False,
@@ -1017,6 +1017,11 @@ def rollup_device_health(
         g_up = int(good_up_ports)
         u_down = int(unused_down_ports)
 
+    if not link_applicable:
+        m_ports = 0
+        g_up = 0
+        u_down = 0
+
     unhealthy_cnt = max(0, int(unhealthy_ports))
 
     # Step 0a: Normalize hardware health exceptions (`SN2201_M` DC `PSU == "-"`) FIRST.
@@ -1066,8 +1071,11 @@ def rollup_device_health(
         )
 
     # Active round (`disposition in {"ok", "due_but_missing"}`):
+    # Strictly separate confirmed device offline (`disposition == "ok" and not online` -> P2 Problem)
+    # from unconfirmed `MISSING` / never-collected (`disposition == "due_but_missing"` -> P1 Unverified).
+    confirmed_offline = bool(disposition == "ok" and not online)
     has_observed_red_fault = bool(
-        (not online)
+        confirmed_offline
         or (eff_health.health_observed and not eff_health.effective_health_ok)
         or unhealthy_cnt > 0
         or p_ports > 0
@@ -1085,7 +1093,8 @@ def rollup_device_health(
         qual |= DEV_QUAL_PARTIAL_COLLECTION
 
     link_group_good = bool(
-        link_qual == DEV_QUAL_OK
+        link_applicable
+        and link_qual == DEV_QUAL_OK
         and disposition == "ok"
         and m_ports > 0
         and p_ports == 0
@@ -1109,9 +1118,9 @@ def rollup_device_health(
     q_codes = tuple(format_dev_qual_codes(qual))
 
     # P1..P7 ordered evaluation:
-    # P2 precedes pure missing when a confirmed red fault IS observed alongside quality bits
-    # (e.g. red port + UFM_INELIGIBLE, SN2201_M + real red port + PARTIAL, or Offline + PARTIAL).
-    if has_observed_red_fault and qual != DEV_QUAL_OK:
+    # Confirmed Offline (`disposition == "ok" and not online`) or confirmed red fault alongside quality bits
+    # (e.g. red port + UFM_INELIGIBLE, SN2201_M + real red port + PARTIAL, or Offline + PARTIAL) -> P2 Problem.
+    if confirmed_offline or (has_observed_red_fault and qual != DEV_QUAL_OK):
         verdict = SEVERITY_PROBLEM
         p_rule = "P2"
         bucket = "Problem (Health / Port Fault)"
@@ -1170,7 +1179,7 @@ def summarize_fleet_rollup(device_rollups: Sequence[DeviceRollup]) -> dict[str, 
     measured_devs = sum(
         1 for d in device_rollups if d.disposition == "ok" and (d.measured_ports > 0 or not d.link_applicable)
     )
-    measured_ports = sum(d.measured_ports for d in device_rollups)
+    measured_ports = sum(d.measured_ports for d in device_rollups if d.link_applicable)
     prob_ports = sum(d.problem_ports for d in device_rollups)
     warn_ports = sum(d.warning_ports for d in device_rollups)
     port_attention = prob_ports + warn_ports

@@ -450,13 +450,14 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
 
         payload = json.loads(payload_json.read_text(encoding="utf-8"))
         matching = {r["interface_a"]: r for r in payload["matching_links"]}
+        loose_matching = {r["interface_a"]: r for r in payload["loose_matching_links"]}
         miswired = {r["interface_a"]: r for r in payload["miswired_links"]}
         wire_by_port = {r["local_port"]: r for r in payload["rows"]}
 
-        # Rule 1a: pf_mac + 16 match -> CONFIRMED_HOST_MAC
-        self.assertEqual("CONFIRMED_HOST_MAC", matching["swp1"]["status"])
-        self.assertEqual("su01-068", matching["swp1"]["actual_peer_host"])
-        self.assertEqual("enP22s22f0np0", matching["swp1"]["actual_peer_port"])
+        # Rule 1a: pf_mac + 16 match -> CONFIRMED_HOST_MAC in Loose_Matching_Links (OCP-25-03)
+        self.assertEqual("CONFIRMED_HOST_MAC", loose_matching["swp1"]["status"])
+        self.assertEqual("su01-068", loose_matching["swp1"]["actual_peer_host"])
+        self.assertEqual("enP22s22f0np0", loose_matching["swp1"]["actual_peer_port"])
 
         # Rule 1b: pf_mac + 16 P1/P2 swap -> WRONG_HOST_MAC + shared FIX-XX Swap group
         self.assertEqual("WRONG_HOST_MAC", miswired["swp2"]["status"])
@@ -471,9 +472,9 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
         self.assertIn("su05-1173", miswired["swp4"]["detail"])
         self.assertTrue(wire_by_port["swp4"]["connection_health"].startswith("wrong device:"))
 
-        # Rule 1d: rf0-only host in CSV with dev_mac - port_mac == 21 -> P1
-        self.assertEqual("CONFIRMED_HOST_MAC", matching["swp5"]["status"])
-        self.assertEqual("su01-070", matching["swp5"]["actual_peer_host"])
+        # Rule 1d: rf0-only host in CSV with dev_mac - port_mac == 21 -> P1 in Loose_Matching_Links (OCP-25-03)
+        self.assertEqual("CONFIRMED_HOST_MAC", loose_matching["swp5"]["status"])
+        self.assertEqual("su01-070", loose_matching["swp5"]["actual_peer_host"])
         self.assertEqual("WRONG_HOST_MAC", miswired["swp6"]["status"])
         self.assertEqual("SW_LLDP_PRESENT", miswired["swp7"]["status"])
         self.assertIn("host confirmed via BMC MAC, port unverified", miswired["swp7"]["detail"])
@@ -597,7 +598,7 @@ class EthReportLinkIdColumnOrderAndHeaderPaletteTests(unittest.TestCase):
 
         m1 = _read_sheet_rows(xlsx1, "Matching_Links")
         mis1 = _read_sheet_rows(xlsx1, "Miswired_Links")
-        miss1 = _read_sheet_rows(xlsx1, "Missing_Links")
+        miss1 = _read_sheet_rows(xlsx1, "Down_Links")
         u1 = _read_sheet_rows(xlsx1, "Undefined_Links")
 
         self.assertEqual(EXPECTED_RESULT_HEADERS, m1[0])
@@ -686,7 +687,7 @@ class EthReportLinkIdColumnOrderAndHeaderPaletteTests(unittest.TestCase):
         )
         self.assertEqual(1, r2.returncode, r2.stdout + r2.stderr)
         mis2 = _read_sheet_rows(xlsx1, "Miswired_Links")
-        miss2 = _read_sheet_rows(xlsx1, "Missing_Links")
+        miss2 = _read_sheet_rows(xlsx1, "Down_Links")
         self.assertEqual(f"NV30008 ({id_swp2})", mis2[1][0])
         self.assertEqual(id_swp3, miss2[1][0], "Closed ticket must NOT prefix NV30xxx")
 
@@ -1404,13 +1405,14 @@ class IntraRackLoadFreeWildcardAndBf3OobTests(unittest.TestCase):
 
         payload1 = json.loads(wire_json.read_text(encoding="utf-8"))
         m_by_ap = {(r["device_a"], r["interface_a"]): r for r in payload1["matching_links"]}
+        lm_by_ap = {(r["device_a"], r["interface_a"]): r for r in payload1["loose_matching_links"]}
         w_by_ap = {(r["device_a"], r["interface_a"]): r for r in payload1["miswired_links"]}
 
-        self.assertEqual("CONFIRMED_HOST_MAC", m_by_ap[("oob-leaf014", "swp48")]["status"])
+        self.assertEqual("CONFIRMED_HOST_MAC", lm_by_ap[("oob-leaf014", "swp48")]["status"])
         self.assertEqual("WRONG_HOST_MAC", w_by_ap[("oob-leaf014", "swp47")]["status"])
         self.assertEqual("su05-999", w_by_ap[("oob-leaf014", "swp47")]["actual_peer_host"])
         self.assertEqual("CONFIRMED_SW_SIDE", m_by_ap[("oob-leaf015", "swp28")]["status"])
-        self.assertEqual("CONFIRMED_HOST_MAC", m_by_ap[("hs-leaf01", "swp1")]["status"])
+        self.assertEqual("CONFIRMED_HOST_MAC", lm_by_ap[("hs-leaf01", "swp1")]["status"])
         self.assertEqual("SW_LLDP_PRESENT", w_by_ap[("hs-leaf01", "swp2")]["status"])
         self.assertEqual("SW_LLDP_PRESENT", w_by_ap[("hs-leaf01", "swp6")]["status"])
 

@@ -85,10 +85,12 @@ a=$TMP_DIR/phy.log
 b=$TMP_DIR/int.log
 c=$TMP_DIR/qos.log
 d=$TMP_DIR/state.log
+if_json=$TMP_DIR/if_detail.json
+xcvr_json=$TMP_DIR/xcvr_detail.json
 OUT=$TMP_DIR/${HOSTNAME}.link
 
 cleanup() {
-    rm -f "$a" "$b" "$c" "$d" "$OUT"
+    rm -f "$a" "$b" "$c" "$d" "$if_json" "$xcvr_json" "$OUT"
     rm -f "$LOCK_DIR/pid"
     rmdir "$TMP_DIR" "$LOCK_DIR" 2>/dev/null || true
     rmdir "$BASEDIR" 2>/dev/null || true   # only removed when empty: nothing was published
@@ -270,84 +272,251 @@ elif [[ "$SW_TYPE" == "NVLINK" ]]; then
 
     echo "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State" > "$OUT"
 
-    nv show interface \
-        | awk '
-            function trim(s) {
-                sub(/^[ \t\r]+/, "", s)
-                sub(/[ \t\r]+$/, "", s)
-                return s
-            }
-            function slice_col(s, idx,    st, en) {
-                if (idx <= 0 || idx > ncols) return ""
-                st = col_start[idx]
-                if (st > length(s)) return ""
-                if (idx < ncols) {
-                    en = col_start[idx + 1] - 1
-                    return trim(substr(s, st, en - st + 1))
-                }
-                return trim(substr(s, st))
-            }
-            /^[ \t\r]*$/ { next }
-            $1 == "Interface" {
-                hdr_line = $0
-                mode = "ws"
-                next
-            }
-            hdr_line != "" && /^[ \t]*-[ \t\r-]*$/ {
-                pos = 1
-                ncols = 0
-                rest = $0
-                while (match(rest, /-+/)) {
-                    ncols++
-                    col_start[ncols] = pos + RSTART - 1
-                    step = RSTART + RLENGTH - 1
-                    pos += step
-                    rest = substr(rest, step + 1)
-                }
-                c_iface = 1; c_state = 2; c_type = 0
-                for (k = 1; k <= ncols; k++) {
-                    name = tolower(slice_col(hdr_line, k))
-                    gsub(/[ \t]+/, " ", name)
-                    if (name == "interface") c_iface = k
-                    else if (name == "state" || name == "oper status") c_state = k
-                    else if (name == "type") c_type = k
-                }
-                if (c_type > 0) mode = "fixed"
-                next
-            }
-            mode == "fixed" {
-                iface = slice_col($0, c_iface)
-                state = slice_col($0, c_state)
-                tp = tolower(slice_col($0, c_type))
-                if (iface ~ /^acp[0-9]+$/ || tp == "nvl") {
-                    print iface, state
-                }
-                next
-            }
-            $1 ~ /^acp[0-9]+$/ || ($1 !~ /^(eth|lo|mgmt|fnm|vlan|br|bond)/ && tolower($5) == "nvl") {
-                print $1, $2
-            }
-        ' > "$d"
+    nvl_fast_done=0
+    if [[ "$JSON_FAST" -eq 1 ]] && command -v python3 >/dev/null 2>&1; then
+        if nv show interface --view detail -o json > "$if_json" 2>/dev/null; then
+            nv show platform transceiver detail -o json > "$xcvr_json" 2>/dev/null || true
+            python3 - "$HOSTNAME" "$if_json" "$xcvr_json" >> "$OUT" <<'PY'
+import json
+import re
+import sys
 
-    if [[ ! -s "$d" ]]; then
-        echo "${HOSTNAME}: NVLink platform has no parseable nvl interfaces" >&2
-        exit 1
+hostname, if_path, xcvr_path = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(if_path, "r", encoding="utf-8", errors="replace") as fh:
+        if_raw = json.load(fh)
+except Exception:
+    sys.exit(2)
+if not isinstance(if_raw, (dict, list)) or not if_raw:
+    sys.exit(2)
+
+xcvr_map = {}
+try:
+    with open(xcvr_path, "r", encoding="utf-8", errors="replace") as fh:
+        txt = fh.read().strip()
+    if txt:
+        loaded_x = json.loads(txt)
+        if isinstance(loaded_x, dict):
+            xcvr_map = {str(k).strip().lower(): v for k, v in loaded_x.items() if isinstance(v, dict)}
+except Exception:
+    xcvr_map = {}
+
+ACP_RE = re.compile(r"^acp[0-9]+$")
+SKIP_IF_RE = re.compile(r"^(eth|lo|mgmt|fnm|vlan|br|bond)")
+SKIP_SUBTREES = {
+    "applied", "pending", "startup", "description",
+    "lane", "lanes", "pfc-stats", "queue", "traffic-class", "histogram", "lldp",
+}
+
+
+def norm(k):
+    return re.sub(r"[\s_]+", "-", str(k).strip().lower())
+
+
+def scalar_str(v):
+    if v is None or isinstance(v, (bool, dict, list)):
+        return ""
+    return re.sub(r"[\r\n,]+", " ", str(v).strip())
+
+
+def choice_or_scalar(v):
+    if isinstance(v, dict) and len(v) == 1:
+        k, inner = next(iter(v.items()))
+        if inner == {}:
+            return str(k).strip()
+    return scalar_str(v)
+
+
+def is_nvl_port(name, obj):
+    if not isinstance(name, str) or not name:
+        return False
+    if ACP_RE.fullmatch(name):
+        return True
+    if SKIP_IF_RE.match(name) or not isinstance(obj, dict):
+        return False
+    tp = choice_or_scalar(obj.get("type") or obj.get("interface-type")).lower()
+    return tp == "nvl"
+
+
+ports = []
+seen = set()
+
+
+def collect_ports(node):
+    if isinstance(node, dict):
+        for lbl in ("interface-id", "interface", "ifname", "name", "Interface", "id"):
+            cand = node.get(lbl)
+            if isinstance(cand, str) and is_nvl_port(cand, node):
+                if cand not in seen:
+                    seen.add(cand)
+                    ports.append((cand, node))
+                return
+        for k, child in node.items():
+            if isinstance(child, dict) and is_nvl_port(k, child):
+                if k not in seen:
+                    seen.add(k)
+                    ports.append((k, child))
+            elif isinstance(child, (dict, list)) and norm(k) not in {"lldp", "applied", "pending", "startup"}:
+                collect_ports(child)
+    elif isinstance(node, list):
+        for item in node:
+            collect_ports(item)
+
+
+collect_ports(if_raw)
+if not ports:
+    print(f"{hostname}: NVLink platform has no parseable nvl interfaces", file=sys.stderr)
+    sys.exit(3)
+
+
+def walk_leaves(node, path=()):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            nk = norm(k)
+            if nk in SKIP_SUBTREES:
+                continue
+            if nk == "operational" and not isinstance(v, (dict, list)):
+                s = scalar_str(v)
+                if path and s != "":
+                    yield path, s
+            else:
+                yield from walk_leaves(v, path + (nk,))
+    elif isinstance(node, list):
+        for idx, v in enumerate(node):
+            yield from walk_leaves(v, path + (str(idx),))
+    else:
+        s = scalar_str(node)
+        if path and s != "":
+            yield path, s
+
+
+for ifname, pobj in ports:
+    link_obj = pobj.get("link") if isinstance(pobj.get("link"), dict) else {}
+    state = (
+        choice_or_scalar(link_obj.get("state"))
+        or choice_or_scalar(link_obj.get("oper-status"))
+        or choice_or_scalar(pobj.get("state"))
+        or choice_or_scalar(pobj.get("oper-status"))
+    )
+    ber = ""
+    err = ""
+    link_downed = ""
+    qp1_drops = ""
+    for path, val in walk_leaves(pobj):
+        last = path[-1]
+        if not state and last in ("oper-status", "operational-status", "oper-state"):
+            state = val
+        elif not ber and last in ("effective-ber", "eff-ber"):
+            ber = val
+        elif not err and last in ("effective-errors", "effective-error", "eff-errs"):
+            err = val
+        elif not link_downed and last == "link-downed":
+            link_downed = val
+        elif not qp1_drops and last == "qp1-drops":
+            qp1_drops = val
+
+    xmod = xcvr_map.get(ifname.lower())
+    if isinstance(xmod, dict) and (not ber or not err):
+        for path, val in walk_leaves(xmod):
+            last = path[-1]
+            if not ber and last in ("effective-ber", "eff-ber"):
+                ber = val
+            elif not err and last in ("effective-errors", "effective-error", "eff-errs"):
+                err = val
+
+    print(f"{hostname},{ifname},{ber},{err},{link_downed},{qp1_drops},{state}")
+PY
+            py_rc=$?
+            if [[ "$py_rc" -eq 0 ]]; then
+                nvl_fast_done=1
+            elif [[ "$py_rc" -eq 3 ]]; then
+                exit 1
+            else
+                echo "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State" > "$OUT"
+            fi
+        fi
     fi
 
-    for i in $(awk '{print $1}' "$d"); do
-        nv show interface "$i" link phy-detail > "$a"
-        nv show interface "$i" link counters   > "$c"
+    if [[ "$nvl_fast_done" -eq 0 ]]; then
+        nv show interface \
+            | awk '
+                function trim(s) {
+                    sub(/^[ \t\r]+/, "", s)
+                    sub(/[ \t\r]+$/, "", s)
+                    return s
+                }
+                function slice_col(s, idx,    st, en) {
+                    if (idx <= 0 || idx > ncols) return ""
+                    st = col_start[idx]
+                    if (st > length(s)) return ""
+                    if (idx < ncols) {
+                        en = col_start[idx + 1] - 1
+                        return trim(substr(s, st, en - st + 1))
+                    }
+                    return trim(substr(s, st))
+                }
+                /^[ \t\r]*$/ { next }
+                $1 == "Interface" {
+                    hdr_line = $0
+                    mode = "ws"
+                    next
+                }
+                hdr_line != "" && /^[ \t]*-[ \t\r-]*$/ {
+                    pos = 1
+                    ncols = 0
+                    rest = $0
+                    while (match(rest, /-+/)) {
+                        ncols++
+                        col_start[ncols] = pos + RSTART - 1
+                        step = RSTART + RLENGTH - 1
+                        pos += step
+                        rest = substr(rest, step + 1)
+                    }
+                    c_iface = 1; c_state = 2; c_type = 0
+                    for (k = 1; k <= ncols; k++) {
+                        name = tolower(slice_col(hdr_line, k))
+                        gsub(/[ \t]+/, " ", name)
+                        if (name == "interface") c_iface = k
+                        else if (name == "state" || name == "oper status") c_state = k
+                        else if (name == "type") c_type = k
+                    }
+                    if (c_type > 0) mode = "fixed"
+                    next
+                }
+                mode == "fixed" {
+                    iface = slice_col($0, c_iface)
+                    state = slice_col($0, c_state)
+                    tp = tolower(slice_col($0, c_type))
+                    if (iface ~ /^acp[0-9]+$/ || tp == "nvl") {
+                        print iface, state
+                    }
+                    next
+                }
+                $1 ~ /^acp[0-9]+$/ || ($1 !~ /^(eth|lo|mgmt|fnm|vlan|br|bond)/ && tolower($5) == "nvl") {
+                    print $1, $2
+                }
+            ' > "$d"
 
-        ber=$(awk '$1=="effective-ber" {print $2; exit}' "$a")
-        error=$(awk '$1=="effective-errors" || $1=="effective-error" {print $2; exit}' "$a")
-        link_downed=$(awk '$1=="link-downed" {print $2; exit}' "$c")
-        qp1_drops=$(awk '$1=="qp1-drops" {print $2; exit}' "$c")
-        state=$(awk -v iface="$i" '$1==iface {print $2; exit}' "$d")
+        if [[ ! -s "$d" ]]; then
+            echo "${HOSTNAME}: NVLink platform has no parseable nvl interfaces" >&2
+            exit 1
+        fi
 
-        printf '%s,%s,%s,%s,%s,%s,%s\n' \
-            "$HOSTNAME" "$i" "$ber" "$error" "$link_downed" \
-            "$qp1_drops" "$state" >> "$OUT"
-    done
+        for i in $(awk '{print $1}' "$d"); do
+            nv show interface "$i" link phy-detail > "$a"
+            nv show interface "$i" link counters   > "$c"
+
+            ber=$(awk '$1=="effective-ber" {print $2; exit}' "$a")
+            error=$(awk '$1=="effective-errors" || $1=="effective-error" {print $2; exit}' "$a")
+            link_downed=$(awk '$1=="link-downed" {print $2; exit}' "$c")
+            qp1_drops=$(awk '$1=="qp1-drops" {print $2; exit}' "$c")
+            state=$(awk -v iface="$i" '$1==iface {print $2; exit}' "$d")
+
+            printf '%s,%s,%s,%s,%s,%s,%s\n' \
+                "$HOSTNAME" "$i" "$ber" "$error" "$link_downed" \
+                "$qp1_drops" "$state" >> "$OUT"
+        done
+    fi
 
 fi
 

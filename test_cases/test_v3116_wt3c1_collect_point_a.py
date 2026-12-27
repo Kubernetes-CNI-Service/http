@@ -246,6 +246,7 @@ class CompletionPointALockHandoffTests(unittest.TestCase):
         for name in (
             "switch_collection_gate.py",
             "collection_v2_emitter.py",
+            "auto_schedule_contract.py",
             "collection_ufm_run_binding.py",
             "issue_tracker_activity_source.py",
         ):

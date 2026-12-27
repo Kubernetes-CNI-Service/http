@@ -22,6 +22,7 @@ from contextlib import contextmanager
 import csv
 from decimal import Decimal, InvalidOperation
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -2046,6 +2047,7 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
         load_report_fn=lambda p: load_topology_report(p, network=network),
         report_envs_fn=topology_report_environments, row_env_fn=topology_row_environment,
         row_sort_key_fn=air_first_row_key, ufm_collection_fn=ufm_report_collection,
+        cache=_ACTIVE_L1_CACHE,
     )
 
 
@@ -2716,23 +2718,54 @@ def parse_transceiver_signals(text: str) -> dict[str, dict[str, object]]:
     return modules
 
 
+_NV_PORT_SPLIT_RE = re.compile(r"^(sw\d+)p(\d+)$")
+_CUM_PORT_SPLIT_RE = re.compile(r"^(swp\d+)s(\d+)$")
+
+
+def _build_sibling_split_index(ports: Iterable[object]) -> dict[str, dict[str, tuple[int, bool]]]:
+    nv_max: dict[str, tuple[int, bool]] = {}
+    cum_max: dict[str, tuple[int, bool]] = {}
+    for raw_p in ports:
+        pl = str(raw_p).strip().lower()
+        if m_nv := _NV_PORT_SPLIT_RE.match(pl):
+            b, s = m_nv.group(1), int(m_nv.group(2))
+            prev = nv_max.get(b)
+            nv_max[b] = (max(prev[0], s), True) if prev else (s, False)
+        elif m_c := _CUM_PORT_SPLIT_RE.match(pl):
+            b, s = m_c.group(1), int(m_c.group(2))
+            prev = cum_max.get(b)
+            cum_max[b] = (max(prev[0], s), True) if prev else (s, False)
+    return {"nv": nv_max, "cum": cum_max}
+
+
 def _select_interface_channels(interface: str, channels: dict[int, dict[str, object]], sibling_ports) -> list[tuple[int, dict[str, object]]]:
     ordered = sorted(channels.items(), key=lambda item: item[0])
     total, name = len(ordered), interface.strip().lower()
     if total <= 1:
         return ordered
-    if m_nv := re.match(r"^(sw\d+)p(\d+)$", name):
+    if m_nv := _NV_PORT_SPLIT_RE.match(name):
         base, sub_1based = m_nv.group(1), int(m_nv.group(2))
-        max_sub = max([sub_1based, *(int(m.group(1)) for p in sibling_ports if (m := re.match(rf"^{re.escape(base)}p(\d+)$", str(p).strip().lower())))])
+        if isinstance(sibling_ports, dict) and "nv" in sibling_ports:
+            entry = sibling_ports["nv"].get(base)
+            max_sub = max(sub_1based, entry[0]) if entry else sub_1based
+        else:
+            max_sub = max([sub_1based, *(int(m.group(2)) for p in sibling_ports if (m := _NV_PORT_SPLIT_RE.match(str(p).strip().lower())) and m.group(1) == base)])
         splits = 1 if max_sub <= 1 else (2 if max_sub <= 2 else (4 if max_sub <= 4 else 8))
         if splits > 1 and total >= splits and total % splits == 0:
             w = total // splits
             return ordered[(sub_1based - 1) * w:sub_1based * w] or ordered
-    elif m_cum := re.match(r"^(swp\d+)s(\d+)$", name):
+    elif m_cum := _CUM_PORT_SPLIT_RE.match(name):
         base, sub_0based = m_cum.group(1), int(m_cum.group(2))
-        sib_subs = [int(m.group(1)) for p in sibling_ports if (m := re.match(rf"^{re.escape(base)}s(\d+)$", str(p).strip().lower()))]
-        needed = max([sub_0based, *sib_subs]) + 1
-        splits = 1 if (needed <= 1 and not sib_subs) else (2 if needed <= 2 else (4 if needed <= 4 else 8))
+        if isinstance(sibling_ports, dict) and "cum" in sibling_ports:
+            entry = sibling_ports["cum"].get(base)
+            max_sub = max(sub_0based, entry[0]) if entry else sub_0based
+            has_sibs = bool(entry)
+        else:
+            sib_subs = [int(m.group(2)) for p in sibling_ports if (m := _CUM_PORT_SPLIT_RE.match(str(p).strip().lower())) and m.group(1) == base]
+            max_sub = max([sub_0based, *sib_subs])
+            has_sibs = bool(sib_subs)
+        needed = max_sub + 1
+        splits = 1 if (needed <= 1 and not has_sibs) else (2 if needed <= 2 else (4 if needed <= 4 else 8))
         if splits > 1 and total >= splits and total % splits == 0:
             w = total // splits
             return ordered[sub_0based * w:(sub_0based + 1) * w] or ordered
@@ -3459,7 +3492,8 @@ def extract_nvlink_group(hostname: str) -> Optional[tuple[str, str]]:
 
 def switch_status_bucket(sw: dict) -> str:
     """V2 三色：ok 绿；Offline 或未采集（missing）黄；漏液或其余已采得非 ok 值红。"""
-    if str(sw.get("availability_state") or "") == "Offline":
+    avail_fold = str(sw.get("availability_state") or "").strip().casefold()
+    if avail_fold in {"offline", "missing", "never collected"}:
         return "offline"
     health = str(sw.get("health") or "").casefold()
     if health == "missing":
@@ -3818,12 +3852,29 @@ def render_switch_status(
     return {"pies": pies, "rows": rows, "unbound_count": unbound_count}
 
 
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+
+
 def _nat_key(s: str) -> list:
-    return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", s)]
+    return [int(c) if c.isdigit() else c.lower() for c in _NAT_SPLIT_RE.split(s)]
+
+
+@functools.lru_cache(maxsize=65536)
+def _nat_col_tuple(value: str) -> tuple:
+    if not value:
+        return ()
+    if not any(ch.isdigit() for ch in value):
+        return ((1, value.casefold()),)
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in _NAT_SPLIT_RE.split(value)
+        if part != ""
+    )
 
 
 def is_air_hostname(value: object) -> bool:
-    return str(value or "").strip().casefold().startswith("air-")
+    s = str(value or "").lstrip()
+    return len(s) >= 4 and s[:4].casefold() == "air-"
 
 
 def switch_environment(switch: dict) -> str:
@@ -3850,16 +3901,9 @@ def air_first_row_key(
     row: list[object],
     headers: Optional[list[str]] = None,
 ) -> tuple:
-    values = [str(value or "") for value in row]
+    values = [value if isinstance(value, str) else str(value or "") for value in row]
     is_air = any(is_air_hostname(value) for value in values)
-    col_keys = tuple(
-        tuple(
-            (0, int(part)) if part.isdigit() else (1, part.casefold())
-            for part in re.split(r"(\d+)", value)
-            if part != ""
-        )
-        for value in values
-    )
+    col_keys = tuple(_nat_col_tuple(value) for value in values)
     if headers is not None:
         su_pod_idx = next(
             (idx for idx, hdr in enumerate(headers) if str(hdr or "").strip().casefold() == "su/pod"),
@@ -6012,11 +6056,17 @@ def build_link_content(
 
     hist = [(h, *(find_closest(valid_snaps, latest_ts - timedelta(hours=h), tol=_diff_window_tolerance(h), latest_ts=latest_ts) if latest_ts is not None else (None, None))) for h in diff_hours]
 
-    all_keys: set[tuple] = set(latest.keys())
+    alive_keys = sorted(
+        (k for k, v in latest.items() if v is not None),
+        key=lambda key: (0 if is_air_hostname(key[0]) else 1, nat_key(key)),
+    )
+    alive_key_set = set(alive_keys)
+    hist_removed_keys: set[tuple] = set()
     for _, _, d in valid_snaps:
-        all_keys.update(d.keys())
-    sorted_keys = sorted(all_keys, key=lambda key: (0 if is_air_hostname(key[0]) else 1, nat_key(key)))
-    emit_tbody_html = omit_tbody_over is None or len(sorted_keys) <= omit_tbody_over
+        for hk, hv in d.items():
+            if hv is not None and hk not in alive_key_set:
+                hist_removed_keys.add(hk)
+    emit_tbody_html = omit_tbody_over is None or len(alive_keys) <= omit_tbody_over
 
     header_fold_map = {h.casefold(): idx for idx, h in enumerate(headers)}
     wf_present = [f for f in watch_fields if f in headers]
@@ -6120,22 +6170,34 @@ def build_link_content(
     dev_order_seen: list[str] = []
     dev_port_cls_map: dict[str, list[tuple[str, bool, health_classifier.PortClassification]]] = {}
     bundle_port_records: list[dict[str, object]] = []
+    canon_dev_by_fold: dict[str, str] = {}
 
-    for k in sorted_keys:
-        if k[0] not in dev_alive_counts:
-            dev_alive_counts[k[0]] = 0
-            dev_order_seen.append(k[0])
-        ports_by_dev.setdefault(k[0], []).append(k[1])
-        if latest.get(k) is not None:
-            dev_alive_counts[k[0]] += 1
+    for k in alive_keys:
+        dfold = k[0].strip().rstrip(".").casefold()
+        cdev = canon_dev_by_fold.setdefault(dfold, k[0])
+        if cdev not in dev_alive_counts:
+            dev_alive_counts[cdev] = 0
+            dev_order_seen.append(cdev)
+        ports_by_dev.setdefault(cdev, []).append(k[1])
+        dev_alive_counts[cdev] += 1
+    sibling_split_by_dev = {d_name: _build_sibling_split_index(plist) for d_name, plist in ports_by_dev.items()}
+    wf_specs = [(wf, wf_idx[wf], link_sort_kind(wf) == "number") for wf in wf_present]
     dev_idx_map = {d_name: idx for idx, d_name in enumerate(dev_order_seen)}
+    render_keys = (
+        sorted(
+            [*alive_keys, *(hk for hk in hist_removed_keys if hk[0].strip().rstrip(".").casefold() in canon_dev_by_fold)],
+            key=lambda key: (0 if is_air_hostname(key[0]) else 1, nat_key(key)),
+        )
+        if emit_tbody_html
+        else alive_keys
+    )
 
     rows: list[str] = []
-    stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+    stats = {"changed": 0, "new": 0, "removed": len(hist_removed_keys), "same": 0}
     prev_dev = None
     prev_environment = None
     environment_device_counts = {
-        env: len({key[0] for key in sorted_keys if ("air" if is_air_hostname(key[0]) else "production") == env})
+        env: sum(1 for d_nm in dev_order_seen if ("air" if is_air_hostname(d_nm) else "production") == env)
         for env in ("air", "production")
     }
     environment_colspan = len(front_cols) + len(diff_hours) * n_wf
@@ -6144,22 +6206,15 @@ def build_link_content(
 
     temp_host_cache: dict[str, str] = {}
     sig_host_cache: dict[str, str] = {}
+    alive_port_idx = 0
 
-    for orig_idx, key in enumerate(sorted_keys):
+    for key in render_keys:
         cur = latest.get(key)
         alive = cur is not None
-        dev, port = key[0], key[1]
+        raw_dev, port = key[0], key[1]
+        dev = canon_dev_by_fold.get(raw_dev.strip().rstrip(".").casefold(), raw_dev)
         dev_skey = short_key(dev)
         environment = "air" if is_air_hostname(dev) else "production"
-
-        is_unused = False
-        dev_plan_ports = _lookup_planned_ports(dev)
-        if dev_plan_ports:
-            p_low = port.strip().casefold()
-            p_alt = normalize_ufm_switch_port(port)[1].casefold() if eff_domain == "ibl" else ""
-            if p_low not in dev_plan_ports and (not p_alt or p_alt not in dev_plan_ports):
-                is_unused = True
-                unused_count += 1
 
         if emit_tbody_html and environment != prev_environment:
             rows.append(
@@ -6182,6 +6237,41 @@ def build_link_content(
             )
             prev_dev = dev
 
+        if not alive:
+            # Removed historical port on an alive switch: static HTML compatibility row ONLY;
+            # NEVER enter bundle_port_records, export_rows, problem_counts, or Attention CSV!
+            rm_front = [
+                f'<td class="c-dev" {_link_sort_attributes(headers[0], dev)}>{escape(_ascii_ui(dev))}</td>' if ck == "host"
+                else ('<td class="c-temp temp-na" data-sort-kind="number" data-sort-value="" data-sort-missing="true">-</td>' if ck == "temp"
+                else (f'<td class="c-port" {_link_sort_attributes(headers[1], port)}>{escape(_ascii_ui(port))}</td>' if ck == "port"
+                else ('<td class="c-sig sig-na" data-sort-kind="status" data-sort-value="" data-sort-missing="true">-</td>' if ck == "sig"
+                else f'<td class="na" {_sort_attributes(link_sort_kind(headers[ri]), "", missing=True)}>-</td>')))  # type: ignore[index]
+                for ck, ri, _, _ in front_cols
+            ]
+            rm_diffs = [
+                '<td class="inc-na">n/a</td>' if hd is None else ('<td class="inc-rm">DEL</td>' if hd.get(key) is not None else '<td class="inc-zero">-</td>')
+                for _, _, hd in hist for _ in wf_present
+            ]
+            rows.append(
+                f'<tr class="r-rm" data-environment="{environment}" data-problems="" data-has-problem="0" '
+                f'data-severity="{health_classifier.SEVERITY_UNVERIFIED}" data-reason-bits="0" data-has-attention="0" '
+                f'data-dev="{escape(_ascii_ui(dev))}" data-port="{escape(_ascii_ui(port))}" data-state="">'
+                f"{''.join(rm_front)}{''.join(rm_diffs)}</tr>"
+            )
+            continue
+
+        orig_idx = alive_port_idx
+        alive_port_idx += 1
+
+        is_unused = False
+        dev_plan_ports = _lookup_planned_ports(dev)
+        if dev_plan_ports:
+            p_low = port.strip().casefold()
+            p_alt = normalize_ufm_switch_port(port)[1].casefold() if eff_domain == "ibl" else ""
+            if p_low not in dev_plan_ports and (not p_alt or p_alt not in dev_plan_ports):
+                is_unused = True
+                unused_count += 1
+
         reading = None
         temp_plain = "-"
         if show_transceiver_temp:
@@ -6195,14 +6285,15 @@ def build_link_content(
         raw_state_val = cur[state_idx].strip() if (alive and state_idx is not None and state_idx < len(cur)) else ""
         if dev not in sig_host_cache:
             sig_host_cache[dev] = _resolve_host_dict_key(dev, transceiver_signals, "optical DOM") if transceiver_signals else ""
+        dev_sib_idx = sibling_split_by_dev.get(dev, ())
         sig_label, sig_cls_raw, sig_tip = evaluate_interface_signal(
             dev, port, transceiver_signals,
-            raw_state=raw_state_val, alive=alive, sibling_ports=ports_by_dev.get(dev, ()),
+            raw_state=raw_state_val, alive=alive, sibling_ports=dev_sib_idx,
             resolved_host_key=sig_host_cache[dev],
         )
         opt_channels = _extract_interface_optical_channels(
             dev, port, transceiver_signals,
-            sibling_ports=ports_by_dev.get(dev, ()), resolved_host_key=sig_host_cache[dev],
+            sibling_ports=dev_sib_idx, resolved_host_key=sig_host_cache[dev],
         ) if alive else []
         sig_plain = sig_label
 
@@ -6333,7 +6424,7 @@ def build_link_content(
 
         for h, h_ts, h_data in hist:
             old = h_data.get(key) if h_data is not None else None
-            for wf in wf_present:
+            for wf, col_i, is_num_wf in wf_specs:
                 if h_data is None:
                     diff_plain.append("n/a")
                     if emit_tbody_html:
@@ -6356,10 +6447,13 @@ def build_link_content(
                     if emit_tbody_html:
                         diff_tds.append('<td class="inc-new">NEW</td>')
                     continue
-                col_i = wf_idx[wf]
-                is_num_wf = link_sort_kind(wf) == "number"
                 cur_wf_v = cur[col_i] if col_i < len(cur) else ""
                 old_wf_v = old[col_i] if col_i < len(old) else ""
+                if is_num_wf and cur_wf_v == old_wf_v and cur_wf_v.isdigit():
+                    diff_plain.append("0")
+                    if emit_tbody_html:
+                        diff_tds.append('<td class="inc-zero">0</td>')
+                    continue
                 cur_int = health_classifier._parse_exact_nonneg_int(cur_wf_v) if is_num_wf else None
                 old_int = health_classifier._parse_exact_nonneg_int(old_wf_v) if is_num_wf else None
                 if is_num_wf and cur_int is not None and old_int is not None and cur_int < old_int:
@@ -6444,11 +6538,8 @@ def build_link_content(
         elif p_cls.severity == health_classifier.SEVERITY_WARNING:
             warning_port_count += 1
 
-        is_new_port = bool(alive and prev_snap_data is not None and key not in prev_snap_data)
-        if not alive:
-            row_cls = "r-rm"
-            stats["removed"] += 1
-        elif is_new_port:
+        is_new_port = bool(prev_snap_data is not None and key not in prev_snap_data)
+        if is_new_port:
             row_cls = "r-new"
             stats["new"] += 1
         elif row_changed:
@@ -6574,7 +6665,14 @@ def build_link_content(
         running_port_offset += p_cnt
 
     # Check expected_inventory_hosts for due_but_missing switches absent from CSV (ZERO fake port rows!):
-    inv_hosts = list(dict.fromkeys(str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()))
+    inv_hosts: list[str] = []
+    seen_inv_folds: set[str] = set()
+    for h in expected_inventory_hosts:
+        hs = str(h or "").strip()
+        hf = hs.rstrip(".").casefold()
+        if hs and hf not in seen_inv_folds:
+            seen_inv_folds.add(hf)
+            inv_hosts.append(hs)
     csv_alive_devs = [d for d in dev_order_seen if dev_alive_counts.get(d, 0) > 0]
     matched_csv_set: set[str] = set()
     if inv_hosts:
@@ -6677,7 +6775,7 @@ def build_link_content(
         "bundle_device_records": bundle_device_records,
         "bundle_port_records": bundle_port_records,
         "inventory_match": inv_match_meta,
-        "total_ports": len(sorted_keys),
+        "total_ports": len(bundle_port_records),
         "flap_span_text": flap_span_text,
     }
     if meta_out is not None:
@@ -6838,7 +6936,10 @@ def build_html(
     }
     # R25-12: Strip `export_rows` and heavy columnar arrays from inline `__MONITOR_LINK_META__`;
     # full columnar port/export data lives in `<script type="application/x-mdb1-base64" id="bundle-<dom>">`!
-    _stripped_meta_keys = {"export_rows", "bundle_port_records", "bundle_device_records", "device_rollups", "attention_export_rows"}
+    _stripped_meta_keys = {
+        "export_rows", "bundle_port_records", "bundle_device_records",
+        "device_rollups", "attention_export_rows", "_preverified_mdb1", "_pending_link_sec_cache",
+    }
     script_link_meta = {
         pfx: {
             **{k: v for k, v in m_obj.items() if k not in _stripped_meta_keys},
@@ -7028,8 +7129,23 @@ def _load_link_domain_section(
     stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
     inv_hosts = list(dict.fromkeys(str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()))
 
+    eff_ber_thresh = _coerce_ber_threshold_decimal(ber_threshold, config_warnings=config_warnings)
+    tz_key = str(getattr(DISPLAY_TZ, "key", DISPLAY_TZ))
+
     def _empty_ret(sc: int = 0) -> tuple[str, str, dict, Optional[datetime], int, Optional[dict]]:
-        return thead, tbody, stats, None, sc, (_build_missing_only_link_meta(domain, inv_hosts) if inv_hosts else None)
+        if not inv_hosts:
+            return thead, tbody, stats, None, sc, None
+        m_empty = _build_missing_only_link_meta(domain, inv_hosts)
+        dep_sha, p_av, p_sha = domain_bundle_store.compute_link_dependency_digest(
+            domain=domain, scope=ENVIRONMENT_SCOPE, snapshot_lineage_sha256="empty",
+            diff_hours=diff_hours, watch_fields=watch_fields, show_transceiver_temp=show_transceiver_temp,
+            planned_port_map=planned_port_map, expected_inventory_hosts=inv_hosts,
+            transceiver_temps=transceiver_temps, transceiver_signals=transceiver_signals,
+            unhealthy_ports_by_host=unhealthy_ports_by_host, switch_uptimes=switch_uptimes,
+            ber_threshold=eff_ber_thresh, timezone_name=tz_key,
+        )
+        m_empty["link_dependency_sha256"], m_empty["plan_available"], m_empty["plan_sha256"] = dep_sha, p_av, p_sha
+        return thead, tbody, stats, None, sc, m_empty
 
     if not link_dir.is_dir():
         log(f"[{log_tag}] Directory does not exist: {link_dir}")
@@ -7061,34 +7177,59 @@ def _load_link_domain_section(
     snap_count = len(csv_paths)
     if not csv_paths:
         return _empty_ret(snap_count)
-    snaps = []
-    snap_sha_by_path: dict[Path, str] = {}
+
     cache = _ACTIVE_L1_CACHE or domain_bundle_store.VerifiedSnapshotHtmlCache(None)
+    raw_entries: list[tuple[datetime, Path, bytes, str]] = []
     for p in csv_paths:
         ts = parse_snap_ts(p.stem)
         if ts is None:
             continue
         try:
-            _hdrs, data, p_sha = cache.load_or_parse_csv_snap(
+            rb = p.read_bytes()
+            raw_entries.append((ts, p, rb, hashlib.sha256(rb).hexdigest()))
+        except Exception as exc:
+            log(f"[{log_tag}] Failed to read {p.name}: {exc}")
+    if not raw_entries:
+        log(f"[{log_tag}] No valid snapshots")
+        return _empty_ret(snap_count)
+    raw_entries.sort(key=lambda item: item[0], reverse=True)
+    raw_snap_lin = hashlib.sha256("|".join(f"{p.name}:{sha}" for _, p, _, sha in raw_entries).encode("utf-8")).hexdigest()
+    link_dep_sha, plan_avail, plan_sha = domain_bundle_store.compute_link_dependency_digest(
+        domain=domain, scope=ENVIRONMENT_SCOPE, snapshot_lineage_sha256=raw_snap_lin,
+        diff_hours=diff_hours, watch_fields=watch_fields, show_transceiver_temp=show_transceiver_temp,
+        planned_port_map=planned_port_map, expected_inventory_hosts=inv_hosts,
+        transceiver_temps=transceiver_temps, transceiver_signals=transceiver_signals,
+        unhealthy_ports_by_host=unhealthy_ports_by_host, switch_uptimes=switch_uptimes,
+        ber_threshold=eff_ber_thresh, timezone_name=tz_key,
+    )
+    sec_hit = cache.get_l2_link_section(domain, link_dep_sha)
+    if sec_hit is not None:
+        c_thead, c_tbody, c_stats, c_latest_ts, c_meta = sec_hit
+        log(f"[{log_tag}] Reused verified L2 link cache ({c_meta.get('total_ports', 0)} rows)")
+        return c_thead, c_tbody, c_stats, c_latest_ts, snap_count, c_meta
+
+    snaps = []
+    snap_sha_by_path: dict[Path, str] = {}
+    hdrs_by_path: dict[Path, list[str]] = {}
+    for ts, p, rb, p_sha in raw_entries:
+        try:
+            _hdrs, data, _ = cache.load_or_parse_csv_snap(
                 p, scope=ENVIRONMENT_SCOPE, is_air_fn=is_air_hostname,
                 split_fn=split_concatenated_link_row, normalize_fn=normalize_link_row,
+                raw_bytes=rb, precomputed_sha256=p_sha,
             )
             snap_sha_by_path[p] = p_sha
+            hdrs_by_path[p] = _hdrs
             snaps.append((ts, p, data))
         except Exception as exc:
             log(f"[{log_tag}] Failed to load {p.name}: {exc}")
-    if not snaps:
-        log(f"[{log_tag}] No valid snapshots")
-        return _empty_ret(snap_count)
-    snaps.sort(key=lambda item: item[0], reverse=True)
     valid_snaps = [(ts, p, d) for ts, p, d in snaps if d]
     if not valid_snaps:
         log(f"[{log_tag}] All snapshots are empty; skipping")
         return _empty_ret(snap_count)
     latest_ts, latest_path, latest_data = valid_snaps[0]
-    headers, _ = load_csv_snap(latest_path)
+    headers = hdrs_by_path.get(latest_path) or load_csv_snap(latest_path)[0]
     log(f"[{log_tag}] Latest snapshot: {latest_path.name} ({len(latest_data)} rows)")
-    eff_ber_thresh = _coerce_ber_threshold_decimal(ber_threshold, config_warnings=config_warnings)
     meta: dict[str, object] = {}
     thead, tbody, stats, _ = build_link_content(
         snaps, headers, latest_data, latest_ts, diff_hours, watch_fields,
@@ -7101,6 +7242,9 @@ def _load_link_domain_section(
     meta["snapshot_lineage_sha256"] = hashlib.sha256(
         "|".join(f"{p.name}:{snap_sha_by_path.get(p, '')}" for _, p, _ in valid_snaps).encode("utf-8")
     ).hexdigest()
+    meta["link_dependency_sha256"] = link_dep_sha
+    meta["plan_available"] = plan_avail
+    meta["plan_sha256"] = plan_sha
     inv_m = meta.get("inventory_match") if isinstance(meta.get("inventory_match"), Mapping) else {}
     if inv_hosts and int(inv_m.get("matched_csv_devices", 0)) == 0 and latest_data:
         warn_row = (
@@ -7111,6 +7255,17 @@ def _load_link_domain_section(
             f'</td></tr>'
         )
         tbody = warn_row + tbody
+    if cache.cache_root is not None:
+        strip_k = {"export_rows", "bundle_port_records", "bundle_device_records", "device_rollups", "attention_export_rows", "_pending_link_sec_cache"}
+        meta["_pending_link_sec_cache"] = {
+            "link_dep_sha256": link_dep_sha,
+            "thead": thead,
+            "tbody": tbody,
+            "stats": dict(stats),
+            "latest_ts_iso": latest_ts.isoformat() if latest_ts else None,
+            "light_meta": {k: v for k, v in meta.items() if k not in strip_k},
+            "device_rollups": [domain_bundle_store._serialize_device_rollup(dr) for dr in (meta.get("device_rollups") or [])],  # type: ignore[union-attr]
+        }
     return thead, tbody, stats, latest_ts, snap_count, meta
 
 
@@ -7212,12 +7367,26 @@ def _build_switch_device_rollups(
         csv_t = str(sw.get("csv_type") or "").strip().casefold()
         is_ufm = sw.get("device_kind") == "ufm"
         link_app = False if is_ufm else (fam in {"ib", "nvl"} or csv_t in {"eth_spx", "spx"})
-        avail = str(sw.get("availability_state") or ("MISSING" if str(sw.get("health") or "").casefold() == "missing" else "Online"))
-        disp = str(sw.get("_disposition") or ("due_but_missing" if avail in {"MISSING", "Offline"} else "ok"))
-        if disp not in health_classifier.DISPOSITION_VALUES:
-            disp = "due_but_missing" if avail != "Online" else "ok"
+        avail = str(sw.get("availability_state") or ("MISSING" if str(sw.get("health") or "").strip().casefold() == "missing" else "Online")).strip()
+        avail_up = avail.upper()
+        is_confirmed_offline = avail_up == "OFFLINE"
+        is_missing = avail_up in {"MISSING", "NEVER COLLECTED"} or (not is_confirmed_offline and str(sw.get("health") or "").strip().casefold() == "missing")
+        raw_disp = str(sw.get("_disposition") or "").strip()
+        if raw_disp in {"not_due", "disabled", "unsupported"}:
+            disp = raw_disp
+        elif is_confirmed_offline:
+            disp = "ok"
+        elif is_missing:
+            disp = "due_but_missing"
+        else:
+            disp = raw_disp if raw_disp in health_classifier.DISPOSITION_VALUES else "ok"
+        online_flag = False if is_confirmed_offline else True
         comp = compare_switch_versions(sw, fam, version_targets)
-        ldr = link_dr_by_host.get(hn.casefold()) or (link_dr_by_host.get(f"sk:{short_key(hn)}") if short_key(hn) else None)
+        ldr = (
+            (link_dr_by_host.get(hn.casefold()) or (link_dr_by_host.get(f"sk:{short_key(hn)}") if short_key(hn) else None))
+            if link_app
+            else None
+        )
         unh_v = sw.get("ib_unhealthy_view") if isinstance(sw.get("ib_unhealthy_view"), Mapping) else {}
         unh_n = int(unh_v.get("self_count", 0)) if isinstance(unh_v, Mapping) else 0
         qual_bits = health_classifier.DEV_QUAL_OK
@@ -7233,7 +7402,7 @@ def _build_switch_device_rollups(
                 disposition=disp,
                 dev_qual_bits=qual_bits,
                 link_applicable=link_app,
-                online=(avail == "Online"),
+                online=online_flag,
                 raw_health=sw.get("health_raw") or sw.get("health") or "OK",
                 model=sw.get("model") or sw.get("system_type") or "",
                 psu=psu_str,
@@ -7242,7 +7411,7 @@ def _build_switch_device_rollups(
                 system_health_reason=str(sw.get("system_health_reason") or ""),
                 upgrade_needed=bool(comp.get("diff")),
                 unhealthy_ports=unh_n,
-                measured_ports=(ldr.measured_ports if ldr is not None else (0 if link_app else 1)),
+                measured_ports=(ldr.measured_ports if ldr is not None else 0),
                 problem_ports=(ldr.problem_ports if ldr is not None else 0),
                 warning_ports=(ldr.warning_ports if ldr is not None else 0),
                 good_up_ports=(ldr.good_up_ports if ldr is not None else 0),
@@ -7687,8 +7856,10 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     ib_uptimes = {sw["hostname"]: sw.get("uptime") for sw in ib_switch_infos if isinstance(sw, dict) and sw.get("uptime")}
     nv_uptimes = {sw["hostname"]: sw.get("uptime") for sw in nv_devices if isinstance(sw, dict) and sw.get("uptime")}
 
-    eth_p_map = (planned_ports.get("eth") or {}).get("raw_ports") or (planned_ports.get("eth") or {}).get("ports")
-    ib_p_map = (planned_ports.get("ib") or {}).get("raw_ports") or (planned_ports.get("ib") or {}).get("ports")
+    eth_plan_blk = planned_ports.get("eth") or {}
+    ib_plan_blk = planned_ports.get("ib") or {}
+    eth_p_map = eth_plan_blk.get("raw_ports") if eth_plan_blk.get("raw_ports") is not None else eth_plan_blk.get("ports")
+    ib_p_map = ib_plan_blk.get("raw_ports") if ib_plan_blk.get("raw_ports") is not None else ib_plan_blk.get("ports")
     spx_inv_hosts = read_host_csv(ETH_LOG, {"eth_spx", "spx"}) if ETH_LOG.is_file() else []
     ib_inv_hosts = read_host_csv(IB_LOG, {"ib"}) if IB_LOG.is_file() else []
     nvl_inv_hosts = read_host_csv(NV_LOG, {"nvl"}) if NV_LOG.is_file() else []
@@ -7822,6 +7993,8 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         ib_info_dir=IB_INFO_DIR,
         nv_info_dir=NV_INFO_DIR,
         ufm_info_dir=UFM_INFO_DIR,
+        planned_ports=planned_ports,
+        ber_threshold=ber_threshold,
         timezone_name=str(getattr(DISPLAY_TZ, "key", DISPLAY_TZ)),
         row_env_fn=topology_row_environment,
         row_sort_key_fn=air_first_row_key,
@@ -7840,7 +8013,8 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     log(
         f"[MONITOR-HTML] project={eff_proj_name} scope={scope} epoch={epoch_v} "
         f"outcome={pub_outcome.outcome} read={read_ms}ms bundle_deflate={pub_timings['bundle_ms']}ms "
-        f"lock_hold={pub_timings['lock_ms']}ms total={total_ms}ms cache_hits={','.join(cache_hits) or 'none'}"
+        f"lock_wait={pub_timings['lock_wait_ms']}ms lock_hold={pub_timings['lock_hold_ms']}ms "
+        f"publish_total={pub_timings['publish_total_ms']}ms total={total_ms}ms cache_hits={','.join(cache_hits) or 'none'}"
     )
     if OUTPUT.is_file():
         log(f"Done -> {OUTPUT} ({OUTPUT.stat().st_size:,} bytes)")

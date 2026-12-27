@@ -234,6 +234,8 @@ class StagedDomainArtifact:
     unverified: int = 0
     good: int = 0
     extra_fields: Mapping[str, object] = field(default_factory=dict)
+    pre_encoded_mdb1: bytes | None = None
+    pre_encoded_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -253,6 +255,12 @@ class PublishOutcome:
     rejected: dict[str, str] = field(default_factory=dict)
     active_identity: ActiveIdentity | None = None
     bundle_generation_id: str | None = None
+    lock_wait_ms: int = 0
+    lock_hold_ms: int = 0
+    publish_total_ms: int = 0
+
+
+_SCALAR_BUNDLE_TYPES = (str, int, float, bool, type(None))
 
 
 def _validate_pure_bundle_tree(node: object, path: str = "$") -> None:
@@ -264,10 +272,12 @@ def _validate_pure_bundle_tree(node: object, path: str = "$") -> None:
                 raise DomainBundleError(
                     f"self-referential or archive-digest field {k!r} is forbidden inside MonitorDomainBundle ({path}.{k})"
                 )
-            _validate_pure_bundle_tree(v, f"{path}.{k}")
+            if not isinstance(v, _SCALAR_BUNDLE_TYPES):
+                _validate_pure_bundle_tree(v, f"{path}.{k}")
     elif isinstance(node, (list, tuple)):
         for idx, item in enumerate(node):
-            _validate_pure_bundle_tree(item, f"{path}[{idx}]")
+            if not isinstance(item, _SCALAR_BUNDLE_TYPES):
+                _validate_pure_bundle_tree(item, f"{path}[{idx}]")
 
 
 def _validate_bundle_top_contract(bundle_obj: Mapping[str, object]) -> None:
@@ -452,7 +462,7 @@ def _atomic_write_same_dir(target: Path, payload: bytes, *, mode: int = 0o644) -
         raise
 
 
-def _open_shared_publish_lock(lock_path: Path) -> int:
+def _open_shared_publish_lock_timed(lock_path: Path) -> tuple[int, float]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, flags, 0o660)
@@ -461,20 +471,30 @@ def _open_shared_publish_lock(lock_path: Path) -> int:
         if not stat.S_ISREG(st.st_mode):
             raise DomainBundleError(f"publish lock is not a regular file: {lock_path}")
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
+        return fd, time.monotonic()
     except Exception:
         os.close(fd)
         raise
 
 
+def _open_shared_publish_lock(lock_path: Path) -> int:
+    fd, _t = _open_shared_publish_lock_timed(lock_path)
+    return fd
+
+
 import stat  # noqa: E402
 
 
-def _release_shared_publish_lock(fd: int) -> None:
+def _release_shared_publish_lock_timed(fd: int) -> float:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
+        return time.monotonic()
     finally:
         os.close(fd)
+
+
+def _release_shared_publish_lock(fd: int) -> None:
+    _release_shared_publish_lock_timed(fd)
 
 
 def _resolve_identity_path(monitor_dir_or_file: Path) -> Path:
@@ -781,14 +801,19 @@ def _stage_and_verify_outside_lock(
                 html_script_tag=None,
             )
             continue
-        if art.bundle_obj is None:
-            raise DomainBundleError(f"ready domain {dom!r} requires bundle_obj")
-        raw_utf8, content_sha = canonicalize_domain_bundle(art.bundle_obj)
-        mdb1 = encode_mdb1_bundle(raw_utf8)
-        # Round-trip verify CRC32, length, and SHA-256 BEFORE taking shared lock:
-        verified = decode_mdb1_bytes(mdb1, expected_content_sha256=content_sha)
-        if verified != raw_utf8:
-            raise DomainBundleError(f"round-trip MDB1 verification failed for {dom}")
+        if art.pre_encoded_mdb1 is not None and art.pre_encoded_sha256 is not None:
+            content_sha = str(art.pre_encoded_sha256)
+            mdb1 = bytes(art.pre_encoded_mdb1)
+            decode_mdb1_bytes(mdb1, expected_content_sha256=content_sha)
+        else:
+            if art.bundle_obj is None:
+                raise DomainBundleError(f"ready domain {dom!r} requires bundle_obj")
+            raw_utf8, content_sha = canonicalize_domain_bundle(art.bundle_obj)
+            mdb1 = encode_mdb1_bundle(raw_utf8)
+            # Round-trip verify CRC32, length, and SHA-256 BEFORE taking shared lock:
+            verified = decode_mdb1_bytes(mdb1, expected_content_sha256=content_sha)
+            if verified != raw_utf8:
+                raise DomainBundleError(f"round-trip MDB1 verification failed for {dom}")
         fd, stg_name = tempfile.mkstemp(
             prefix=f".{dom}-{content_sha[:16]}.", suffix=".bin.stg", dir=str(staging_dir)
         )
@@ -1336,6 +1361,9 @@ def publish_domain_updates_locked(
     _fault_hook: Callable[[], None] | None = None,
 ) -> PublishOutcome:
     """Publish pure-data domain bundles under shared `.summary-publish.lock` with identity & convergence guards."""
+    t_pub_start = time.monotonic()
+    total_lock_wait_s = 0.0
+    total_lock_hold_s = 0.0
     if _after_summary_replace_hook is None and _fault_hook is not None:
         _after_summary_replace_hook = _fault_hook
     eff_mon = monitor_dir_pos if monitor_dir_pos is not None else monitor_dir
@@ -1365,145 +1393,159 @@ def publish_domain_updates_locked(
         else:
             prepared = _stage_and_verify_outside_lock(project_dir, candidate_bundles)
 
-        # Step B: Acquire shared root exclusive lock
-        lock_fd = _open_shared_publish_lock(lock_path)
+        # Step B: Acquire shared root exclusive lock (4-point monotonic timing: before_lock -> acquired -> released -> done)
+        t_before_lock = time.monotonic()
+        lock_fd, t_lock_acquired = _open_shared_publish_lock_timed(lock_path)
+        total_lock_wait_s += max(0.0, t_lock_acquired - t_before_lock)
+        exit_kwargs: dict[str, object] | None = None
         try:
             # 1) Active Identity Guard FIRST (Codex R25 §3.1): stale task writes ZERO bytes to shared layer!
             active_id = read_active_identity(monitor_dir / "status" / "active-identity.json")
             if active_id is None or active_id != bound_identity:
                 _cleanup_private_staging(prepared)
-                return PublishOutcome(
-                    outcome="discarded_inactive_identity",
-                    active_identity=active_id,
-                )
-
-            # 2) Reconcile incomplete journal ONLY for matching active identity (foreign journals quarantined)
-            _reconcile_incomplete_publish_journal_if_any(
-                monitor_dir,
-                journal_path,
-                summary_path,
-                html_path,
-                expected_identity=bound_identity,
-                html_renderer=html_renderer,
-            )
-
-            current = _load_existing_summary_strict(summary_path, expected_identity=bound_identity)
-
-            # 3) Monotonic source & state_inputs merge
-            accepted_sources, rejected_sources = _merge_sources_monotonic(
-                current["sources"], pending_sources  # type: ignore[arg-type]
-            )
-            cumulative_accepted.update(accepted_sources)
-            accepted_inputs = _merge_state_inputs(
-                current["state_inputs"], pending_state_inputs  # type: ignore[arg-type]
-            )
-            pending_state_inputs = {}
-
-            if attempt == 0:
-                if pending_sources and not accepted_sources and not accepted_inputs:
-                    _cleanup_private_staging(prepared)
-                    return PublishOutcome(
-                        outcome="rejected_all_stale_sources",
-                        rejected=rejected_sources,
-                        active_identity=active_id,
-                    )
-                if not pending_sources and not accepted_inputs and not prepared:
-                    return PublishOutcome(
-                        outcome="noop_empty_update",
-                        summary=current,
-                        active_identity=active_id,
-                    )
-
-            # 4) Mixed-dependency convergence check: ALWAYS exclude `stale_mixed_domains`!
-            stale_mixed_domains = _find_unconverged_mixed_domains(
-                current_sources=current["sources"],  # type: ignore[arg-type]
-                current_domains=current["domains"],  # type: ignore[arg-type]
-                candidate_bundles=prepared,
-                accepted_sources=accepted_sources,
-                has_recompute_fn=(recompute_mixed_domains_fn is not None),
-            )
-            valid_prepared = {d: a for d, a in prepared.items() if d not in stale_mixed_domains}
-            for stale_dom in stale_mixed_domains:
-                if stale_dom in prepared and prepared[stale_dom].staging_path is not None:
-                    try:
-                        prepared[stale_dom].staging_path.unlink()  # type: ignore[union-attr]
-                    except OSError:
-                        pass
-
-            # Retries (attempt > 0) MUST NOT regress newer ui_version or config_warnings written concurrently!
-            eff_ui_ver = (
-                str(current["ui_version"])
-                if (attempt > 0 or ui_version is None)
-                else ui_version
-            )
-            eff_cfg_warns: list[dict[str, str]] = (
-                list(current["config_warnings"])  # type: ignore[arg-type]
-                if (attempt > 0 or config_warnings is None)
-                else list(config_warnings)
-            )
-
-            if attempt > 0 and not valid_prepared and not stale_mixed_domains:
-                return PublishOutcome(
-                    outcome="already_converged_by_peer",
-                    summary=current,
-                    accepted=cumulative_accepted,
-                    active_identity=active_id,
-                    bundle_generation_id=str(current.get("bundle_generation_id") or ""),
-                )
-
-            if stale_mixed_domains and recompute_mixed_domains_fn is not None and attempt < MAX_CONVERGENCE_RETRIES:
-                target_seq_vector = {
-                    k: int(v["effective_observed_seq"])  # type: ignore[index,arg-type]
-                    for k, v in current["sources"].items()  # type: ignore[union-attr]
+                exit_kwargs = {
+                    "outcome": "discarded_inactive_identity",
+                    "active_identity": active_id,
                 }
-                pending_sources = {}
-                if valid_prepared or attempt == 0:
-                    committed_summary, gen_id = _commit_manifest_and_html_atomic(
-                        monitor_dir=monitor_dir,
-                        data_dir=data_dir,
-                        journal_path=journal_path,
-                        gen_ledger_path=gen_ledger_path,
-                        summary_path=summary_path,
-                        html_path=html_path,
-                        identity=bound_identity,
-                        current=current,
-                        prepared_ready=valid_prepared,
-                        ui_version=eff_ui_ver,
-                        config_warnings=eff_cfg_warns,
-                        mark_sync_pending=stale_mixed_domains,
-                        html_renderer=html_renderer,
-                        _after_summary_replace_hook=_after_summary_replace_hook,
-                    )
-                    _after_summary_replace_hook = None
-                    current = committed_summary
             else:
-                # Converged OR retry cap hit: NEVER commit `stale_mixed_domains` over newer published domains!
-                committed_summary, gen_id = _commit_manifest_and_html_atomic(
-                    monitor_dir=monitor_dir,
-                    data_dir=data_dir,
-                    journal_path=journal_path,
-                    gen_ledger_path=gen_ledger_path,
-                    summary_path=summary_path,
-                    html_path=html_path,
-                    identity=bound_identity,
-                    current=current,
-                    prepared_ready=valid_prepared,
-                    ui_version=eff_ui_ver,
-                    config_warnings=eff_cfg_warns,
-                    mark_sync_pending=stale_mixed_domains,
+                # 2) Reconcile incomplete journal ONLY for matching active identity (foreign journals quarantined)
+                _reconcile_incomplete_publish_journal_if_any(
+                    monitor_dir,
+                    journal_path,
+                    summary_path,
+                    html_path,
+                    expected_identity=bound_identity,
                     html_renderer=html_renderer,
-                    _after_summary_replace_hook=_after_summary_replace_hook,
                 )
-                return PublishOutcome(
-                    outcome="published",
-                    summary=committed_summary,
-                    accepted=cumulative_accepted,
-                    rejected=rejected_sources if attempt == 0 else {},
-                    active_identity=active_id,
-                    bundle_generation_id=gen_id,
+
+                current = _load_existing_summary_strict(summary_path, expected_identity=bound_identity)
+
+                # 3) Monotonic source & state_inputs merge
+                accepted_sources, rejected_sources = _merge_sources_monotonic(
+                    current["sources"], pending_sources  # type: ignore[arg-type]
                 )
+                cumulative_accepted.update(accepted_sources)
+                accepted_inputs = _merge_state_inputs(
+                    current["state_inputs"], pending_state_inputs  # type: ignore[arg-type]
+                )
+                pending_state_inputs = {}
+
+                if attempt == 0 and pending_sources and not accepted_sources and not accepted_inputs:
+                    _cleanup_private_staging(prepared)
+                    exit_kwargs = {
+                        "outcome": "rejected_all_stale_sources",
+                        "rejected": rejected_sources,
+                        "active_identity": active_id,
+                    }
+                elif attempt == 0 and not pending_sources and not accepted_inputs and not prepared:
+                    exit_kwargs = {
+                        "outcome": "noop_empty_update",
+                        "summary": current,
+                        "active_identity": active_id,
+                    }
+                else:
+                    # 4) Mixed-dependency convergence check: ALWAYS exclude `stale_mixed_domains`!
+                    stale_mixed_domains = _find_unconverged_mixed_domains(
+                        current_sources=current["sources"],  # type: ignore[arg-type]
+                        current_domains=current["domains"],  # type: ignore[arg-type]
+                        candidate_bundles=prepared,
+                        accepted_sources=accepted_sources,
+                        has_recompute_fn=(recompute_mixed_domains_fn is not None),
+                    )
+                    valid_prepared = {d: a for d, a in prepared.items() if d not in stale_mixed_domains}
+                    for stale_dom in stale_mixed_domains:
+                        if stale_dom in prepared and prepared[stale_dom].staging_path is not None:
+                            try:
+                                prepared[stale_dom].staging_path.unlink()  # type: ignore[union-attr]
+                            except OSError:
+                                pass
+
+                    # Retries (attempt > 0) MUST NOT regress newer ui_version or config_warnings written concurrently!
+                    eff_ui_ver = (
+                        str(current["ui_version"])
+                        if (attempt > 0 or ui_version is None)
+                        else ui_version
+                    )
+                    eff_cfg_warns: list[dict[str, str]] = (
+                        list(current["config_warnings"])  # type: ignore[arg-type]
+                        if (attempt > 0 or config_warnings is None)
+                        else list(config_warnings)
+                    )
+
+                    if attempt > 0 and not valid_prepared and not stale_mixed_domains:
+                        exit_kwargs = {
+                            "outcome": "already_converged_by_peer",
+                            "summary": current,
+                            "accepted": cumulative_accepted,
+                            "active_identity": active_id,
+                            "bundle_generation_id": str(current.get("bundle_generation_id") or ""),
+                        }
+                    elif stale_mixed_domains and recompute_mixed_domains_fn is not None and attempt < MAX_CONVERGENCE_RETRIES:
+                        target_seq_vector = {
+                            k: int(v["effective_observed_seq"])  # type: ignore[index,arg-type]
+                            for k, v in current["sources"].items()  # type: ignore[union-attr]
+                        }
+                        pending_sources = {}
+                        if valid_prepared or attempt == 0:
+                            committed_summary, gen_id = _commit_manifest_and_html_atomic(
+                                monitor_dir=monitor_dir,
+                                data_dir=data_dir,
+                                journal_path=journal_path,
+                                gen_ledger_path=gen_ledger_path,
+                                summary_path=summary_path,
+                                html_path=html_path,
+                                identity=bound_identity,
+                                current=current,
+                                prepared_ready=valid_prepared,
+                                ui_version=eff_ui_ver,
+                                config_warnings=eff_cfg_warns,
+                                mark_sync_pending=stale_mixed_domains,
+                                html_renderer=html_renderer,
+                                _after_summary_replace_hook=_after_summary_replace_hook,
+                            )
+                            _after_summary_replace_hook = None
+                            current = committed_summary
+                    else:
+                        # Converged OR retry cap hit: NEVER commit `stale_mixed_domains` over newer published domains!
+                        committed_summary, gen_id = _commit_manifest_and_html_atomic(
+                            monitor_dir=monitor_dir,
+                            data_dir=data_dir,
+                            journal_path=journal_path,
+                            gen_ledger_path=gen_ledger_path,
+                            summary_path=summary_path,
+                            html_path=html_path,
+                            identity=bound_identity,
+                            current=current,
+                            prepared_ready=valid_prepared,
+                            ui_version=eff_ui_ver,
+                            config_warnings=eff_cfg_warns,
+                            mark_sync_pending=stale_mixed_domains,
+                            html_renderer=html_renderer,
+                            _after_summary_replace_hook=_after_summary_replace_hook,
+                        )
+                        exit_kwargs = {
+                            "outcome": "published",
+                            "summary": committed_summary,
+                            "accepted": cumulative_accepted,
+                            "rejected": rejected_sources if attempt == 0 else {},
+                            "active_identity": active_id,
+                            "bundle_generation_id": gen_id,
+                        }
         finally:
-            _release_shared_publish_lock(lock_fd)
+            t_lock_released = _release_shared_publish_lock_timed(lock_fd)
+            total_lock_hold_s += max(0.0, t_lock_released - t_lock_acquired)
+
+        if exit_kwargs is not None:
+            t_pub_done = time.monotonic()
+            wait_ms = max(0, int(round(total_lock_wait_s * 1000.0)))
+            hold_ms = max(0, int(round(total_lock_hold_s * 1000.0)))
+            tot_ms = max(wait_ms + hold_ms, int(round((t_pub_done - t_pub_start) * 1000.0)))
+            return PublishOutcome(
+                **exit_kwargs,  # type: ignore[arg-type]
+                lock_wait_ms=wait_ms,
+                lock_hold_ms=hold_ms,
+                publish_total_ms=tot_ms,
+            )
 
         # Step C: UNLOCKED recompute of unconverged mixed domains from latest on-disk facts
         assert recompute_mixed_domains_fn is not None
@@ -1669,7 +1711,7 @@ def inspect_bundle_generation_parity(monitor_dir: Path) -> dict[str, object]:
 # ==============================================================================
 
 STATIC_HTML_ROW_CAP = 200
-HTML_CACHE_SCHEMA_VERSION = "v3.1.25-cache-1"
+HTML_CACHE_SCHEMA_VERSION = "v3.1.25-cache-2"
 CSV_SNAP_PARSER_VERSION = "v3.1.25-csv-1"
 
 TOPOLOGY_FIVE_CATEGORIES: tuple[tuple[str, str], ...] = (
@@ -1900,21 +1942,37 @@ def inject_bundles_into_shell_html(
     return out
 
 
+_XLSX_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_X_SI = f"{{{_XLSX_URI}}}si"
+_X_T = f"{{{_XLSX_URI}}}t"
+_X_V = f"{{{_XLSX_URI}}}v"
+_X_SHEET_DATA = f"{{{_XLSX_URI}}}sheetData"
+_X_ROW = f"{{{_XLSX_URI}}}row"
+_X_C = f"{{{_XLSX_URI}}}c"
+
+
 def _xlsx_col_index(cell_ref: str) -> int:
-    letters = re.match(r"[A-Z]+", cell_ref.upper())
-    if not letters:
-        return 0
     val = 0
-    for ch in letters.group(0):
-        val = val * 26 + ord(ch) - 64
-    return val - 1
+    for ch in cell_ref:
+        o = ord(ch)
+        if 65 <= o <= 90:
+            val = val * 26 + o - 64
+        elif 97 <= o <= 122:
+            val = val * 26 + o - 96
+        else:
+            break
+    return (val - 1) if val else 0
 
 
 def _xlsx_cell_value(cell: ET.Element, shared_strings: list[str]) -> object:
     cell_type = cell.get("t", "")
     if cell_type == "inlineStr":
-        return "".join(node.text or "" for node in cell.findall(".//x:t", _XLSX_NS))
-    value_node = cell.find("x:v", _XLSX_NS)
+        return "".join(node.text or "" for node in cell.iter(_X_T))
+    value_node = None
+    for sub in cell:
+        if sub.tag == _X_V:
+            value_node = sub
+            break
     if value_node is None or value_node.text is None:
         return ""
     raw = value_node.text
@@ -1927,6 +1985,8 @@ def _xlsx_cell_value(cell: ET.Element, shared_strings: list[str]) -> object:
         return raw
     if cell_type == "b":
         return "Yes" if raw == "1" else "No"
+    if raw.isdigit():
+        return int(raw)
     try:
         number = float(raw)
         return int(number) if number.is_integer() else number
@@ -1941,8 +2001,9 @@ def read_xlsx_tables_stdlib(path: Path, *, only_sheets: set[str] | None = None) 
         if "xl/sharedStrings.xml" in archive.namelist():
             shared_root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
             shared_strings = [
-                "".join(node.text or "" for node in item.findall(".//x:t", _XLSX_NS))
-                for item in shared_root.findall("x:si", _XLSX_NS)
+                "".join(node.text or "" for node in item.iter(_X_T))
+                for item in shared_root
+                if item.tag == _X_SI
             ]
         workbook = ET.fromstring(archive.read("xl/workbook.xml"))
         relationships = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
@@ -1961,13 +2022,21 @@ def read_xlsx_tables_stdlib(path: Path, *, only_sheets: set[str] | None = None) 
             member = target.lstrip("/")
             root = ET.fromstring(archive.read(member if member.startswith("xl/") else f"xl/{member}"))
             rows: list[list[object]] = []
-            for row in root.findall("x:sheetData/x:row", _XLSX_NS):
-                values = {
-                    _xlsx_col_index(c.get("r", "A1")): _xlsx_cell_value(c, shared_strings)
-                    for c in row.findall("x:c", _XLSX_NS)
-                }
-                if values:
-                    rows.append([values.get(i, "") for i in range(max(values) + 1)])
+            sheet_data = root.find(_X_SHEET_DATA)
+            if sheet_data is not None:
+                for row in sheet_data:
+                    if row.tag != _X_ROW:
+                        continue
+                    values: dict[int, object] = {}
+                    max_col = -1
+                    for c in row:
+                        if c.tag == _X_C:
+                            ci = _xlsx_col_index(c.get("r", "A1"))
+                            values[ci] = _xlsx_cell_value(c, shared_strings)
+                            if ci > max_col:
+                                max_col = ci
+                    if max_col >= 0:
+                        rows.append([values.get(i, "") for i in range(max_col + 1)])
             tables[name] = rows
         return tables
 
@@ -2154,6 +2223,19 @@ def compute_ib_validation_denominators(
     }
 
 
+_TOPOLOGY_REPORT_NEEDED_SHEETS = frozenset({
+    "Summary",
+    "Matching_Links",
+    "Loose_Matching_Links",
+    "Miswired_Links",
+    "Down_Links",
+    "Missing_Links",
+    "Undefined_Links",
+    "Unchecked_Links",
+    "Plane_Faulty_Links",
+})
+
+
 def load_topology_report_impl(
     path: Path,
     *,
@@ -2162,7 +2244,7 @@ def load_topology_report_impl(
     ascii_fn: Callable[[object], str],
 ) -> dict[str, object]:
     """Load one ETH or IB topology validation `.xlsx` compatible with both `Down_Links` and `Missing_Links`."""
-    tables = read_xlsx_tables_stdlib(path)
+    tables = read_xlsx_tables_stdlib(path, only_sheets=set(_TOPOLOGY_REPORT_NEEDED_SHEETS))
     summary_rows = tables.get("Summary", [])
     summary = {
         str(row[0]).strip(): row[1] if len(row) > 1 else ""
@@ -2257,6 +2339,7 @@ def load_topology_validation_impl(
     row_env_fn: Callable[[list[object]], str],
     row_sort_key_fn: Callable[[list[object], list[str]], object],
     ufm_collection_fn: Callable[[Path], str],
+    cache: VerifiedSnapshotHtmlCache | None = None,
 ) -> dict[str, object]:
     """Select latest AIR/Production validation reports and merge 5 canonical categories by environment."""
     paths = find_reports_fn(directory, network)
@@ -2278,7 +2361,7 @@ def load_topology_validation_impl(
     environments = selected_envs_fn(scope)
     selected: dict[str, dict[str, object]] = {}
     for p in paths:
-        rep = load_report_fn(p)
+        rep = cache.load_or_parse_xlsx_report(p, network=network, load_report_fn=load_report_fn) if cache is not None else load_report_fn(p)
         for env in report_envs_fn(rep):
             if env in environments:
                 selected.setdefault(env, rep)
@@ -2313,7 +2396,8 @@ def load_topology_validation_impl(
             )
             environment_rows[env].extend(aligned)
             rows.extend(aligned)
-        rows.sort(key=lambda r, hdrs=headers: row_sort_key_fn(r, hdrs))
+        if len(env_entries) > 1:
+            rows.sort(key=lambda r, hdrs=headers: row_sort_key_fn(r, hdrs))
         if label == "Down":
             for d_row in rows:
                 sub_k = _classify_down_substatus(d_row, headers)
@@ -2631,6 +2715,11 @@ def normalize_topology_for_bundle_and_table(
 ) -> dict[str, object]:
     """Normalize `topology` into unified headers, per-environment ordered categories & filter statuses."""
     eff_net = "ib" if network in {"ib", "infiniband"} else "eth"
+    norm_cache_key = (eff_net, tuple(str(h) for h in hidden_headers))
+    if isinstance(topology, dict):
+        cached_norm = topology.get("_normalized_topology_cache")
+        if isinstance(cached_norm, dict) and norm_cache_key in cached_norm:
+            return cached_norm[norm_cache_key]
     vis_headers = _resolve_unified_visible_headers(eff_net, hidden_headers)
     full_headers = list(IB_UNIFIED_VALIDATION_HEADERS if eff_net == "ib" else ETH_UNIFIED_VALIDATION_HEADERS)
     source_sections = list(topology.get("sections") or [])  # type: ignore[arg-type]
@@ -2682,8 +2771,10 @@ def normalize_topology_for_bundle_and_table(
                 if "environment_rows" in sec and isinstance(sec["environment_rows"], Mapping):
                     env_rows = list(sec["environment_rows"].get(env, []))  # type: ignore[arg-type]
                 else:
-                    env_rows = [r for r in (sec.get("rows") or []) if row_env_fn(r) == env]  # type: ignore[union-attr]
-                env_rows = sorted(env_rows, key=lambda r, hdrs=raw_hdrs: row_sort_key_fn(r, hdrs))
+                    env_rows = sorted(
+                        [r for r in (sec.get("rows") or []) if row_env_fn(r) == env],  # type: ignore[union-attr]
+                        key=lambda r, hdrs=raw_hdrs: row_sort_key_fn(r, hdrs),
+                    )
 
             norm_rows_for_cat: list[dict[str, object]] = []
             for r in env_rows:
@@ -2729,7 +2820,7 @@ def normalize_topology_for_bundle_and_table(
             "categories": cat_entries,
         })
 
-    return {
+    norm_result = {
         "network": eff_net,
         "visible_headers": vis_headers,
         "full_headers": full_headers,
@@ -2738,6 +2829,9 @@ def normalize_topology_for_bundle_and_table(
         "total_rows": total_rows,
         "statuses": sorted(statuses, key=str.casefold),
     }
+    if isinstance(topology, dict):
+        topology.setdefault("_normalized_topology_cache", {})[norm_cache_key] = norm_result
+    return norm_result
 
 
 def render_unified_topology_tables(
@@ -3724,7 +3818,7 @@ def project_status_document_devices_impl(
             sw = hydrate_snapshot_dict_impl(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm, make_missing_fn=make_missing_fn)  # type: ignore[arg-type]
             sw.update({
                 "availability_state": "Offline",
-                "_disposition": "due_but_missing",
+                "_disposition": "ok",
                 "last_success_at": last_success_at,
                 "last_success_display": fmt_iso_fn(last_success_at),
                 "offline_elapsed_text": fmt_elapsed_fn(last_success_at, attempt.get("timestamp") or generated_at),
@@ -3976,6 +4070,155 @@ def evaluate_port_flapping_impl(
 # Verified SHA-256 L1/L2 Cache & 9-Domain Pure-Data `MonitorDomainBundle v1`
 # ==============================================================================
 
+def _canonical_json_sha256(obj: object) -> str:
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def normalize_planned_port_map_digest(planned_port_map: Mapping[str, Iterable[str]] | None) -> tuple[bool, str]:
+    """Return `(plan_available, plan_sha256)` distinguishing `None` (no plan) from `{}` or active plan."""
+    if not isinstance(planned_port_map, Mapping):
+        return False, _canonical_json_sha256({"plan_available": False, "ports": None})
+    norm_entries: list[tuple[str, list[str]]] = []
+    for dev_k, pset in planned_port_map.items():
+        dk = str(dev_k or "").strip().rstrip(".").casefold()
+        if not dk:
+            continue
+        norm_ps = sorted({str(p).strip().casefold() for p in (pset or ()) if str(p).strip()})
+        if norm_ps:
+            norm_entries.append((dk, norm_ps))
+    norm_entries.sort(key=lambda item: item[0])
+    return True, _canonical_json_sha256({"plan_available": True, "ports": norm_entries})
+
+
+def compute_planned_ports_digest(planned_ports: Mapping[str, object] | None) -> str:
+    """Deterministic SHA-256 over full `load_planned_ports` structure (`eth`, `ib`, `ufm`)."""
+    if not isinstance(planned_ports, Mapping):
+        return _canonical_json_sha256({"available": False})
+    summary_map: dict[str, object] = {}
+    for net in sorted(str(k) for k in planned_ports.keys()):
+        blk = planned_ports.get(net)
+        if not isinstance(blk, Mapping):
+            summary_map[net] = None
+            continue
+        raw_pm = blk.get("raw_ports") if blk.get("raw_ports") is not None else blk.get("ports")
+        p_avail, p_sha = normalize_planned_port_map_digest(raw_pm if isinstance(raw_pm, Mapping) else None)
+        summary_map[net] = {
+            "plan_available": p_avail and (blk.get("counts") is not None or bool(raw_pm)),
+            "counts": blk.get("counts"),
+            "ports_sha256": p_sha,
+        }
+    return _canonical_json_sha256(summary_map)
+
+
+def compute_link_dependency_digest(
+    *,
+    domain: str,
+    scope: str,
+    snapshot_lineage_sha256: str,
+    diff_hours: Sequence[int],
+    watch_fields: Sequence[str],
+    show_transceiver_temp: bool,
+    planned_port_map: Mapping[str, Iterable[str]] | None,
+    expected_inventory_hosts: Sequence[str],
+    transceiver_temps: Mapping[str, object] | None,
+    transceiver_signals: Mapping[str, object] | None,
+    unhealthy_ports_by_host: Mapping[str, object] | None,
+    switch_uptimes: Mapping[str, object] | None,
+    ber_threshold: object,
+    timezone_name: str = "UTC",
+) -> tuple[str, bool, str]:
+    """Compute `(link_dep_sha256, plan_available, plan_sha256)` over ALL Link classification & UI inputs."""
+    plan_avail, plan_sha = normalize_planned_port_map_digest(planned_port_map)
+    inv_sha = _canonical_json_sha256([str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()])
+    temps_sha = _canonical_json_sha256(transceiver_temps or {})
+    sigs_sha = _canonical_json_sha256(transceiver_signals or {})
+    unh_sha = _canonical_json_sha256((unhealthy_ports_by_host or {}) if domain == "ibl" else {})
+    up_sha = _canonical_json_sha256(switch_uptimes or {})
+    dep_sha = _canonical_json_sha256({
+        "cache_schema": HTML_CACHE_SCHEMA_VERSION,
+        "bundle_model": BUNDLE_MODEL_VERSION,
+        "verdict_model": hc.VERDICT_MODEL_VERSION,
+        "csv_parser": CSV_SNAP_PARSER_VERSION,
+        "row_cap": STATIC_HTML_ROW_CAP,
+        "domain": domain,
+        "scope": scope,
+        "tz": timezone_name,
+        "snapshot_lineage_sha256": snapshot_lineage_sha256,
+        "diff_hours": list(diff_hours),
+        "watch_fields": list(watch_fields),
+        "show_transceiver_temp": bool(show_transceiver_temp),
+        "plan_available": plan_avail,
+        "plan_sha256": plan_sha,
+        "inventory_sha256": inv_sha,
+        "temps_sha256": temps_sha,
+        "signals_sha256": sigs_sha,
+        "unhealthy_sha256": unh_sha,
+        "uptimes_sha256": up_sha,
+        "ber_threshold": str(ber_threshold),
+    })
+    return dep_sha, plan_avail, plan_sha
+
+
+def _serialize_device_rollup(dr: hc.DeviceRollup) -> dict[str, object]:
+    return {
+        "hostname": dr.hostname,
+        "disposition": dr.disposition,
+        "dev_qual_bits": dr.dev_qual_bits,
+        "verdict": dr.verdict,
+        "priority_rule": dr.priority_rule,
+        "bucket": dr.bucket,
+        "quality_badges": list(dr.quality_badges),
+        "quality_codes": list(dr.quality_codes),
+        "effective_health_ok": dr.effective_health_ok,
+        "sn2201_dc_psu_exempted": dr.sn2201_dc_psu_exempted,
+        "link_applicable": dr.link_applicable,
+        "online": dr.online,
+        "upgrade_needed": dr.upgrade_needed,
+        "unhealthy_ports": dr.unhealthy_ports,
+        "measured_ports": dr.measured_ports,
+        "problem_ports": dr.problem_ports,
+        "warning_ports": dr.warning_ports,
+        "good_up_ports": dr.good_up_ports,
+        "unused_down_ports": dr.unused_down_ports,
+        "link_group_all_good": dr.link_group_all_good,
+        "all_measured_ports_good": dr.all_measured_ports_good,
+        "is_switch_all_good": dr.is_switch_all_good,
+        "show_in_good": dr.show_in_good,
+        "historical_badge": dr.historical_badge,
+    }
+
+
+def _deserialize_device_rollup(d: Mapping[str, object]) -> hc.DeviceRollup:
+    return hc.DeviceRollup(
+        hostname=str(d["hostname"]),
+        disposition=str(d["disposition"]),
+        dev_qual_bits=int(d["dev_qual_bits"]),  # type: ignore[arg-type]
+        verdict=int(d["verdict"]),  # type: ignore[arg-type]
+        priority_rule=str(d["priority_rule"]),
+        bucket=str(d["bucket"]),
+        quality_badges=tuple(str(x) for x in (d.get("quality_badges") or ())),  # type: ignore[union-attr]
+        quality_codes=tuple(str(x) for x in (d.get("quality_codes") or ())),  # type: ignore[union-attr]
+        effective_health_ok=bool(d["effective_health_ok"]),
+        sn2201_dc_psu_exempted=bool(d["sn2201_dc_psu_exempted"]),
+        link_applicable=bool(d["link_applicable"]),
+        online=bool(d["online"]),
+        upgrade_needed=bool(d["upgrade_needed"]),
+        unhealthy_ports=int(d["unhealthy_ports"]),  # type: ignore[arg-type]
+        measured_ports=int(d["measured_ports"]),  # type: ignore[arg-type]
+        problem_ports=int(d["problem_ports"]),  # type: ignore[arg-type]
+        warning_ports=int(d["warning_ports"]),  # type: ignore[arg-type]
+        good_up_ports=int(d["good_up_ports"]),  # type: ignore[arg-type]
+        unused_down_ports=int(d["unused_down_ports"]),  # type: ignore[arg-type]
+        link_group_all_good=bool(d["link_group_all_good"]),
+        all_measured_ports_good=bool(d["all_measured_ports_good"]),
+        is_switch_all_good=bool(d["is_switch_all_good"]),
+        show_in_good=bool(d["show_in_good"]),
+        historical_badge=None if d.get("historical_badge") is None else str(d["historical_badge"]),
+    )
+
+
 class VerifiedSnapshotHtmlCache:
     """Private `0700` L1/L2 cache keyed strictly by verified `content_sha256` (never `mtime/size`!)."""
 
@@ -3996,9 +4239,12 @@ class VerifiedSnapshotHtmlCache:
         is_air_fn: Callable[[object], bool],
         split_fn: Callable[[list[str], list[str]], list[list[str]]],
         normalize_fn: Callable[[list[str], list[str]], list[str] | None],
+        raw_bytes: bytes | None = None,
+        precomputed_sha256: str | None = None,
     ) -> tuple[list[str], dict[tuple, list[str]], str]:
-        raw_bytes = path.read_bytes()
-        snap_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if raw_bytes is None:
+            raw_bytes = path.read_bytes()
+        snap_sha = precomputed_sha256 or hashlib.sha256(raw_bytes).hexdigest()
         cache_file: Path | None = None
         if self.cache_root is not None:
             sub = self.cache_root / "l1-csv" / snap_sha[:2]
@@ -4049,24 +4295,167 @@ class VerifiedSnapshotHtmlCache:
                 pass
         return headers, data, snap_sha
 
+    def load_or_parse_xlsx_report(
+        self,
+        path: Path,
+        *,
+        network: str,
+        load_report_fn: Callable[[Path], dict[str, object]],
+    ) -> dict[str, object]:
+        if self.cache_root is None or not path.is_file():
+            return load_report_fn(path)
+        try:
+            raw_bytes = path.read_bytes()
+        except OSError:
+            return load_report_fn(path)
+        x_sha = hashlib.sha256(raw_bytes).hexdigest()
+        cfile = self.cache_root / "l1-xlsx" / x_sha[:2] / f"{x_sha}.{network}.{HTML_CACHE_SCHEMA_VERSION}.json"
+        if cfile.is_file():
+            try:
+                doc = _loads_strict_json(cfile.read_bytes())
+                if isinstance(doc, dict) and doc.get("sha256") == x_sha and isinstance(doc.get("report"), dict):
+                    rep_cached = dict(doc["report"])
+                    rep_cached["path"] = path
+                    rep_cached["source"] = path.name
+                    rep_cached["href"] = "99-output-p2p/" + quote(path.name)
+                    return rep_cached
+            except Exception:
+                pass
+        parsed = load_report_fn(path)
+        try:
+            cfile.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(cfile.parent, 0o700)
+            serializable = {k: (str(v) if isinstance(v, Path) else v) for k, v in parsed.items()}
+            _atomic_write_same_dir(
+                cfile,
+                json.dumps({"sha256": x_sha, "report": serializable}, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                mode=0o600,
+            )
+        except Exception:
+            pass
+        return parsed
+
+    def get_l2_link_section(
+        self,
+        domain: str,
+        link_dep_sha256: str,
+    ) -> tuple[str, str, dict[str, int], datetime | None, dict[str, object]] | None:
+        if self.cache_root is None:
+            return None
+        sec_dir = self.cache_root / "l2-link-sec"
+        meta_path = sec_dir / f"{domain}-{link_dep_sha256}.json"
+        mdb1_path = sec_dir / f"{domain}-{link_dep_sha256}.mdb1"
+        if not meta_path.is_file() or not mdb1_path.is_file():
+            return None
+        try:
+            doc = _loads_strict_json(meta_path.read_bytes())
+            if (
+                not isinstance(doc, dict)
+                or doc.get("schema") != HTML_CACHE_SCHEMA_VERSION
+                or doc.get("domain") != domain
+                or doc.get("link_dep_sha256") != link_dep_sha256
+            ):
+                return None
+            mdb1_bytes = mdb1_path.read_bytes()
+            exp_mdb1_sha = str(doc.get("mdb1_sha256") or "")
+            content_sha = str(doc.get("content_sha256") or "")
+            if not exp_mdb1_sha or not content_sha or hashlib.sha256(mdb1_bytes).hexdigest() != exp_mdb1_sha:
+                return None
+            decode_mdb1_bytes(mdb1_bytes, expected_content_sha256=content_sha)
+            light_meta = dict(doc["light_meta"])  # type: ignore[arg-type]
+            light_meta["device_rollups"] = [_deserialize_device_rollup(r) for r in (doc.get("device_rollups") or [])]  # type: ignore[union-attr]
+            light_meta["_preverified_mdb1"] = {
+                "project": str(doc["project"]),
+                "scope": str(doc["scope"]),
+                "content_sha256": content_sha,
+                "mdb1_bytes": mdb1_bytes,
+                "attention": int(doc["bundle_metrics"]["attention"]),  # type: ignore[index,arg-type]
+                "unverified": int(doc["bundle_metrics"]["unverified"]),  # type: ignore[index,arg-type]
+                "good": int(doc["bundle_metrics"]["good"]),  # type: ignore[index,arg-type]
+            }
+            ts_raw = doc.get("latest_ts_iso")
+            latest_ts = datetime.fromisoformat(str(ts_raw)) if ts_raw else None
+            stats = {str(k): int(v) for k, v in (doc.get("stats") or {}).items()}  # type: ignore[union-attr]
+            return str(doc["thead"]), str(doc["tbody"]), stats, latest_ts, light_meta
+        except Exception:
+            return None
+
+    def put_l2_link_section(
+        self,
+        domain: str,
+        link_dep_sha256: str,
+        *,
+        project: str,
+        scope: str,
+        section_payload: Mapping[str, object],
+        mdb1_bytes: bytes,
+        content_sha256: str,
+        bundle_metrics: Mapping[str, int],
+    ) -> None:
+        if self.cache_root is None:
+            return
+        sec_dir = self.cache_root / "l2-link-sec"
+        meta_path = sec_dir / f"{domain}-{link_dep_sha256}.json"
+        mdb1_path = sec_dir / f"{domain}-{link_dep_sha256}.mdb1"
+        try:
+            sec_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(sec_dir, 0o700)
+            _atomic_write_same_dir(mdb1_path, mdb1_bytes, mode=0o600)
+            doc = {
+                "schema": HTML_CACHE_SCHEMA_VERSION,
+                "domain": domain,
+                "link_dep_sha256": link_dep_sha256,
+                "project": project,
+                "scope": scope,
+                "content_sha256": content_sha256,
+                "mdb1_sha256": hashlib.sha256(mdb1_bytes).hexdigest(),
+                "bundle_metrics": {str(k): int(v) for k, v in bundle_metrics.items()},
+                "thead": section_payload["thead"],
+                "tbody": section_payload["tbody"],
+                "stats": section_payload["stats"],
+                "latest_ts_iso": section_payload["latest_ts_iso"],
+                "light_meta": section_payload["light_meta"],
+                "device_rollups": section_payload["device_rollups"],
+            }
+            _atomic_write_same_dir(
+                meta_path,
+                json.dumps(doc, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                mode=0o600,
+            )
+        except Exception:
+            pass
+
     def get_l2_domain_artifact(self, domain: str, lineage_sha256: str) -> StagedDomainArtifact | None:
         if self.cache_root is None:
             return None
         cpath = self.cache_root / "l2-dom" / f"{domain}-{lineage_sha256}.json"
+        bpath = self.cache_root / "l2-dom" / f"{domain}-{lineage_sha256}.mdb1"
         if not cpath.is_file():
             return None
         try:
             doc = _loads_strict_json(cpath.read_bytes())
             if not isinstance(doc, dict) or doc.get("lineage_sha256") != lineage_sha256 or doc.get("schema") != HTML_CACHE_SCHEMA_VERSION:
                 return None
+            st = str(doc["state"])
+            pre_mdb1: bytes | None = None
+            pre_sha: str | None = None
             b_obj = doc.get("bundle_obj")
-            if doc.get("state") == "ready":
-                if not isinstance(b_obj, dict):
+            if st == "ready":
+                if bpath.is_file() and doc.get("content_sha256") and doc.get("mdb1_sha256"):
+                    raw_mdb1 = bpath.read_bytes()
+                    if hashlib.sha256(raw_mdb1).hexdigest() != str(doc["mdb1_sha256"]):
+                        return None
+                    c_sha = str(doc["content_sha256"])
+                    decode_mdb1_bytes(raw_mdb1, expected_content_sha256=c_sha)
+                    pre_mdb1 = raw_mdb1
+                    pre_sha = c_sha
+                elif isinstance(b_obj, dict):
+                    _validate_bundle_top_contract(b_obj)
+                else:
                     return None
-                _validate_bundle_top_contract(b_obj)
             return StagedDomainArtifact(
                 domain=domain,
-                state=str(doc["state"]),
+                state=st,
                 bundle_obj=b_obj if isinstance(b_obj, dict) else None,
                 observed_at=str(doc["observed_at"]) if doc.get("observed_at") is not None else None,
                 bound_seq={str(k): int(v) for k, v in (doc.get("bound_seq") or {}).items()},  # type: ignore[union-attr]
@@ -4075,22 +4464,39 @@ class VerifiedSnapshotHtmlCache:
                 unverified=int(doc.get("unverified", 0)),  # type: ignore[arg-type]
                 good=int(doc.get("good", 0)),  # type: ignore[arg-type]
                 extra_fields=dict(doc.get("extra_fields") or {}),  # type: ignore[arg-type]
+                pre_encoded_mdb1=pre_mdb1,
+                pre_encoded_sha256=pre_sha,
             )
         except Exception:
             return None
 
-    def put_l2_domain_artifact(self, domain: str, lineage_sha256: str, artifact: StagedDomainArtifact) -> None:
+    def put_l2_domain_artifact(self, domain: str, lineage_sha256: str, artifact: StagedDomainArtifact) -> StagedDomainArtifact:
         if self.cache_root is None:
-            return
+            return artifact
         cpath = self.cache_root / "l2-dom" / f"{domain}-{lineage_sha256}.json"
+        bpath = self.cache_root / "l2-dom" / f"{domain}-{lineage_sha256}.mdb1"
         try:
             cpath.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             os.chmod(cpath.parent, 0o700)
+            pre_mdb1 = artifact.pre_encoded_mdb1
+            pre_sha = artifact.pre_encoded_sha256
+            mdb1_sha_hex: str | None = None
+            if artifact.state == "ready":
+                if pre_mdb1 is None or pre_sha is None:
+                    if artifact.bundle_obj is None:
+                        return artifact
+                    raw_utf8, pre_sha = canonicalize_domain_bundle(artifact.bundle_obj)
+                    pre_mdb1 = encode_mdb1_bundle(raw_utf8)
+                    if decode_mdb1_bytes(pre_mdb1, expected_content_sha256=pre_sha) != raw_utf8:
+                        return artifact
+                _atomic_write_same_dir(bpath, pre_mdb1, mode=0o600)
+                mdb1_sha_hex = hashlib.sha256(pre_mdb1).hexdigest()
             doc = {
                 "schema": HTML_CACHE_SCHEMA_VERSION,
                 "lineage_sha256": lineage_sha256,
                 "state": artifact.state,
-                "bundle_obj": artifact.bundle_obj,
+                "content_sha256": pre_sha,
+                "mdb1_sha256": mdb1_sha_hex,
                 "observed_at": artifact.observed_at,
                 "bound_seq": dict(artifact.bound_seq),
                 "effective_observed_seq": dict(artifact.effective_observed_seq) if artifact.effective_observed_seq is not None else None,
@@ -4104,8 +4510,24 @@ class VerifiedSnapshotHtmlCache:
                 json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"),
                 mode=0o600,
             )
+            if pre_mdb1 is not None and pre_sha is not None:
+                return StagedDomainArtifact(
+                    domain=artifact.domain,
+                    state=artifact.state,
+                    bundle_obj=artifact.bundle_obj,
+                    observed_at=artifact.observed_at,
+                    bound_seq=artifact.bound_seq,
+                    effective_observed_seq=artifact.effective_observed_seq,
+                    attention=artifact.attention,
+                    unverified=artifact.unverified,
+                    good=artifact.good,
+                    extra_fields=artifact.extra_fields,
+                    pre_encoded_mdb1=pre_mdb1,
+                    pre_encoded_sha256=pre_sha,
+                )
         except Exception:
             pass
+        return artifact
 
 
 class _StringPool:
@@ -4191,8 +4613,15 @@ def build_link_domain_bundle_v1(
     good_dev_indices: list[int] = []
     unverified_dev_indices: list[int] = []
 
+    seen_dev_folds: set[str] = set()
     for d_idx, d in enumerate(dev_records):
         hn = str(d.get("hostname") or "")
+        hn_fold = hn.strip().rstrip(".").casefold()
+        if not hn_fold or hn_fold in seen_dev_folds:
+            raise DomainBundleError(
+                f"link bundle {domain!r} contains duplicate or empty device hostname at index {d_idx}: {hn!r}"
+            )
+        seen_dev_folds.add(hn_fold)
         dev_key_s.append(pool.intern(hn))
         hostname_s.append(pool.intern(hn))
         env_s.append(pool.intern(d.get("environment") or "production"))
@@ -4201,14 +4630,26 @@ def build_link_domain_bundle_v1(
         disposition_s.append(pool.intern_disposition(str(d.get("disposition") or "ok")))
         dq = int(d.get("dev_qual_bits", 0))  # type: ignore[arg-type]
         vd = int(d.get("verdict", 0))  # type: ignore[arg-type]
+        p_off = int(d.get("port_offset", 0))  # type: ignore[arg-type]
+        p_cnt = int(d.get("port_count", 0))  # type: ignore[arg-type]
+        if p_cnt < 0 or p_off < 0:
+            raise DomainBundleError(
+                f"link bundle {domain!r} device {hn!r} has negative port_offset={p_off} or port_count={p_cnt}"
+            )
+        has_zero_port_qual = bool(dq & hc.DEV_QUAL_UNVERIFIED_ZERO_PORT)
+        if (p_cnt > 0) == has_zero_port_qual:
+            raise DomainBundleError(
+                f"link bundle {domain!r} device {hn!r} violates mutual exclusivity between "
+                f"port_count={p_cnt} and DEV_QUAL_UNVERIFIED_ZERO_PORT={has_zero_port_qual}"
+            )
         dev_qual_bits.append(dq)
         verdict_arr.append(vd)
         prob_cnt.append(int(d.get("problem_ports", 0)))  # type: ignore[arg-type]
         warn_cnt.append(int(d.get("warning_ports", 0)))  # type: ignore[arg-type]
         good_up_cnt.append(int(d.get("good_up_ports", 0)))  # type: ignore[arg-type]
         unused_down_cnt.append(int(d.get("unused_down_ports", 0)))  # type: ignore[arg-type]
-        port_offset.append(int(d.get("port_offset", 0)))  # type: ignore[arg-type]
-        port_count.append(int(d.get("port_count", 0)))  # type: ignore[arg-type]
+        port_offset.append(p_off)
+        port_count.append(p_cnt)
 
         if vd in (hc.SEVERITY_PROBLEM, hc.SEVERITY_WARNING):
             attention_dev_indices.append(d_idx)
@@ -4216,6 +4657,11 @@ def build_link_domain_bundle_v1(
             unverified_dev_indices.append(d_idx)
         elif bool(d.get("link_group_all_good")):
             good_dev_indices.append(d_idx)
+
+    if len(set(dev_key_s)) != len(dev_records):
+        raise DomainBundleError(
+            f"link bundle {domain!r} failed unique device key check: {len(set(dev_key_s))} != {len(dev_records)}"
+        )
 
     p_dev_idx: list[int] = []
     p_orig_idx: list[int] = []
@@ -4277,6 +4723,27 @@ def build_link_domain_bundle_v1(
             attention_port_indices.append(p_idx)
         for rcode in hc.format_reason_codes(rb):
             reason_counts[rcode] = reason_counts.get(rcode, 0) + 1
+
+    if sum(port_count) != len(port_records):
+        raise DomainBundleError(
+            f"link bundle {domain!r} sum(devices.port_count)={sum(port_count)} != ports.count={len(port_records)}"
+        )
+    if "total_ports" in m and int(m["total_ports"]) != len(port_records):  # type: ignore[arg-type]
+        raise DomainBundleError(
+            f"link bundle {domain!r} ports.count={len(port_records)} != latest valid port rows={m['total_ports']}"
+        )
+    expected_off = 0
+    for d_idx, (p_off, p_cnt) in enumerate(zip(port_offset, port_count)):
+        if p_off != expected_off:
+            raise DomainBundleError(
+                f"link bundle {domain!r} non-contiguous port_offset at dev_idx={d_idx}: {p_off} != {expected_off}"
+            )
+        for sl_idx in range(p_off, p_off + p_cnt):
+            if p_dev_idx[sl_idx] != d_idx:
+                raise DomainBundleError(
+                    f"link bundle {domain!r} port {sl_idx} dev_idx={p_dev_idx[sl_idx]} != expected {d_idx}"
+                )
+        expected_off += p_cnt
 
     planned_devs = int(inv_match.get("planned_devices", len(dev_records)))  # type: ignore[arg-type]
     measured_devs = sum(1 for d in dev_records if str(d.get("disposition")) == "ok" and int(d.get("port_count", 0)) > 0)  # type: ignore[arg-type]
@@ -4416,14 +4883,27 @@ def build_validation_domain_bundle_v1(
 
     for r in all_rows:
         c_slug = str(r["category_slug"])
+        st_raw = str(r.get("status") or "")
+        st_up = st_raw.strip().upper()
+        det_up = str((r.get("row_map") or {}).get("Detail") or "").strip().upper()
+        is_unverified_down = c_slug == "down" and (
+            st_up in {"MISSING_INTERFACE", "MISSING_DEVICE"}
+            or st_up.startswith("UNVERIFIED")
+            or "MISSING_INTERFACE" in det_up
+            or "MISSING_DEVICE" in det_up
+            or det_up.startswith("UNVERIFIED")
+            or "UNVERIFIED_" in det_up
+        )
         cat_s.append(pool.intern(r["category"]))
         env_s.append(pool.intern(r["environment"]))
-        status_s.append(pool.intern(r.get("status") or ""))
+        status_s.append(pool.intern(st_raw))
         cells_s.append([pool.intern(c) for c in r["cells_full"]])  # type: ignore[union-attr]
         if c_slug in {"matching", "loose_matching"}:
             severity_arr.append(hc.SEVERITY_GOOD)
         elif c_slug in {"undefined", "unchecked"}:
             severity_arr.append(hc.SEVERITY_WARNING)
+        elif is_unverified_down:
+            severity_arr.append(hc.SEVERITY_UNVERIFIED)
         else:
             severity_arr.append(hc.SEVERITY_PROBLEM)
 
@@ -4433,8 +4913,11 @@ def build_validation_domain_bundle_v1(
     down_n = int(counts.get("Down", counts.get("Missing", 0)))
     undef_n = int(counts.get("Undefined", 0))
     unchk_n = int(counts.get("Unchecked", 0))
-    attention_n = misw_n + down_n + undef_n + unchk_n
-    unverified_n = int(down_sub.get("UNVERIFIED_MISSING_INTERFACE", 0))
+    row_unv_n = sum(1 for s in severity_arr if s == hc.SEVERITY_UNVERIFIED)
+    unverified_n = max(int(down_sub.get("UNVERIFIED_MISSING_INTERFACE", 0)), row_unv_n)
+    if row_unv_n > int(down_sub.get("UNVERIFIED_MISSING_INTERFACE", 0)):
+        down_sub["UNVERIFIED_MISSING_INTERFACE"] = row_unv_n
+    attention_n = misw_n + max(0, down_n - unverified_n) + undef_n + unchk_n
 
     extra: dict[str, object] = {"loose": loose_n}
     if bool(topology.get("legacy_unsplit_loose")):
@@ -4745,6 +5228,429 @@ def resolve_bound_project_context(
     return cand_dir, _sanitize_project_slug(cand_dir.name)
 
 
+_ARCHIVE_TS_TOKEN_RE = re.compile(r"(20\d{2})(\d{2})(\d{2})[-_](\d{2})(\d{2})(\d{2})?")
+
+
+def _normalize_receipt_iso_utc(raw: object) -> str | None:
+    txt = str(raw or "").strip()
+    if not txt or txt in {"-", "None", "null", "(No Data)"}:
+        return None
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        dt_utc = (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc))
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        pass
+    m = _ARCHIVE_TS_TOKEN_RE.search(txt)
+    if m:
+        try:
+            sec = int(m.group(6) or "0")
+            dt_utc = datetime(
+                int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                int(m.group(4)), int(m.group(5)), sec, tzinfo=timezone.utc,
+            )
+            return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return None
+    return None
+
+
+def _latest_dir_timestamp_iso(directory: Path | None, pattern: str = "*.tar.gz") -> str | None:
+    if directory is None or not directory.is_dir():
+        return None
+    best: str | None = None
+    try:
+        for p in sorted(directory.glob(pattern), key=lambda x: x.name, reverse=True):
+            if not p.is_file() or p.name.startswith(".") or "daily" in p.name.casefold():
+                continue
+            ts_iso = _normalize_receipt_iso_utc(p.name)
+            if ts_iso is not None and (best is None or ts_iso > best):
+                best = ts_iso
+    except OSError:
+        return None
+    return best
+
+
+def _map_receipt_state(raw_state: object) -> str | None:
+    st = str(raw_state or "").strip().casefold()
+    if st in {"collecting", "running", "starting"}:
+        return "running"
+    if st in {"success", "ok"}:
+        return "ok"
+    if st == "partial":
+        return "partial"
+    if st == "failed":
+        return "failed"
+    return None
+
+
+def _read_worker_status_receipt(status_path: Path) -> dict[str, object] | None:
+    if not status_path.is_file() or status_path.is_symlink():
+        return None
+    try:
+        doc = _loads_strict_json(status_path.read_bytes())
+    except Exception:
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    mapped_st = _map_receipt_state(doc.get("state"))
+    started_iso = _normalize_receipt_iso_utc(doc.get("started_at"))
+    finished_iso = _normalize_receipt_iso_utc(doc.get("finished_at"))
+    raw_succ_iso = _normalize_receipt_iso_utc(doc.get("last_success_at"))
+    raw_seq = doc.get("attempt_seq") if doc.get("attempt_seq") is not None else doc.get("sequence")
+    exp_seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else None
+    if mapped_st is None and raw_succ_iso is None and exp_seq is None:
+        return None
+    if mapped_st is None:
+        return None
+    att_iso = finished_iso or started_iso or _normalize_receipt_iso_utc(doc.get("updated_at"))
+    if mapped_st == "ok":
+        succ_iso = raw_succ_iso or finished_iso or att_iso
+    elif mapped_st == "partial":
+        # Worker cooldown gate writes `last_success_at == finished_at` on partial runs;
+        # only treat `raw_succ_iso` as a true full success if it strictly precedes `started_iso`!
+        succ_iso = raw_succ_iso if (raw_succ_iso and started_iso and raw_succ_iso < started_iso) else None
+    else:
+        succ_iso = raw_succ_iso if (raw_succ_iso and (not started_iso or raw_succ_iso < started_iso)) else None
+    cat = str(doc.get("category") or "all").strip().casefold()
+    token = _canonical_json_sha256({
+        "state": mapped_st,
+        "category": cat,
+        "seq": exp_seq,
+        "started_at": started_iso,
+        "finished_at": finished_iso,
+        "planned": doc.get("planned"),
+        "succeeded": doc.get("succeeded"),
+        "failed_count": doc.get("failed_count"),
+    })
+    return {
+        "status": mapped_st,
+        "category": cat,
+        "explicit_seq": exp_seq,
+        "started_at": started_iso,
+        "last_attempt_at": att_iso,
+        "last_success_at": succ_iso,
+        "token": token,
+    }
+
+
+def _read_collection_v2_receipts(
+    monitor_dir: Path,
+    project_dir: Path,
+    scope: str,
+) -> dict[str, dict[str, object]]:
+    """Extract authoritative `device` / `link` sequences & timestamps from `collection-v2` manifests/cycles."""
+    out: dict[str, dict[str, object]] = {}
+    status_dir = monitor_dir / "status"
+
+    # Optional direct manifest file (`status/collection-v2-manifest.json`):
+    direct_manifest = status_dir / "collection-v2-manifest.json"
+    if direct_manifest.is_file() and not direct_manifest.is_symlink():
+        try:
+            mdoc = _loads_strict_json(direct_manifest.read_bytes())
+            if isinstance(mdoc, Mapping):
+                for src_k in ("device", "link", "ufm_slow"):
+                    sub = mdoc.get(src_k)
+                    if isinstance(sub, Mapping):
+                        st = _map_receipt_state(sub.get("status") or sub.get("state"))
+                        if st:
+                            att_s = int(sub.get("attempt_seq") or sub.get("sequence") or 0)  # type: ignore[arg-type]
+                            pub_s = int(sub.get("published_seq", att_s if st == "ok" else 0))  # type: ignore[arg-type]
+                            eff_s = int(sub.get("effective_observed_seq", att_s if st in {"ok", "partial"} else pub_s))  # type: ignore[arg-type]
+                            out[src_k] = {
+                                "attempt_seq": att_s,
+                                "published_seq": pub_s,
+                                "effective_observed_seq": eff_s,
+                                "status": st,
+                                "last_attempt_at": _normalize_receipt_iso_utc(sub.get("last_attempt_at") or sub.get("finished_at") or sub.get("started_at")),
+                                "last_success_at": _normalize_receipt_iso_utc(sub.get("last_success_at")) if st != "partial" or sub.get("last_success_at") else None,
+                                "token": _canonical_json_sha256(sub),
+                            }
+        except Exception:
+            pass
+
+    cycles_root = status_dir / "collection-cycles"
+    if not cycles_root.is_dir() or cycles_root.is_symlink():
+        return out
+
+    cand_pks: list[str] = []
+    try:
+        cand_pks.append(hashlib.sha256(str(project_dir.resolve()).encode("utf-8")).hexdigest())
+    except OSError:
+        pass
+    cand_pks.append(hashlib.sha256(str(project_dir).encode("utf-8")).hexdigest())
+    pk_dir: Path | None = next((cycles_root / pk for pk in cand_pks if (cycles_root / pk).is_dir() and not (cycles_root / pk).is_symlink()), None)
+    if pk_dir is None:
+        try:
+            real_children = [d for d in cycles_root.iterdir() if d.is_dir() and not d.is_symlink()]
+            if len(real_children) == 1:
+                pk_dir = real_children[0]
+        except OSError:
+            pk_dir = None
+    if pk_dir is None:
+        return out
+
+    scope_cands = [scope] if scope == "all" else [scope, "all"]
+    ledger_dir: Path | None = None
+    for sc in scope_cands:
+        cand_l = pk_dir / sc / "switch_collection"
+        if cand_l.is_dir() and not cand_l.is_symlink():
+            ledger_dir = cand_l
+            break
+    if ledger_dir is None:
+        return out
+
+    records_dir = ledger_dir / "records"
+    artifacts_dir = ledger_dir / "artifacts"
+    if not records_dir.is_dir() or records_dir.is_symlink():
+        return out
+
+    seqs: set[int] = set()
+    try:
+        for p in records_dir.iterdir():
+            if not p.is_file() or p.is_symlink():
+                continue
+            m_seq = re.match(r"^(\d+)\.(?:start|completion)\.json$", p.name)
+            if m_seq:
+                seqs.add(int(m_seq.group(1)))
+    except OSError:
+        return out
+    if not seqs:
+        return out
+
+    per_src_cycles: dict[str, list[dict[str, object]]] = {"device": [], "link": []}
+    for seq in sorted(seqs):
+        seq20 = f"{seq:020d}"
+        comp_p = records_dir / f"{seq20}.completion.json"
+        start_p = records_dir / f"{seq20}.start.json"
+        comp_doc: Mapping[str, object] | None = None
+        if comp_p.is_file() and not comp_p.is_symlink():
+            try:
+                loaded_c = _loads_strict_json(comp_p.read_bytes())
+                if isinstance(loaded_c, Mapping):
+                    comp_doc = loaded_c
+            except Exception:
+                continue
+        elif not (start_p.is_file() and not start_p.is_symlink()):
+            continue
+
+        cats_hit: set[str] = set()
+        role_digests: list[str] = []
+        art_seq_dir = artifacts_dir / seq20
+        if art_seq_dir.is_dir() and not art_seq_dir.is_symlink():
+            try:
+                for slot_d in sorted(art_seq_dir.iterdir(), key=lambda x: x.name):
+                    ev_p = slot_d / "evidence-manifest.json"
+                    if slot_d.is_dir() and not slot_d.is_symlink() and ev_p.is_file() and not ev_p.is_symlink():
+                        ev_doc = _loads_strict_json(ev_p.read_bytes())
+                        if isinstance(ev_doc, Mapping):
+                            ev_cat = str(ev_doc.get("category") or "all").strip().casefold()
+                            if ev_cat in {"all", "device"}:
+                                cats_hit.add("device")
+                            if ev_cat in {"all", "link"}:
+                                cats_hit.add("link")
+                            for r_it in (ev_doc.get("roles") or ()):  # type: ignore[union-attr]
+                                if isinstance(r_it, Mapping):
+                                    role_digests.append(f"{slot_d.name}:{r_it.get('role')}:{r_it.get('sha256')}")
+            except Exception:
+                pass
+
+        if comp_doc is None:
+            cyc_st = "running"
+            att_at = _normalize_receipt_iso_utc(datetime.fromtimestamp(start_p.stat().st_mtime, tz=timezone.utc).isoformat())
+        else:
+            rr = comp_doc.get("run_result") if isinstance(comp_doc.get("run_result"), Mapping) else None
+            if comp_doc.get("outcome") != "cycle_completed" or rr is None:
+                cyc_st = "failed"
+                att_at = _normalize_receipt_iso_utc(comp_doc.get("finished_at") or comp_doc.get("completed_at"))
+            else:
+                rr_cat = str(rr.get("category") or "all").strip().casefold()
+                if rr_cat in {"all", "device"}:
+                    cats_hit.add("device")
+                if rr_cat in {"all", "link"}:
+                    cats_hit.add("link")
+                cyc_st = _map_receipt_state(rr.get("state")) or "failed"
+                att_at = _normalize_receipt_iso_utc(rr.get("finished_at") or rr.get("completed_at") or rr.get("started_at"))
+        if not cats_hit:
+            cats_hit = {"device", "link"}
+        for ck in cats_hit:
+            per_src_cycles[ck].append({
+                "seq": seq,
+                "status": cyc_st,
+                "attempt_at": att_at,
+                "roles": role_digests,
+            })
+
+    for ck, cyc_list in per_src_cycles.items():
+        if not cyc_list:
+            continue
+        latest_c = cyc_list[-1]
+        ok_cycles = [c for c in cyc_list if c["status"] == "ok"]
+        obs_cycles = [c for c in cyc_list if c["status"] in {"ok", "partial"}]
+        out[ck] = {
+            "attempt_seq": int(latest_c["seq"]),  # type: ignore[arg-type]
+            "published_seq": int(ok_cycles[-1]["seq"]) if ok_cycles else 0,  # type: ignore[arg-type]
+            "effective_observed_seq": int(obs_cycles[-1]["seq"]) if obs_cycles else 0,  # type: ignore[arg-type]
+            "status": str(latest_c["status"]),
+            "last_attempt_at": latest_c["attempt_at"],
+            "last_success_at": ok_cycles[-1]["attempt_at"] if ok_cycles else None,
+            "token": _canonical_json_sha256(cyc_list),
+        }
+    return out
+
+
+def _read_verified_config_backup_receipt(
+    monitor_dir: Path,
+    project_dir: Path,
+    scope: str,
+    prev_cfg: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Read `yaml-backup.status.json` & latest verified `startup.yaml` batch in `99-output-backup/`."""
+    bak_status = _read_worker_status_receipt(monitor_dir / "status" / "yaml-backup.status.json")
+
+    backup_roots: list[Path] = []
+    p_bak = project_dir / "99-output-backup"
+    if p_bak.is_dir() and not p_bak.is_symlink():
+        backup_roots.append(p_bak)
+    alt_bak = monitor_dir.parent / "ztp" / "backup" / "yaml-backup"
+    try:
+        if os.path.lexists(alt_bak):
+            res_alt = alt_bak.resolve(strict=True)
+            if res_alt.is_dir() and res_alt not in backup_roots:
+                backup_roots.append(res_alt)
+    except OSError:
+        pass
+
+    latest_batch_info: dict[str, object] | None = None
+    for broot in backup_roots:
+        try:
+            batch_dirs = sorted(
+                (
+                    d for d in broot.iterdir()
+                    if d.is_dir() and not d.is_symlink() and not d.name.startswith(".") and d.name.endswith("-backup")
+                ),
+                key=lambda x: x.name,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for bdir in batch_dirs:
+            if scope == "prod" and bdir.name.endswith("-air-backup"):
+                continue
+            if scope == "air" and bdir.name.endswith("-prod-backup"):
+                continue
+            verified_yamls: list[tuple[str, str]] = []
+            try:
+                for yf in sorted(bdir.rglob("*.yaml")):
+                    if yf.is_symlink() or not yf.is_file():
+                        continue
+                    ybytes = yf.read_bytes()
+                    if not ybytes or b"\xff" in ybytes:
+                        continue
+                    try:
+                        ybytes.decode("utf-8", errors="strict")
+                    except UnicodeDecodeError:
+                        continue
+                    verified_yamls.append((yf.relative_to(bdir).as_posix(), hashlib.sha256(ybytes).hexdigest()))
+            except OSError:
+                continue
+            if not verified_yamls:
+                continue
+            coll_meta: Mapping[str, object] = {}
+            coll_sha = "absent"
+            cpath = bdir / "collection.json"
+            if cpath.is_file() and not cpath.is_symlink():
+                try:
+                    cbytes = cpath.read_bytes()
+                    coll_sha = hashlib.sha256(cbytes).hexdigest()
+                    cdoc = _loads_strict_json(cbytes)
+                    if isinstance(cdoc, Mapping):
+                        coll_meta = cdoc
+                except Exception:
+                    pass
+            planned_n = coll_meta.get("planned_device_count")
+            batch_st = (
+                "partial"
+                if (isinstance(planned_n, int) and not isinstance(planned_n, bool) and planned_n > len(verified_yamls))
+                else "ok"
+            )
+            batch_iso = _normalize_receipt_iso_utc(coll_meta.get("collected_at")) or _normalize_receipt_iso_utc(bdir.name)
+            rcpt_sha = _canonical_json_sha256({
+                "batch": bdir.name,
+                "collection_sha256": coll_sha,
+                "verified_startup_yamls": verified_yamls,
+            })
+            latest_batch_info = {
+                "batch_name": bdir.name,
+                "status": batch_st,
+                "observed_iso": batch_iso,
+                "receipt_sha256": rcpt_sha,
+                "verified_count": len(verified_yamls),
+            }
+            break
+        if latest_batch_info is not None:
+            break
+
+    if bak_status is None and latest_batch_info is None:
+        return None
+
+    cur_att = int(prev_cfg.get("attempt_seq", 0))  # type: ignore[arg-type]
+    cur_pub = int(prev_cfg.get("published_seq", 0))  # type: ignore[arg-type]
+    cur_eff = int(prev_cfg.get("effective_observed_seq", cur_pub))  # type: ignore[arg-type]
+    cur_st = str(prev_cfg.get("status") or "never")
+    cur_rcpt = str(prev_cfg.get("receipt_sha256") or "")
+    cur_att_at = prev_cfg.get("last_attempt_at")
+    cur_succ_at = prev_cfg.get("last_success_at")
+
+    if bak_status is not None:
+        eff_status = str(bak_status["status"])
+        att_at = bak_status["last_attempt_at"] or (latest_batch_info["observed_iso"] if latest_batch_info else None)
+    else:
+        assert latest_batch_info is not None
+        eff_status = str(latest_batch_info["status"])
+        att_at = latest_batch_info["observed_iso"]
+
+    comb_rcpt_sha = _canonical_json_sha256({
+        "batch_receipt": latest_batch_info["receipt_sha256"] if latest_batch_info else None,
+        "worker_token": bak_status["token"] if bak_status else None,
+    })
+
+    if eff_status == "ok":
+        succ_at = (
+            (bak_status["last_success_at"] if bak_status and bak_status.get("last_success_at") else None)
+            or (latest_batch_info["observed_iso"] if latest_batch_info else None)
+            or att_at
+        )
+    else:
+        succ_at = (bak_status["last_success_at"] if bak_status and bak_status.get("last_success_at") else None) or cur_succ_at
+
+    exp_seq = bak_status["explicit_seq"] if bak_status else None
+    if isinstance(exp_seq, int) and exp_seq >= max(1, cur_att):
+        nxt_att = exp_seq
+    elif cur_att == 0:
+        nxt_att = 1
+    elif comb_rcpt_sha == cur_rcpt and eff_status == cur_st:
+        return None
+    elif cur_st == "running" and eff_status in {"ok", "partial", "failed"} and att_at and cur_att_at == (bak_status.get("started_at") if bak_status else None):
+        nxt_att = cur_att
+    else:
+        nxt_att = cur_att + 1
+
+    nxt_pub = nxt_att if eff_status == "ok" else cur_pub
+    nxt_eff = nxt_att if eff_status in {"ok", "partial"} else cur_eff
+    entry_cfg: dict[str, object] = {
+        "attempt_seq": nxt_att,
+        "published_seq": nxt_pub,
+        "effective_observed_seq": nxt_eff,
+        "status": eff_status,
+        "last_attempt_at": att_at,
+        "last_success_at": succ_at,
+        "receipt_sha256": comb_rcpt_sha,
+        "collector": "yaml-collect.py:startup.yaml",
+    }
+    return entry_cfg
+
+
 def assemble_and_publish_monitor_snapshot(
     *,
     monitor_dir: Path,
@@ -4774,6 +5680,8 @@ def assemble_and_publish_monitor_snapshot(
     ib_info_dir: Path | None = None,
     nv_info_dir: Path | None = None,
     ufm_info_dir: Path | None = None,
+    planned_ports: Mapping[str, object] | None = None,
+    ber_threshold: object = None,
     timezone_name: str = "UTC",
     row_env_fn: Callable[[list[object]], str],
     row_sort_key_fn: Callable[[list[object], list[str]], object],
@@ -4808,7 +5716,11 @@ def assemble_and_publish_monitor_snapshot(
         # If no real project inventory is bound on disk, preserve unbound identity:
         has_bound_inv = bool(devices_csv is not None and os.path.lexists(devices_csv) and devices_csv.is_file())
         if not has_bound_inv:
-            return PublishOutcome(outcome="preserved_unbound_identity", active_identity=existing_id), [], {"bundle_ms": 0, "lock_ms": 0}
+            return (
+                PublishOutcome(outcome="preserved_unbound_identity", active_identity=existing_id),
+                [],
+                {"bundle_ms": 0, "lock_wait_ms": 0, "lock_hold_ms": 0, "publish_total_ms": 0, "lock_ms": 0},
+            )
         bound_id = activate_publication_identity(monitor_dir, project=project_name, scope=eff_scope, ui_version=ui_version)
     elif existing_id.project == project_name and existing_id.scope != eff_scope:
         bound_id = activate_publication_identity(monitor_dir, project=project_name, scope=eff_scope, ui_version=ui_version)
@@ -4824,6 +5736,10 @@ def assemble_and_publish_monitor_snapshot(
     aliases_sha = _sha256_file_if_exists(project_dir / "04-device-aliases.csv")
     host_if_sha = _sha256_file_if_exists(project_dir / "04-host-interfaces.csv")
     topo_snap_sha = _sha256_file_if_exists((p2p_output_dir / "active-topology-snapshot.json") if p2p_output_dir else None)
+    p2p_book_sha = _sha256_file_if_exists(project_dir / "p2p.xlsx")
+    cvt_files_sha = _sha256_dir_files(p2p_output_dir, "*-cvt.xlsx", limit=4)
+    dot_files_sha = _sha256_dir_files(p2p_output_dir, "*-lldpq.dot", limit=4)
+    planned_ports_sha = compute_planned_ports_digest(planned_ports)
     eth_xlsx_sha = _sha256_file_if_exists(Path(str(ethernet_topology["path"])) if ethernet_topology.get("path") else None)
     ib_xlsx_sha = _sha256_file_if_exists(Path(str(infiniband_topology["path"])) if infiniband_topology.get("path") else None)
     eth_diag_sha = _sha256_file_if_exists(Path(str(ethernet_diagram["path"])) if ethernet_diagram.get("path") else None)
@@ -4839,35 +5755,42 @@ def assemble_and_publish_monitor_snapshot(
     bringup_state_path = project_dir / "99-output-bringup" / "device-state.json"
     bringup_in_sha = _sha256_file_if_exists(bringup_state_path)
     p2p_lineage_sha = hashlib.sha256(
-        f"{topo_snap_sha}|{eth_xlsx_sha}|{ib_xlsx_sha}|{eth_diag_sha}|{air_diag_sha}|{aliases_sha}|{host_if_sha}".encode("utf-8")
-    ).hexdigest()
-
-    dev_src_sha = hashlib.sha256(
         "|".join([
-            dev_csv_sha,
-            _sha256_dir_files(eth_info_dir, "*.tar.gz", limit=2),
-            _sha256_dir_files(ib_info_dir, "*.tar.gz", limit=2),
-            _sha256_dir_files(nv_info_dir, "*.tar.gz", limit=2),
-            _sha256_dir_files(eth_info_dir.parent / "eth-status" if eth_info_dir else None, "*.json", limit=4),
-            _sha256_dir_files(ib_info_dir.parent / "ib-status" if ib_info_dir else None, "*.json", limit=4),
-            _sha256_dir_files(nv_info_dir.parent / "nvsw-status" if nv_info_dir else None, "*.json", limit=4),
+            topo_snap_sha, p2p_book_sha, cvt_files_sha, dot_files_sha, planned_ports_sha,
+            eth_xlsx_sha, ib_xlsx_sha, eth_diag_sha, air_diag_sha, aliases_sha, host_if_sha,
         ]).encode("utf-8")
     ).hexdigest()
+
+    # Pure collection archive digests (strictly excluding config/inventory/topology-plan edits so reruns keep attempt_seq!):
+    dev_archive_parts = [
+        _sha256_dir_files(eth_info_dir, "*.tar.gz", limit=2),
+        _sha256_dir_files(ib_info_dir, "*.tar.gz", limit=2),
+        _sha256_dir_files(nv_info_dir, "*.tar.gz", limit=2),
+        _sha256_dir_files(eth_info_dir.parent / "eth-status" if eth_info_dir else None, "*.json", limit=4),
+        _sha256_dir_files(ib_info_dir.parent / "ib-status" if ib_info_dir else None, "*.json", limit=4),
+        _sha256_dir_files(nv_info_dir.parent / "nvsw-status" if nv_info_dir else None, "*.json", limit=4),
+        _sha256_dir_files(ufm_info_dir.parent / "ufm-status" if ufm_info_dir else None, "*.json", limit=4),
+    ]
+    has_dev_archives = any(x not in {"absent", "empty", "unreadable"} for x in dev_archive_parts)
 
     link_snap_digests = {
         dom: str((link_meta_bundle.get(dom) or {}).get("snapshot_lineage_sha256") or "empty")
         for dom in ("spx", "ibl", "nvl")
     }
-    link_src_sha = hashlib.sha256(
-        f"{link_snap_digests['spx']}|{link_snap_digests['ibl']}|{link_snap_digests['nvl']}".encode("utf-8")
-    ).hexdigest()
-    ufm_src_sha = hashlib.sha256(
-        f"{_sha256_dir_files(ufm_info_dir, '*.tar.gz', limit=2)}|{ib_xlsx_sha}".encode("utf-8")
-    ).hexdigest()
+    link_dep_digests = {
+        dom: str((link_meta_bundle.get(dom) or {}).get("link_dependency_sha256") or link_snap_digests[dom])
+        for dom in ("spx", "ibl", "nvl")
+    }
+    has_link_archives = any(v not in {"empty", "absent"} for v in link_snap_digests.values())
+
+    ufm_tar_sha = _sha256_dir_files(ufm_info_dir, "*.tar.gz", limit=2)
+    ufm_ibdiag_sha = _sha256_dir_files(ufm_info_dir.parent / "ufm-ibdiagnet" if ufm_info_dir else None, "*", limit=4)
+    has_ufm_archives = any(x not in {"absent", "empty", "unreadable"} for x in (ufm_tar_sha, ufm_ibdiag_sha))
 
     # Determine monotonic source sequences against existing summary.json (if matching identity):
     summary_path = monitor_dir / "data" / "summary.json"
     prev_sources: dict[str, dict[str, object]] = _initial_sources_dict()
+    prev_state_inputs: dict[str, dict[str, object]] = _initial_state_inputs_dict()
     if summary_path.is_file():
         try:
             prev_doc = _loads_strict_json(summary_path.read_bytes())
@@ -4876,9 +5799,11 @@ def assemble_and_publish_monitor_snapshot(
                 and prev_doc.get("project") == bound_id.project
                 and prev_doc.get("scope") == bound_id.scope
                 and prev_doc.get("activation_epoch") == bound_id.activation_epoch
-                and isinstance(prev_doc.get("sources"), dict)
             ):
-                prev_sources = prev_doc["sources"]  # type: ignore[assignment]
+                if isinstance(prev_doc.get("sources"), dict):
+                    prev_sources = prev_doc["sources"]  # type: ignore[assignment]
+                if isinstance(prev_doc.get("state_inputs"), dict):
+                    prev_state_inputs = prev_doc["state_inputs"]  # type: ignore[assignment]
         except Exception:
             pass
 
@@ -4887,51 +5812,218 @@ def assemble_and_publish_monitor_snapshot(
     effective_seqs: dict[str, int] = {}
     bound_seqs: dict[str, int] = {}
 
+    v2_receipts = _read_collection_v2_receipts(monitor_dir, project_dir, eff_id_scope)
+    sw_coll_receipt = _read_worker_status_receipt(monitor_dir / "status" / "switch-collection.status.json")
+
+    has_unverified_dev = any(d.disposition == "due_but_missing" for d in switch_device_rollups)
     has_unverified_link = any(
         int((link_meta_bundle.get(d) or {}).get("unverified_device_count") or 0) > 0  # type: ignore[arg-type]
         for d in ("spx", "ibl", "nvl")
     )
-    for src_name, src_digest, src_status in (
-        ("device", dev_src_sha, "ok"),
-        ("link", link_src_sha, "partial" if has_unverified_link else "ok"),
-        ("ufm_slow", ufm_src_sha, "unsupported" if eff_id_scope == "air" else "ok"),
-    ):
+
+    dev_obs_iso = max(
+        filter(None, (
+            _latest_dir_timestamp_iso(eth_info_dir),
+            _latest_dir_timestamp_iso(ib_info_dir),
+            _latest_dir_timestamp_iso(nv_info_dir),
+        )),
+        default=None,
+    )
+    link_obs_iso = max(
+        filter(None, (_normalize_receipt_iso_utc(spx_obs_at), _normalize_receipt_iso_utc(ibl_obs_at), _normalize_receipt_iso_utc(nvl_obs_at))),
+        default=None,
+    )
+    ufm_obs_iso = _latest_dir_timestamp_iso(ufm_info_dir)
+
+    def _resolve_source_entry(
+        src_name: str,
+        *,
+        pure_archive_sha: str,
+        has_archives: bool,
+        archive_obs_iso: str | None,
+        has_unverified: bool,
+    ) -> None:
         cur_s = prev_sources.get(src_name, {})
         cur_att = int(cur_s.get("attempt_seq", 0))  # type: ignore[arg-type]
         cur_pub = int(cur_s.get("published_seq", 0))  # type: ignore[arg-type]
         cur_eff = int(cur_s.get("effective_observed_seq", cur_pub))  # type: ignore[arg-type]
+        cur_st = str(cur_s.get("status") or "never")
         cur_dig = str(cur_s.get("content_sha256") or "")
-        if cur_att == 0 or cur_dig != src_digest:
-            nxt_att = cur_att + 1
-            nxt_eff = nxt_att
-            nxt_pub = nxt_att if src_status in {"ok", "unsupported"} else max(cur_pub, 1 if cur_pub == 0 else cur_pub)
-            entry_s: dict[str, object] = {
-                "attempt_seq": nxt_att,
-                "published_seq": nxt_pub,
-                "effective_observed_seq": nxt_eff,
-                "status": src_status,
-                "last_attempt_at": now_iso,
-                "content_sha256": src_digest,
-            }
-            if src_status == "ok" or cur_s.get("last_success_at") is None:
-                entry_s["last_success_at"] = now_iso
-            if src_name == "ufm_slow":
-                entry_s["bound_link_seq"] = effective_seqs.get("link", nxt_eff)
-            owned_sources[src_name] = entry_s
-            effective_seqs[src_name] = nxt_eff
-            bound_seqs[src_name] = nxt_pub
-        else:
+        cur_succ = cur_s.get("last_success_at")
+
+        if src_name == "ufm_slow" and eff_id_scope == "air":
+            if cur_att == 0:
+                owned_sources[src_name] = {
+                    "attempt_seq": 1,
+                    "published_seq": 1,
+                    "effective_observed_seq": 1,
+                    "status": "unsupported",
+                    "last_attempt_at": None,
+                    "last_success_at": None,
+                    "content_sha256": hashlib.sha256(b"air-unsupported").hexdigest(),
+                    "bound_link_seq": 0,
+                }
+                effective_seqs[src_name] = 1
+                bound_seqs[src_name] = 1
+            else:
+                effective_seqs[src_name] = cur_eff
+                bound_seqs[src_name] = cur_pub
+            return
+
+        v2_r = v2_receipts.get(src_name)
+        sw_r = (
+            sw_coll_receipt
+            if (
+                sw_coll_receipt is not None
+                and src_name in {"device", "link"}
+                and sw_coll_receipt["category"] in {"all", src_name}
+            )
+            else None
+        )
+
+        if v2_r is None and sw_r is None and not has_archives:
             effective_seqs[src_name] = cur_eff
             bound_seqs[src_name] = cur_pub
+            return
+
+        round_sha = hashlib.sha256(
+            "|".join([
+                pure_archive_sha,
+                str(v2_r["token"]) if v2_r else "",
+                str(sw_r["token"]) if sw_r else "",
+            ]).encode("utf-8")
+        ).hexdigest()
+
+        if v2_r is not None:
+            r_status = str(v2_r["status"])
+            if r_status == "ok" and has_unverified:
+                r_status = "partial"
+            att_at = v2_r["last_attempt_at"] or archive_obs_iso
+            succ_at = (v2_r["last_success_at"] or att_at) if r_status == "ok" else (v2_r["last_success_at"] or cur_succ)
+            exp_att = int(v2_r["attempt_seq"])  # type: ignore[arg-type]
+            if exp_att > cur_att or (exp_att == cur_att and cur_st == "running" and r_status != "running"):
+                nxt_att = exp_att
+                nxt_pub = int(v2_r["published_seq"]) if r_status == "ok" else max(cur_pub, int(v2_r["published_seq"]))  # type: ignore[arg-type]
+                if r_status != "ok" and nxt_pub > cur_pub and has_unverified:
+                    nxt_pub = cur_pub
+                nxt_eff = nxt_att if r_status in {"ok", "partial"} else cur_eff
+            elif cur_dig != round_sha and exp_att >= cur_att:
+                nxt_att = max(exp_att, cur_att + 1)
+                nxt_pub = nxt_att if r_status == "ok" else cur_pub
+                nxt_eff = nxt_att if r_status in {"ok", "partial"} else cur_eff
+            else:
+                effective_seqs[src_name] = cur_eff
+                bound_seqs[src_name] = cur_pub
+                return
+        elif sw_r is not None:
+            r_status = str(sw_r["status"])
+            if r_status == "ok" and has_unverified:
+                r_status = "partial"
+            att_at = sw_r["last_attempt_at"] or archive_obs_iso
+            succ_at = (sw_r["last_success_at"] or att_at) if r_status == "ok" else (sw_r["last_success_at"] or cur_succ)
+            exp_seq = sw_r["explicit_seq"]
+            if cur_dig == round_sha and r_status == cur_st and cur_att > 0:
+                effective_seqs[src_name] = cur_eff
+                bound_seqs[src_name] = cur_pub
+                return
+            if isinstance(exp_seq, int) and exp_seq >= max(1, cur_att):
+                nxt_att = exp_seq
+            elif cur_att == 0:
+                nxt_att = 1
+            elif cur_st == "running" and r_status in {"ok", "partial", "failed"}:
+                nxt_att = cur_att
+            else:
+                nxt_att = cur_att + 1
+            nxt_pub = nxt_att if r_status == "ok" else cur_pub
+            nxt_eff = nxt_att if r_status in {"ok", "partial"} else cur_eff
+        else:
+            # Offline archive mode (no live collection receipt):
+            # Never fabricate wall-clock `now_iso` as `last_success_at`! First `partial` keeps `last_success_at = None`.
+            r_status = "partial" if has_unverified else "ok"
+            if cur_att > 0 and cur_dig == round_sha:
+                effective_seqs[src_name] = cur_eff
+                bound_seqs[src_name] = cur_pub
+                return
+            nxt_att = cur_att + 1
+            nxt_pub = nxt_att if r_status == "ok" else cur_pub
+            nxt_eff = nxt_att
+            att_at = archive_obs_iso
+            succ_at = archive_obs_iso if r_status == "ok" else cur_succ
+
+        entry_s: dict[str, object] = {
+            "attempt_seq": nxt_att,
+            "published_seq": nxt_pub,
+            "effective_observed_seq": nxt_eff,
+            "status": r_status,
+            "last_attempt_at": att_at,
+            "last_success_at": succ_at,
+            "content_sha256": round_sha,
+        }
+        if src_name == "ufm_slow":
+            entry_s["bound_link_seq"] = effective_seqs.get("link", nxt_eff)
+        owned_sources[src_name] = entry_s
+        effective_seqs[src_name] = nxt_eff
+        bound_seqs[src_name] = nxt_pub
+
+    dev_pure_sha = hashlib.sha256("|".join(dev_archive_parts).encode("utf-8")).hexdigest()
+    link_pure_sha = hashlib.sha256(
+        f"{link_snap_digests['spx']}|{link_snap_digests['ibl']}|{link_snap_digests['nvl']}".encode("utf-8")
+    ).hexdigest()
+    ufm_pure_sha = hashlib.sha256(f"{ufm_tar_sha}|{ufm_ibdiag_sha}".encode("utf-8")).hexdigest()
+
+    _resolve_source_entry(
+        "device",
+        pure_archive_sha=dev_pure_sha,
+        has_archives=has_dev_archives,
+        archive_obs_iso=dev_obs_iso,
+        has_unverified=has_unverified_dev,
+    )
+    _resolve_source_entry(
+        "link",
+        pure_archive_sha=link_pure_sha,
+        has_archives=has_link_archives,
+        archive_obs_iso=link_obs_iso,
+        has_unverified=has_unverified_link,
+    )
+    _resolve_source_entry(
+        "ufm_slow",
+        pure_archive_sha=ufm_pure_sha,
+        has_archives=has_ufm_archives,
+        archive_obs_iso=ufm_obs_iso,
+        has_unverified=False,
+    )
 
     cfg_cur = prev_sources.get("config", {})
-    effective_seqs["config"] = int(cfg_cur.get("effective_observed_seq", 0))  # type: ignore[arg-type]
-    bound_seqs["config"] = int(cfg_cur.get("published_seq", 0))  # type: ignore[arg-type]
+    cfg_entry = _read_verified_config_backup_receipt(monitor_dir, project_dir, eff_id_scope, cfg_cur)
+    if cfg_entry is not None:
+        owned_sources["config"] = cfg_entry
+        effective_seqs["config"] = int(cfg_entry["effective_observed_seq"])  # type: ignore[arg-type]
+        bound_seqs["config"] = int(cfg_entry["published_seq"])  # type: ignore[arg-type]
+    else:
+        effective_seqs["config"] = int(cfg_cur.get("effective_observed_seq", 0))  # type: ignore[arg-type]
+        bound_seqs["config"] = int(cfg_cur.get("published_seq", 0))  # type: ignore[arg-type]
 
+    prev_ztp_in = prev_state_inputs.get("ztp") or {}
+    prev_bu_in = prev_state_inputs.get("bringup") or {}
+    prev_tp_in = prev_state_inputs.get("topology_plan") or {}
+    eff_bu_sha = None if bringup_in_sha == "absent" else bringup_in_sha
     owned_state_inputs: dict[str, Mapping[str, object]] = {
-        "ztp": {"input_sha256": ztp_in_sha, "updated_at": now_iso},
-        "bringup": {"input_sha256": None if bringup_in_sha == "absent" else bringup_in_sha, "updated_at": now_iso if bringup_in_sha != "absent" else None},
-        "topology_plan": {"snapshot_sha256": p2p_lineage_sha, "updated_at": now_iso},
+        "ztp": {
+            "input_sha256": ztp_in_sha,
+            "updated_at": prev_ztp_in.get("updated_at") if prev_ztp_in.get("input_sha256") == ztp_in_sha and prev_ztp_in.get("updated_at") else now_iso,
+        },
+        "bringup": {
+            "input_sha256": eff_bu_sha,
+            "updated_at": (
+                prev_bu_in.get("updated_at")
+                if prev_bu_in.get("input_sha256") == eff_bu_sha and (eff_bu_sha is None or prev_bu_in.get("updated_at"))
+                else (now_iso if eff_bu_sha is not None else None)
+            ),
+        },
+        "topology_plan": {
+            "snapshot_sha256": p2p_lineage_sha,
+            "updated_at": prev_tp_in.get("updated_at") if prev_tp_in.get("snapshot_sha256") == p2p_lineage_sha and prev_tp_in.get("updated_at") else now_iso,
+        },
     }
 
     def _mk_seq_pair(dom: str) -> tuple[dict[str, int], dict[str, int]]:
@@ -4975,6 +6067,8 @@ def assemble_and_publish_monitor_snapshot(
                     unverified=hit.unverified,
                     good=hit.good,
                     extra_fields=hit.extra_fields,
+                    pre_encoded_mdb1=hit.pre_encoded_mdb1,
+                    pre_encoded_sha256=hit.pre_encoded_sha256,
                 )
                 return
         built = builder_fn()
@@ -4989,9 +6083,11 @@ def assemble_and_publish_monitor_snapshot(
             unverified=built.unverified,
             good=built.good,
             extra_fields=built.extra_fields,
+            pre_encoded_mdb1=built.pre_encoded_mdb1,
+            pre_encoded_sha256=built.pre_encoded_sha256,
         )
         if cache is not None:
-            cache.put_l2_domain_artifact(dom, lin_sha, art)
+            art = cache.put_l2_domain_artifact(dom, lin_sha, art)
         staged[dom] = art
 
     # 1) ztp
@@ -5032,7 +6128,13 @@ def assemble_and_publish_monitor_snapshot(
     sw_rows_raw: list[list[str]] = list(xlsx_payload.get("rows") or [])  # type: ignore[arg-type]
     sw_hdrs_raw: list[str] = list(xlsx_payload.get("headers") or [])  # type: ignore[arg-type]
     sw_lin = hashlib.sha256(
-        json.dumps([sw_rows_raw, [(d.hostname, d.disposition, d.dev_qual_bits, d.verdict) for d in switch_device_rollups]], separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            [
+                sw_rows_raw,
+                [(d.hostname, d.disposition, d.dev_qual_bits, d.verdict, d.measured_ports, d.online) for d in switch_device_rollups],
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
 
     def _build_sw() -> StagedDomainArtifact:
@@ -5050,7 +6152,22 @@ def assemble_and_publish_monitor_snapshot(
             good=m_cnt["good"],
         )
 
-    _get_or_build("switch_status", _lineage("switch_status", dev_src_sha, link_src_sha, sw_lin), _build_sw)
+    _get_or_build(
+        "switch_status",
+        _lineage(
+            "switch_status",
+            dev_csv_sha,
+            dev_pure_sha,
+            link_pure_sha,
+            link_dep_digests["spx"],
+            link_dep_digests["ibl"],
+            link_dep_digests["nvl"],
+            p2p_lineage_sha,
+            str(ber_threshold),
+            sw_lin,
+        ),
+        _build_sw,
+    )
 
     # 4..6) spx, ibl, nvl
     for l_dom, l_obs in (("spx", spx_obs_at), ("ibl", ibl_obs_at), ("nvl", nvl_obs_at)):
@@ -5059,6 +6176,19 @@ def assemble_and_publish_monitor_snapshot(
         def _build_link(d_name: str = l_dom, m_ref: Mapping[str, object] | None = l_meta, obs_s: str | None = l_obs) -> StagedDomainArtifact:
             if eff_id_scope == "air" and d_name in {"ibl", "nvl"}:
                 return StagedDomainArtifact(domain=d_name, state="not_applicable")
+            pre_v = m_ref.get("_preverified_mdb1") if isinstance(m_ref, Mapping) else None
+            if isinstance(pre_v, Mapping) and pre_v.get("project") == eff_project and pre_v.get("scope") == eff_id_scope:
+                return StagedDomainArtifact(
+                    domain=d_name,
+                    state="ready",
+                    bundle_obj=None,
+                    observed_at=obs_s,
+                    attention=int(pre_v["attention"]),  # type: ignore[arg-type]
+                    unverified=int(pre_v["unverified"]),  # type: ignore[arg-type]
+                    good=int(pre_v["good"]),  # type: ignore[arg-type]
+                    pre_encoded_mdb1=bytes(pre_v["mdb1_bytes"]),  # type: ignore[arg-type]
+                    pre_encoded_sha256=str(pre_v["content_sha256"]),
+                )
             b_obj, m_cnt = build_link_domain_bundle_v1(d_name, m_ref, project=eff_project, scope=eff_id_scope)
             return StagedDomainArtifact(
                 domain=d_name,
@@ -5072,9 +6202,36 @@ def assemble_and_publish_monitor_snapshot(
 
         _get_or_build(
             l_dom,
-            _lineage(l_dom, link_snap_digests[l_dom], dev_src_sha, ufm_src_sha if l_dom == "ibl" else "", p2p_lineage_sha),
+            _lineage(
+                l_dom,
+                link_snap_digests[l_dom],
+                link_dep_digests[l_dom],
+                dev_csv_sha,
+                dev_pure_sha,
+                ufm_pure_sha if l_dom == "ibl" else "",
+                p2p_lineage_sha,
+                str(ber_threshold),
+            ),
             _build_link,
         )
+        if cache is not None and isinstance(l_meta, Mapping) and isinstance(l_meta.get("_pending_link_sec_cache"), Mapping):
+            pend_sec = l_meta["_pending_link_sec_cache"]  # type: ignore[assignment]
+            st_art = staged.get(l_dom)
+            if st_art is not None and st_art.state == "ready" and st_art.pre_encoded_mdb1 is not None and st_art.pre_encoded_sha256 is not None:
+                cache.put_l2_link_section(
+                    l_dom,
+                    str(pend_sec["link_dep_sha256"]),
+                    project=eff_project,
+                    scope=eff_id_scope,
+                    section_payload=pend_sec,
+                    mdb1_bytes=st_art.pre_encoded_mdb1,
+                    content_sha256=st_art.pre_encoded_sha256,
+                    bundle_metrics={
+                        "attention": st_art.attention,
+                        "unverified": st_art.unverified,
+                        "good": st_art.good,
+                    },
+                )
 
     # 7) eth_val
     def _build_eth_val() -> StagedDomainArtifact:
@@ -5132,7 +6289,7 @@ def assemble_and_publish_monitor_snapshot(
             extra_fields=dict(m_info["extra_fields"]),  # type: ignore[arg-type]
         )
 
-    _get_or_build("ib_val", _lineage("ib_val", ib_xlsx_sha, ufm_src_sha, p2p_lineage_sha), _build_ib_val)
+    _get_or_build("ib_val", _lineage("ib_val", ib_xlsx_sha, ufm_pure_sha, p2p_lineage_sha), _build_ib_val)
 
     # 9) topology
     anom_hosts = [d.hostname for d in switch_device_rollups if d.verdict in (hc.SEVERITY_PROBLEM, hc.SEVERITY_WARNING)]
@@ -5168,23 +6325,36 @@ def assemble_and_publish_monitor_snapshot(
 
     def _recompute_mixed(stale_domains: set[str], target_seq: dict[str, int]) -> dict[str, StagedDomainArtifact]:
         out_r: dict[str, StagedDomainArtifact] = {}
+        disk_pub_seq: dict[str, int] = dict(bound_seqs)
+        if summary_path.is_file():
+            try:
+                s_doc = _loads_strict_json(summary_path.read_bytes())
+                if isinstance(s_doc, Mapping) and isinstance(s_doc.get("sources"), Mapping):
+                    for sk, sv in s_doc["sources"].items():  # type: ignore[union-attr]
+                        if isinstance(sv, Mapping):
+                            disk_pub_seq[str(sk)] = int(sv.get("published_seq", 0))  # type: ignore[arg-type]
+            except Exception:
+                pass
         for dom_r in stale_domains:
             if dom_r not in staged:
                 continue
             orig_a = staged[dom_r]
             deps_r = DOMAIN_SOURCE_DEPENDENCIES[dom_r]
-            seq_map = {s: int(target_seq.get(s, 0)) for s in deps_r}
+            eff_map = {s: int(target_seq.get(s, 0)) for s in deps_r}
+            bnd_map = {s: min(int(target_seq.get(s, 0)), int(disk_pub_seq.get(s, target_seq.get(s, 0)))) for s in deps_r}
             out_r[dom_r] = StagedDomainArtifact(
                 domain=dom_r,
                 state=orig_a.state,
                 bundle_obj=orig_a.bundle_obj,
                 observed_at=orig_a.observed_at,
-                bound_seq=seq_map,
-                effective_observed_seq=seq_map,
+                bound_seq=bnd_map,
+                effective_observed_seq=eff_map,
                 attention=orig_a.attention,
                 unverified=orig_a.unverified,
                 good=orig_a.good,
                 extra_fields=orig_a.extra_fields,
+                pre_encoded_mdb1=orig_a.pre_encoded_mdb1,
+                pre_encoded_sha256=orig_a.pre_encoded_sha256,
             )
         return out_r
 
@@ -5209,10 +6379,12 @@ def assemble_and_publish_monitor_snapshot(
         config_warnings=config_warnings,
         html_renderer=_render_html,
     )
-    t_end = time.monotonic()
     timings = {
-        "bundle_ms": int((t_after_stage - t0) * 1000),
-        "lock_ms": int((t_end - t_after_stage) * 1000),
+        "bundle_ms": int(round((t_after_stage - t0) * 1000.0)),
+        "lock_wait_ms": outcome.lock_wait_ms,
+        "lock_hold_ms": outcome.lock_hold_ms,
+        "publish_total_ms": outcome.publish_total_ms,
+        "lock_ms": outcome.lock_hold_ms,
     }
     return outcome, cache_hits, timings
 

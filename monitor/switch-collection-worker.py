@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
@@ -16,6 +16,7 @@ import fcntl
 import grp
 import hashlib
 import hmac
+import inspect
 import io
 import ipaddress
 import json
@@ -88,6 +89,7 @@ from project_contract import (
     validate_collection_cycle_sequence,
     validate_collection_cycle_identity,
     validate_collection_cycle_result,
+    safe_load_global_yaml,
 )
 from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
 from tools.log_rotation import rotate as rotate_log_file
@@ -197,6 +199,10 @@ _REQUEST_ACK_CACHE: OrderedDict[tuple[str, str, int, str], dict[str, object]] = 
 _ATTEMPT_OUTCOMES: OrderedDict[str, dict[str, object]] = OrderedDict()
 _IPC_HMAC_KEY: bytes = secrets.token_bytes(32)
 _LINK_RUN_SEQ: int = 0
+_UFM_SLOW_THREAD: threading.Thread | None = None
+_UFM_SLOW_PROCESS: subprocess.Popen | None = None
+_UFM_SLOW_PROC_LOCK = threading.RLock()
+_UFM_SLOW_CANCEL = threading.Event()
 _SAFE_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
@@ -1773,11 +1779,37 @@ def join_lane_tasks(timeout: float | None = None) -> None:
         task.join(remaining)
 
 
+def join_ufm_slow_task(timeout: float | None = None) -> bool:
+    """Wait up to `timeout` seconds for any active asynchronous `ufm_slow` thread to finish."""
+    with _AUTO_SCHEDULE_LOCK:
+        task = _UFM_SLOW_THREAD
+    if task is None or task is threading.current_thread():
+        return True
+    task.join(None if timeout is None else max(float(timeout), 0.0))
+    return not task.is_alive()
+
+
+def stop_ufm_slow_task(timeout: float | None = 5.0) -> None:
+    """Cancel and join any active asynchronous `ufm_slow` child process and thread."""
+    _UFM_SLOW_CANCEL.set()
+    with _UFM_SLOW_PROC_LOCK:
+        proc = _UFM_SLOW_PROCESS
+    if proc is not None:
+        terminate_collector_process(proc)
+    join_ufm_slow_task(timeout=timeout)
+    _UFM_SLOW_CANCEL.clear()
+
+
 def _request_shutdown(signum: int, _frame) -> None:
     """Record service shutdown and promptly TERM both detached child sessions."""
     global _SHUTDOWN_SIGNAL
     if _SHUTDOWN_SIGNAL is None:
         _SHUTDOWN_SIGNAL = int(signum)
+    _UFM_SLOW_CANCEL.set()
+    with _UFM_SLOW_PROC_LOCK:
+        slow_proc = _UFM_SLOW_PROCESS
+    if slow_proc is not None:
+        _signal_collector_group(slow_proc, signal.SIGTERM)
     for lane in VALID_LANES:
         _LANE_CANCEL[lane].set()
         for process in _active_processes_for_lane(lane):
@@ -1790,6 +1822,12 @@ def _shutdown_requested() -> bool:
 
 def stop_all_collectors() -> list[int]:
     targets = collection_process_ids()
+    _UFM_SLOW_CANCEL.set()
+    with _UFM_SLOW_PROC_LOCK:
+        slow_proc = _UFM_SLOW_PROCESS
+    if slow_proc is not None:
+        targets.add(slow_proc.pid)
+        terminate_collector_process(slow_proc)
     for lane in VALID_LANES:
         _LANE_CANCEL[lane].set()
         with _ACTIVE_COLLECTOR_LOCK:
@@ -5767,6 +5805,78 @@ def _compute_ipc_ram_hmac(non_secret_sha256: str, passwords: Mapping[str, object
     return mac.hexdigest()
 
 
+def _csv_bytes_has_valid_server_ufm(raw_bytes: bytes) -> bool:
+    """Return `True` iff CSV bytes declare at least one `type=server_ufm` row with a valid management IP."""
+    try:
+        table = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"))))
+    except (UnicodeDecodeError, csv.Error):
+        return False
+    header = ["".join(name.split()).lower() for name in table[0]] if table else []
+    if "hostname" not in header or "type" not in header:
+        return False
+    host_idx = header.index("hostname")
+    type_idx = header.index("type")
+    eth0_idx = (
+        header.index("eth0_ip")
+        if "eth0_ip" in header
+        else (header.index("ip") if "ip" in header else None)
+    )
+    if eth0_idx is None:
+        return False
+    for row in table[1:]:
+        cells = row + [""] * len(header)
+        hostname = cells[host_idx].strip()
+        if not hostname or hostname.startswith("#"):
+            continue
+        if cells[type_idx].strip().lower() != "server_ufm":
+            continue
+        target_ip = cells[eth0_idx].strip()
+        if target_ip and target_ip.lower() != "na":
+            return True
+    return False
+
+
+def has_ufm_targets(scope: str = "prod", *, project_name: str | None = None) -> bool:
+    """Return `True` iff the active project & scope configure at least one enabled `server_ufm` target."""
+    if str(scope or "").strip().casefold() == "air":
+        return False
+    proj_dir: Path | None = None
+    try:
+        proj_dir = active_project_dir(HTTP_ROOT)
+    except Exception:
+        proj_dir = None
+    if proj_dir is None and project_name and _SAFE_PROJECT_NAME_RE.fullmatch(str(project_name)):
+        cand_proj = HTTP_ROOT / "DAY0-Prepare" / str(project_name)
+        if cand_proj.is_dir():
+            proj_dir = cand_proj
+    if proj_dir is not None:
+        g_yaml = proj_dir / "01-global.yaml"
+        if g_yaml.is_file():
+            try:
+                g_doc = safe_load_global_yaml(g_yaml.read_bytes().decode("utf-8-sig", errors="strict"))
+                if isinstance(g_doc, Mapping):
+                    servers_blk = g_doc.get("servers")
+                    ufm_blk = servers_blk.get("ufm") if isinstance(servers_blk, Mapping) else None
+                    if isinstance(ufm_blk, Mapping) and ufm_blk.get("enabled") is False:
+                        return False
+            except Exception:
+                pass
+
+    candidates: list[Path] = []
+    if proj_dir is not None:
+        candidates.append(proj_dir / "99-output-ztp/current/inputs/devices")
+        candidates.append(proj_dir / "02-devices_config.csv")
+    candidates.append(HTTP_ROOT / "infiniband/monitor/ib.csv")
+
+    for csv_path in candidates:
+        try:
+            if csv_path.is_file():
+                return _csv_bytes_has_valid_server_ufm(csv_path.read_bytes())
+        except OSError:
+            continue
+    return False
+
+
 def initialize_auto_scheduler(
     scope: str = "prod",
     *,
@@ -5784,6 +5894,7 @@ def initialize_auto_scheduler(
         ctx_ok, proj, resolved_scope, act_epoch = resolve_worker_active_identity(scope)
         eff_proj = proj if (ctx_ok and proj) else "unbound"
         eff_scope = resolved_scope if (ctx_ok and resolved_scope) else (scope if scope in {"prod", "air", "all"} else "prod")
+        eff_has_ufm = False if eff_proj == "unbound" else has_ufm_targets(eff_scope, project_name=eff_proj)
 
         if (
             not force_reload
@@ -5792,6 +5903,12 @@ def initialize_auto_scheduler(
             and _AUTO_SCHEDULE_STATE.get("scope") == eff_scope
             and _AUTO_SCHEDULE_STATE.get("activation_epoch") == act_epoch
         ):
+            ufm_cached = ((_AUTO_SCHEDULE_STATE.get("categories") or {}).get("link") or {}).get("ufm_slow")  # type: ignore[union-attr]
+            if isinstance(ufm_cached, dict) and ufm_cached.get("status") in {"idle", "not_applicable"}:
+                want_st = "idle" if eff_has_ufm else "not_applicable"
+                if ufm_cached.get("status") != want_st:
+                    ufm_cached["status"] = want_st
+                    write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
             return _AUTO_SCHEDULE_STATE
 
         # Switching project or fresh boot clears RAM passwords so project A secrets never enter project B!
@@ -5812,7 +5929,10 @@ def initialize_auto_scheduler(
             and persisted.get("activation_epoch") == act_epoch
         ):
             state = asc.recover_schedule_after_restart(
-                persisted, now_mono=eff_mono, now_epoch=eff_epoch,
+                persisted,
+                now_mono=eff_mono,
+                now_epoch=eff_epoch,
+                has_ufm_targets=eff_has_ufm,
             )
         else:
             # First load for this project/epoch: check legacy continuous status files if no auto-schedule existed!
@@ -5834,13 +5954,17 @@ def initialize_auto_scheduler(
                     now_epoch=eff_epoch,
                 )
                 state = asc.recover_schedule_after_restart(
-                    migrated, now_mono=eff_mono, now_epoch=eff_epoch,
+                    migrated,
+                    now_mono=eff_mono,
+                    now_epoch=eff_epoch,
+                    has_ufm_targets=eff_has_ufm,
                 )
             else:
                 state = asc.create_initial_schedule_state(
                     project=eff_proj,
                     scope=eff_scope,
                     activation_epoch=act_epoch,
+                    has_ufm_targets=eff_has_ufm,
                 )
 
         ufm_slow = ((state.get("categories") or {}).get("link") or {}).get("ufm_slow")  # type: ignore[union-attr]
@@ -5912,34 +6036,329 @@ def record_backup_credential_outcomes(
             write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
 
 
-def complete_ufm_slow_run(*, succeeded: bool = True) -> dict[str, object]:
+def _default_ufm_slow_runner(
+    command: list[str],
+    cwd: Path,
+    timeout: int,
+    env: dict[str, str],
+) -> dict[str, object]:
+    """Default low-level subprocess runner for asynchronous `ufm_slow` (`collector-cron.py --category ufm_slow`)."""
+    global _UFM_SLOW_PROCESS
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout_file, \
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_file:
+        if _shutdown_requested() or _UFM_SLOW_CANCEL.is_set():
+            sig = int(_SHUTDOWN_SIGNAL) if _SHUTDOWN_SIGNAL is not None else int(signal.SIGTERM)
+            return {
+                "returncode": 128 + sig,
+                "stdout": "",
+                "stderr": "ufm_slow cancelled before start",
+            }
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            text=True,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        with _UFM_SLOW_PROC_LOCK:
+            _UFM_SLOW_PROCESS = process
+        deadline = time.monotonic() + max(float(timeout), 1.0)
+        timed_out = False
+        try:
+            while process.poll() is None:
+                if _shutdown_requested() or _UFM_SLOW_CANCEL.is_set():
+                    terminate_collector_process(process)
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    terminate_collector_process(process)
+                    break
+                time.sleep(0.05)
+            rc = process.wait()
+        finally:
+            with _UFM_SLOW_PROC_LOCK:
+                if _UFM_SLOW_PROCESS is process:
+                    _UFM_SLOW_PROCESS = None
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        out_txt = stdout_file.read()
+        err_txt = stderr_file.read()
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, timeout, output=out_txt, stderr=err_txt)
+        return {
+            "returncode": int(rc),
+            "stdout": out_txt,
+            "stderr": err_txt,
+        }
+
+
+ufm_slow_runner: Callable[..., object] = _default_ufm_slow_runner
+
+
+def _complete_ufm_slow_attempt_locked(
+    *,
+    succeeded: bool,
+    error_reason: str | None = None,
+    expected_project: str | None = None,
+    expected_activation_epoch: int | None = None,
+) -> bool:
+    """Update `ufm_slow` under `_AUTO_SCHEDULE_LOCK` and return `True` iff a pending round was promoted."""
+    if _AUTO_SCHEDULE_STATE is None:
+        return False
+    if expected_project is not None and _AUTO_SCHEDULE_STATE.get("project") != expected_project:
+        return False
+    if (
+        expected_activation_epoch is not None
+        and int(_AUTO_SCHEDULE_STATE.get("activation_epoch") or 0) != int(expected_activation_epoch)
+    ):
+        return False
+    cats: dict[str, dict[str, object]] = _AUTO_SCHEDULE_STATE["categories"]  # type: ignore[assignment]
+    link_row = cats["link"]
+    ufm_slow = link_row.get("ufm_slow")
+    if not isinstance(ufm_slow, dict):
+        return False
+
+    eff_scope = str(_AUTO_SCHEDULE_STATE.get("scope") or "prod")
+    eff_proj = str(_AUTO_SCHEDULE_STATE.get("project") or "")
+    eff_has_ufm = False if eff_proj == "unbound" else has_ufm_targets(eff_scope, project_name=eff_proj)
+
+    if ufm_slow.get("status") == "running" and succeeded:
+        ufm_slow["published_seq"] = int(ufm_slow.get("bound_link_seq") or 0)
+        ufm_slow.pop("last_error", None)
+    elif not succeeded and error_reason:
+        ufm_slow["last_error"] = str(error_reason)[:512]
+
+    if (
+        not _shutdown_requested()
+        and not _UFM_SLOW_CANCEL.is_set()
+        and eff_has_ufm
+        and ufm_slow.get("pending") is True
+        and link_row.get("enabled") is True
+        and ufm_slow.get("pending_bound_link_seq") is not None
+    ):
+        ufm_slow["status"] = "running"
+        ufm_slow["attempt_seq"] = int(ufm_slow.get("attempt_seq", 0)) + 1
+        ufm_slow["bound_link_seq"] = int(ufm_slow["pending_bound_link_seq"])
+        ufm_slow["pending"] = False
+        ufm_slow["pending_bound_link_seq"] = None
+        promoted = True
+    else:
+        if not eff_has_ufm:
+            ufm_slow["status"] = "not_applicable"
+        else:
+            ufm_slow["status"] = "idle" if succeeded else "failed"
+        ufm_slow["pending"] = False
+        ufm_slow["pending_bound_link_seq"] = None
+        promoted = False
+
+    write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
+    return promoted
+
+
+def complete_ufm_slow_run(*, succeeded: bool = True, error_reason: str | None = None) -> dict[str, object]:
     """Complete in-flight `ufm_slow` and promote pending marker only if not purged by `Stop`."""
     with _AUTO_SCHEDULE_LOCK:
         if _AUTO_SCHEDULE_STATE is None:
             return {}
-        cats: dict[str, dict[str, object]] = _AUTO_SCHEDULE_STATE["categories"]  # type: ignore[assignment]
-        link_row = cats["link"]
-        ufm_slow = link_row.get("ufm_slow")
-        if not isinstance(ufm_slow, dict):
-            return get_auto_schedule_snapshot()
-        if ufm_slow.get("status") == "running" and succeeded:
-            ufm_slow["published_seq"] = int(ufm_slow.get("bound_link_seq") or 0)
-        if (
-            ufm_slow.get("pending") is True
-            and link_row.get("enabled") is True
-            and ufm_slow.get("pending_bound_link_seq") is not None
-        ):
-            ufm_slow["status"] = "running"
-            ufm_slow["attempt_seq"] = int(ufm_slow.get("attempt_seq", 0)) + 1
-            ufm_slow["bound_link_seq"] = int(ufm_slow["pending_bound_link_seq"])
-            ufm_slow["pending"] = False
-            ufm_slow["pending_bound_link_seq"] = None
-        else:
-            ufm_slow["status"] = "idle"
-            ufm_slow["pending"] = False
-            ufm_slow["pending_bound_link_seq"] = None
-        write_auto_schedule_status(_AUTO_SCHEDULE_STATE, live=True)
+        _complete_ufm_slow_attempt_locked(succeeded=succeeded, error_reason=error_reason)
         return get_auto_schedule_snapshot()
+
+
+def _execute_single_ufm_slow_attempt(
+    scope: str,
+    *,
+    timeout: int,
+    lock_wait: int,
+    bound_link_seq: int,
+    attempt_seq: int,
+    runner_override: Callable[..., object] | None = None,
+) -> tuple[bool, str | None]:
+    cron_py = HTTP_ROOT / "monitor/collector-cron.py"
+    ib_mon = HTTP_ROOT / "infiniband/monitor"
+    cwd = ib_mon if ib_mon.is_dir() else HTTP_ROOT
+    command = [
+        sys.executable,
+        "-B",
+        str(cron_py),
+        "--network",
+        "infiniband",
+        "--category",
+        "ufm_slow",
+        "--wait-lock",
+        str(max(int(lock_wait), 0)),
+    ]
+    slow_env = (
+        {**os.environ, ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE}
+        if os.geteuid() == 0
+        else dict(os.environ)
+    )
+    slow_env["HTTP_COLLECTION_CATEGORY"] = "ufm_slow"
+    slow_env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"] = str(int(bound_link_seq))
+    slow_env["HTTP_UFM_SLOW_ATTEMPT_SEQ"] = str(int(attempt_seq))
+    slow_env.pop("HTTP_TOPOLOGY_REFRESH_DEFER_HTML", None)
+    op_ctx = _native_project_operator()
+    if op_ctx is not None:
+        _apply_operator_ssh_env(slow_env, op_ctx[1])
+
+    runner = runner_override if runner_override is not None else ufm_slow_runner
+    invoke_single_arg = False
+    try:
+        sig = inspect.signature(runner)
+        params = list(sig.parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_params = [
+            p for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if not has_varargs and len(pos_params) == 1:
+            invoke_single_arg = True
+    except (TypeError, ValueError):
+        invoke_single_arg = False
+
+    raw_res = runner(command) if invoke_single_arg else runner(command, cwd, int(timeout), slow_env)
+    if isinstance(raw_res, tuple) and len(raw_res) == 2:
+        res_obj, cancelled = raw_res
+        if cancelled:
+            return False, "ufm_slow cancelled"
+    else:
+        res_obj = raw_res
+
+    if isinstance(res_obj, Mapping):
+        rc = int(res_obj.get("returncode", 1))
+        out_txt = str(res_obj.get("stdout") or "")
+        err_txt = str(res_obj.get("stderr") or "")
+    elif isinstance(res_obj, subprocess.CompletedProcess):
+        rc = int(res_obj.returncode)
+        out_txt = (
+            res_obj.stdout.decode("utf-8", errors="replace")
+            if isinstance(res_obj.stdout, bytes)
+            else str(res_obj.stdout or "")
+        )
+        err_txt = (
+            res_obj.stderr.decode("utf-8", errors="replace")
+            if isinstance(res_obj.stderr, bytes)
+            else str(res_obj.stderr or "")
+        )
+    elif isinstance(res_obj, int) and not isinstance(res_obj, bool):
+        rc = int(res_obj)
+        out_txt = ""
+        err_txt = ""
+    else:
+        return False, f"unsupported ufm_slow_runner return type: {type(res_obj).__name__}"
+
+    if _shutdown_requested() or _UFM_SLOW_CANCEL.is_set():
+        return False, "ufm_slow cancelled"
+    if rc != 0:
+        tail = (err_txt.strip().splitlines() or [f"collector-cron ufm_slow exited {rc}"])[-1]
+        return False, tail
+    for raw_line in reversed(out_txt.splitlines()):
+        if raw_line.startswith("[HTTP_ZTP_TASK_RESULT] "):
+            try:
+                task_doc = json.loads(raw_line[len("[HTTP_ZTP_TASK_RESULT] "):])
+                if isinstance(task_doc, Mapping) and (
+                    task_doc.get("state") == "failed" or task_doc.get("ufm_run_status") == "failed"
+                ):
+                    return False, str(task_doc.get("publication_error") or "ufm_slow task reported failed")
+            except ValueError:
+                pass
+            break
+    return True, None
+
+
+def _ufm_slow_worker_loop(
+    initial_scope: str,
+    timeout: int,
+    lock_wait: int,
+    runner_override: Callable[..., object] | None = None,
+) -> None:
+    """Background `ufm_slow` executor loop with guaranteed `try/finally` completion & `pending` continuation."""
+    global _UFM_SLOW_THREAD
+    while True:
+        with _AUTO_SCHEDULE_LOCK:
+            if _AUTO_SCHEDULE_STATE is None or _shutdown_requested() or _UFM_SLOW_CANCEL.is_set():
+                if _UFM_SLOW_THREAD is threading.current_thread():
+                    _UFM_SLOW_THREAD = None
+                return
+            proj = str(_AUTO_SCHEDULE_STATE.get("project") or "")
+            act_epoch = int(_AUTO_SCHEDULE_STATE.get("activation_epoch") or 0)
+            eff_scope = str(_AUTO_SCHEDULE_STATE.get("scope") or initial_scope or "prod")
+            ufm_blk = ((_AUTO_SCHEDULE_STATE.get("categories") or {}).get("link") or {}).get("ufm_slow")  # type: ignore[union-attr]
+            if not isinstance(ufm_blk, dict) or ufm_blk.get("status") != "running":
+                if _UFM_SLOW_THREAD is threading.current_thread():
+                    _UFM_SLOW_THREAD = None
+                return
+            bound_seq = int(ufm_blk.get("bound_link_seq") or 0)
+            attempt_seq = int(ufm_blk.get("attempt_seq") or 0)
+
+        succeeded = False
+        err_reason: str | None = None
+        try:
+            succeeded, err_reason = _execute_single_ufm_slow_attempt(
+                eff_scope,
+                timeout=timeout,
+                lock_wait=lock_wait,
+                bound_link_seq=bound_seq,
+                attempt_seq=attempt_seq,
+                runner_override=runner_override,
+            )
+        except subprocess.TimeoutExpired:
+            succeeded = False
+            err_reason = f"ufm_slow timed out after {timeout}s"
+        except Exception as exc:
+            succeeded = False
+            err_reason = f"{type(exc).__name__}: {exc}"
+        finally:
+            with _AUTO_SCHEDULE_LOCK:
+                promoted = _complete_ufm_slow_attempt_locked(
+                    succeeded=succeeded,
+                    error_reason=err_reason,
+                    expected_project=proj,
+                    expected_activation_epoch=act_epoch,
+                )
+                if not promoted:
+                    if _UFM_SLOW_THREAD is threading.current_thread():
+                        _UFM_SLOW_THREAD = None
+                    return
+
+
+def _maybe_start_ufm_slow_worker(
+    scope: str,
+    timeout: int,
+    lock_wait: int,
+    *,
+    dispatch_async: bool = True,
+    ufm_slow_runner_override: Callable[..., object] | None = None,
+) -> bool:
+    """Spawn the asynchronous `ufm_slow` worker thread if `ufm_slow.status == 'running'` and no thread is active."""
+    global _UFM_SLOW_THREAD
+    should_spawn = bool(
+        dispatch_async
+        or ufm_slow_runner_override is not None
+        or (ufm_slow_runner is not _default_ufm_slow_runner)
+    )
+    if not should_spawn or _shutdown_requested():
+        return False
+    with _AUTO_SCHEDULE_LOCK:
+        if _AUTO_SCHEDULE_STATE is None:
+            return False
+        ufm_blk = ((_AUTO_SCHEDULE_STATE.get("categories") or {}).get("link") or {}).get("ufm_slow")  # type: ignore[union-attr]
+        if not isinstance(ufm_blk, dict) or ufm_blk.get("status") != "running":
+            return False
+        if _UFM_SLOW_THREAD is not None and _UFM_SLOW_THREAD.is_alive():
+            return False
+        _UFM_SLOW_CANCEL.clear()
+        worker_thread = threading.Thread(
+            target=_ufm_slow_worker_loop,
+            args=(scope, max(int(timeout), 1), max(int(lock_wait), 0), ufm_slow_runner_override),
+            name="switch-worker-ufm-slow",
+            daemon=False,
+        )
+        _UFM_SLOW_THREAD = worker_thread
+        worker_thread.start()
+        return True
 
 
 def complete_auto_category_run(
@@ -6035,10 +6454,11 @@ def _run_scheduled_or_manual_category_worker(
     lock_wait: int,
     override_passwords: dict[str, str | None] | None = None,
 ) -> bool:
+    col_ok = False
     try:
         if category == "config":
             pw_map, cred_ctx = _build_backup_dispatch_credentials(override_passwords)
-            return run_yaml_backup_safely(
+            col_ok = run_yaml_backup_safely(
                 "",
                 scope,
                 timeout,
@@ -6047,15 +6467,21 @@ def _run_scheduled_or_manual_category_worker(
                 enforce_cooldown=False,
                 credential_dispatch_ctx=cred_ctx,
             )
-        return collect_safely(
+            return col_ok
+        col_ok = collect_safely(
             scope,
             timeout,
             lock_wait,
             category=category,
             enforce_cooldown=False,
         )
+        return col_ok
     finally:
         complete_auto_category_run(category, run_id)
+        if category == "all":
+            with _AUTO_SCHEDULE_LOCK:
+                if _UFM_SLOW_THREAD is None or not _UFM_SLOW_THREAD.is_alive():
+                    _complete_ufm_slow_attempt_locked(succeeded=col_ok)
 
 
 def _dispatch_category_execution(
@@ -6097,6 +6523,7 @@ def handle_auto_schedule_request(
     now_mono: float | None = None,
     now_epoch: float | None = None,
     dispatch_async: bool = True,
+    ufm_slow_runner: Callable[..., object] | None = None,
 ) -> tuple[dict[str, object], str]:
     """Process one v3.1.25 `Auto` or `manual_*` IPC message with secondary CAS & 256-entry ack cache."""
     global _AUTO_SCHEDULE_STATE, _LINK_RUN_SEQ
@@ -6229,11 +6656,18 @@ def handle_auto_schedule_request(
                 if plan["state"] == "started":
                     run_id = f"manual-all-{uuid.uuid4().hex[:12]}"
                     _LINK_RUN_SEQ += 1
+                    eff_has_ufm = has_ufm_targets(cur_scope, project_name=cur_proj)
                     next_state = asc.start_category_run(
                         next_state, "device", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch,
                     )
                     next_state = asc.start_category_run(
-                        next_state, "link", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch, link_seq=_LINK_RUN_SEQ,
+                        next_state,
+                        "link",
+                        run_id=run_id,
+                        now_mono=eff_mono,
+                        now_epoch=eff_epoch,
+                        link_seq=_LINK_RUN_SEQ,
+                        has_ufm_targets=eff_has_ufm,
                     )
                     next_state["manual"]["collect"]["state"] = "running"  # type: ignore[index]
                     pending_dispatch = ("all", run_id, "manual", None)
@@ -6366,6 +6800,14 @@ def handle_auto_schedule_request(
             override_passwords=disp_pws,
             dispatch_async=dispatch_async,
         )
+        if disp_cat == "link":
+            _maybe_start_ufm_slow_worker(
+                cur_scope,
+                timeout,
+                lock_wait,
+                dispatch_async=dispatch_async,
+                ufm_slow_runner_override=ufm_slow_runner,
+            )
 
     return ok_payload, "200 OK"
 
@@ -6378,6 +6820,7 @@ def tick_auto_scheduler(
     now_mono: float | None = None,
     now_epoch: float | None = None,
     dispatch_async: bool = True,
+    ufm_slow_runner: Callable[..., object] | None = None,
 ) -> str | None:
     """Single unified `Device / Link / Config` scheduler tick (replaces retired dual continuous loops)."""
     global _AUTO_SCHEDULE_STATE, _LINK_RUN_SEQ
@@ -6398,6 +6841,7 @@ def tick_auto_scheduler(
         state = initialize_auto_scheduler(
             cur_scope, now_mono=eff_mono, now_epoch=eff_epoch,
         )
+        eff_has_ufm = has_ufm_targets(cur_scope, project_name=cur_proj)
         cats: dict[str, dict[str, object]] = state["categories"]  # type: ignore[assignment]
 
         # Mark `pending_merged` if an enabled `Running` category has passed `next_due_mono`:
@@ -6421,9 +6865,21 @@ def tick_auto_scheduler(
         resource_busy = any_auto_in_flight or lanes_running
 
         if resource_busy:
-            asc.select_next_due_category(state, now_mono=eff_mono, resource_busy=True)
+            asc.select_next_due_category(
+                state,
+                now_mono=eff_mono,
+                resource_busy=True,
+                has_ufm_targets=eff_has_ufm,
+            )
             if merged_changed:
                 write_auto_schedule_status(state, live=True)
+            _maybe_start_ufm_slow_worker(
+                cur_scope,
+                timeout,
+                lock_wait,
+                dispatch_async=dispatch_async,
+                ufm_slow_runner_override=ufm_slow_runner,
+            )
             return None
 
         # Priority 0: Complete queued missing manual `Collect Now` category (`partial_attached_queued_missing`) once!
@@ -6441,7 +6897,13 @@ def tick_auto_scheduler(
                     _LINK_RUN_SEQ += 1
                     link_seq = _LINK_RUN_SEQ
                 state = asc.start_category_run(
-                    state, missing_cat, run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch, link_seq=link_seq,
+                    state,
+                    missing_cat,
+                    run_id=run_id,
+                    now_mono=eff_mono,
+                    now_epoch=eff_epoch,
+                    link_seq=link_seq,
+                    has_ufm_targets=eff_has_ufm,
                 )
                 state["manual"]["collect"]["state"] = "running_queued_missing"  # type: ignore[index]
                 _sync_credentials_metadata_to_state(state, live=True)
@@ -6451,11 +6913,21 @@ def tick_auto_scheduler(
 
         if pending_dispatch is None:
             winner = asc.select_next_due_category(
-                state, now_mono=eff_mono, resource_busy=False,
+                state,
+                now_mono=eff_mono,
+                resource_busy=False,
+                has_ufm_targets=eff_has_ufm,
             )
             if winner is None:
                 if merged_changed:
                     write_auto_schedule_status(state, live=True)
+                _maybe_start_ufm_slow_worker(
+                    cur_scope,
+                    timeout,
+                    lock_wait,
+                    dispatch_async=dispatch_async,
+                    ufm_slow_runner_override=ufm_slow_runner,
+                )
                 return None
             run_id = f"auto-{winner}-{uuid.uuid4().hex[:12]}"
             link_seq = None
@@ -6469,6 +6941,7 @@ def tick_auto_scheduler(
                 now_mono=eff_mono,
                 now_epoch=eff_epoch,
                 link_seq=link_seq,
+                has_ufm_targets=eff_has_ufm,
             )
             _sync_credentials_metadata_to_state(state, live=True)
             _AUTO_SCHEDULE_STATE = state
@@ -6485,6 +6958,14 @@ def tick_auto_scheduler(
         origin=disp_origin,
         dispatch_async=dispatch_async,
     )
+    if disp_cat == "link":
+        _maybe_start_ufm_slow_worker(
+            cur_scope,
+            timeout,
+            lock_wait,
+            dispatch_async=dispatch_async,
+            ufm_slow_runner_override=ufm_slow_runner,
+        )
     return disp_cat
 
 
@@ -6761,6 +7242,7 @@ def main() -> int:
         stop_continuous_backup_mode("worker stopped")
         stop_all_collectors()
         join_lane_tasks(timeout=COLLECTOR_TERM_GRACE_SECONDS + COLLECTOR_KILL_GRACE_SECONDS)
+        join_ufm_slow_task(timeout=COLLECTOR_TERM_GRACE_SECONDS + COLLECTOR_KILL_GRACE_SECONDS)
         close_memory_socket(memory_socket, socket_identity)
         try:
             if int(PID_FILE.read_text().strip()) == os.getpid():

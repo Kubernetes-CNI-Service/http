@@ -7247,14 +7247,16 @@ class PublicationAndCollectorTests(unittest.TestCase):
             thead,
             r'class="sc\b[^"]*" data-sort-kind="text" aria-sort="none" onclick="srt\(this,0\)"',
         )
+        # R25-32 removes Peer / Peer-Interface from Link Monitor columns (Hostname=0, Interface=1, State=2, Signal=3, Effective-BER=4).
+        self.assertNotIn(">Peer<", thead)
         self.assertIn(
             'data-sort-kind="status" aria-sort="none" '
-            'onclick="srt(this,4)"',
+            'onclick="srt(this,3)"',
             thead,
         )
         self.assertIn(
             'data-sort-kind="number" aria-sort="none" '
-            'onclick="srt(this,5)"',
+            'onclick="srt(this,4)"',
             thead,
         )
         self.assertIn(

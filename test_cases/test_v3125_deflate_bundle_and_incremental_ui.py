@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent direct & workflow tests for v3.1.25 WT-25-1D (`generate-monitor-html.py` & bundle boundary).
+r"""Independent direct & workflow tests for v3.1.25 WT-25-1D (`generate-monitor-html.py` & bundle boundary).
 
 Covers:
 1. `GenerateMonitorHtmlBundleAndUnifiedColumnsTests`:
@@ -40,6 +40,7 @@ import base64
 import csv
 from datetime import datetime, timedelta, timezone
 import gzip
+import hashlib
 from html.parser import HTMLParser
 import importlib.util
 import io
@@ -930,6 +931,333 @@ class ApacheBoundaryAndGenerationParityTests(unittest.TestCase):
             self.assertEqual("unbound", sum_unbound["state"])
             for dom in dbs.CANONICAL_DOMAINS:
                 self.assertEqual("not_applicable", sum_unbound["domains"][dom]["state"])
+
+
+class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
+    """End-to-end workflow regression tests for all 6 Codex R27/R28 data & cache defects."""
+
+    def test_r28_p0_1_and_3a_3b_3c_multi_csv_missing_sw08_594_unique_devices_and_cross_tab_parity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r28-p0-1-594-", dir=_temp_root_dir()) as td:
+            _http_root, mon_dir, proj_dir = _setup_full_9domain_workspace(Path(td), project_name="sharon-r28")
+            out_mon = proj_dir / "99-output-monitor"
+            p2p_out = proj_dir / "99-output-p2p"
+
+            # Inventory: 153 non-link ETH + 1 SPX + 2 UFM + 1 IB + 594 planned NVLink switches:
+            inv_lines = ["hostname,type,eth0_ip,eth0_mac,template"]
+            for i in range(1, 154):
+                inv_lines.append(f"oob-eth-{i:03d},eth,10.1.0.{i},,oob")
+            inv_lines.append("spx-leaf01,eth_spx,10.1.1.1,aa:bb:cc:00:00:02,spx")
+            inv_lines.append("ufm-srv01,server_ufm,10.1.2.1,,")
+            inv_lines.append("ufm-srv02,server_ufm,10.1.2.2,,")
+            inv_lines.append("ib-spine01,ib,10.1.3.1,aa:bb:cc:00:00:21,ib")
+            for i in range(1, 595):
+                inv_lines.append(f"nvl-r01rack{(i - 1) // 18 + 1:02d}-sw{i:03d},nvl,10.10.{i // 250}.{i % 250 + 1},,nvl")
+            (proj_dir / "02-devices_config.csv").write_text("\n".join(inv_lines) + "\n", encoding="utf-8")
+
+            sep = "#" * 52
+            ok_info = (
+                f"Switch Type: ETH (SN5600)\nCollect Time: 2026-12-25 08:21:00\n"
+                f"\n{sep}\n# Execute Command: nv show platform\n{sep}\nsystem-type  SN5600\n"
+                f"\n{sep}\n# Execute Command: nv show system health\n{sep}\nstatus  OK\n"
+                f"\n{sep}\n# Execute Command: uptime -p\n{sep}\nup 10 days, 1 hour\n"
+            )
+            # ETH: `oob-eth-153` was online in 07:23 tar, then missing in subset 08:21 tar (`planned_devices=["oob-eth-153"]`) -> confirmed `Offline`!
+            eth_members_0723 = {f"oob-eth-{i:03d}.info": ok_info for i in range(1, 154)}
+            eth_members_0723["spx-leaf01.info"] = ok_info
+            _write_tar_gz(out_mon / "ethernet/eth-info/20261225-0723-prod.tar.gz", eth_members_0723)
+            _write_tar_gz(
+                out_mon / "ethernet/eth-info/20261225-0821-prod.tar.gz",
+                {
+                    "collection.json": json.dumps({
+                        "environment": "prod", "subset": True,
+                        "planned_devices": ["oob-eth-153"],
+                        "failed_devices": [{"hostname": "oob-eth-153", "reason": "SSH timeout"}],
+                    }),
+                },
+            )
+            _write_tar_gz(
+                out_mon / "infiniband/ufm-info/20261225-0821.tar.gz",
+                {
+                    "ufm-srv01.info": f"Hostname: ufm-srv01\n{sep}\n# Execute Command: ufmstatus\n{sep}\nufm_health is running\n",
+                    "ufm-srv02.info": f"Hostname: ufm-srv02\n{sep}\n# Execute Command: ufmstatus\n{sep}\nufm_health is running\n",
+                },
+            )
+            # NVLink `.info` archive has ONLY 304 switches -> 290 switches are never-collected `MISSING`!
+            _write_tar_gz(
+                out_mon / "nvlink/nvsw-info/20261225-0821.tar.gz",
+                {f"nvl-r01rack{(i - 1) // 18 + 1:02d}-sw{i:03d}.info": ok_info.replace("ETH", "NVLINK") for i in range(1, 305)},
+            )
+
+            # Remove baseline 0100.csv and write `05:53`, `07:23` (304 switches; `sw008` has 144 ports, others 4 ports = 1,356 ports)
+            # and latest `08:21` (303 switches; `sw008` missing -> 1,212 valid ports, ZERO fake red ports!):
+            (out_mon / "nvlink/nvsw-link/20261225-0100.csv").unlink()
+            nvl_hdr = "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State"
+            rows_hist = [nvl_hdr]
+            rows_0821 = [nvl_hdr]
+            for i in range(1, 305):
+                hn = f"nvl-r01rack{(i - 1) // 18 + 1:02d}-sw{i:03d}"
+                p_total = 144 if i == 8 else 4
+                for p in range(1, p_total + 1):
+                    rows_hist.append(f"{hn},acp{p},1.5E-254,0,0,0,up")
+                    if i != 8:
+                        err_now = "3" if (i == 1 and p == 1) else "0"  # Alive counter delta from history still works!
+                        rows_0821.append(f"{hn},acp{p},1.5E-254,{err_now},0,0,up")
+            for snap_name in ("20261225-0553.csv", "20261225-0723.csv"):
+                (out_mon / "nvlink/nvsw-link" / snap_name).write_text("\n".join(rows_hist) + "\n", encoding="utf-8")
+            (out_mon / "nvlink/nvsw-link/20261225-0821.csv").write_text("\n".join(rows_0821) + "\n", encoding="utf-8")
+
+            # ETH validation workbook: 30 `MISSING_INTERFACE` rows + 5 confirmed `DOWN` rows:
+            eth_hdrs = [
+                "ID", "SU/POD", "Link Type", "Status", "Device A", "Interface A", "A Oper",
+                "Expected Device B", "Expected_DstDevice_Alias", "Expected Interface B",
+                "A Remote Host", "A Remote Port", "B Oper", "B Remote Host", "B Remote Port",
+                "Detail", "Fix_Group", "Suggested_Action", "Source Ref",
+            ]
+            eth_down_rows = [eth_hdrs]
+            for k in range(1, 31):
+                eth_down_rows.append([str(300000 + k), "SU1", "SW-HOST", "MISSING_INTERFACE", "oob-eth-001", f"swp{k}", "-", f"srv-{k:02d}", "", "eth0", "", "", "", "", "", "MISSING_INTERFACE", "", "", f"DOT:{k}"])
+            for k in range(1, 6):
+                eth_down_rows.append([str(310000 + k), "SU1", "SW-HOST", "DOWN", "oob-eth-002", f"swp{k}", "down", f"srv-dn-{k:02d}", "", "eth0", "", "", "", "", "", "CONFIRMED_DOWN", "", "Check cable", f"DOT:D{k}"])
+            _write_minimal_xlsx(
+                p2p_out / "20261225-0821-prod-ethernet-topology-validation.xlsx",
+                [
+                    ("Summary", [["Metric", "Value"], ["Validation Result", "FAIL"], ["Generated UTC", "2026-12-25 08:21:00"]]),
+                    ("Matching_Links", [eth_hdrs]),
+                    ("Loose_Matching_Links", [eth_hdrs]),
+                    ("Miswired_Links", [eth_hdrs]),
+                    ("Down_Links", eth_down_rows),
+                    ("Undefined_Links", [["ID", "SU/POD", "Device", "Interface"]]),
+                ],
+            )
+
+            staged_page = _load_script_module("r28_p0_1_page", mon_dir / "generate-monitor-html.py")
+            staged_page.main("prod", convert_p2p=False)
+
+            sum_doc = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            nvl_bundle = dbs.decode_mdb1_bundle((mon_dir / sum_doc["domains"]["nvl"]["bundle"]).read_bytes())
+            sw_bundle = dbs.decode_mdb1_bundle((mon_dir / sum_doc["domains"]["switch_status"]["bundle"]).read_bytes())
+            eth_val_bundle = dbs.decode_mdb1_bundle((mon_dir / sum_doc["domains"]["eth_val"]["bundle"]).read_bytes())
+
+            # 1) Codex R28 P0 #1: Exact 594 NVLink devices (NEVER 595!), `sw008` appears ONCE as zero-port UNVERIFIED,
+            #    exact 1,212 ports from `08:21` (ZERO fake 144 red `DOWN` ports!), while `sw001:acp1` counter delta `+3` works!
+            nvl_strs = nvl_bundle["strings"]
+            nvl_hosts = [nvl_strs[i] for i in nvl_bundle["devices"]["hostname_s"]]
+            self.assertEqual(594, nvl_bundle["devices"]["count"])
+            self.assertEqual(594, len(set(nvl_hosts)))
+            self.assertEqual(1, nvl_hosts.count("nvl-r01rack01-sw008"))
+            self.assertEqual(1212, nvl_bundle["ports"]["count"])
+            self.assertEqual(0, nvl_bundle["summary"]["problem_ports"])
+            self.assertEqual(1, nvl_bundle["summary"]["warning_ports"])  # Only sw001:acp1 (+3 err delta)!
+            self.assertEqual(291, sum_doc["domains"]["nvl"]["unverified"])  # 290 never-seen + 1 missing sw008
+            sw008_idx = nvl_hosts.index("nvl-r01rack01-sw008")
+            self.assertEqual("due_but_missing", nvl_strs[nvl_bundle["devices"]["disposition_s"][sw008_idx]])
+            self.assertEqual(0, nvl_bundle["devices"]["port_count"][sw008_idx])
+            self.assertEqual(hc.SEVERITY_UNVERIFIED, nvl_bundle["devices"]["verdict"][sw008_idx])
+
+            # Direct `build_link_content` + `Attention CSV` check on `05:53, 07:23, 08:21`:
+            _, _, nvl_stats_direct, _, _, nvl_meta_direct = staged_page._load_link_domain_section(
+                out_mon / "nvlink/nvsw-link",
+                domain="nvl", log_tag="NVL-DIRECT", empty_dir_label="nvsw-link/",
+                max_snaps=10, diff_hours=[1, 4], watch_fields=staged_page.NVL_WATCH_FIELDS,
+                show_transceiver_temp=False,
+                expected_inventory_hosts=[f"nvl-r01rack{(i - 1) // 18 + 1:02d}-sw{i:03d}" for i in range(1, 595)],
+            )
+            self.assertEqual(144, nvl_stats_direct["removed"])
+            assert nvl_meta_direct is not None
+            attn_rows_nvl = list(csv.DictReader(io.StringIO(staged_page.export_link_attention_csv_text(nvl_meta_direct).lstrip("\ufeff"))))
+            sw008_attn = [r for r in attn_rows_nvl if r["Hostname"] == "nvl-r01rack01-sw008"]
+            self.assertEqual(1, len(sw008_attn))
+            self.assertEqual(("device_unverified", "-"), (sw008_attn[0]["Record_Type"], sw008_attn[0]["Interface"]))
+
+            # 2) Codex R28 P1 #3a: All 290 never-collected `MISSING` NVLink switches in `switch_status` have `verdict == 3` (`P1`),
+            #    while confirmed `Offline` `oob-eth-153` has `verdict == 2` (`P2 Problem`)!
+            sw_strs = sw_bundle["strings"]
+            sw_verdict_by_host = {
+                sw_strs[h_i]: (v, sw_strs[r_i])
+                for h_i, v, r_i in zip(sw_bundle["devices"]["hostname_s"], sw_bundle["devices"]["verdict"], sw_bundle["devices"]["priority_rule_s"])
+            }
+            for i in range(305, 595):
+                hn_miss = f"nvl-r01rack{(i - 1) // 18 + 1:02d}-sw{i:03d}"
+                self.assertEqual((hc.SEVERITY_UNVERIFIED, "P1"), sw_verdict_by_host[hn_miss], hn_miss)
+            self.assertEqual((hc.SEVERITY_PROBLEM, "P2"), sw_verdict_by_host["oob-eth-153"])
+
+            # 3) Codex R28 P1 #3b: `switch_status.summary.measured_ports` == exact `spx(1) + ibl(1) + nvl(1212) == 1214` (ZERO +155 inflation!):
+            self.assertEqual(1 + 1 + 1212, sw_bundle["summary"]["measured_ports"])
+
+            # 4) Codex R28 P1 #3c: ETH validation `30` `MISSING_INTERFACE` rows -> `severity == 3`, `5` `DOWN` rows -> `severity == 2`:
+            eth_sevs = eth_val_bundle["rows"]["severity"]
+            self.assertEqual(30, sum(1 for s in eth_sevs if s == hc.SEVERITY_UNVERIFIED))
+            self.assertEqual(5, sum(1 for s in eth_sevs if s == hc.SEVERITY_PROBLEM))
+
+            # 5) Codex R27 §4.3: Offline partial NVLink -> `last_success_at is None`, `observed_at == "2026-12-25 08:21:00"`:
+            self.assertEqual("2026-12-25 08:21:00", sum_doc["domains"]["nvl"]["observed_at"])
+            self.assertIsNone(sum_doc["sources"]["link"]["last_success_at"])
+
+    def test_r28_p0_2_cvt_dot_plan_toggle_100pct_cold_equivalence_and_mdb1_cache_short_circuit(self) -> None:
+        from ztp.tools import ib_topology_provenance as ib_prov
+
+        with tempfile.TemporaryDirectory(prefix="r28-p0-2-plan-", dir=_temp_root_dir()) as td:
+            http_root, mon_dir, proj_dir = _setup_full_9domain_workspace(Path(td), project_name="plan-toggle")
+            out_mon = proj_dir / "99-output-monitor"
+            p2p_out = proj_dir / "99-output-p2p"
+
+            # Activate project pointer so `load_planned_ports` verifies symlinked `99-output-p2p` & `p2p.xlsx` natively:
+            (http_root / "DAY0-Prepare/activate-project").symlink_to("plan-toggle")
+            (http_root / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
+
+            # IB Link CSV: `sw1p1` up (planned), `sw1p2` down (unplanned -> DOWN without CVT, GOOD_UNUSED_DOWN with CVT),
+            #              `sw1p3` up (unplanned -> GOOD_UP without CVT, REASON_UNPLANNED_UP with CVT)
+            (out_mon / "infiniband/ib-link/20261225-0100.csv").write_text(
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Down-Count,QP1-Drops-Receive,QP1-Drops-Transmit,State\n"
+                "ib-spine01,sw1p1,1E-254,0,0,0,0,up\n"
+                "ib-spine01,sw1p2,1E-254,0,0,0,0,down\n"
+                "ib-spine01,sw1p3,1E-254,0,0,0,0,up\n",
+                encoding="utf-8",
+            )
+            # SPX Link CSV: `swp1s0` up (planned), `swp2s0` down (unplanned), `swp3s0` up (unplanned)
+            (out_mon / "ethernet/spx-link/20261225-0100.csv").write_text(
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+                "spx-leaf01,swp1s0,1E-254,0,0,2026-12-25,01:00:00,0,0,0,up,gpu-node01,eth0\n"
+                "spx-leaf01,swp2s0,1E-254,0,0,2026-12-25,01:00:00,0,0,0,down,gpu-node01,eth1\n"
+                "spx-leaf01,swp3s0,1E-254,0,0,2026-12-25,01:00:00,0,0,0,up,gpu-node01,eth2\n",
+                encoding="utf-8",
+            )
+
+            staged_page = _load_script_module("r28_p0_2_page", mon_dir / "generate-monitor-html.py")
+            staged_page.P2P_INPUT_LINK = proj_dir / "p2p.xlsx"
+            staged_page.HTTP_ROOT = http_root
+
+            def _snapshot_domains() -> dict[str, dict[str, object]]:
+                sdoc = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+                return {
+                    dom: dbs.decode_mdb1_bundle((mon_dir / sdoc["domains"][dom]["bundle"]).read_bytes())
+                    for dom in ("ibl", "spx", "switch_status")
+                }
+
+            def _install_cvt_and_dot_plans() -> tuple[Path, Path]:
+                p2p_book = proj_dir / "p2p.xlsx"
+                _write_minimal_xlsx(p2p_book, [("Summary", [["A", "B"]])])
+                rules_dir = proj_dir / "p2p-rules"
+                rules_dir.mkdir(exist_ok=True)
+                inv_rule = rules_dir / "01-inventory.log"
+                pm_rule = rules_dir / "02-port-mapping.log"
+                sp_rule = rules_dir / "03-splitter.csv"
+                conv_py = rules_dir / "converter.py"
+                tr_py = rules_dir / "topology_rules.py"
+                cvt_tpl = rules_dir / "cvt_template.xlsx"
+                inv_rule.write_text("[Eth-SW]\nspx-*\n", encoding="utf-8")
+                pm_rule.write_text("# port map\n", encoding="utf-8")
+                sp_rule.write_text("model,ports\n", encoding="utf-8")
+                conv_py.write_text("# conv\n", encoding="utf-8")
+                tr_py.write_text("# rules\n", encoding="utf-8")
+                _write_minimal_xlsx(cvt_tpl, [("Links", [["Protocol"]])])
+
+                cvt_file = p2p_out / "p2p-cvt.xlsx"
+                _write_minimal_xlsx(
+                    cvt_file,
+                    [(
+                        "Links",
+                        [
+                            ["Protocol", "SrcDevice", "SrcPort", "C3", "C4", "C5", "DstDevice", "DstPort"],
+                            ["IB", "ib-spine01", "sw1p1", "", "", "", "gpu-node01", "mlx5_0"],
+                        ],
+                    )],
+                )
+                ib_prov.write_cvt_provenance(
+                    cvt_file,
+                    {
+                        "p2p": p2p_book, "inventory": inv_rule, "port_map": pm_rule,
+                        "splitter": sp_rule, "converter": conv_py, "topology_rules": tr_py,
+                        "cvt_template": cvt_tpl,
+                    },
+                    fresh=True,
+                )
+
+                dot_file = p2p_out / "p2p-lldpq.dot"
+                dot_file.write_text('"spx-leaf01":"swp1s0" -- "gpu-node01":"eth0"\n', encoding="utf-8")
+                (p2p_out / "p2p-splitter-profiles.json").write_text(
+                    json.dumps({
+                        "schema_version": 1,
+                        "source_workbook": "p2p.xlsx",
+                        "profiles": [],
+                        "lldpq_sha256": hashlib.sha256(dot_file.read_bytes()).hexdigest(),
+                        "workbook_sha256": hashlib.sha256(p2p_book.read_bytes()).hexdigest(),
+                        "inventory_sha256": hashlib.sha256(inv_rule.read_bytes()).hexdigest(),
+                        "port_mapping_sha256": hashlib.sha256(pm_rule.read_bytes()).hexdigest(),
+                    }),
+                    encoding="utf-8",
+                )
+                return cvt_file, dot_file
+
+            # Phase A (No CVT/DOT plan): cold run -> `sw1p2` & `swp2s0` are red DOWN (severity=2), `sw1p3` & `swp3s0` are GOOD_UP (severity=0)
+            staged_page.main("prod", convert_p2p=False)
+            no_plan_cold = _snapshot_domains()
+            self.assertEqual([0, 2, 0], no_plan_cold["ibl"]["ports"]["severity"])
+            self.assertEqual([0, 2, 0], no_plan_cold["spx"]["ports"]["severity"])
+            sum_phase_a = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(1, sum_phase_a["sources"]["link"]["attempt_seq"])
+
+            # Verify TRUE L1/L2 MDB1 short-circuit on warm unchanged run: zero calls to `build_link_content` or `encode_mdb1_bundle`!
+            with (
+                mock.patch.object(staged_page, "build_link_content", wraps=staged_page.build_link_content) as spy_build_link,
+                mock.patch.object(dbs, "encode_mdb1_bundle", wraps=dbs.encode_mdb1_bundle) as spy_encode_mdb1,
+            ):
+                staged_page.main("prod", convert_p2p=False)
+                self.assertEqual(0, spy_build_link.call_count, "warm L2 link cache hit must short-circuit before build_link_content")
+                self.assertEqual(0, spy_encode_mdb1.call_count, "warm L2 domain hit must reuse pre-encoded MDB1 without recompressing")
+            log_text = (mon_dir / "generate-monitor.log").read_text(encoding="utf-8")
+            self.assertRegex(log_text, r"lock_wait=\d+ms lock_hold=\d+ms publish_total=\d+ms")
+
+            # Phase B (Restore CVT + DOT plans WITHOUT changing Link CSVs):
+            # Warm cache MUST invalidate `ibl`, `spx`, and `switch_status` and match a fresh cacheless cold run 100%!
+            cvt_path, dot_path = _install_cvt_and_dot_plans()
+            staged_page.main("prod", convert_p2p=False)
+            with_plan_warm = _snapshot_domains()
+            # With plan: `sw1p2`/`swp2s0` (Unused+down) -> GOOD_UNUSED_DOWN (0); `sw1p3`/`swp3s0` (Unused+up) -> REASON_UNPLANNED_UP (1)!
+            self.assertEqual([0, 0, 1], with_plan_warm["ibl"]["ports"]["severity"])
+            self.assertEqual([0, 0, 1], with_plan_warm["spx"]["ports"]["severity"])
+            sum_phase_b = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            # Underlying Link CSVs did NOT run a new collection round -> `attempt_seq` stays 1!
+            self.assertEqual(1, sum_phase_b["sources"]["link"]["attempt_seq"])
+
+            # Compare `with_plan_warm` against a brand-new cold cacheless build:
+            shutil.rmtree(out_mon / ".html-cache", ignore_errors=True)
+            staged_page.main("prod", convert_p2p=False)
+            with_plan_cold = _snapshot_domains()
+            self.assertEqual(with_plan_cold, with_plan_warm)
+
+            # Phase C (Remove CVT + DOT plans again while `.html-cache` is warm):
+            # Warm cache MUST revert 100% port-for-port to `no_plan_cold`!
+            cvt_path.unlink()
+            dot_path.unlink()
+            staged_page.main("prod", convert_p2p=False)
+            removed_plan_warm = _snapshot_domains()
+            self.assertEqual(no_plan_cold, removed_plan_warm)
+
+            # Verify every single Link cache dependency input produces a distinct deterministic digest:
+            base_kw = dict(
+                domain="ibl", scope="prod", snapshot_lineage_sha256="1" * 64,
+                diff_hours=[1, 4], watch_fields=["Effective-Error"], show_transceiver_temp=True,
+                planned_port_map=None, expected_inventory_hosts=["ib-spine01"],
+                transceiver_temps={"ib-spine01": {"sw1p1": (42.0, 75.0)}},
+                transceiver_signals={"ib-spine01": {"sw1p1": {"present": True}}},
+                unhealthy_ports_by_host={}, switch_uptimes={"ib-spine01": "5d"}, ber_threshold="1.5E-12",
+            )
+            base_dig, base_av, _ = dbs.compute_link_dependency_digest(**base_kw)  # type: ignore[arg-type]
+            self.assertFalse(base_av)
+            for mut_name, mut_override in (
+                ("empty_plan_avail_true", {"planned_port_map": {}}),
+                ("active_plan", {"planned_port_map": {"ib-spine01": {"sw1p1"}}}),
+                ("expected_inventory", {"expected_inventory_hosts": ["ib-spine01", "ib-spine02"]}),
+                ("transceiver_temps", {"transceiver_temps": {"ib-spine01": {"sw1p1": (78.0, 75.0)}}}),
+                ("transceiver_signals", {"transceiver_signals": {"ib-spine01": {"sw1p1": {"present": False}}}}),
+                ("unhealthy_ports", {"unhealthy_ports_by_host": {"ib-spine01": {"sw1p1": {"has_self": True}}}}),
+                ("switch_uptimes", {"switch_uptimes": {"ib-spine01": "10m"}}),
+                ("ber_threshold", {"ber_threshold": "1E-10"}),
+            ):
+                with self.subTest(dep_mutation=mut_name):
+                    m_dig, _, _ = dbs.compute_link_dependency_digest(**{**base_kw, **mut_override})  # type: ignore[arg-type]
+                    self.assertNotEqual(base_dig, m_dig, mut_name)
 
 
 if __name__ == "__main__":

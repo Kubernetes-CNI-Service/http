@@ -76,7 +76,7 @@ MAX_MEMORY_IPC_BYTES = 16_384
 STARVATION_YIELD_THRESHOLD = 2
 
 V2_ROLE_NAMES: tuple[str, ...] = ("info_archive", "link_archive", "link_csv")
-V2_VALID_CATEGORIES: tuple[str, ...] = ("all", "device", "link")
+V2_VALID_CATEGORIES: tuple[str, ...] = ("all", "device", "link", "ufm_slow")
 V2_VALID_SLOTS: frozenset[str] = frozenset({
     "ethernet/air",
     "ethernet/prod",
@@ -312,6 +312,7 @@ def create_initial_schedule_state(
     scope: str = "prod",
     activation_epoch: int = 1,
     schedule_version: int = 1,
+    has_ufm_targets: bool = True,
 ) -> dict[str, object]:
     """Create a fresh `Paused` 3-category `Auto` schedule state."""
     categories: dict[str, dict[str, object]] = {}
@@ -338,7 +339,7 @@ def create_initial_schedule_state(
         }
         if cat == "link":
             row["ufm_slow"] = {
-                "status": "idle",
+                "status": "idle" if has_ufm_targets else "not_applicable",
                 "pending": False,
                 "pending_bound_link_seq": None,
                 "attempt_seq": 0,
@@ -507,8 +508,10 @@ def select_next_due_category(
     *,
     now_mono: float,
     resource_busy: bool = False,
+    has_ufm_targets: bool = True,
 ) -> str | None:
     """Select next eligible category to dispatch, enforcing 2-yield starvation promotion & dual-promoted retention."""
+    _ = has_ufm_targets
     if resource_busy:
         # Busy/idle polling ticks NEVER increment actual_yield_count!
         return None
@@ -572,6 +575,7 @@ def start_category_run(
     now_mono: float,
     now_epoch: float,
     link_seq: int | None = None,
+    has_ufm_targets: bool = True,
 ) -> dict[str, object]:
     """Mark `category` as `Running`, reset ONLY winner's yield count, and bind `ufm_slow` for `Link`."""
     nxt = copy.deepcopy(dict(state))
@@ -593,7 +597,11 @@ def start_category_run(
     if category == "link" and link_seq is not None:
         ufm_slow = row.get("ufm_slow")
         if isinstance(ufm_slow, dict):
-            if ufm_slow.get("status") == "running":
+            if not has_ufm_targets:
+                ufm_slow["status"] = "not_applicable"
+                ufm_slow["pending"] = False
+                ufm_slow["pending_bound_link_seq"] = None
+            elif ufm_slow.get("status") == "running":
                 # Single-flight merge: at most 1 running + 1 pending marker bound to new link_seq
                 ufm_slow["pending"] = True
                 ufm_slow["pending_bound_link_seq"] = int(link_seq)
@@ -605,6 +613,56 @@ def start_category_run(
                 ufm_slow["pending_bound_link_seq"] = None
 
     return nxt
+
+
+def select_next_dispatch(
+    state: Mapping[str, object],
+    *,
+    now_mono: float,
+    now_epoch: float,
+    run_id: str | None = None,
+    link_seq: int | None = None,
+    resource_busy: bool = False,
+    has_ufm_targets: bool = True,
+) -> tuple[str | None, dict[str, object]]:
+    """Select next eligible category and start its run (`ufm_slow` stays `not_applicable` when `has_ufm_targets=False`)."""
+    working = copy.deepcopy(dict(state))
+    winner = select_next_due_category(
+        working,
+        now_mono=now_mono,
+        resource_busy=resource_busy,
+        has_ufm_targets=has_ufm_targets,
+    )
+    if winner is None:
+        if not has_ufm_targets:
+            link_row = (working.get("categories") or {}).get("link")  # type: ignore[union-attr]
+            if isinstance(link_row, dict) and isinstance(link_row.get("ufm_slow"), dict):
+                if link_row["ufm_slow"].get("status") != "running":
+                    link_row["ufm_slow"]["status"] = "not_applicable"
+                    link_row["ufm_slow"]["pending"] = False
+                    link_row["ufm_slow"]["pending_bound_link_seq"] = None
+        return None, working
+    eff_run_id = run_id or f"auto-{winner}-{int(now_epoch)}"
+    eff_link_seq: int | None = None
+    if winner == "link":
+        if link_seq is not None:
+            eff_link_seq = int(link_seq)
+        else:
+            prev_ufm = (((working.get("categories") or {}).get("link") or {}).get("ufm_slow") or {})  # type: ignore[union-attr]
+            eff_link_seq = max(
+                int(prev_ufm.get("bound_link_seq") or 0),
+                int(prev_ufm.get("pending_bound_link_seq") or 0),
+            ) + 1
+    started = start_category_run(
+        working,
+        winner,
+        run_id=eff_run_id,
+        now_mono=now_mono,
+        now_epoch=now_epoch,
+        link_seq=eff_link_seq,
+        has_ufm_targets=has_ufm_targets,
+    )
+    return winner, started
 
 
 def complete_category_run(
@@ -700,6 +758,7 @@ def recover_schedule_after_restart(
     *,
     now_mono: float,
     now_epoch: float,
+    has_ufm_targets: bool | None = None,
 ) -> dict[str, object]:
     """Recover UTC-persisted schedule onto fresh process monotonic clock without catching up missed downtime runs."""
     recovered = copy.deepcopy(dict(persisted_doc))
@@ -714,7 +773,12 @@ def recover_schedule_after_restart(
         row["pending_merged"] = False
         row["last_actual_started_mono"] = None
         if cat == "link" and isinstance(row.get("ufm_slow"), dict):
-            row["ufm_slow"]["status"] = "idle"
+            if has_ufm_targets is False or (
+                has_ufm_targets is None and row["ufm_slow"].get("status") == "not_applicable"
+            ):
+                row["ufm_slow"]["status"] = "not_applicable"
+            else:
+                row["ufm_slow"]["status"] = "idle"
             row["ufm_slow"]["pending"] = False
             row["ufm_slow"]["pending_bound_link_seq"] = None
         if cat == "config" and isinstance(row.get("credentials"), dict):
@@ -910,6 +974,8 @@ def validate_v2_category_roles(
     eff_link_applicable = False if slot == "ethernet/air" else bool(has_link_targets)
     if cat == "device":
         expected_states = ("present", "not_applicable", "not_applicable")
+    elif cat == "ufm_slow":
+        expected_states = ("not_applicable", "not_applicable", "not_applicable")
     elif cat == "link":
         expected_states = (
             ("not_applicable", "present", "present")

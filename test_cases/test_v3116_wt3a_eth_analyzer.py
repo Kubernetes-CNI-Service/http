@@ -650,8 +650,8 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         self.assertEqual("rogue-host", mis_by_iface["swp3"][10])
         self.assertTrue(str(mis_by_iface["swp3"][18]).startswith("DOT:"))
 
-        # 3) Check Missing_Links: POD1 source location & empty alias string when peer leaf02 has no valid alias
-        missing = _read_sheet_rows(report, "Missing_Links")
+        # 3) Check Down_Links (OCP-25-04): POD1 source location & empty alias string when peer leaf02 has no valid alias
+        missing = _read_sheet_rows(report, "Down_Links")
         self.assertEqual(expected_attributed_headers, missing[0])
         self.assertEqual(2, len(missing))
         # Ordered pair for SW-SW: leaf02 (SU2) < spine01 (POD1), so Device A is leaf02 -> SU2, Expected Device B is spine01 -> ""
@@ -681,7 +681,7 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         self.assertEqual(1, summary_map["CONFIRMED_SW_SIDE"])
         self.assertEqual(1, summary_map["Miswired Links"])
         self.assertEqual(1, summary_map["SW_LLDP_PRESENT"])
-        self.assertEqual(1, summary_map["Missing Links"])
+        self.assertEqual(1, summary_map["Down Links"])
         self.assertEqual(1, summary_map["DOWN"])
         self.assertEqual(2, summary_map["Undefined Links"])
         self.assertEqual("FAIL", summary_map["Validation Result"])

@@ -1233,6 +1233,10 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
             ROOT / "monitor/tools/collection_v2_emitter.py",
             monitor / "tools/collection_v2_emitter.py",
         )
+        shutil.copy2(
+            ROOT / "monitor/tools/auto_schedule_contract.py",
+            monitor / "tools/auto_schedule_contract.py",
+        )
         # the emitter binds a successful UFM run of the cycle through this module (REQ7 R1); it replays
         # the report provenance with the shared reader
         shutil.copy2(ROOT / "monitor/tools/collection_ufm_run_binding.py",

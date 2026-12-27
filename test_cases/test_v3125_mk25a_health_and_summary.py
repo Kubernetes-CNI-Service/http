@@ -2129,5 +2129,375 @@ class ExecTraceSystemExitFidelityTests(unittest.TestCase):
             self.assertEqual(expected_sig_rc, sig_m["rc"])
 
 
+class CodexR27R28DirectHealthAndBundleContractTests(unittest.TestCase):
+    """Direct regression tests for Codex R27/R28 items 1, 3a, 3b, 3c, and 4."""
+
+    def test_r28_p0_1_link_bundle_hard_invariants_reject_duplicate_device_zero_port_conflict_and_port_count_mismatch(self) -> None:
+        valid_meta = {
+            "front_headers": ["Hostname", "Interface", "State"],
+            "cong_headers": [],
+            "diff_headers": [],
+            "export_headers": ["Hostname", "Interface", "State"],
+            "total_ports": 1,
+            "bundle_device_records": [
+                {
+                    "hostname": "nvl-sw01", "environment": "production", "su_rack": "R1", "uptime": "3d",
+                    "disposition": "ok", "dev_qual_bits": 0, "verdict": hc.SEVERITY_GOOD,
+                    "problem_ports": 0, "warning_ports": 0, "good_up_ports": 1, "unused_down_ports": 0,
+                    "port_offset": 0, "port_count": 1, "link_group_all_good": True,
+                },
+                {
+                    "hostname": "nvl-sw08", "environment": "production", "su_rack": "R1", "uptime": "-",
+                    "disposition": "due_but_missing", "dev_qual_bits": hc.DEV_QUAL_UNVERIFIED_ZERO_PORT,
+                    "verdict": hc.SEVERITY_UNVERIFIED,
+                    "problem_ports": 0, "warning_ports": 0, "good_up_ports": 0, "unused_down_ports": 0,
+                    "port_offset": 1, "port_count": 0, "link_group_all_good": False,
+                },
+            ],
+            "bundle_port_records": [
+                {
+                    "dev_idx": 0, "orig_idx": 0, "port": "acp1", "oper": "up", "is_unused": False,
+                    "signal": "N", "optical_evidence": "", "ber": "1E-254", "ber_state": hc.BER_STATE_OK,
+                    "err": "0", "flap": "0", "temp": "-", "obs_override": "",
+                    "cong_cols": [], "delta_cols": [], "ufm_unhealthy": False, "ufm_cond": "",
+                    "severity": hc.SEVERITY_GOOD, "reason_bits": 0, "tone_bits": 0, "is_new": False,
+                }
+            ],
+            "inventory_match": {"verified": True, "matched_csv_devices": 1, "planned_devices": 2},
+        }
+        bundle_ok, metrics_ok = dbs.build_link_domain_bundle_v1("nvl", valid_meta, project="p1", scope="prod")
+        self.assertEqual(2, bundle_ok["devices"]["count"])
+        self.assertEqual(len(set(bundle_ok["devices"]["dev_key_s"])), bundle_ok["devices"]["count"])
+        self.assertEqual(1, bundle_ok["ports"]["count"])
+        self.assertEqual({"attention": 0, "unverified": 1, "good": 1}, metrics_ok)
+
+        # 1) Duplicate device (`nvl-sw08` twice, e.g. 595th ghost entry) MUST fail closed:
+        dup_meta = copy.deepcopy(valid_meta)
+        dup_meta["bundle_device_records"].append(copy.deepcopy(valid_meta["bundle_device_records"][1]))  # type: ignore[index,union-attr]
+        with self.assertRaisesRegex(dbs.DomainBundleError, "duplicate"):
+            dbs.build_link_domain_bundle_v1("nvl", dup_meta, project="p1", scope="prod")
+
+        # Case-insensitive duplicate (`NVL-SW08` vs `nvl-sw08`) MUST also fail closed:
+        case_dup_meta = copy.deepcopy(valid_meta)
+        extra_case = copy.deepcopy(valid_meta["bundle_device_records"][1])  # type: ignore[index]
+        extra_case["hostname"] = "NVL-SW08"
+        case_dup_meta["bundle_device_records"].append(extra_case)  # type: ignore[union-attr]
+        with self.assertRaisesRegex(dbs.DomainBundleError, "duplicate"):
+            dbs.build_link_domain_bundle_v1("nvl", case_dup_meta, project="p1", scope="prod")
+
+        # 2) `port_count > 0` with `DEV_QUAL_UNVERIFIED_ZERO_PORT` (and `port_count == 0` without it) MUST fail closed:
+        bad_qual_1 = copy.deepcopy(valid_meta)
+        bad_qual_1["bundle_device_records"][0]["dev_qual_bits"] = hc.DEV_QUAL_UNVERIFIED_ZERO_PORT  # type: ignore[index]
+        with self.assertRaisesRegex(dbs.DomainBundleError, "mutual exclusivity"):
+            dbs.build_link_domain_bundle_v1("nvl", bad_qual_1, project="p1", scope="prod")
+
+        bad_qual_2 = copy.deepcopy(valid_meta)
+        bad_qual_2["bundle_device_records"][1]["dev_qual_bits"] = 0  # type: ignore[index]
+        with self.assertRaisesRegex(dbs.DomainBundleError, "mutual exclusivity"):
+            dbs.build_link_domain_bundle_v1("nvl", bad_qual_2, project="p1", scope="prod")
+
+        # 3) `ports["count"]` disagreeing with `total_ports` or `sum(port_count)` MUST fail closed:
+        bad_total = copy.deepcopy(valid_meta)
+        bad_total["total_ports"] = 145
+        with self.assertRaisesRegex(dbs.DomainBundleError, "latest valid port rows"):
+            dbs.build_link_domain_bundle_v1("nvl", bad_total, project="p1", scope="prod")
+
+        bad_sum = copy.deepcopy(valid_meta)
+        bad_sum["bundle_device_records"][0]["port_count"] = 2  # type: ignore[index]
+        with self.assertRaisesRegex(dbs.DomainBundleError, "sum\\(devices\\.port_count\\)"):
+            dbs.build_link_domain_bundle_v1("nvl", bad_sum, project="p1", scope="prod")
+
+    def test_r28_p1_3a_3b_3c_missing_vs_offline_nonlink_zero_measured_ports_and_eth_val_missing_interface_severity(self) -> None:
+        # 3a: 290 never-collected `MISSING` NVLink switches (`disposition="due_but_missing"`, even if `online=False` + `UNVERIFIED_ZERO_PORT`)
+        #     MUST route to P1 Unverified (`verdict=3`), NEVER P2 Problem (`verdict=2`)!
+        missing_290 = [
+            hc.rollup_device_health(
+                hostname=f"nvl-miss-{i:03d}",
+                disposition="due_but_missing",
+                dev_qual_bits=hc.DEV_QUAL_UNVERIFIED_ZERO_PORT,
+                link_applicable=True,
+                online=(i % 2 == 0),  # Both online=False and online=True unconfirmed missing -> P1 Unverified
+                raw_health="missing",
+                measured_ports=0,
+            )
+            for i in range(1, 291)
+        ]
+        self.assertTrue(all(d.verdict == hc.SEVERITY_UNVERIFIED and d.priority_rule == "P1" for d in missing_290))
+
+        # Confirmed `OFFLINE` (`disposition="ok", online=False`) -> P2 Problem (`verdict=2`), including `Offline + PARTIAL`:
+        for q_bits in (hc.DEV_QUAL_OK, hc.DEV_QUAL_PARTIAL_COLLECTION, hc.DEV_QUAL_UNVERIFIED_ZERO_PORT):
+            with self.subTest(offline_qual=q_bits):
+                off_dr = hc.rollup_device_health(
+                    hostname="eth-offline-01",
+                    disposition="ok",
+                    dev_qual_bits=q_bits,
+                    link_applicable=True,
+                    online=False,
+                    raw_health="OK",
+                    measured_ports=0,
+                )
+                self.assertEqual(hc.SEVERITY_PROBLEM, off_dr.verdict)
+                self.assertEqual("P2", off_dr.priority_rule)
+                self.assertEqual("Problem (Health / Port Fault)", off_dr.bucket)
+
+        # 3b: 153 non-link ETH switches + 2 UFM servers (`link_applicable=False`) MUST have `measured_ports == 0`,
+        #     `link_group_all_good == False`, while healthy online switches keep `is_switch_all_good == True`!
+        non_link_eth = [
+            hc.rollup_device_health(
+                hostname=f"oob-eth-{i:03d}",
+                disposition="ok",
+                link_applicable=False,
+                online=True,
+                raw_health="OK",
+                measured_ports=1,  # Even if caller passes 1, health_classifier clamps non-link to 0!
+            )
+            for i in range(1, 154)
+        ]
+        ufm_devs = [
+            hc.rollup_device_health(
+                hostname=f"ufm-{i:02d}",
+                disposition="ok",
+                link_applicable=False,
+                online=True,
+                raw_health="OK",
+                measured_ports=1,
+            )
+            for i in (1, 2)
+        ]
+        for nl_d in [*non_link_eth, *ufm_devs]:
+            self.assertEqual(0, nl_d.measured_ports)
+            self.assertFalse(nl_d.link_group_all_good)
+            self.assertTrue(nl_d.is_switch_all_good)
+
+        link_devs = [
+            hc.rollup_device_health(hostname="spx-01", disposition="ok", link_applicable=True, online=True, raw_health="OK", measured_ports=7360),
+            hc.rollup_device_health(hostname="ibl-01", disposition="ok", link_applicable=True, online=True, raw_health="OK", measured_ports=12400),
+            hc.rollup_device_health(hostname="nvl-01", disposition="ok", link_applicable=True, online=True, raw_health="OK", measured_ports=43632),
+        ]
+        fleet = hc.summarize_fleet_rollup([*non_link_eth, *ufm_devs, *link_devs, *missing_290])
+        self.assertEqual(63392, fleet["measured_ports"])  # Exact 7360 + 12400 + 43632 == 63,392 (NEVER 63,547!)
+        self.assertEqual(290, fleet["unverified_devices"])
+        self.assertEqual(0, fleet["attention_devices"])
+        self.assertEqual(158, fleet["good_devices"])  # 153 ETH + 2 UFM + 3 link switches
+
+        # 3c: ETH validation `Down` rows with `MISSING_INTERFACE` / `MISSING_DEVICE` / `UNVERIFIED*` -> `severity == 3`,
+        #     while confirmed physical `DOWN` keeps `severity == 2`:
+        eth_hdrs = ["ID", "SU/POD", "Link Type", "Status", "Device A", "Interface A", "A Oper", "Expected Device B", "Expected Interface B", "Detail", "Source Ref"]
+        down_rows = [
+            *[
+                [
+                    str(1000 + i), "SU1", "SW-HOST",
+                    ("MISSING_INTERFACE" if i % 3 == 0 else ("MISSING_DEVICE" if i % 3 == 1 else "UNVERIFIED_MISSING_INTERFACE")),
+                    f"oob-{i:02d}", "swp1", "-", f"srv-{i:02d}", "eth0", "interface not found in snapshot", f"DOT:{i}",
+                ]
+                for i in range(30)
+            ],
+            *[
+                [str(2000 + j), "SU1", "SW-HOST", "DOWN", f"oob-dn-{j:02d}", "swp2", "down", f"srv-dn-{j:02d}", "eth0", "CONFIRMED_DOWN", f"DOT:D{j}"]
+                for j in range(10)
+            ],
+        ]
+        eth_topo = {
+            "path": None, "source": "eth.xlsx", "generated": "2026-12-25 08:00:00", "result": "FAIL",
+            "counts": {"Matching": 0, "Loose_Matching": 0, "Miswired": 0, "Down": 40, "Undefined": 0},
+            "down_subcounts": {"CONFIRMED_DOWN": 10, "UNVERIFIED_MISSING_INTERFACE": 30, "UNKNOWN_DOWN_SUBSTATUS": 0},
+            "sections": [{"label": "Down", "sheet": "Down_Links", "headers": eth_hdrs, "rows": down_rows}],
+        }
+        val_bundle, val_metrics = dbs.build_validation_domain_bundle_v1(
+            "eth_val", eth_topo, project="p1", scope="prod", network="ethernet",
+            row_env_fn=lambda _r: "production", row_sort_key_fn=lambda r, _h: str(r[0]), ascii_fn=str,
+        )
+        sevs = val_bundle["rows"]["severity"]
+        self.assertEqual(30, sum(1 for s in sevs if s == hc.SEVERITY_UNVERIFIED))
+        self.assertEqual(10, sum(1 for s in sevs if s == hc.SEVERITY_PROBLEM))
+        self.assertEqual(30, val_metrics["unverified"])
+        self.assertEqual(10, val_metrics["attention"])
+
+    def test_r27_4_3_and_6_real_receipts_config_backup_offline_partial_null_success_and_4point_lock_timings(self) -> None:
+        import fcntl
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="r27-receipts-lock-", dir=_temp_root_dir()) as td:
+            base = Path(td)
+            mon_dir = base / "http-root/monitor"
+            proj_dir = base / "http-root/DAY0-Prepare/proj-r27"
+            tpl_dir = ROOT / "monitor/templates"
+            for sub in (
+                proj_dir / "99-output-monitor/ethernet/eth-info",
+                proj_dir / "99-output-monitor/infiniband/ib-info",
+                proj_dir / "99-output-monitor/infiniband/ufm-info",
+                proj_dir / "99-output-monitor/nvlink/nvsw-info",
+                proj_dir / "99-output-p2p",
+                proj_dir / "99-output-ztp",
+                mon_dir / "status",
+            ):
+                sub.mkdir(parents=True, exist_ok=True)
+            gfile = proj_dir / "01-global.yaml"
+            dcsv = proj_dir / "02-devices_config.csv"
+            gfile.write_text("common:\n  switch:\n    ber-threshold: 1.5e-12\n", encoding="utf-8")
+            dcsv.write_text("hostname,type,eth0_ip\noob-sw01,eth,10.0.0.1\nnvl-sw01,nvl,10.0.1.1\nnvl-sw02,nvl,10.0.1.2\n", encoding="utf-8")
+            # Create one offline archive (20261225-0821) while `nvl-sw02` is missing -> first `partial`!
+            import io as _io
+            import tarfile as _tarfile
+            tar_p = proj_dir / "99-output-monitor/nvlink/nvsw-info/20261225-0821.tar.gz"
+            with _tarfile.open(tar_p, "w:gz") as tf:
+                raw_i = b"Switch Type: NVLINK\n"
+                ti = _tarfile.TarInfo("nvl-sw01.info")
+                ti.size = len(raw_i)
+                tf.addfile(ti, _io.BytesIO(raw_i))
+
+            sw_rollups = [
+                hc.rollup_device_health(hostname="oob-sw01", disposition="ok", link_applicable=False, online=True, raw_health="OK"),
+                hc.rollup_device_health(hostname="nvl-sw01", disposition="ok", link_applicable=True, online=True, raw_health="OK", measured_ports=1),
+                hc.rollup_device_health(hostname="nvl-sw02", disposition="due_but_missing", dev_qual_bits=hc.DEV_QUAL_UNVERIFIED_ZERO_PORT, link_applicable=True, online=True, raw_health="missing", measured_ports=0),
+            ]
+            nvl_meta = {
+                "front_headers": ["Hostname", "Interface", "State"], "cong_headers": [], "diff_headers": [],
+                "export_headers": ["Hostname", "Interface", "State"], "total_ports": 1,
+                "unverified_device_count": 1, "snapshot_lineage_sha256": "a" * 64, "link_dependency_sha256": "b" * 64,
+                "bundle_device_records": [
+                    {"hostname": "nvl-sw01", "environment": "production", "su_rack": "R1", "uptime": "1d", "disposition": "ok", "dev_qual_bits": 0, "verdict": 0, "problem_ports": 0, "warning_ports": 0, "good_up_ports": 1, "unused_down_ports": 0, "port_offset": 0, "port_count": 1, "link_group_all_good": True},
+                    {"hostname": "nvl-sw02", "environment": "production", "su_rack": "R1", "uptime": "-", "disposition": "due_but_missing", "dev_qual_bits": hc.DEV_QUAL_UNVERIFIED_ZERO_PORT, "verdict": 3, "problem_ports": 0, "warning_ports": 0, "good_up_ports": 0, "unused_down_ports": 0, "port_offset": 1, "port_count": 0, "link_group_all_good": False},
+                ],
+                "bundle_port_records": [
+                    {"dev_idx": 0, "orig_idx": 0, "port": "acp1", "oper": "up", "is_unused": False, "signal": "N", "optical_evidence": "", "ber": "1E-254", "ber_state": 0, "err": "0", "flap": "0", "temp": "-", "obs_override": "", "cong_cols": [], "delta_cols": [], "ufm_unhealthy": False, "ufm_cond": "", "severity": 0, "reason_bits": 0, "tone_bits": 0, "is_new": False},
+                ],
+                "inventory_match": {"verified": True, "matched_csv_devices": 1, "planned_devices": 2},
+            }
+            empty_topo = {"path": None, "source": "(No Data)", "generated": "-", "result": "NO DATA", "counts": {}, "sections": []}
+            empty_diag = {"path": None, "href": "", "source": "(No Data)", "modified": "-"}
+            shell_html = '<!DOCTYPE html><html><head><title>T</title></head><body></body></html>'
+
+            def _run_pub(ber_val: str = "1.5e-12"):
+                return dbs.assemble_and_publish_monitor_snapshot(
+                    monitor_dir=mon_dir, project_dir=proj_dir, project_name="proj-r27", scope="prod",
+                    templates_dir=tpl_dir, base_shell_html=shell_html, config_warnings=[],
+                    ztp_status={"available": False, "counts": {}, "devices": []}, bringup_progress=None,
+                    xlsx_payload={"headers": ["Hostname"], "rows": [["oob-sw01"]]},
+                    switch_device_rollups=sw_rollups, link_meta_bundle={"nvl": nvl_meta},
+                    spx_obs_at=None, ibl_obs_at=None, nvl_obs_at="2026-12-25 08:21:00",
+                    ethernet_topology=empty_topo, infiniband_topology=empty_topo,
+                    ethernet_diagram=empty_diag, air_diagram=empty_diag,
+                    global_file=gfile, devices_csv=dcsv, p2p_output_dir=proj_dir / "99-output-p2p",
+                    ztp_status_dir=proj_dir / "99-output-ztp",
+                    eth_info_dir=proj_dir / "99-output-monitor/ethernet/eth-info",
+                    ib_info_dir=proj_dir / "99-output-monitor/infiniband/ib-info",
+                    nv_info_dir=proj_dir / "99-output-monitor/nvlink/nvsw-info",
+                    ufm_info_dir=proj_dir / "99-output-monitor/infiniband/ufm-info",
+                    ber_threshold=ber_val, row_env_fn=lambda _r: "production",
+                    row_sort_key_fn=lambda r, _h: str(r), ascii_fn=str,
+                )
+
+            # 1) Offline first `partial` (no receipt): `observed_at` kept, `last_success_at` MUST be `None`!
+            out1, _, _ = _run_pub("1.5e-12")
+            self.assertEqual("published", out1.outcome)
+            sum1 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual("2026-12-25 08:21:00", sum1["domains"]["nvl"]["observed_at"])
+            self.assertEqual("partial", sum1["sources"]["link"]["status"])
+            self.assertEqual(1, sum1["sources"]["link"]["attempt_seq"])
+            self.assertEqual(0, sum1["sources"]["link"]["published_seq"])
+            self.assertEqual(1, sum1["sources"]["link"]["effective_observed_seq"])
+            self.assertEqual("2026-12-25T08:21:00Z", sum1["sources"]["link"]["last_attempt_at"])
+            self.assertIsNone(sum1["sources"]["link"]["last_success_at"])
+            self.assertIsNone(sum1["sources"]["device"]["last_success_at"])
+            self.assertEqual(0, sum1["sources"]["config"]["attempt_seq"])
+
+            # 2) Re-running & changing `01-global.yaml` threshold MUST NOT increment `attempt_seq`!
+            gfile.write_text("common:\n  switch:\n    ber-threshold: 1.0e-10\n", encoding="utf-8")
+            _run_pub("1.0e-10")
+            sum2 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(1, sum2["sources"]["link"]["attempt_seq"])
+            self.assertEqual(1, sum2["sources"]["device"]["attempt_seq"])
+            self.assertIsNone(sum2["sources"]["link"]["last_success_at"])
+
+            # 3) Wire real `collection-v2` cycle receipt + `yaml-backup.status.json` + verified `99-output-backup` `startup.yaml` batch:
+            pk = hashlib.sha256(str(proj_dir.resolve()).encode("utf-8")).hexdigest()
+            rec_dir = mon_dir / "status/collection-cycles" / pk / "prod/switch_collection/records"
+            art_dir = mon_dir / "status/collection-cycles" / pk / "prod/switch_collection/artifacts/00000000000000000003/ethernet-prod"
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            art_dir.mkdir(parents=True, exist_ok=True)
+            (rec_dir / "00000000000000000003.start.json").write_text(json.dumps({"schema_version": 1, "kind": "start", "sequence": 3}), encoding="utf-8")
+            (rec_dir / "00000000000000000003.completion.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "kind": "completion", "outcome": "cycle_completed",
+                    "run_result": {"state": "success", "category": "device", "started_at": "2026-12-25T09:00:00Z", "finished_at": "2026-12-25T09:02:00Z"},
+                }),
+                encoding="utf-8",
+            )
+            (art_dir / "evidence-manifest.json").write_text(
+                json.dumps({"category": "device", "roles": [{"role": "info_archive", "state": "present", "sha256": "f" * 64}]}),
+                encoding="utf-8",
+            )
+            # Make all devices measured so `device` is full `"ok"`:
+            sw_rollups[2] = hc.rollup_device_health(hostname="nvl-sw02", disposition="ok", link_applicable=True, online=True, raw_health="OK", measured_ports=1)
+
+            bak_batch = proj_dir / "99-output-backup/20261225_0915-prod-backup"
+            (bak_batch / "eth").mkdir(parents=True, exist_ok=True)
+            (bak_batch / "collection.json").write_text(
+                json.dumps({"schema_version": 1, "environment": "prod", "collector": "yaml-collect.py", "collected_at": "2026-12-25T09:15:00Z", "planned_device_count": 1}),
+                encoding="utf-8",
+            )
+            (bak_batch / "eth/oob-sw01.yaml").write_text("- set:\n    system:\n      hostname: oob-sw01\n", encoding="utf-8")
+            # Invalid UTF-8 file (`0xff`) in backup dir must be ignored, never crashing or poisoning valid YAML:
+            (bak_batch / "eth/corrupt.yaml").write_bytes(b"\xff\xfebad")
+            (mon_dir / "status/yaml-backup.status.json").write_text(
+                json.dumps({"state": "success", "started_at": "2026-12-25T09:14:00Z", "finished_at": "2026-12-25T09:15:30Z", "last_success_at": "2026-12-25T09:15:30Z", "sequence": 2}),
+                encoding="utf-8",
+            )
+
+            _run_pub("1.0e-10")
+            sum3 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(3, sum3["sources"]["device"]["attempt_seq"])
+            self.assertEqual(3, sum3["sources"]["device"]["published_seq"])
+            self.assertEqual("ok", sum3["sources"]["device"]["status"])
+            self.assertEqual("2026-12-25T09:02:00Z", sum3["sources"]["device"]["last_success_at"])
+            self.assertEqual(2, sum3["sources"]["config"]["attempt_seq"])
+            self.assertEqual(2, sum3["sources"]["config"]["published_seq"])
+            self.assertEqual("ok", sum3["sources"]["config"]["status"])
+            self.assertEqual("yaml-collect.py:startup.yaml", sum3["sources"]["config"]["collector"])
+            self.assertEqual("2026-12-25T09:15:30Z", sum3["sources"]["config"]["last_success_at"])
+            self.assertRegex(str(sum3["sources"]["config"]["receipt_sha256"]), r"^[0-9a-f]{64}$")
+
+            # Re-run again with unchanged receipts -> neither `device`, `link`, nor `config` increments `attempt_seq`!
+            _run_pub("1.0e-10")
+            sum4 = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(3, sum4["sources"]["device"]["attempt_seq"])
+            self.assertEqual(1, sum4["sources"]["link"]["attempt_seq"])
+            self.assertEqual(2, sum4["sources"]["config"]["attempt_seq"])
+
+            # 4) Separate 4-point monotonic `lock_wait_ms`, `lock_hold_ms`, and `publish_total_ms` under real `flock` contention:
+            lock_file = mon_dir / ".summary-publish.lock"
+            peer_ready = threading.Event()
+
+            def _hold_lock_briefly() -> None:
+                fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o660)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    peer_ready.set()
+                    time.sleep(0.14)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+
+            holder = threading.Thread(target=_hold_lock_briefly)
+            holder.start()
+            self.assertTrue(peer_ready.wait(timeout=5.0))
+            try:
+                ident_now = dbs.read_active_identity(mon_dir)
+                assert ident_now is not None
+                contended_out = dbs.publish_domain_updates_locked(
+                    mon_dir,
+                    project_dir=proj_dir,
+                    bound_identity=ident_now,
+                    owned_sources={"device": {"attempt_seq": 4, "published_seq": 4, "effective_observed_seq": 4, "status": "ok"}},
+                )
+            finally:
+                holder.join(timeout=5.0)
+            self.assertEqual("published", contended_out.outcome)
+            self.assertGreaterEqual(contended_out.lock_wait_ms, 90)
+            self.assertLess(contended_out.lock_hold_ms, contended_out.lock_wait_ms)
+            self.assertGreaterEqual(contended_out.publish_total_ms, contended_out.lock_wait_ms + contended_out.lock_hold_ms)
+
+
 if __name__ == "__main__":
     unittest.main()
