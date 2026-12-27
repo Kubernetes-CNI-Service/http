@@ -79,9 +79,9 @@ PINS = {
     # 2026-12-20 v3.1.23 D-03: re-pinned after lazy fail-open exec_trace CLI activation hook in ztp/backup/yaml-collect.py;
     # 2026-12-23 v3.1.24 WT-24-1D: re-pinned after 64-worker SSH merge, 64 MiB startup.yaml cap, and sudo -n first;
     # 2026-12-23 v3.1.24 R22-C: re-pinned after mixed-sudo retry guard and strict UTF-8 startup.yaml integrity check;
-    # 2026-12-25 v3.1.25 WT-25-1C: re-pinned after RAM credential_version halt, empty-pw guard, and R25-28 identity projection;
+    # 2026-12-25 v3.1.25 WT-25-1C/R28: re-pinned after RAM credential_version halt, empty-pw guard, and R25-28 identity projection;
     # the bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
-    SOURCE: "2441f60785773f80ad9fad51736e5a07b077d281b1ea526c39ffafd00a5cdb5a",
+    SOURCE: "e65359ba09bbec223063cfc4914a62120864e56a7e5fbee26b1e3dd7b7dbd938",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",

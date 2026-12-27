@@ -4732,13 +4732,20 @@ class BackupAuthenticationContractTests(unittest.TestCase):
                         side_effect=scan_record,
                     ) as scan, \
                     mock.patch.object(self.backup, "_run_ssh", side_effect=fake_run):
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    results = list(executor.map(
-                        lambda device: self.backup.collect_device(
-                            device, str(output), self.SECRET, "", "",
-                        ),
-                        devices,
-                    ))
+                # R25-21 single-flights only the unverified first probe per platform;
+                # once verified, concurrent same-platform workers hold simultaneous FIFOs.
+                self.backup.reset_platform_auth_state()
+                self.backup.mark_platform_password_verified("eth", password=self.SECRET)
+                try:
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        results = list(executor.map(
+                            lambda device: self.backup.collect_device(
+                                device, str(output), self.SECRET, "", "",
+                            ),
+                            devices,
+                        ))
+                finally:
+                    self.backup.reset_platform_auth_state()
             self.assertTrue(all(result is not None for _, result in results))
             self.assertEqual(2, len(simultaneous))
             self.assertEqual(2, scan.call_count)
