@@ -70,6 +70,7 @@ class UfmPartialNoticeWorkflowTest(UfmCronCase):
         workbook = self.root / "fixture-report.xlsx"
         book = xlsxwriter.Workbook(str(workbook))
         book.add_worksheet("Summary").write(0, 0, "Item")
+        book.add_worksheet("Down_Links").write_row(0, 0, ("NodeGUID", "PortNumber"))
         book.close()
         (self.root / "tools/ibdiagnet-analyze-tool/analyze.py").write_text(
             f"WORKBOOK = {str(workbook)!r}\n" + ANALYZER, encoding="utf-8")

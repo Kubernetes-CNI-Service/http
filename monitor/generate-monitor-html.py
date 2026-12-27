@@ -7483,11 +7483,12 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         ztp_status["devices"] = ztp_report_devices(
             ztp_status.get("devices", []), excluded_monitor_hostnames,
         )
-    eff_proj_dir, eff_proj_name = domain_bundle_store.resolve_bound_project_context(BASE_DIR, DEVICES_CSV, ztp_status)
+    eff_mon_dir = OUTPUT.parent if OUTPUT.name == "monitor.html" else (OUTPUT.parent / ".monitor-bundle-stage")
+    eff_proj_dir, eff_proj_name = domain_bundle_store.resolve_bound_project_context(eff_mon_dir, DEVICES_CSV, ztp_status)
     cache_dir = (
         (eff_proj_dir / "99-output-monitor" / ".html-cache" / scope)
-        if eff_proj_dir != BASE_DIR
-        else (BASE_DIR / ".html-cache" / scope)
+        if eff_proj_dir != eff_mon_dir
+        else (eff_mon_dir / ".html-cache" / scope)
     )
     _ACTIVE_L1_CACHE = domain_bundle_store.VerifiedSnapshotHtmlCache(cache_dir)
     if ztp_status.get("available"):
@@ -8001,7 +8002,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     if selected_inventory is not None:
         recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
 
-    eff_mon_dir = OUTPUT.parent if OUTPUT.name == "monitor.html" else BASE_DIR
+    eff_mon_dir = OUTPUT.parent if OUTPUT.name == "monitor.html" else (OUTPUT.parent / ".monitor-bundle-stage")
     xlsx_for_bundle = build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=scope, plans=planned_ports)
     sw_rollups = _build_switch_device_rollups(
         eth_devices or {}, ib_devices or [], nv_devices or [],

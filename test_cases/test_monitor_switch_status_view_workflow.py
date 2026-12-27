@@ -306,6 +306,7 @@ class SwitchStatusV5Workflow(unittest.TestCase):
         paths = C4.page_paths(page, project)
         paths["P2P_INPUT_LINK"] = project / "p2p.xlsx"
         page_lock = paths["GENERATION_LOCK"]
+        summary_lock = paths["BASE_DIR"] / ".summary-publish.lock"
         real_flock = page.fcntl.flock
         real_spec = importlib.util.spec_from_file_location
         real_generation_lock = page.generation_lock
@@ -313,11 +314,13 @@ class SwitchStatusV5Workflow(unittest.TestCase):
         unexpected = []
 
         def page_lock_only(fd, operation):
-            status, expected = os.fstat(fd), page_lock.stat()
-            if (status.st_dev, status.st_ino) != (expected.st_dev, expected.st_ino):
+            status = os.fstat(fd)
+            allowed_locks = [p.stat() for p in (page_lock, summary_lock) if p.exists()]
+            if not any((status.st_dev, status.st_ino) == (exp.st_dev, exp.st_ino) for exp in allowed_locks):
                 unexpected.append("other lock")
                 self.fail("manual refresh tried to acquire or release a non-page lock")
-            lock_operations.append(operation)
+            if (status.st_dev, status.st_ino) == (page_lock.stat().st_dev, page_lock.stat().st_ino):
+                lock_operations.append(operation)
             return real_flock(fd, operation)
 
         def deny_converter_load(name, location=None, *args, **kwargs):

@@ -62,17 +62,17 @@ for _p in (str(HTTP_ROOT), str(SCRIPT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from tools import hostname_ranges
+
 if __package__:
     from . import device_identity
     from . import devices_csv
     from . import generation_report
-    from . import hostname_ranges
     from . import project_contract
 else:
     import device_identity  # type: ignore[no-redef]
     import devices_csv  # type: ignore[no-redef]
     import generation_report  # type: ignore[no-redef]
-    import hostname_ranges  # type: ignore[no-redef]
     import project_contract  # type: ignore[no-redef]
 
 

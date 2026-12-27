@@ -4478,13 +4478,8 @@ def capture_worker_dispatch_identities(
     target_list = list(hostnames) if isinstance(hostnames, (list, tuple, set, frozenset)) else None
     if target_list == []:
         return None
-    has_real_release = os.path.lexists(proj_path / "99-output-ztp/current")
-    if not has_real_release and os.path.lexists(proj_path / "99-output-ztp/current-release.json"):
-        try:
-            rel_doc = json.loads((proj_path / "99-output-ztp/current-release.json").read_text(encoding="utf-8"))
-            has_real_release = isinstance(rel_doc, dict) and "inputs" in rel_doc
-        except Exception:
-            has_real_release = True
+    current_dir = proj_path / "99-output-ztp/current"
+    has_real_release = os.path.lexists(current_dir) and (current_dir / "inputs/02-devices_config.csv").is_file()
     if has_real_release:
         return capture_dispatched_device_identities(proj_path, target_list)
     try:
@@ -7309,7 +7304,7 @@ def main() -> int:
                 except (OSError, ValueError, TypeError):
                     time.sleep(min(wait_slice, 0.25))
             else:
-                time.sleep(wait_slice)
+                time.sleep(max(args.poll, 1))
     finally:
         _clear_all_ram_passwords()
         if auto_schedule_contract is not None and _AUTO_SCHEDULE_STATE is not None:

@@ -5695,8 +5695,9 @@ class CollectorRun:
                     self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
                 self.switch_status("ib", self.ib_info_archive, self.planned_devices)
                 self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
-            if self.ufm_candidates and (self.category == "all" or self.ufm_info_archive):
-                self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
+            if self.ufm_candidates:
+                if self.category == "all" or self.ufm_info_archive:
+                    self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
 
         if self.eth_archive:
             eth_reports = self.base / "99-output-p2p"

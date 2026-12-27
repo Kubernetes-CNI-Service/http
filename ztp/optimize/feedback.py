@@ -253,7 +253,9 @@ def _read_backup_yaml_bytes(path):
         raise _backup_identity_mismatch() from None
 
 
-_NVUE_COLON_KEY_RE = re.compile(r"^[+-]?[0-9][0-9.]*(?::[0-9]+)+$")
+_NVUE_COLON_KEY_RE = re.compile(
+    r"^[+-]?(?:[6-9][0-9]|[1-9][0-9]{2,}|\d{1,3}(?:\.\d{1,3}){3}):[0-9]+$"
+)
 
 
 class _NvueConfigSafeLoader(MacStringSafeLoader):

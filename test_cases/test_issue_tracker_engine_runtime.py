@@ -76,14 +76,20 @@ class CronEngineSelectionTests(unittest.TestCase):
         fake.chmod(0o755)
         self.sync = self.base / "monitor/issue-tracker/issue-tracker-sync.py"
         self.sync.parent.mkdir(parents=True, exist_ok=True)
-        self.sync.write_text("# placeholder\n", encoding="utf-8")
+        self.sync.write_text(
+            "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['TEST_ARGS']).write_text("
+            "'\\n'.join([__file__, *sys.argv[1:]]) + '\\n', encoding='utf-8')\n"
+            "raise SystemExit(int(os.environ.get('FAKE_RC', '0')))\n",
+            encoding="utf-8",
+        )
         (self.base / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
         self.container = self.base / "image/venv/bin/python"
 
     def tearDown(self):
         self.temporary.cleanup()
 
-    def run_function(self, home=None, rc=0, domains=("eth",)) -> tuple:
+    def _exec_driver(self, home=None, rc=0, domains=("eth",)) -> subprocess.CompletedProcess:
         driver = (
             "import importlib.util, os, sys\n"
             "from pathlib import Path\n"
@@ -108,18 +114,28 @@ class CronEngineSelectionTests(unittest.TestCase):
                "TEST_LOG": str(self.base / "log"), "FAKE_RC": str(rc)}
         if home is not None:
             env["HOME"] = str(home)
-        for stale in ("args.all", "log"):
+        for stale in ("args", "args.all", "log"):
             (self.base / stale).unlink(missing_ok=True)
-        result = subprocess.run(
+        return subprocess.run(
             [sys.executable, "-B", "-c", driver, str(COLLECTOR_PY), str(self.base), str(self.container), *domains],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
         )
+
+    def run_function(self, home=None, rc=0, domains=("eth",)) -> tuple:
+        result = self._exec_driver(home=home, rc=rc, domains=domains)
         self.assertEqual(0, result.returncode, result.stderr)
         args = (self.base / "args").read_text(encoding="utf-8").splitlines()
         log = (self.base / "log").read_text(encoding="utf-8")
         every = (self.base / "args.all").read_text(encoding="utf-8").splitlines()
         self.engines = [every[index + 1] for index, value in enumerate(every) if value == "--engine-python"]
         return args[args.index("--engine-python") + 1], args, log
+
+    def assert_refused_fail_closed(self, home=None, domains=("eth",)) -> str:
+        result = self._exec_driver(home=home, domains=domains)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("InterpreterIdentityError", result.stderr)
+        self.assertFalse((self.base / "args").exists())
+        return result.stderr
 
     def make_executable(self, path: Path, mode: int = 0o755) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +144,7 @@ class CronEngineSelectionTests(unittest.TestCase):
         return path
 
     def test_container_venv_wins_then_the_users_cabletracker_venv_then_python3(self):
+        resolved_self = str(Path(sys.executable).resolve())
         home = self.base / "home"
         user_python = self.make_executable(home / ".venvs/http/cabletracker/bin/python")
         self.make_executable(self.container)
@@ -138,15 +155,15 @@ class CronEngineSelectionTests(unittest.TestCase):
         self.assertEqual([str(self.sync), "--only", "eth", "--engine-python", str(user_python)], args)
         self.assertIn("[ISSUE-TRACKER] eth: done", log)
         user_python.chmod(0o644)
-        self.assertEqual("python3", self.run_function(home)[0])
+        self.assertIn("not executable", self.assert_refused_fail_closed(home))
         user_python.chmod(0o755)
-        self.assertEqual("python3", self.run_function(None)[0])
-        self.assertEqual("python3", self.run_function(self.base / "nobody")[0])
+        self.assertEqual(resolved_self, self.run_function(None)[0])
+        self.assertEqual(resolved_self, self.run_function(self.base / "nobody")[0])
 
     def test_user_venv_is_used_only_when_nobody_else_can_change_it(self):
-        """S1/S2: from ~/.venvs down to the resolved interpreter, every component must belong to this
-        uid or root and must not be group/other writable, and no directory may be a symlink; otherwise
-        python3 is used and the reason is logged once per cron run (eth and ib share it)."""
+        """R25-07 fail-closed: from ~/.venvs down to the resolved interpreter, every component must belong
+        to a trusted uid and must not be group/other writable, and no directory may be a symlink; otherwise
+        InterpreterIdentityError aborts before spawning sync (never falling back to bare PATH python3)."""
         home = self.base / "home"
         venv = home / ".venvs/http/cabletracker"
         user_python = self.make_executable(venv / "bin/python")
@@ -166,35 +183,33 @@ class CronEngineSelectionTests(unittest.TestCase):
             with self.subTest(case=label):
                 path.chmod(mode)
                 try:
-                    _chosen, _args, log = self.run_function(home, domains=both)
+                    err = self.assert_refused_fail_closed(home, domains=both)
                 finally:
                     path.chmod(0o755)
-                self.assertEqual(["python3", "python3"], self.engines)
-                warnings = [line for line in log.splitlines() if "not using" in line]
-                self.assertEqual(1, len(warnings), log)
-                self.assertIn(str(user_python), warnings[0])
-                self.assertIn("python3", warnings[0])
+                self.assertIn("writable", err)
 
         # A symlinked directory component is refused even when its target looks safe.
         real = self.base / "elsewhere/cabletracker"
         real.parent.mkdir(parents=True)
         venv.rename(real)
         venv.symlink_to(real)
-        self.run_function(home, domains=both)
-        self.assertEqual(["python3", "python3"], self.engines)
-        venv.unlink()
-        real.rename(venv)
+        try:
+            err = self.assert_refused_fail_closed(home, domains=both)
+            self.assertIn("symlink", err)
+        finally:
+            venv.unlink()
+            real.rename(venv)
 
         # bin/python may be a symlink (a real venv's is) when what it resolves to is safe:
         # a root-owned interpreter in a root-owned directory is accepted ...
         user_python.unlink()
         user_python.symlink_to("/bin/sh")
         self.assertEqual(str(user_python), self.run_function(home)[0])
-        # ... a group-writable target is not.
+        # ... a group-writable target is refused fail-closed.
         target = self.make_executable(self.base / "tools/python", mode=0o775)
         user_python.unlink()
         user_python.symlink_to(target)
-        self.assertEqual("python3", self.run_function(home)[0])
+        self.assertIn("writable", self.assert_refused_fail_closed(home))
 
     def test_exit_codes_keep_their_log_lines(self):
         for rc, line in ((75, "another sync is running; skipped"), (1, "WARNING: eth sync exited 1")):

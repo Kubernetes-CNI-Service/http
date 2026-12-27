@@ -17802,12 +17802,30 @@ def main(
                 project, deployment_scope, identity=load_identity,
             )
             failure_phase = "推进共享监控根发布身份纪元 activation_epoch"
-            _advance_shared_monitor_publication_identity(
-                HTTP_ROOT / "monitor",
-                project_name=project.name,
-                scope=deployment_scope,
-                identity=load_identity,
+            eff_http_root = (
+                HERE.parent
+                if HERE != Path(__file__).resolve().parent
+                else HTTP_ROOT
             )
+            active_ptr = eff_http_root / "DAY0-Prepare/activate-project"
+            try:
+                resolved_proj = project.resolve()
+                is_bound_to_root = resolved_proj.is_relative_to(eff_http_root.resolve())
+            except OSError:
+                resolved_proj = project
+                is_bound_to_root = False
+            if not is_bound_to_root and os.path.lexists(active_ptr):
+                try:
+                    is_bound_to_root = active_ptr.resolve(strict=True) == resolved_proj
+                except OSError:
+                    is_bound_to_root = False
+            if is_bound_to_root and (eff_http_root / "monitor").is_dir():
+                _advance_shared_monitor_publication_identity(
+                    eff_http_root / "monitor",
+                    project_name=project.name,
+                    scope=deployment_scope,
+                    identity=load_identity,
+                )
 
         if dhcp_candidate_dir is not None and release_committed and not args.dry_run:
             # Only after the commit: TEST's runtime rollback receipts bind the flat DHCP

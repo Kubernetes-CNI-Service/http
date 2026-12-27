@@ -1277,7 +1277,15 @@ def main():
     else:
         fields = parse_qs(body_text, keep_blank_values=True)
         actions = fields.get("action", [])
-        action = actions[0] if len(actions) == 1 else None
+        if len(actions) != 1 or actions[0] not in {
+            "collect", "yaml_backup",
+            "continuous_collection_start", "continuous_collection_stop",
+            "continuous_backup_start", "continuous_backup_stop",
+            *NEW_AUTO_ACTIONS,
+        }:
+            respond({"error": "unsupported collection action", "confirmed": False}, "400 Bad Request")
+            return
+        action = actions[0]
 
     if action not in (NEW_AUTO_ACTIONS | LEGACY_ACTIONS):
         respond({"error": "unsupported collection action", "confirmed": False}, "400 Bad Request")
