@@ -616,6 +616,300 @@ class V3125NormalizerAndProjectionLayerTests(unittest.TestCase):
                 cached = nvue_json_normalizer.load_or_build_fact_cache(proj2, "prod", check_arch)
                 self.assertTrue(cached.cache_hit, f"expected post-collect fact-cache hit for {check_arch.name}")
 
+    def test_r29_05_system_version_product_release_all_formats_conflicts_cache_upgrade_and_lossless_projection(self) -> None:
+        """Codex R29-05: 3-fabric `product-release -> os_version`, JSON operational shapes, conflicts, cache upgrade & projection parity."""
+        eth_info = (
+            "====================================================\n"
+            "Device:       eth-spx-leaf004\n"
+            "Switch Type:  ETH (SN5610)\n"
+            "Collect Time: 2026-12-22 20:19:54\n"
+            "====================================================\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform\n"
+            "####################################################\n"
+            "               operational                                       \n"
+            "-------------  --------------------------------------------------\n"
+            "part-number    920-9N42F-00RI-3C1                                \n"
+            "serial-number  MT2634600ETH                                      \n"
+            "asic-model     Spectrum-4                                        \n"
+            "system-type    SN5610                                            \n\n"
+            "####################################################\n"
+            "# Execute Command: nv show system version\n"
+            "####################################################\n"
+            "                 operational                 \n"
+            "---------------  ----------------------------\n"
+            "onie             2025.05-5.3.0017-115200     \n"
+            "kernel           6.1.0-cl-1-amd64            \n"
+            "base-os          Debian GNU/Linux 12.15      \n"
+            "product-release  5.18.1                      \n"
+            "image                                        \n"
+            "  build-id       5.18.1.0013                 \n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform transceiver detail\n"
+            "####################################################\n"
+            "swp1:\n"
+            "  cable-type                : Optical module\n"
+            "  status                    : Inserted\n"
+            "  vendor-name               : NVIDIA\n"
+            "  vendor-pn                 : MMS4X00-NM-T\n"
+            "  vendor-sn                 : MT2633DM0001\n"
+            "  temperature:\n"
+            "    temperature             : 43.50 C\n"
+            "    high-alarm-threshold    : 80.00 C\n"
+            "    low-alarm-threshold     : -10.00 C\n"
+            "    high-warning-threshold  : 70.00 C\n"
+            "    low-warning-threshold   : 0.00 C\n"
+            "  voltage:\n"
+            "    voltage                 : 3.30 V\n"
+            "    high-alarm-threshold    : 3.50 V\n"
+            "    low-alarm-threshold     : 3.10 V\n"
+            "  channel:\n"
+            "    channel-1:\n"
+            "      rx-power:\n"
+            "        power                 : 0.00 mW / -inf dBm\n"
+            "        high-alarm-threshold  : 7.00 dBm\n"
+            "        low-alarm-threshold   : -9.90 dBm\n"
+            "        high-warning-threshold: 4.50 dBm\n"
+            "        low-warning-threshold : -5.90 dBm\n"
+            "      tx-power:\n"
+            "        power                 : 1.30 mW / 1.14 dBm\n"
+            "        high-alarm-threshold  : 7.00 dBm\n"
+            "        low-alarm-threshold   : -6.90 dBm\n"
+            "      tx-bias-current:\n"
+            "        current               : 318.0 mA\n"
+            "        high-alarm-threshold  : 500.0 mA\n"
+            "        low-alarm-threshold   : 100.0 mA\n"
+            "    rx-los        : True\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show interface\n"
+            "####################################################\n"
+            "Interface       Admin Status  Oper Status  Speed  MTU   Type  Remote Host      Remote Port  Summary\n"
+            "--------------  ------------  -----------  -----  ----  ----  ---------------  -----------  -------\n"
+            "swp1s0          up            down         400G   9216  swp   gpu-synth-01     eth0         \n\n"
+            "####################################################\n"
+            "# Execute Command: lldpcli -f json show neighbors details\n"
+            "####################################################\n"
+            + json.dumps({
+                "lldp": {
+                    "interface": [
+                        {"swp1s0": {"chassis": {"gpu-synth-01": {"id": {"type": "mac", "value": "02:11:22:33:44:55"}, "descr": "Ubuntu", "mgmt-ip": ["192.0.2.55"]}}, "port": {"id": {"type": "ifname", "value": "eth0"}}, "rid": "1"}},
+                        {"swp1s0": {"chassis": {"dpu-synth-01": {"id": {"type": "mac", "value": "02:11:22:33:44:56"}, "descr": "BF3"}}, "port": {"id": {"type": "ifname", "value": "oob0"}}, "rid": "2"}},
+                    ]
+                }
+            })
+            + "\n\n"
+            "####################################################\n"
+            "# Execute Command: nv config show\n"
+            "####################################################\n"
+            "nv set interface swp1s0 link fec off\n"
+            "nv set vrf VRF_PROD router bgp address-family ipv4-unicast route-export to-evpn route-target 65000:9\n\n"
+            "####################################################\n"
+            "# Execute Command: bridge -j fdb show\n"
+            "####################################################\n"
+            '[{"ifname":"swp1s0","mac":"02:aa:bb:cc:00:11","vlan":101,"state":"reachable"}]\n\n'
+            "====================================================\n"
+            "# Collect complete\n"
+            "====================================================\n"
+        )
+
+        ib_info = (
+            "====================================================\n"
+            "Device:       ib-spine003.fabric.example\n"
+            "Switch Type:  IB (Q3400_RA)\n"
+            "Collect Time: 2026-12-22 09:26:36\n"
+            "====================================================\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform\n"
+            "####################################################\n"
+            "               operational                                       \n"
+            "-------------  --------------------------------------------------\n"
+            "part-number    920-9B36F-00RX-8S0                                \n"
+            "serial-number  MT2626J03IB1                                      \n"
+            "system-type    Q3400_RA                                          \n\n"
+            "####################################################\n"
+            "# Execute Command: nv show system version\n"
+            "####################################################\n"
+            "                 operational                        \n"
+            "---------------  -----------------------------------\n"
+            "base-os          NVOS Debian GNU/Linux 12 (bookworm)\n"
+            "product-release  25.03.1015                         \n"
+            "image                                               \n"
+            "  build-id       nvos-25.03.1015                    \n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform transceiver detail\n"
+            "####################################################\n"
+            "sw1:\n"
+            "  status                 : Inserted\n"
+            "  vendor-name            : NVIDIA\n"
+            "  vendor-pn              : MMS4X00-NM-T\n"
+            "  vendor-sn              : MT2632DM00IB\n"
+            "  temperature:\n"
+            "    temperature          : 29.00 C\n"
+            "    high-alarm-threshold : 80.00 C\n"
+            "  channel:\n"
+            "    channel-1:\n"
+            "      rx-power:\n"
+            "        power            : 0.00 mW / -inf dBm\n"
+            "        high-alarm-thresh: 7.00 dBm\n"
+            "        low-alarm-thresh : -9.91 dBm\n"
+            "      tx-power:\n"
+            "        power            : 1.00 mW / 0.00 dBm\n"
+            "        high-alarm-thresh: 7.00 dBm\n"
+            "        low-alarm-thresh : -6.90 dBm\n"
+            "      tx-bias-current:\n"
+            "        high-alarm-thresh: 500.00 mA\n"
+            "        low-alarm-thresh : 100.00 mA\n"
+            "      rx-los        : True\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show interface\n"
+            "####################################################\n"
+            "Interface       Admin Status  Oper Status  Speed  MTU   Type  Remote Host  Remote Port  Summary\n"
+            "--------------  ------------  -----------  -----  ----  ----  -----------  -----------  -------\n"
+            "sw1p1           up            down         800G   4096  ib    -            -            \n\n"
+            "====================================================\n"
+            "# Collect complete\n"
+            "====================================================\n"
+        )
+
+        nvl_info = (
+            "====================================================\n"
+            "Device:       nvlsw-r09-sw09\n"
+            "Switch Type:  NVLINK (N5500_LD)\n"
+            "Collect Time: 2026-12-22 09:46:17\n"
+            "====================================================\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform\n"
+            "####################################################\n"
+            "               operational                             \n"
+            "-------------  ----------------------------------------\n"
+            "part-number    920-9K33R-00MV-GS0                      \n"
+            "serial-number  MT2619602NVL                            \n"
+            "system-type    N5500_LD                                \n\n"
+            "####################################################\n"
+            "# Execute Command: nv show system version\n"
+            "####################################################\n"
+            "                 operational                        \n"
+            "---------------  -----------------------------------\n"
+            "base-os          NVOS Debian GNU/Linux 12 (bookworm)\n"
+            "product-release  25.02.4354                         \n"
+            "image                                               \n"
+            "  build-id       nvos-25.02.4354                    \n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform transceiver detail\n"
+            "####################################################\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show interface\n"
+            "####################################################\n"
+            "Interface       Admin Status  Oper Status  Speed  MTU   Type  Remote Host  Remote Port  Summary\n"
+            "--------------  ------------  -----------  -----  ----  ----  -----------  -----------  -------\n"
+            "acp1            up            up           800G   9216  nvl   -            -            \n\n"
+            "====================================================\n"
+            "# Collect complete\n"
+            "====================================================\n"
+        )
+
+        # 1) Verify ETH / IB / NVLink `.info` normalization + lossless Layer-3 projection round-trip:
+        s_eth = nvue_json_normalizer.normalize_switch_facts(eth_info)
+        self.assertEqual("5.18.1", s_eth.device["os_version"])
+        self.assertEqual("nv show system version:product-release", s_eth.device["os_version_source"])
+        self.assertEqual("SN5610", s_eth.device["platform"])
+        self.assertEqual("920-9N42F-00RI-3C1", s_eth.device["model"])
+        self.assertEqual("MT2634600ETH", s_eth.device["serial_number"])
+        self.assertEqual("cumulus", s_eth.device["os_family"])
+        x_eth = s_eth.interfaces["swp1s0"]["transceiver"]
+        self.assertEqual("MMS4X00-NM-T", x_eth["part_number"])
+        self.assertEqual("MT2633DM0001", x_eth["serial_number"])
+        self.assertEqual(80.0, x_eth["temperature_thresholds_c"]["high_alarm"])
+        self.assertEqual(70.0, x_eth["temperature_thresholds_c"]["high_warn"])
+        self.assertTrue(x_eth["native_flags"]["alarm"])
+        tx_ch = next(c for c in x_eth["channels"] if c["direction"] == "tx")
+        self.assertEqual(7.0, tx_ch["thresholds_dbm"]["high_alarm"])
+        self.assertEqual(-6.9, tx_ch["thresholds_dbm"]["low_alarm"])
+
+        rt_eth = nvue_json_normalizer.normalize_switch_facts(
+            legacy_projection_adapter.project_to_legacy_info_sections(s_eth).render_info_text(),
+            canonical_id=s_eth.device["canonical_id"],
+        )
+        self.assertEqual("5.18.1", rt_eth.device["os_version"])
+        self.assertEqual("920-9N42F-00RI-3C1", rt_eth.device["model"])
+        self.assertEqual("MT2634600ETH", rt_eth.device["serial_number"])
+        self.assertEqual(s_eth.bridge_fdb, rt_eth.bridge_fdb)
+        self.assertEqual(s_eth.config_projection_safe["vrf_route_targets_str_keys"], rt_eth.config_projection_safe["vrf_route_targets_str_keys"])
+        self.assertEqual(s_eth.config_projection_safe["port_fec_mode"], rt_eth.config_projection_safe["port_fec_mode"])
+        self.assertEqual(2, len(rt_eth.interfaces["swp1s0"]["lldp_neighbors"]))
+        self.assertTrue(rt_eth.interfaces["swp1s0"]["transceiver"]["native_flags"]["alarm"])
+        self.assertEqual("MMS4X00-NM-T", rt_eth.interfaces["swp1s0"]["transceiver"]["part_number"])
+
+        s_ib = nvue_json_normalizer.normalize_switch_facts(ib_info)
+        self.assertEqual("25.03.1015", s_ib.device["os_version"])
+        self.assertEqual("Q3400_RA", s_ib.device["platform"])
+        self.assertEqual("nvos", s_ib.device["os_family"])
+        self.assertTrue(s_ib.interfaces["sw1p1"]["transceiver"]["native_flags"]["alarm"])
+        self.assertIn("rx_los", s_ib.interfaces["sw1p1"]["transceiver"]["native_flags"]["raw_reason"])
+
+        s_nvl = nvue_json_normalizer.normalize_switch_facts(nvl_info)
+        self.assertEqual("25.02.4354", s_nvl.device["os_version"])
+        self.assertEqual("N5500_LD", s_nvl.device["platform"])
+        self.assertIn("nv show platform transceiver detail", s_nvl.collection_quality["missing_commands"])
+        self.assertFalse(s_nvl.interfaces["acp1"]["transceiver"]["present"])
+        self.assertEqual([], s_nvl.interfaces["acp1"]["transceiver"]["channels"])
+
+        # 2) Verify all `nv show system version -o json` shapes + conflict warning + missing reason:
+        for json_payload in (
+            {"product-release": "5.18.1"},
+            {"product-release": {"operational": "5.18.1"}},
+            {"operational": {"product-release": "5.18.1"}},
+            {"version-id": "5.18.1"},
+        ):
+            sj = nvue_json_normalizer.normalize_switch_facts(
+                {"nv show system version -o json": json.dumps(json_payload)},
+                canonical_id="json-ver-sw",
+            )
+            self.assertEqual("5.18.1", sj.device["os_version"], f"failed for {json_payload}")
+            self.assertEqual([], sj.collection_quality["warnings"])
+
+        s_conf = nvue_json_normalizer.normalize_switch_facts(
+            {
+                "nv show system version -o json": '{"product-release": "5.18.1"}',
+                "nv show platform -o json": '{"system-type": "SN5610", "software-version": "5.11.0"}',
+            },
+            canonical_id="conflict-sw",
+        )
+        self.assertEqual("5.18.1", s_conf.device["os_version"])
+        self.assertEqual("nv show system version -o json:product-release", s_conf.device["os_version_source"])
+        self.assertTrue(any("os_version_conflict" in w for w in s_conf.collection_quality["warnings"]))
+        self.assertEqual(2, len(s_conf.collection_quality["version_conflicts"]))
+
+        s_miss = nvue_json_normalizer.normalize_switch_facts({"nv show platform": "system-type  SN5610\n"}, canonical_id="no-ver-sw")
+        self.assertEqual("", s_miss.device["os_version"])
+        self.assertEqual("missing_system_version_command", s_miss.collection_quality["missing_fields"]["os_version"])
+
+        # 3) Verify cache version upgrade (`v3.1.25-fact-2` -> `v3.1.25-fact-3`) triggers automatic offline rebuild:
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base(), prefix="v3125-fver-upg-") as tmp:
+            proj = Path(tmp) / "proj"
+            arch = _write_tar_gz(proj / "20261227-0200-prod.tar.gz", {"eth-spx-leaf004.info": eth_info.encode("utf-8")})
+            asha = hashlib.sha256(arch.read_bytes()).hexdigest()
+            stale_v2 = nvue_json_normalizer.fact_cache_path(proj, "prod", asha, normalizer_version="v3.1.25-fact-2")
+            stale_v2.parent.mkdir(parents=True, exist_ok=True)
+            stale_v2.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "normalizer_version": "v3.1.25-fact-2",
+                    "scope": "prod",
+                    "archive_sha256": asha,
+                    "devices": {"eth-spx-leaf004": {"schema_version": 1, "normalizer_version": "v3.1.25-fact-2", "device": {"canonical_id": "eth-spx-leaf004", "os_version": ""}, "collection_quality": {}, "config_projection_safe": {}, "bridge_fdb": [], "interfaces": {}}},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(stale_v2, 0o600)
+
+            rebuilt = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", arch)
+            self.assertFalse(rebuilt.cache_hit, "stale v3.1.25-fact-2 cache must NOT hit after normalizer version upgrade!")
+            self.assertEqual("v3.1.25-fact-3", rebuilt.normalizer_version)
+            self.assertEqual("5.18.1", rebuilt.devices["eth-spx-leaf004"].device["os_version"])
+            hit_v3 = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", arch)
+            self.assertTrue(hit_v3.cache_hit)
+
 
 class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
     """Contract 2 (`R25-20`, `R25-35`, `R25-36`, Codex R26 §二.1): IB `.aports`/`.pm_agg` guards & PortGUID `Loose_Matching_Links`."""
@@ -1894,6 +2188,82 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
         self.assertEqual("inputs_mutated_during_refresh", j4["reason"])
         self.assertEqual(html_count_before_mut, len(html_calls.read_text(encoding="utf-8").splitlines()), "monitor.html must NOT be regenerated when inputs mutated mid-flight!")
         self.assertEqual(snap2_bytes, snap_path.read_bytes())
+
+        # 5) Round 5 (`R29-08`): Input mutation AFTER `generate-monitor-html.py` writes HTML/summary/bundle
+        #    but BEFORE final post-HTML snapshot gate -> returns `rc=1`, preserves `active-topology-snapshot.json`,
+        #    and explicitly flags `stale_or_mutated_during_html_refresh` (`html_published_before_abort=True`)!
+        p2p_wb_bytes_before = (proj / "p2p/fabric-v1.0.xlsx").read_bytes()
+        (repo / "monitor/generate-monitor-html.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            "OUTPUT = Path('monitor.html')\n"
+            f"def main(scope='prod', convert_p2p=False):\n"
+            f"    Path({str(html_calls)!r}).open('a', encoding='utf-8').write(scope + '\\n')\n"
+            "    OUTPUT.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    OUTPUT.write_text('<html>gen-during-html-mut</html>\\n', encoding='utf-8')\n"
+            "    (OUTPUT.parent / 'summary.json').write_text('{\"gen\":\"during-html-mut\"}\\n', encoding='utf-8')\n"
+            "    (OUTPUT.parent / 'eth_val.bin').write_bytes(b'MDB1-during-html-mut')\n"
+            "    mut_target = os.environ.get('TEST_MUTATE_DURING_HTML', '')\n"
+            "    if mut_target:\n"
+            "        p = Path(mut_target)\n"
+            "        p.write_text(p.read_text(encoding='utf-8') + '# mutated-after-html-publish\\n', encoding='utf-8')\n"
+            "if __name__ == '__main__':\n"
+            "    main()\n",
+            encoding="utf-8",
+        )
+        # Restore clean `04-host-interfaces.csv` matching a valid baseline first, then trigger late mutation:
+        (proj / "04-host-interfaces.csv").write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            "bcm,gpu01,SN01,mlx5_0,02:00:00:00:01:01,,,2026-12-25T00:05:00Z,0x4813890300222222\n",
+            encoding="utf-8",
+        )
+        html_count_before_r5 = len(html_calls.read_text(encoding="utf-8").splitlines())
+        out_buf5 = io.StringIO()
+        os.environ["TEST_MUTATE_DURING_HTML"] = str(proj / "04-host-interfaces.csv")
+        try:
+            with redirect_stdout(out_buf5), redirect_stderr(io.StringIO()):
+                rc5 = self.topo_mod.run_topology_refresh(project=proj, scope="prod", as_json=True, http_root=repo)
+        finally:
+            os.environ.pop("TEST_MUTATE_DURING_HTML", None)
+
+        self.assertEqual(1, rc5)
+        j5 = json.loads(out_buf5.getvalue())
+        self.assertFalse(j5["ok"])
+        self.assertEqual("partial_refresh_failed", j5["status"])
+        self.assertEqual("stale_or_mutated_during_html_refresh", j5["reason"])
+        self.assertEqual("stale_or_mutated_during_html_refresh", j5["risk_flag"])
+        self.assertTrue(j5["html_published_before_abort"])
+        self.assertTrue(j5["active_topology_snapshot_preserved"])
+        self.assertIn("stale_or_mutated_during_html_refresh", j5["error"])
+        # Item-by-item artifact audit:
+        # - `generate-monitor-html.py` DID run once and wrote HTML/summary/bundle before post-HTML gate caught mutation
+        self.assertEqual(html_count_before_r5 + 1, len(html_calls.read_text(encoding="utf-8").splitlines()))
+        # - `active-topology-snapshot.json` and `p2p.xlsx` workbook were NEVER advanced/corrupted!
+        self.assertEqual(snap2_bytes, snap_path.read_bytes(), "active-topology-snapshot.json must NOT advance on post-HTML input mutation!")
+        self.assertEqual(p2p_wb_bytes_before, (proj / "p2p/fabric-v1.0.xlsx").read_bytes())
+
+        # Also verify non-JSON stderr log explicitly surfaces `stale_or_mutated_during_html_refresh`:
+        err_buf5_txt = io.StringIO()
+        os.environ["TEST_MUTATE_DURING_HTML"] = str(proj / "04-device-aliases.csv")
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(err_buf5_txt):
+                rc5_txt = self.topo_mod.run_topology_refresh(project=proj, scope="prod", as_json=False, http_root=repo)
+        finally:
+            os.environ.pop("TEST_MUTATE_DURING_HTML", None)
+        self.assertEqual(1, rc5_txt)
+        self.assertIn("stale_or_mutated_during_html_refresh", err_buf5_txt.getvalue())
+        self.assertEqual(snap2_bytes, snap_path.read_bytes())
+
+        # Subsequent clean `run_topology_refresh` after inputs stabilize converges snapshot + HTML cleanly:
+        out_buf6 = io.StringIO()
+        with redirect_stdout(out_buf6), redirect_stderr(io.StringIO()):
+            rc6 = self.topo_mod.run_topology_refresh(project=proj, scope="prod", as_json=True, http_root=repo)
+        self.assertEqual(0, rc6, out_buf6.getvalue())
+        j6 = json.loads(out_buf6.getvalue())
+        self.assertTrue(j6["ok"])
+        snap6_doc = json.loads(snap_path.read_text(encoding="utf-8"))
+        self.assertEqual(j6["input_snapshot_sha256"], snap6_doc["input_snapshot_sha256"])
 
     def test_topology_refresh_host_interfaces_strict_precheck_and_allow_sim_forwarding(self) -> None:
         """Codex R27 §五.2–3: `_validate_host_interfaces_precheck` blocks unauthorized source, bad MAC/GUID & cross-device dupes with exact line numbers."""

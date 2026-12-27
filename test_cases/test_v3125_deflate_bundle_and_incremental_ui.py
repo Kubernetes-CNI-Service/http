@@ -1259,6 +1259,82 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
                     m_dig, _, _ = dbs.compute_link_dependency_digest(**{**base_kw, **mut_override})  # type: ignore[arg-type]
                     self.assertNotEqual(base_dig, m_dig, mut_name)
 
+    def test_r29_02_static_switch_status_verdict_matches_device_rollup_and_dual_env_same_hostname(self) -> None:
+        """Codex R29 `29-02`: static `tr.lst-row` `data-verdict` & `data-is-good` match `switch_status` bundle 100%."""
+        with tempfile.TemporaryDirectory(prefix="r29-02-parity-", dir=_temp_root_dir()) as td:
+            _http_root, mon_dir, proj_dir = _setup_full_9domain_workspace(Path(td), project_name="r29-proj")
+            out_mon = proj_dir / "99-output-monitor"
+            (proj_dir / "02-devices_config.csv").write_text(
+                "hostname,type,eth0_ip,eth0_mac,template\n"
+                "air-leaf01,air,10.0.0.11,aa:bb:cc:00:01:01,oob-leaf\n"
+                "mgmt-leaf001,eth_spx,10.0.1.12,aa:bb:cc:00:01:03,spx-leaf\n"
+                "oob-good01,eth,10.0.1.13,aa:bb:cc:00:01:04,oob-leaf\n"
+                "ib-leaf01,ib,10.0.2.11,aa:bb:cc:00:02:01,ib-leaf\n"
+                "nvlsw-r01rack01-sw01,nvl,10.0.3.11,,nvl\n",
+                encoding="utf-8",
+            )
+            sep = "#" * 52
+            ok_info = (
+                f"Switch Type: ETH (SN5600)\nCollect Time: 2026-12-27 09:00:00\n"
+                f"\n{sep}\n# Execute Command: nv show platform\n{sep}\nsystem-type  SN5600\n"
+                f"\n{sep}\n# Execute Command: nv show system health\n{sep}\nstatus  OK\n"
+            )
+            _write_tar_gz(out_mon / "ethernet/eth-info/20261227-0900-air.tar.gz", {"air-leaf01.info": ok_info})
+            _write_tar_gz(
+                out_mon / "ethernet/eth-info/20261227-0900-prod.tar.gz",
+                {"mgmt-leaf001.info": ok_info, "oob-good01.info": ok_info},
+            )
+            _write_tar_gz(out_mon / "infiniband/ib-info/20261227-0900.tar.gz", {"ib-leaf01.info": ok_info.replace("ETH", "IB")})
+            (out_mon / "ethernet/spx-link/20261225-0100.csv").unlink()
+            (out_mon / "infiniband/ib-link/20261225-0100.csv").unlink()
+            # Production `mgmt-leaf001` has a DOWN SPX link port -> Problem (verdict=2, is_good=0);
+            # `ib-leaf01` has 0 link ports -> Unverified (verdict=3, is_good=0);
+            # `nvlsw-r01rack01-sw01` is MISSING -> Unverified (verdict=3, is_good=0);
+            # `air-leaf01` & `oob-good01` are ordinary non-link Good switches -> Good (verdict=0, is_good=1)!
+            (out_mon / "ethernet/spx-link/20261227-0900.csv").write_text(
+                "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions\n"
+                "mgmt-leaf001,swp1,down,1.5E-254,0,0\n",
+                encoding="utf-8",
+            )
+            staged_page = _load_script_module("r29_02_page", mon_dir / "generate-monitor-html.py")
+            staged_page.main("all", convert_p2p=False)
+
+            html_txt = (mon_dir / "monitor.html").read_text(encoding="utf-8")
+            trs = re.findall(r'<tr class="lst-row[^"]*" ([^>]+)>', html_txt)
+            by_env_host: dict[tuple[str, str], dict[str, str]] = {}
+            for attr_s in trs:
+                at = dict(re.findall(r'([a-z-]+)="([^"]*)"', attr_s))
+                by_env_host[(at.get("data-env", ""), at.get("data-hostname", ""))] = at
+
+            self.assertEqual(("0", "1"), (by_env_host[("air", "air-leaf01")]["data-verdict"], by_env_host[("air", "air-leaf01")]["data-is-good"]))
+            self.assertEqual(("2", "0"), (by_env_host[("production", "mgmt-leaf001")]["data-verdict"], by_env_host[("production", "mgmt-leaf001")]["data-is-good"]))
+            self.assertEqual(("0", "1"), (by_env_host[("production", "oob-good01")]["data-verdict"], by_env_host[("production", "oob-good01")]["data-is-good"]))
+            self.assertEqual(("3", "0"), (by_env_host[("production", "ib-leaf01")]["data-verdict"], by_env_host[("production", "ib-leaf01")]["data-is-good"]))
+            self.assertEqual(("3", "0"), (by_env_host[("production", "nvlsw-r01rack01-sw01")]["data-verdict"], by_env_host[("production", "nvlsw-r01rack01-sw01")]["data-is-good"]))
+
+            # Also verify dual-environment same-hostname (`dup-sw01` in both `air` and `production`) keeps independent DeviceRollup verdicts:
+            sw_air = dict(staged_page.parse_info_file("dup-sw01", ok_info, family="ETH"), sw_type="ETH", csv_type="air", environment="air", template="oob-leaf")
+            sw_prod = dict(staged_page.parse_info_file("dup-sw01", ok_info, family="ETH"), sw_type="ETH", csv_type="eth_spx", environment="production", template="spx-leaf")
+            dup_ldr = hc.rollup_device_health(
+                hostname="dup-sw01", disposition="ok", dev_qual_bits=0, link_applicable=True,
+                online=True, raw_health="OK", measured_ports=4, problem_ports=1, warning_ports=0, good_up_ports=3,
+            )
+            empty_st = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+            empty_tp = {"path": None, "source": "-", "generated": "-", "result": "NO DATA", "summary": {}, "sections": [], "counts": {}}
+            empty_dg = {"path": None, "source": "-", "href": "", "modified": "-"}
+            dual_html = staged_page.build_html(
+                {}, "eth", 2, "", "", 0, {"air": [sw_air], "production": [sw_prod]}, [],
+                "<tr><th>H</th></tr>", "", empty_st, None, 1,
+                "<tr><th>H</th></tr>", "", empty_st, None, 0,
+                "", "", 0, [], "<tr><th>H</th></tr>", "", empty_st, None, 0,
+                empty_tp, empty_tp, empty_dg, empty_dg, {"available": False, "counts": {}, "devices": []},
+                link_meta={"spx": {"device_rollups": [dup_ldr], "export_headers": [], "problem_counts": {}}},
+            )
+            dual_trs = [dict(re.findall(r'([a-z-]+)="([^"]*)"', a)) for a in re.findall(r'<tr class="lst-row[^"]*" ([^>]+)>', dual_html)]
+            dual_map = {(d["data-env"], d["data-hostname"]): d for d in dual_trs}
+            self.assertEqual(("0", "1"), (dual_map[("air", "dup-sw01")]["data-verdict"], dual_map[("air", "dup-sw01")]["data-is-good"]))
+            self.assertEqual(("2", "0"), (dual_map[("production", "dup-sw01")]["data-verdict"], dual_map[("production", "dup-sw01")]["data-is-good"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 import copy, hashlib, json, math, os, re, secrets, tarfile
 
-NORMALIZER_VERSION = "v3.1.25-fact-2"
+NORMALIZER_VERSION = "v3.1.25-fact-3"
 SCHEMA_VERSION = 1
 _SCOPE_RE, _SHA256_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"), re.compile(r"^[0-9a-f]{64}$")
 _CMD_SEC_RE, _SHELL_TAIL_RE = re.compile(r"^# Execute Command:\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\s*2>/dev/null\s*(?:\|\|\s*true)?\s*$")
@@ -32,7 +32,7 @@ _VIRT_PORTS = frozenset({"lo", "eth0", "mgmt", "br_default", "cpu", "host", "pee
 _NON_DYN_FDB = frozenset({"permanent", "static", "self", "local", "evpn", "remote", "extern_learn", "extern-learn", "router"})
 _KNOWN_IF_KEYS = frozenset({"name", "interface", "type", "admin-status", "admin_status", "oper-status", "oper_status", "state", "speed", "mtu", "effective-ber", "effective_ber", "link", "phy", "stats", "counters", "lldp", "lldp_neighbors", "transceiver", "description", "ip"})
 _KNOWN_LINK_KEYS = frozenset({"admin-status", "admin_status", "oper-status", "oper_status", "state", "speed", "mtu", "carrier-transitions", "carrier_transitions", "oper-status-last-change", "oper_status_last_change", "phy", "stats", "counters", "fec"})
-_KNOWN_XCVR_KEYS = frozenset({"module", "present", "status", "diagnostics-status", "diagnostics_status", "vendor", "vendor-name", "part-number", "part_number", "serial-number", "serial_number", "cable-type", "cable_type", "temperature", "temperature_c", "high-alarm-threshold", "high-warn-threshold", "low-warn-threshold", "low-alarm-threshold", "channels", "alarm", "warning", "fault", "raw_reason"})
+_KNOWN_XCVR_KEYS = frozenset({"module", "present", "status", "diagnostics-status", "diagnostics_status", "vendor", "vendor-name", "part-number", "part_number", "vendor-pn", "vendor_pn", "serial-number", "serial_number", "vendor-sn", "vendor_sn", "cable-type", "cable_type", "temperature", "temperature_c", "high-alarm-threshold", "high-warn-threshold", "high-warning-threshold", "low-warn-threshold", "low-warning-threshold", "low-alarm-threshold", "channels", "channel", "alarm", "warning", "fault", "raw_reason", "voltage", "temp-flags", "vcc-flags"})
 _SNAP_KEYS = ("schema_version", "normalizer_version", "device", "collection_quality", "config_projection_safe", "bridge_fdb", "interfaces")
 _CACHE_KEYS = ("schema_version", "normalizer_version", "scope", "archive_sha256", "devices", "cache_path", "cache_hit")
 _DOM_TH_KEYS = ("high_alarm", "high_warn", "low_warn", "low_alarm")
@@ -350,22 +350,45 @@ def _parse_lldp_map(lldp_json: Any) -> dict[str, list[dict[str, Any]]]:
 def _parse_xcvr_mod(mod_name: str, rm: Mapping[str, Any]) -> dict[str, Any]:
     tb = rm.get("temperature")
     tc = _to_float(tb.get("temperature", tb.get("current", tb.get("value")))) if isinstance(tb, Mapping) else _to_float(rm.get("temperature_c", tb))
-    tth = {tk: (_to_float(tb.get(f"{tk.replace('_', '-')}-threshold", tb.get(tk))) if isinstance(tb, Mapping) else (_to_float(rm.get("high-alarm-threshold")) if tk == "high_alarm" else None)) for tk in _DOM_TH_KEYS}
+
+    def _th_lookup_temp(tk: str) -> float | None:
+        hk = f"{tk.replace('_', '-')}-threshold"
+        hk_alt = f"{tk.replace('_warn', '_warning').replace('_', '-')}-threshold"
+        if isinstance(tb, Mapping):
+            return _to_float(tb.get(hk, tb.get(hk_alt, tb.get(tk))))
+        return _to_float(rm.get(hk, rm.get(hk_alt)))
+
+    tth = {tk: _th_lookup_temp(tk) for tk in _DOM_TH_KEYS}
 
     def _ch(cn: int, d: str, dobj: Mapping[str, Any], lobj: Mapping[str, Any]) -> dict[str, Any]:
         mw, dbm, ninf = _mw_dbm(dobj.get("power", dobj.get("power_dbm", dobj.get("value"))))
         mw = _to_float(dobj.get("power_mw")) if (mw is None and "power_mw" in dobj) else mw
         dbm = _to_float(dobj.get("power_dbm")) if (dbm is None and "power_dbm" in dobj) else dbm
         rth = dobj["thresholds_dbm"] if isinstance(dobj.get("thresholds_dbm"), Mapping) else {}
-        th_dbm = {tk: (_to_float(rth[tk]) if tk in rth else _mw_dbm(dobj.get(f"{tk.replace('_', '-')}-threshold"))[1]) for tk in _DOM_TH_KEYS}
+
+        def _th_dbm_lookup(tk: str) -> float | None:
+            if tk in rth:
+                return _to_float(rth[tk])
+            hk = f"{tk.replace('_', '-')}-threshold"
+            hk_alt = f"{tk.replace('_warn', '_warning').replace('_', '-')}-threshold"
+            return _mw_dbm(dobj.get(hk, dobj.get(hk_alt)))[1]
+
+        th_dbm = {tk: _th_dbm_lookup(tk) for tk in _DOM_TH_KEYS}
         rnf = dobj.get("native_flags")
         al, wn = (bool(rnf.get("alarm")), bool(rnf.get("warning"))) if isinstance(rnf, Mapping) else (False, False)
         rsn = [str(rnf["raw_reason"])] if (isinstance(rnf, Mapping) and rnf.get("raw_reason")) else []
-        for fk, is_al in ((f"{d}-los", True), (f"{d}_los", True), (f"{d}-fault", True), (f"{d}_fault", True), (f"{d}-cdr-lol", True), ("high-alarm", True), ("low-alarm", True), ("high-warn", False), ("low-warn", False)):
+        for fk, is_al in ((f"{d}-los", True), (f"{d}_los", True), (f"{d}-fault", True), (f"{d}_fault", True), (f"{d}-cdr-lol", True), ("high-alarm", True), ("low-alarm", True), ("high-warn", False), ("low-warn", False), ("high-warning", False), ("low-warning", False)):
             fv = dobj.get(fk, lobj.get(fk))
             if fv is True or str(fv or "").strip().casefold() in {"true", "alarm", "warn", "on", "yes"}:
                 al, wn = (True, wn) if is_al else (al, True)
-                rsn.append(fk.replace("-", "_"))
+                norm_rsn = fk.replace("-warning", "-warn").replace("-", "_")
+                if norm_rsn not in rsn:
+                    rsn.append(norm_rsn)
+        raw_ch_al = str(dobj.get("alarm") or "").strip()
+        if raw_ch_al and raw_ch_al.casefold() not in {"off", "false", "none", "ok", "normal", "n/a", "na"}:
+            al = True
+            if f"alarm_{raw_ch_al.lower()}" not in rsn:
+                rsn.append(f"alarm_{raw_ch_al.lower()}")
         if ninf and f"{d}_no_light" not in rsn:
             rsn.append(f"{d}_no_light")
         return {"channel": cn, "lane": f"CH{cn}", "direction": d, "power_mw": mw, "power_dbm": dbm, "thresholds_dbm": th_dbm, "native_flags": {"alarm": al, "warning": wn, "raw_reason": ",".join(rsn)}}
@@ -387,8 +410,8 @@ def _parse_xcvr_mod(mod_name: str, rm: Mapping[str, Any]) -> dict[str, Any]:
     mal, mwn = any(c["native_flags"]["alarm"] for c in chs) or bool(rm.get("alarm") or rm.get("fault")), any(c["native_flags"]["warning"] for c in chs) or bool(rm.get("warning"))
     return {
         "module": mod_name, "present": bool(pres), "vendor": str(rm.get("vendor") or rm.get("vendor-name") or "").strip(),
-        "part_number": str(rm.get("part_number") or rm.get("part-number") or "").strip(),
-        "serial_number": str(rm.get("serial_number") or rm.get("serial-number") or "").strip(),
+        "part_number": str(rm.get("part_number") or rm.get("part-number") or rm.get("vendor-pn") or rm.get("vendor_pn") or "").strip(),
+        "serial_number": str(rm.get("serial_number") or rm.get("serial-number") or rm.get("vendor-sn") or rm.get("vendor_sn") or "").strip(),
         "cable_type": str(rm.get("cable_type") or rm.get("cable-type") or "").strip(), "temperature_c": tc, "temperature_thresholds_c": tth,
         "native_flags": {"alarm": mal, "warning": mwn, "raw_reason": ";".join(c["native_flags"]["raw_reason"] for c in chs if c["native_flags"]["raw_reason"])},
         "channels": chs, "unmapped_raw_fields": unm,
@@ -499,29 +522,40 @@ def _parse_yaml_cfg_safe(text: str) -> dict[str, Any]:
 
 def _parse_cli_xcvr_detail(text: str) -> dict[str, dict[str, Any]]:
     mods: dict[str, dict[str, Any]] = {}
-    cur_mod, cur_ch, cur_dir = "", "", ""
+    cur_mod, cur_mod_sub, cur_ch, cur_dir = "", "", "", ""
+    mod_sub_indent, dir_indent = -1, -1
     for raw_ln in text.splitlines():
         if not raw_ln.strip() or raw_ln.lstrip().startswith(("#", "$", "=")):
             continue
         ind = len(raw_ln) - len(raw_ln.lstrip(" "))
         s = raw_ln.strip()
         if ind == 0:
-            hm = re.match(r"^(?:Port\s+)?(swp\d+(?:s\d+)?|sw\d+(?:p\d+)?|acp\d+(?:p\d+)?)\s*:?\s*$", s, re.IGNORECASE)
+            hm = re.match(r"^(?:Port\s+)?(swp\d+(?:s\d+)?|sw\d+(?:p\d+)?|acp\d+(?:p\d+)?|fnm\d+(?:p\d+)?)\s*:?\s*$", s, re.IGNORECASE)
             cur_mod = _mod_for_if(hm.group(1)) if hm else ""
-            cur_ch = cur_dir = ""
+            cur_mod_sub = cur_ch = cur_dir = ""
+            mod_sub_indent = dir_indent = -1
             if cur_mod:
                 mods.setdefault(cur_mod, {})
             continue
         if not cur_mod:
             continue
+        if cur_dir and ind <= dir_indent:
+            cur_dir = ""
+            dir_indent = -1
+        if cur_mod_sub and ind <= mod_sub_indent:
+            cur_mod_sub = ""
+            mod_sub_indent = -1
         cm = re.match(r"^(channel[-_]\d+)\s*:?\s*$", s, re.IGNORECASE)
         if cm:
-            cur_ch, cur_dir = cm.group(1).lower().replace("_", "-"), ""
+            cur_ch = cm.group(1).lower().replace("_", "-")
+            cur_dir = cur_mod_sub = ""
+            dir_indent = mod_sub_indent = -1
             mods[cur_mod].setdefault(cur_ch, {})
             continue
         dm = re.match(r"^(rx-power|tx-power)\s*:?\s*$", s, re.IGNORECASE)
         if dm and cur_ch:
             cur_dir = dm.group(1).lower()
+            dir_indent = ind
             mods[cur_mod][cur_ch].setdefault(cur_dir, {})
             continue
         if ":" not in s:
@@ -529,17 +563,169 @@ def _parse_cli_xcvr_detail(text: str) -> dict[str, dict[str, Any]]:
         k_raw, v_raw = s.split(":", 1)
         k, v = k_raw.strip().lower(), v_raw.strip()
         if not v:
-            if k == "temperature":
+            if cur_ch:
+                cur_dir = "__skip__"
+                dir_indent = ind
+            elif k == "channel":
+                cur_mod_sub = ""
+                mod_sub_indent = -1
+            elif k == "temperature":
                 cur_ch = cur_dir = ""
+                cur_mod_sub = "temperature"
+                mod_sub_indent = ind
+                if not isinstance(mods[cur_mod].get("temperature"), dict):
+                    mods[cur_mod]["temperature"] = {}
+            elif k == "temp-flags":
+                cur_ch = cur_dir = ""
+                cur_mod_sub = "temp-flags"
+                mod_sub_indent = ind
+            else:
+                cur_ch = cur_dir = ""
+                cur_mod_sub = "__skip__"
+                mod_sub_indent = ind
             continue
         k_norm = re.sub(r"-thresh$", "-threshold", k)
+        k_norm = re.sub(r"^(high|low)-warning-threshold$", r"\1-warn-threshold", k_norm)
         if cur_ch and cur_dir:
-            mods[cur_mod][cur_ch][cur_dir][k_norm] = v
+            if cur_dir != "__skip__":
+                mods[cur_mod][cur_ch][cur_dir][k_norm] = v
         elif cur_ch:
             mods[cur_mod][cur_ch][k_norm] = v
-        else:
-            mods[cur_mod][k_norm] = v
+        elif cur_mod_sub == "temperature":
+            mods[cur_mod]["temperature"][k_norm] = v
+        elif cur_mod_sub == "temp-flags":
+            if v.casefold() in {"true", "on", "yes", "alarm", "warn"}:
+                if "alarm" in k_norm:
+                    mods[cur_mod]["alarm"] = True
+                elif "warn" in k_norm:
+                    mods[cur_mod]["warning"] = True
+        elif not cur_mod_sub:
+            if k_norm == "temperature" and isinstance(mods[cur_mod].get("temperature"), dict):
+                mods[cur_mod]["temperature"]["temperature"] = v
+            else:
+                mods[cur_mod][k_norm] = v
     return mods
+
+
+def _parse_cli_kv_section(text: str) -> dict[str, str]:
+    lines = text.splitlines()
+    sep_idx = next(
+        (i for i, ln in enumerate(lines) if re.match(r"^\s*-{3,}\s+-{3,}\s*$", ln)),
+        None,
+    )
+    out: dict[str, str] = {}
+    if sep_idx is not None:
+        spans = [m.start() for m in re.finditer(r"-+", lines[sep_idx])]
+        if len(spans) >= 2:
+            c0, c1 = spans[0], spans[1]
+            cur_grp, grp_ind = "", -1
+            for ln in lines[sep_idx + 1:]:
+                if not ln.strip() or ln.lstrip().startswith(("#", "=")):
+                    continue
+                raw_k_slice = ln[c0:c1] if len(ln) >= c1 else ln[c0:]
+                ind = len(raw_k_slice) - len(raw_k_slice.lstrip(" "))
+                k_raw = raw_k_slice.strip()
+                v_raw = ln[c1:].strip() if len(ln) > c1 else ""
+                if not k_raw:
+                    continue
+                k_norm = re.sub(r"[\s_]+", "-", k_raw.lower()).strip(":")
+                if not v_raw:
+                    cur_grp, grp_ind = k_norm, ind
+                    continue
+                if cur_grp and ind <= grp_ind:
+                    cur_grp, grp_ind = "", -1
+                if cur_grp:
+                    out.setdefault(f"{cur_grp}.{k_norm}", v_raw)
+                    out.setdefault(k_norm, v_raw)
+                else:
+                    out[k_norm] = v_raw
+            return out
+
+    cur_grp, grp_ind = "", -1
+    for ln in lines:
+        if not ln.strip() or ln.lstrip().startswith(("#", "=")) or re.match(r"^\s*-{3,}(\s+-{3,})*\s*$", ln):
+            continue
+        if ln.strip().casefold() == "operational":
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        s = ln.strip()
+        if ":" in s and not re.match(r"^\S+\s{2,}", s):
+            k_part, v_part = s.split(":", 1)
+            k_norm = re.sub(r"[\s_]+", "-", k_part.strip().lower())
+            v_clean = v_part.strip()
+            if not v_clean:
+                cur_grp, grp_ind = k_norm, ind
+                continue
+            if cur_grp and ind <= grp_ind:
+                cur_grp, grp_ind = "", -1
+            if cur_grp:
+                out.setdefault(f"{cur_grp}.{k_norm}", v_clean)
+                out.setdefault(k_norm, v_clean)
+            else:
+                out[k_norm] = v_clean
+        else:
+            parts = re.split(r"\s{2,}", s, maxsplit=1)
+            if len(parts) < 2:
+                parts = s.split(None, 1)
+            if len(parts) == 2:
+                k_norm = re.sub(r"[\s_]+", "-", parts[0].strip().lower()).rstrip(":")
+                v_clean = parts[1].strip()
+                if cur_grp and ind <= grp_ind:
+                    cur_grp, grp_ind = "", -1
+                if v_clean:
+                    if cur_grp:
+                        out.setdefault(f"{cur_grp}.{k_norm}", v_clean)
+                        out.setdefault(k_norm, v_clean)
+                    else:
+                        out[k_norm] = v_clean
+    return out
+
+
+def _unwrap_nvue_scalar(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, (int, float)):
+        return str(val).strip() if math.isfinite(float(val)) else ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, Mapping):
+        for sub_k in ("operational", "value", "actual", "applied"):
+            if sub_k in val:
+                inner = _unwrap_nvue_scalar(val[sub_k])
+                if inner:
+                    return inner
+        if len(val) == 1:
+            only_k, only_v = next(iter(val.items()))
+            if only_v == {}:
+                return str(only_k).strip()
+    return ""
+
+
+def _lookup_nvue_field(obj: Mapping[str, Any] | None, *keys: str) -> tuple[str, str]:
+    if not isinstance(obj, Mapping) or not obj:
+        return "", ""
+    norm_top = {re.sub(r"[\s_]+", "-", str(k).strip().lower()): v for k, v in obj.items()}
+    oper_sub = obj.get("operational")
+    norm_oper = (
+        {re.sub(r"[\s_]+", "-", str(k).strip().lower()): v for k, v in oper_sub.items()}
+        if isinstance(oper_sub, Mapping)
+        else {}
+    )
+    img_sub = obj.get("image") or (oper_sub.get("image") if isinstance(oper_sub, Mapping) else None)
+    norm_img = (
+        {re.sub(r"[\s_]+", "-", str(k).strip().lower()): v for k, v in img_sub.items()}
+        if isinstance(img_sub, Mapping)
+        else {}
+    )
+    for raw_k in keys:
+        nk = re.sub(r"[\s_]+", "-", raw_k.strip().lower())
+        if nk in norm_top and (sv := _unwrap_nvue_scalar(norm_top[nk])):
+            return nk, sv
+        if nk in norm_oper and (sv := _unwrap_nvue_scalar(norm_oper[nk])):
+            return f"operational.{nk}", sv
+        if nk.startswith("image.") and (ik := nk[len("image."):]) in norm_img and (sv := _unwrap_nvue_scalar(norm_img[ik])):
+            return nk, sv
+    return "", ""
 
 
 def normalize_switch_facts(
@@ -625,18 +811,88 @@ def normalize_switch_facts(
             cmd_json[ck] = pj
 
     pick = lambda *ks: next((cmd_json[k] for k in ks if k in cmd_json), None)
-    pobj, sobj = pick("nv show platform -o json", "nv show platform", "platform") or {}, pick("nv show system -o json", "nv show system version -o json", "nv show system", "system") or {}
+    pobj_json = pick("nv show platform -o json", "nv show platform", "platform")
+    pobj_cli = _parse_cli_kv_section(cmd_text["nv show platform"]) if "nv show platform" in cmd_text else {}
+    pobj = pobj_json if isinstance(pobj_json, Mapping) else pobj_cli
+    sobj = pick("nv show system -o json", "nv show system version -o json", "nv show system", "system") or {}
     dmeta = raw_map["device"] if isinstance(raw_map.get("device"), Mapping) else {}
 
-    cid = _canon_id(canonical_id or str(dmeta.get("canonical_id") or dmeta.get("hostname") or sobj.get("hostname") or hdr_dev or raw_map.get("hostname") or "unknown"))
-    plat = str(dmeta.get("platform") or pobj.get("system-type") or pobj.get("platform-name") or pobj.get("product-name") or hdr_mod or "").strip()
-    model = str(dmeta.get("model") or pobj.get("product-name") or pobj.get("hardware-model") or pobj.get("part-number") or plat).strip()
-    os_ver = str(dmeta.get("os_version") or sobj.get("os-version") or sobj.get("version-id") or sobj.get("release") or pobj.get("software-version") or "").strip()
+    sys_ver_keys = ("product-release", "os-version", "version-id", "release", "build-version", "image.build-id", "build-id")
+    plat_ver_keys = ("product-release", "software-version", "os-version", "version-id", "release")
+    ver_candidates: list[tuple[str, str]] = []
+    if dm_ver := _unwrap_nvue_scalar(dmeta.get("os_version")):
+        ver_candidates.append(("device.os_version", dm_ver))
+
+    for sec_name, key_order in (
+        ("nv show system version -o json", sys_ver_keys),
+        ("system_version", sys_ver_keys),
+        ("nv show system version", sys_ver_keys),
+        ("nv show system -o json", sys_ver_keys),
+        ("system", sys_ver_keys),
+        ("nv show system", sys_ver_keys),
+        ("nv show platform -o json", plat_ver_keys),
+        ("platform", plat_ver_keys),
+        ("nv show platform", plat_ver_keys),
+    ):
+        sec_map: Mapping[str, Any] | None = None
+        if isinstance(cmd_json.get(sec_name), Mapping):
+            sec_map = cmd_json[sec_name]
+        elif sec_name in cmd_text and not sec_name.endswith("-o json"):
+            sec_map = _parse_cli_kv_section(cmd_text[sec_name])
+        if sec_map:
+            fk, fv = _lookup_nvue_field(sec_map, *key_order)
+            if fv:
+                ver_candidates.append((f"{sec_name}:{fk}", fv))
+
+    os_ver = ver_candidates[0][1] if ver_candidates else ""
+    os_ver_src = ver_candidates[0][0] if ver_candidates else ""
+    quality_warnings: list[str] = []
+    version_conflicts: list[dict[str, str]] = []
+    distinct_vers = list(dict.fromkeys(v for _, v in ver_candidates if v))
+    if len(distinct_vers) > 1:
+        version_conflicts = [{"source": s, "value": v} for s, v in ver_candidates]
+        quality_warnings.append(
+            "os_version_conflict: " + " vs ".join(f"{s}={v}" for s, v in ver_candidates)
+        )
+
+    _, plat_from_json = _lookup_nvue_field(pobj_json if isinstance(pobj_json, Mapping) else None, "system-type", "platform-name", "product-name")
+    _, plat_from_cli = _lookup_nvue_field(pobj_cli, "system-type", "platform-name", "product-name")
+    plat = str(_unwrap_nvue_scalar(dmeta.get("platform")) or plat_from_json or plat_from_cli or hdr_mod or "").strip()
+    plat_src = (
+        "device.platform"
+        if _unwrap_nvue_scalar(dmeta.get("platform"))
+        else ("nv show platform -o json" if plat_from_json else ("nv show platform" if plat_from_cli else ("header.Switch Type" if hdr_mod else "")))
+    )
+
+    _, model_from_json = _lookup_nvue_field(pobj_json if isinstance(pobj_json, Mapping) else None, "product-name", "hardware-model", "part-number", "system-type")
+    _, model_from_cli = _lookup_nvue_field(pobj_cli, "product-name", "hardware-model", "part-number", "system-type")
+    model = str(_unwrap_nvue_scalar(dmeta.get("model")) or model_from_json or model_from_cli or plat).strip()
+    model_src = (
+        "device.model"
+        if _unwrap_nvue_scalar(dmeta.get("model"))
+        else ("nv show platform -o json" if model_from_json else ("nv show platform" if model_from_cli else plat_src))
+    )
+    _, serial_from_p = _lookup_nvue_field(pobj if isinstance(pobj, Mapping) else None, "serial-number", "serial_number")
+    serial_num = str(_unwrap_nvue_scalar(dmeta.get("serial_number")) or serial_from_p or "").strip()
+
+    _, host_from_s = _lookup_nvue_field(sobj if isinstance(sobj, Mapping) else None, "hostname")
+    cid = _canon_id(canonical_id or str(dmeta.get("canonical_id") or dmeta.get("hostname") or host_from_s or hdr_dev or raw_map.get("hostname") or "unknown"))
     pu = (plat or hdr_swt).upper()
-    os_fam = str(dmeta.get("os_family") or ("cumulus" if pu.startswith(("SN", "MSN", "VX", "ETH")) or "cumulus" in str(sobj).casefold() else ("nvos" if pu.startswith(("Q", "MQM", "MNV", "N", "IB", "NV")) else "linux"))).strip().lower()
-    up_s = _parse_uptime(dmeta.get("uptime_seconds") or sobj.get("uptime") or cmd_text.get("uptime -p"))
-    boot_ep = _to_int(dmeta.get("boot_epoch_utc") or sobj.get("boot-time") or sobj.get("boot_epoch_utc"))
+    os_fam = str(dmeta.get("os_family") or ("cumulus" if pu.startswith(("SN", "MSN", "VX", "ETH")) or "cumulus" in str(sobj).casefold() or "cumulus" in cmd_text.get("nv show system version", "").casefold() or "debian" in cmd_text.get("nv show system version", "").casefold() and "nvos" not in cmd_text.get("nv show system version", "").casefold() else ("nvos" if pu.startswith(("Q", "MQM", "MNV", "N", "IB", "NV")) else "linux"))).strip().lower()
+    _, up_from_s = _lookup_nvue_field(sobj if isinstance(sobj, Mapping) else None, "uptime")
+    up_s = _parse_uptime(dmeta.get("uptime_seconds") or up_from_s or cmd_text.get("uptime -p"))
+    _, boot_from_s = _lookup_nvue_field(sobj if isinstance(sobj, Mapping) else None, "boot-time", "boot_epoch_utc")
+    boot_ep = _to_int(dmeta.get("boot_epoch_utc") or boot_from_s)
     boot_ep = (eff_ep - up_s) if (boot_ep is None and eff_ep is not None and up_s is not None and eff_ep >= up_s) else boot_ep
+
+    field_sources: dict[str, str] = {"os_version": os_ver_src, "platform": plat_src, "model": model_src}
+    missing_fields: dict[str, str] = {}
+    if not os_ver:
+        has_ver_sec = any(
+            k in cmd_json or k in cmd_text
+            for k in ("nv show system version -o json", "nv show system version", "nv show system -o json", "nv show system")
+        )
+        missing_fields["os_version"] = "version_field_absent_or_empty" if has_ver_sec else "missing_system_version_command"
 
     rcfg = pick("nv config show -o json", "nv config show", "config")
     cfg_safe = (
@@ -701,7 +957,19 @@ def normalize_switch_facts(
             nbrs.extend(_parse_lldp_map({ifn: im["lldp"]}).get(ifn, []))
         for en in lldp_if.get(ifn, ()):
             sig = (en["remote_host"], en["remote_port"], en["chassis_id"], en["rid"])
-            if not any((x.get("remote_host"), x.get("remote_port"), x.get("chassis_id"), x.get("rid")) == sig for x in nbrs):
+            stub_idx = next(
+                (
+                    idx
+                    for idx, x in enumerate(nbrs)
+                    if not x.get("chassis_id")
+                    and x.get("remote_host") == en["remote_host"]
+                    and x.get("remote_port") == en["remote_port"]
+                ),
+                None,
+            )
+            if stub_idx is not None:
+                nbrs[stub_idx] = copy.deepcopy(en)
+            elif not any((x.get("remote_host"), x.get("remote_port"), x.get("chassis_id"), x.get("rid")) == sig for x in nbrs):
                 nbrs.append(copy.deepcopy(en))
         mk = _mod_for_if(ifn)
         xcvr = _parse_xcvr_mod(mk, im["transceiver"]) if isinstance(im.get("transceiver"), Mapping) else (copy.deepcopy(xmods[mk]) if mk in xmods else {"module": mk, "present": False, "vendor": "", "part_number": "", "serial_number": "", "cable_type": "", "temperature_c": None, "temperature_thresholds_c": dict(empty_th), "native_flags": {"alarm": False, "warning": False, "raw_reason": ""}, "channels": [], "unmapped_raw_fields": {}})
@@ -711,7 +979,9 @@ def normalize_switch_facts(
         if_out[ifn] = {"name": ifn, "admin_status": str(lnk.get("admin-status", lnk.get("admin_status", im.get("admin-status", im.get("admin_status", "")))) or "").strip().lower(), "oper_status": str(oper or "").strip().lower() or "unknown", "speed": str(lnk.get("speed", im.get("speed") or "")).strip(), "mtu": _to_int(lnk.get("mtu", im.get("mtu"))), "type": str(im.get("type") or "").strip().lower(), "effective_ber": str(ber).strip() if ber is not None and str(ber).strip() != "" else None, "counters": cnt, "lldp_neighbors": nbrs, "transceiver": xcvr, "unmapped_raw_fields": uif}
 
     caps = sorted({"nvue", *(["bridge_fdb"] if fdb else []), *(["lldp"] if any(i["lldp_neighbors"] for i in if_out.values()) else []), *(["transceiver_dom"] if any(i["transceiver"]["present"] or i["transceiver"]["channels"] for i in if_out.values()) else []), *(["evpn"] if cfg_safe["vrf_route_targets_str_keys"] else [])})
-    return SwitchFactSnapshot(SCHEMA_VERSION, NORMALIZER_VERSION, {"canonical_id": cid, "platform": plat, "os_family": os_fam, "os_version": os_ver, "model": model, "capabilities": caps, "boot_epoch_utc": boot_ep, "uptime_seconds": up_s}, {"duplicate_json_keys_rejected": dup_rej, "missing_commands": miss_cmds, "failed_commands": fail_cmds}, cfg_safe, fdb, if_out)
+    dev_dict: dict[str, Any] = {"canonical_id": cid, "platform": plat, "os_family": os_fam, "os_version": os_ver, "os_version_source": os_ver_src, "model": model, "serial_number": serial_num, "capabilities": caps, "boot_epoch_utc": boot_ep, "uptime_seconds": up_s}
+    qual_dict: dict[str, Any] = {"duplicate_json_keys_rejected": dup_rej, "missing_commands": miss_cmds, "failed_commands": fail_cmds, "field_sources": field_sources, "missing_fields": missing_fields, "warnings": quality_warnings, "version_conflicts": version_conflicts}
+    return SwitchFactSnapshot(SCHEMA_VERSION, NORMALIZER_VERSION, dev_dict, qual_dict, cfg_safe, fdb, if_out)
 
 
 def fact_cache_path(project_dir: Path | str, scope: str, archive_sha256: str, *, normalizer_version: str | None = None) -> Path:

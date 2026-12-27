@@ -3746,6 +3746,7 @@ def render_switch_pie(group_id: str, prefix: str, cat: str, label: str,
 def render_switch_status(
     eth_devices: dict, ib_devices, nv_devices, headers: str,
     targets: Optional[dict] = None, plans: Optional[dict] = None,
+    rollup_map: Optional[Mapping[tuple[str, str], health_classifier.DeviceRollup]] = None,
 ) -> dict[str, object]:
     """Render Switch Status pie and list views from the shared switch_status_groups partition."""
     family_lists: list[tuple[str, str, list[dict]]] = [
@@ -3832,7 +3833,7 @@ def render_switch_status(
                 f'<tr class="lst-repeat-head" data-group="{group_id}" data-family="{group["family"]}">{fam_hdrs}</tr>'
                 + build_switch_list_html(
                     group["devices"], switch_status_categories(group["family"], group["devices"]),
-                    {"eth": "ETH", "ib": "IB", "nvl": "NVL"}[group["family"]], targets, plans,
+                    {"eth": "ETH", "ib": "IB", "nvl": "NVL"}[group["family"]], targets, plans, rollup_map,
                 )
             )
         if env_groups:
@@ -3845,7 +3846,7 @@ def render_switch_status(
                 f'onkeydown="handleListSwitchTypeKey(event, this)">'
                 f'<td colspan="{SWITCH_TABLE_MAX_COLSPAN}">{_SWITCH_UNCOUNTED_LABEL} ({len(ordered)})</td></tr>'
                 f'<tr class="lst-repeat-head" data-family="eth">{render_family_headers("eth")}</tr>'
-                + "".join(render_sw_list_row(sw, "", targets, plans) for sw in ordered)
+                + "".join(render_sw_list_row(sw, "", targets, plans, rollup_map) for sw in ordered)
             )
     if not groups:
         pies += '<p class="pie-empty">No countable devices available.</p>'
@@ -4340,7 +4341,7 @@ def load_planned_ports(directory: Optional[Path] = None, p2p_input: Optional[Pat
                 source = record["sources"]["p2p"]["resolved_path"]
                 if Path(source) != current_p2p:
                     raise ProvenanceError("CVT provenance belongs to a different P2P workbook")
-                ib_eps = _cvt_endpoints(cvt)
+                ib_eps = _ACTIVE_L1_CACHE.load_or_parse_cvt_endpoints(cvt, loader_fn=_cvt_endpoints) if _ACTIVE_L1_CACHE is not None else _cvt_endpoints(cvt)
                 ib_psets = planned_port_sets(ib_eps, "ib")
                 ib_raw_p: dict[str, set[str]] = {}
                 for d_n, p_n in ib_eps:
@@ -4805,7 +4806,8 @@ def render_leakage_cell(sw: dict) -> str:
 
 
 def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = None,
-                       plans: Optional[dict] = None) -> str:
+                       plans: Optional[dict] = None,
+                       rollup_map: Optional[Mapping[tuple[str, str], health_classifier.DeviceRollup]] = None) -> str:
     """Render a single Switch Status list-view `<tr>`."""
     hostname  = escape(_ascii_ui(sw["hostname"]))
     placement = switch_status_placement(sw, family)
@@ -4837,12 +4839,21 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     upgrade = bool(comparison["diff"])
     problem = upgrade or bucket != "ok"
     avail_fold = avail.strip().casefold()
-    sw_verdict = (
-        3 if (avail_fold in {"missing", "never collected"} or str(sw.get("health") or "").casefold() == "missing")
-        else (2 if bucket != "ok" else (1 if upgrade else 0))
-    )
+    sw_env_key = switch_environment(sw)
+    hn_fold = str(sw.get("hostname") or "").strip().casefold()
+    dr = (rollup_map.get((sw_env_key, hn_fold)) or rollup_map.get(("", hn_fold))) if rollup_map is not None else None
+    if dr is not None:
+        sw_verdict = int(dr.verdict)
+        sw_disp = str(dr.disposition)
+        sw_is_good = int(bool(dr.is_switch_all_good))
+    else:
+        is_miss = avail_fold in {"missing", "never collected"} or (avail_fold != "offline" and str(sw.get("health") or "").casefold() == "missing")
+        sw_verdict = 3 if is_miss else (2 if bucket != "ok" else (1 if upgrade else 0))
+        sw_disp = "due_but_missing" if is_miss else "ok"
+        sw_is_good = int(sw_verdict == 0)
     row_attrs += (
-        f' data-bucket="{bucket}" data-verdict="{sw_verdict}" data-diff="{" ".join(comparison["diff"])}"'
+        f' data-bucket="{bucket}" data-verdict="{sw_verdict}" data-disposition="{escape(sw_disp)}"'
+        f' data-is-good="{sw_is_good}" data-diff="{" ".join(comparison["diff"])}"'
         f' data-upgrade="{int(upgrade)}" data-problem="{int(problem)}"'
     )
     hn_class = " hn-problem" if problem else ""
@@ -5162,6 +5173,7 @@ def _build_nvlink_location_html(
     switches: list[dict],
     targets: Optional[dict],
     plans: Optional[dict],
+    rollup_map: Optional[Mapping[tuple[str, str], health_classifier.DeviceRollup]] = None,
 ) -> str:
     """P8: 按 `Data Hall -> Pod/SU -> Row -> Rack` 自然排序递归分组渲染，无法定位的留普通行。"""
     def _new_node() -> dict[str, object]:
@@ -5210,14 +5222,14 @@ def _build_nvlink_location_html(
             )
             if ch["switches"]:
                 for sw_item in sorted(ch["switches"], key=lambda s: air_first_hostname_key(s["hostname"])):
-                    out += render_sw_list_row(sw_item, "nvl", targets, plans)
+                    out += render_sw_list_row(sw_item, "nvl", targets, plans, rollup_map)
             if ch["children"]:
                 out += _render_node(ch, depth + 1)
         return out
 
     rendered = _render_node(root, 0)
     for sw_unloc in sorted(unlocatable, key=lambda s: air_first_hostname_key(s["hostname"])):
-        rendered += render_sw_list_row(sw_unloc, "nvl", targets, plans)
+        rendered += render_sw_list_row(sw_unloc, "nvl", targets, plans, rollup_map)
     return rendered
 
 
@@ -5227,11 +5239,12 @@ def build_switch_list_html(
     sw_type: str = "ETH",
     targets: Optional[dict] = None,
     plans: Optional[dict] = None,
+    rollup_map: Optional[Mapping[tuple[str, str], health_classifier.DeviceRollup]] = None,
 ) -> str:
     """一个设备族的子类小标题（只写台数）与设备行；NVL 按 P8 物理位置层级分组并自然排序。"""
     family = _SWITCH_FAMILY_OF_TYPE.get(sw_type, "")
     if family == "nvl":
-        return _build_nvlink_location_html(list(switches), targets, plans)
+        return _build_nvlink_location_html(list(switches), targets, plans, rollup_map)
     members: dict[str, list[tuple[dict, dict]]] = {}
     for sw in switches:
         placement = switch_status_placement(sw, family)
@@ -5248,7 +5261,7 @@ def build_switch_list_html(
             f'data-cat="{escape(cat_key)}" onclick="toggleCat(this)">'
             f'<td colspan="{SWITCH_TABLE_MAX_COLSPAN}">{escape(_ascii_ui(cat_label))} ({len(items)})</td></tr>\n'
         )
-        html += "".join(render_sw_list_row(sw, family, targets, plans) for sw, _ in items)
+        html += "".join(render_sw_list_row(sw, family, targets, plans, rollup_map) for sw, _ in items)
     return html
 
 
@@ -6930,15 +6943,26 @@ def build_html(
             '<strong>ZTP Monitor Refresh Warning: showing last successful snapshot (may be stale).</strong> '
             f'Category: {category}; Consecutive failures: {failures}; Detail: {message}</div>'
         )
-    switch_list_headers = render_family_headers("eth")
-    switch_view = render_switch_status(eth_devices or {}, ib_devices or [], nv_devices or [], switch_list_headers, version_targets, planned_ports)
-    xlsx_payload = build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=ENVIRONMENT_SCOPE, gen_time_slug=gen_slug, plans=planned_ports)
-    export_xlsx_disabled = "" if xlsx_payload["rows"] else " disabled"
-    bringup_board_html = render_bringup_progress_board(bringup_progress)
     resolved_link_meta = {
         pfx: dict(((link_meta or {}).get(pfx) if isinstance(link_meta, dict) else None) or _RENDERED_LINK_META_CACHE.get((th_html, tb_html)) or _default_empty_link_meta(pfx))
         for pfx, th_html, tb_html in (("spx", spx_thead, spx_tbody), ("ibl", ibl_thead, ibl_tbody), ("nvl", nvl_thead, nvl_tbody))
     }
+    rollup_by_env_host: dict[tuple[str, str], health_classifier.DeviceRollup] = {}
+    if isinstance(link_meta, Mapping):
+        _build_switch_device_rollups(
+            eth_devices or {}, ib_devices or [], nv_devices or [],
+            version_targets=version_targets, link_meta_bundle=resolved_link_meta,
+            rollup_map_out=rollup_by_env_host,
+        )
+    switch_list_headers = render_family_headers("eth")
+    switch_view = render_switch_status(
+        eth_devices or {}, ib_devices or [], nv_devices or [],
+        switch_list_headers, version_targets, planned_ports,
+        rollup_map=(rollup_by_env_host or None),
+    )
+    xlsx_payload = build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=ENVIRONMENT_SCOPE, gen_time_slug=gen_slug, plans=planned_ports)
+    export_xlsx_disabled = "" if xlsx_payload["rows"] else " disabled"
+    bringup_board_html = render_bringup_progress_board(bringup_progress)
     # R25-12: Strip `export_rows` and heavy columnar arrays from inline `__MONITOR_LINK_META__`;
     # full columnar port/export data lives in `<script type="application/x-mdb1-base64" id="bundle-<dom>">`!
     _stripped_meta_keys = {
@@ -7350,22 +7374,27 @@ def _build_switch_device_rollups(
     *,
     version_targets: Optional[dict],
     link_meta_bundle: Mapping[str, Mapping[str, object]],
+    rollup_map_out: Optional[dict[tuple[str, str], health_classifier.DeviceRollup]] = None,
 ) -> list[health_classifier.DeviceRollup]:
+    link_dr_by_env_host: dict[tuple[str, str], health_classifier.DeviceRollup] = {}
     link_dr_by_host: dict[str, health_classifier.DeviceRollup] = {}
     for dom_k in ("spx", "ibl", "nvl"):
         for ldr in ((link_meta_bundle.get(dom_k) or {}).get("device_rollups") or ()):  # type: ignore[union-attr]
             if isinstance(ldr, health_classifier.DeviceRollup):
+                ldr_env = "air" if is_air_hostname(ldr.hostname) else "production"
+                link_dr_by_env_host[(ldr_env, ldr.hostname.casefold())] = ldr
                 link_dr_by_host[ldr.hostname.casefold()] = ldr
                 if sk := short_key(ldr.hostname):
+                    link_dr_by_env_host.setdefault((ldr_env, f"sk:{sk}"), ldr)
                     link_dr_by_host.setdefault(f"sk:{sk}", ldr)
 
     rollups: list[health_classifier.DeviceRollup] = []
-    all_sw_entries: list[tuple[str, dict]] = [
-        *[("eth", sw) for env_k in ("air", "production") for sw in (eth_devices.get(env_k) or []) if isinstance(sw, dict)],
-        *[("ib", sw) for sw in (ib_devices or []) if isinstance(sw, dict)],
-        *[("nvl", sw) for sw in (nv_devices or []) if isinstance(sw, dict)],
+    all_sw_entries: list[tuple[str, str, dict]] = [
+        *[("eth", env_k, sw) for env_k in ("air", "production") for sw in (eth_devices.get(env_k) or []) if isinstance(sw, dict)],
+        *[("ib", "production", sw) for sw in (ib_devices or []) if isinstance(sw, dict)],
+        *[("nvl", "production", sw) for sw in (nv_devices or []) if isinstance(sw, dict)],
     ]
-    for fam, sw in all_sw_entries:
+    for fam, sw_env, sw in all_sw_entries:
         hn = str(sw.get("hostname") or "").strip()
         if not hn:
             continue
@@ -7387,8 +7416,14 @@ def _build_switch_device_rollups(
             disp = raw_disp if raw_disp in health_classifier.DISPOSITION_VALUES else "ok"
         online_flag = False if is_confirmed_offline else True
         comp = compare_switch_versions(sw, fam, version_targets)
+        skey = short_key(hn)
         ldr = (
-            (link_dr_by_host.get(hn.casefold()) or (link_dr_by_host.get(f"sk:{short_key(hn)}") if short_key(hn) else None))
+            (
+                link_dr_by_env_host.get((sw_env, hn.casefold()))
+                or (link_dr_by_env_host.get((sw_env, f"sk:{skey}")) if skey else None)
+                or link_dr_by_host.get(hn.casefold())
+                or (link_dr_by_host.get(f"sk:{skey}") if skey else None)
+            )
             if link_app
             else None
         )
@@ -7401,28 +7436,30 @@ def _build_switch_device_rollups(
             qual_bits |= health_classifier.DEV_QUAL_UFM_INELIGIBLE
         psu_str = "-" if (not is_ufm and is_sn2201_m_model(sw)) else ("fail" if int(sw.get("psu_fail") or 0) > 0 else "ok")
         fan_str = "fail" if int(sw.get("fan_fail") or 0) > 0 else "ok"
-        rollups.append(
-            health_classifier.rollup_device_health(
-                hostname=hn,
-                disposition=disp,
-                dev_qual_bits=qual_bits,
-                link_applicable=link_app,
-                online=online_flag,
-                raw_health=sw.get("health_raw") or sw.get("health") or "OK",
-                model=sw.get("model") or sw.get("system_type") or "",
-                psu=psu_str,
-                fan=fan_str,
-                leaking=sw.get("leakage_status") or "",
-                system_health_reason=str(sw.get("system_health_reason") or ""),
-                upgrade_needed=bool(comp.get("diff")),
-                unhealthy_ports=unh_n,
-                measured_ports=(ldr.measured_ports if ldr is not None else 0),
-                problem_ports=(ldr.problem_ports if ldr is not None else 0),
-                warning_ports=(ldr.warning_ports if ldr is not None else 0),
-                good_up_ports=(ldr.good_up_ports if ldr is not None else 0),
-                unused_down_ports=(ldr.unused_down_ports if ldr is not None else 0),
-            )
+        dr = health_classifier.rollup_device_health(
+            hostname=hn,
+            disposition=disp,
+            dev_qual_bits=qual_bits,
+            link_applicable=link_app,
+            online=online_flag,
+            raw_health=sw.get("health_raw") or sw.get("health") or "OK",
+            model=sw.get("model") or sw.get("system_type") or "",
+            psu=psu_str,
+            fan=fan_str,
+            leaking=sw.get("leakage_status") or "",
+            system_health_reason=str(sw.get("system_health_reason") or ""),
+            upgrade_needed=bool(comp.get("diff")),
+            unhealthy_ports=unh_n,
+            measured_ports=(ldr.measured_ports if ldr is not None else 0),
+            problem_ports=(ldr.problem_ports if ldr is not None else 0),
+            warning_ports=(ldr.warning_ports if ldr is not None else 0),
+            good_up_ports=(ldr.good_up_ports if ldr is not None else 0),
+            unused_down_ports=(ldr.unused_down_ports if ldr is not None else 0),
         )
+        rollups.append(dr)
+        if rollup_map_out is not None:
+            rollup_map_out[(sw_env, hn.casefold())] = dr
+            rollup_map_out.setdefault(("", hn.casefold()), dr)
     return rollups
 
 

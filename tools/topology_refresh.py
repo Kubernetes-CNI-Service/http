@@ -102,11 +102,17 @@ class PartialRefreshError(TopologyRefreshError):
         failed_domains: Sequence[str] = (),
         succeeded_domains: Sequence[str] = (),
         reason: str = "partial_refresh_failed",
+        risk_flag: str | None = None,
+        html_published_before_abort: bool = False,
+        active_topology_snapshot_preserved: bool = True,
     ) -> None:
         self.status = "partial_refresh_failed"
         self.failed_domains = list(failed_domains)
         self.succeeded_domains = list(succeeded_domains)
         self.reason = reason
+        self.risk_flag = risk_flag
+        self.html_published_before_abort = bool(html_published_before_abort)
+        self.active_topology_snapshot_preserved = bool(active_topology_snapshot_preserved)
         super().__init__(message)
 
 
@@ -208,14 +214,21 @@ def _record_trace_subprocess(
 
 def _load_script_module(cache_prefix: str, script_path: Path):
     resolved = script_path.resolve(strict=True)
+    st = resolved.stat()
+    file_sig = (st.st_mtime_ns, st.st_size)
     mod_name = f"{cache_prefix}_{abs(hash(os.fspath(resolved)))}"
     existing = sys.modules.get(mod_name)
-    if existing is not None and Path(getattr(existing, "__file__", "")).resolve(strict=False) == resolved:
+    if (
+        existing is not None
+        and Path(getattr(existing, "__file__", "")).resolve(strict=False) == resolved
+        and getattr(existing, "_topo_refresh_file_sig", None) == file_sig
+    ):
         return existing
     spec = spec_from_file_location(mod_name, resolved)
     if spec is None or spec.loader is None:
         raise TopologyRefreshError(f"无法加载转换/分析模块：{resolved}")
     module = module_from_spec(spec)
+    setattr(module, "_topo_refresh_file_sig", file_sig)
     prev_sys_path = list(sys.path)
     sys.modules[mod_name] = module
     try:
@@ -2325,10 +2338,15 @@ def run_topology_refresh(
             )
             if frozen_final != frozen_before or frozen_final_digest != frozen_digest:
                 raise PartialRefreshError(
-                    "[partial_refresh_failed] 生成面板期间检测到项目输入被并发修改，保留上一代 active-topology-snapshot.json",
+                    "[partial_refresh_failed] [stale_or_mutated_during_html_refresh] "
+                    "生成面板期间检测到项目输入被并发修改：monitor.html/域包可能已写出而 "
+                    "active-topology-snapshot.json 已阻断提交并保留上一代，请待输入稳定后重新执行 topology_refresh.py",
                     failed_domains=[],
                     succeeded_domains=[d for d in ("eth", "ib", "nvl") if validation_reports.get(d)],
-                    reason="inputs_mutated_during_refresh",
+                    reason="stale_or_mutated_during_html_refresh",
+                    risk_flag="stale_or_mutated_during_html_refresh",
+                    html_published_before_abort=(html_path is not None),
+                    active_topology_snapshot_preserved=True,
                 )
 
             snap_file = _publish_active_topology_snapshot(
@@ -2398,7 +2416,7 @@ def run_topology_refresh(
         return 0
     except PartialRefreshError as exc:
         if as_json:
-            err_doc = {
+            err_doc: dict[str, Any] = {
                 "schema": TOPOLOGY_REFRESH_SCHEMA,
                 "schema_version": 1,
                 "ok": False,
@@ -2406,8 +2424,12 @@ def run_topology_refresh(
                 "reason": exc.reason,
                 "failed_domains": exc.failed_domains,
                 "succeeded_domains": exc.succeeded_domains,
+                "active_topology_snapshot_preserved": exc.active_topology_snapshot_preserved,
+                "html_published_before_abort": exc.html_published_before_abort,
                 "error": str(exc),
             }
+            if exc.risk_flag is not None:
+                err_doc["risk_flag"] = exc.risk_flag
             sys.stdout.write(json.dumps(err_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         else:
             sys.stderr.write(f"ERROR: {exc}\n")

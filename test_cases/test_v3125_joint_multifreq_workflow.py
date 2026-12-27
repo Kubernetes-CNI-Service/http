@@ -974,6 +974,75 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                 (work_fast / "monitor/nvl-sw01.link").read_text(encoding="utf-8"),
             )
 
+            # 4) Codex `R29-07`: `sw-link.sh --category link --json-fast` strict checks on:
+            #    ① complete port JSON (`rc=0`), ② shell-only `{"acp1":{"type":"nvl"}}` (`rc!=0`, no `.link`),
+            #    ③ duplicate `"effective-ber"` key (`rc!=0`, no `.link`)!
+            qa_bin = base / "nvl-qa-bin"
+            qa_bin.mkdir()
+            qa_payload = base / "qa-if-detail.json"
+            _write_exec(qa_bin / "hostname", "#!/bin/sh\necho nvl-qa\n")
+            _write_exec(
+                qa_bin / "nv",
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "cmd = ' '.join(sys.argv[1:])\n"
+                "if cmd == 'show platform':\n"
+                "    print('system-type  N5500_LD')\n"
+                "elif cmd == 'show interface --view detail -o json':\n"
+                f"    sys.stdout.write(pathlib.Path({str(qa_payload)!r}).read_text(encoding='utf-8'))\n"
+                "elif cmd == 'show platform transceiver detail -o json':\n"
+                "    print('{}')\n"
+                "else:\n"
+                "    sys.exit(1)\n"
+                "sys.exit(0)\n",
+            )
+            qa_env = {"PATH": f"{qa_bin}:/usr/bin:/bin", "TMPDIR": str(base)}
+
+            # ① Complete port JSON -> `rc == 0` and exact row `nvl-qa,acp1,2e-12,6,3,2,up`:
+            work_qa_ok = base / "nvl-qa-ok"
+            work_qa_ok.mkdir()
+            qa_payload.write_text(
+                '{"acp1":{"type":"nvl","link":{"state":{"up":{}},"phy-detail":{"effective-ber":"2e-12","effective-errors":"6"}},"counters":{"link-downed":"3","qp1-drops":"2"}}}\n',
+                encoding="utf-8",
+            )
+            r_qa_ok = subprocess.run(
+                ["/bin/bash", str(ROOT / "ethernet/monitor/sw-link.sh"), "--category", "link", "--json-fast"],
+                cwd=work_qa_ok, env=qa_env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(0, r_qa_ok.returncode, r_qa_ok.stderr)
+            self.assertEqual(
+                "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State\n"
+                "nvl-qa,acp1,2e-12,6,3,2,up\n",
+                (work_qa_ok / "monitor/nvl-qa.link").read_text(encoding="utf-8"),
+            )
+
+            # ② Incomplete shell port `{"acp1":{"type":"nvl"}}` -> `rc != 0` and NO `.link` published!
+            work_qa_inc = base / "nvl-qa-incomplete"
+            work_qa_inc.mkdir()
+            qa_payload.write_text('{"acp1":{"type":"nvl"}}\n', encoding="utf-8")
+            r_qa_inc = subprocess.run(
+                ["/bin/bash", str(ROOT / "ethernet/monitor/sw-link.sh"), "--category", "link", "--json-fast"],
+                cwd=work_qa_inc, env=qa_env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertNotEqual(0, r_qa_inc.returncode)
+            self.assertIn("incomplete json-fast telemetry", r_qa_inc.stderr)
+            self.assertFalse((work_qa_inc / "monitor/nvl-qa.link").exists())
+
+            # ③ Duplicate `"effective-ber"` JSON key (`1.1` then `0`) -> `rc != 0` and NO `.link` published!
+            work_qa_dup = base / "nvl-qa-dup"
+            work_qa_dup.mkdir()
+            qa_payload.write_text(
+                '{"acp1":{"type":"nvl","link":{"state":"up","phy-detail":{"effective-ber":"1.1","effective-ber":"0","effective-errors":"6"}},"counters":{"link-downed":"3","qp1-drops":"2"}}}\n',
+                encoding="utf-8",
+            )
+            r_qa_dup = subprocess.run(
+                ["/bin/bash", str(ROOT / "ethernet/monitor/sw-link.sh"), "--category", "link", "--json-fast"],
+                cwd=work_qa_dup, env=qa_env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertNotEqual(0, r_qa_dup.returncode)
+            self.assertIn("duplicate json-fast telemetry key", r_qa_dup.stderr)
+            self.assertFalse((work_qa_dup / "monitor/nvl-qa.link").exists())
+
 
 class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
     """Drive the `T0..T8` multi-frequency timeline across scheduler, worker busy inspector, and HTML/MDB1 publication."""
@@ -1092,7 +1161,11 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                 elif bseq == 3:
                     tl_r3_started.set()
                     self.assertTrue(tl_r3_release.wait(timeout=5.0))
-                return {"returncode": 0, "stdout": "", "stderr": ""}
+                return {
+                    "returncode": 0,
+                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stderr": "",
+                }
 
             # ── T0 (`10:00`): Apply multi-frequency Auto schedule (`device=1h`, `link=30m`)
             apply_resp, apply_code = WORKER_MOD.handle_auto_schedule_request(
@@ -1447,7 +1520,11 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             if bseq in started_by_seq:
                 started_by_seq[bseq].set()
                 self.assertTrue(release_by_seq[bseq].wait(timeout=5.0))
-            return {"returncode": 0, "stdout": "", "stderr": ""}
+            return {
+                "returncode": 0,
+                "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                "stderr": "",
+            }
 
         with (
             mock.patch.object(WORKER_MOD, "HTTP_ROOT", self.http_root),

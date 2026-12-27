@@ -6100,12 +6100,14 @@ ufm_slow_runner: Callable[..., object] = _default_ufm_slow_runner
 
 def _complete_ufm_slow_attempt_locked(
     *,
-    succeeded: bool,
+    succeeded: bool = False,
     error_reason: str | None = None,
+    outcome: str | None = None,
     expected_project: str | None = None,
     expected_activation_epoch: int | None = None,
 ) -> bool:
     """Update `ufm_slow` under `_AUTO_SCHEDULE_LOCK` and return `True` iff a pending round was promoted."""
+    eff_outcome = outcome if outcome in {"success", "failed", "not_applicable"} else ("success" if succeeded else "failed")
     if _AUTO_SCHEDULE_STATE is None:
         return False
     if expected_project is not None and _AUTO_SCHEDULE_STATE.get("project") != expected_project:
@@ -6125,13 +6127,20 @@ def _complete_ufm_slow_attempt_locked(
     eff_proj = str(_AUTO_SCHEDULE_STATE.get("project") or "")
     eff_has_ufm = False if eff_proj == "unbound" else has_ufm_targets(eff_scope, project_name=eff_proj)
 
-    if ufm_slow.get("status") == "running" and succeeded:
+    if ufm_slow.get("status") == "running" and eff_outcome == "success":
         ufm_slow["published_seq"] = int(ufm_slow.get("bound_link_seq") or 0)
         ufm_slow.pop("last_error", None)
-    elif not succeeded and error_reason:
+    elif eff_outcome == "not_applicable":
+        ufm_slow.pop("last_error", None)
+    elif eff_outcome == "failed" and error_reason:
         ufm_slow["last_error"] = str(error_reason)[:512]
 
-    if (
+    if eff_outcome == "not_applicable":
+        ufm_slow["status"] = "not_applicable"
+        ufm_slow["pending"] = False
+        ufm_slow["pending_bound_link_seq"] = None
+        promoted = False
+    elif (
         not _shutdown_requested()
         and not _UFM_SLOW_CANCEL.is_set()
         and eff_has_ufm
@@ -6149,7 +6158,7 @@ def _complete_ufm_slow_attempt_locked(
         if not eff_has_ufm:
             ufm_slow["status"] = "not_applicable"
         else:
-            ufm_slow["status"] = "idle" if succeeded else "failed"
+            ufm_slow["status"] = "idle" if eff_outcome == "success" else "failed"
         ufm_slow["pending"] = False
         ufm_slow["pending_bound_link_seq"] = None
         promoted = False
@@ -6247,25 +6256,94 @@ def _execute_single_ufm_slow_attempt(
         out_txt = ""
         err_txt = ""
     else:
-        return False, f"unsupported ufm_slow_runner return type: {type(res_obj).__name__}"
+        return "failed", f"unsupported ufm_slow_runner return type: {type(res_obj).__name__}"
 
     if _shutdown_requested() or _UFM_SLOW_CANCEL.is_set():
-        return False, "ufm_slow cancelled"
+        return "failed", "ufm_slow cancelled"
     if rc != 0:
         tail = (err_txt.strip().splitlines() or [f"collector-cron ufm_slow exited {rc}"])[-1]
-        return False, tail
-    for raw_line in reversed(out_txt.splitlines()):
-        if raw_line.startswith("[HTTP_ZTP_TASK_RESULT] "):
-            try:
-                task_doc = json.loads(raw_line[len("[HTTP_ZTP_TASK_RESULT] "):])
-                if isinstance(task_doc, Mapping) and (
-                    task_doc.get("state") == "failed" or task_doc.get("ufm_run_status") == "failed"
-                ):
-                    return False, str(task_doc.get("publication_error") or "ufm_slow task reported failed")
-            except ValueError:
-                pass
-            break
-    return True, None
+        return "failed", tail
+
+    marker_lines = [
+        raw_line[len(TASK_RESULT_PREFIX):]
+        for raw_line in out_txt.splitlines()
+        if raw_line.startswith(TASK_RESULT_PREFIX)
+    ]
+    if not marker_lines:
+        return "failed", "ufm_slow missing [HTTP_ZTP_TASK_RESULT] receipt marker"
+    if len(marker_lines) > 1:
+        return "failed", "ufm_slow emitted duplicate [HTTP_ZTP_TASK_RESULT] receipt markers"
+
+    non_empty_lines = [ln for ln in out_txt.splitlines() if ln.strip()]
+    if not non_empty_lines or not non_empty_lines[-1].startswith(TASK_RESULT_PREFIX):
+        return "failed", "ufm_slow [HTTP_ZTP_TASK_RESULT] must be the final non-empty stdout line"
+
+    def _reject_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_nan_const(c: str) -> None:
+        raise ValueError(f"non-finite JSON constant rejected: {c}")
+
+    try:
+        task_doc = json.loads(
+            marker_lines[0],
+            object_pairs_hook=_reject_dup_pairs,
+            parse_constant=_reject_nan_const,
+        )
+    except ValueError as exc:
+        return "failed", f"ufm_slow malformed [HTTP_ZTP_TASK_RESULT] JSON: {exc}"
+
+    if not isinstance(task_doc, Mapping):
+        return "failed", "ufm_slow [HTTP_ZTP_TASK_RESULT] payload must be a JSON object"
+    if task_doc.get("task") != "switch_collection":
+        return "failed", f"ufm_slow unexpected task={task_doc.get('task')!r}"
+    if task_doc.get("category") not in (None, "", "ufm_slow"):
+        return "failed", f"ufm_slow unexpected category={task_doc.get('category')!r}"
+    if task_doc.get("bound_link_seq") is not None:
+        raw_bseq = task_doc.get("bound_link_seq")
+        if not isinstance(raw_bseq, int) or isinstance(raw_bseq, bool) or raw_bseq != int(bound_link_seq):
+            return "failed", f"ufm_slow bound_link_seq mismatch ({raw_bseq!r} != {bound_link_seq})"
+
+    if (
+        task_doc.get("state") == "failed"
+        or task_doc.get("ufm_run_status") == "failed"
+        or task_doc.get("publication_status") == "failed"
+    ):
+        return "failed", str(
+            task_doc.get("publication_error") or task_doc.get("error") or "ufm_slow task reported failed"
+        )
+
+    raw_planned = task_doc.get("planned")
+    raw_succeeded = task_doc.get("succeeded")
+    planned = raw_planned if isinstance(raw_planned, int) and not isinstance(raw_planned, bool) else -1
+    succeeded_cnt = raw_succeeded if isinstance(raw_succeeded, int) and not isinstance(raw_succeeded, bool) else -1
+
+    if (
+        task_doc.get("ufm_run_status") == "not_applicable"
+        or task_doc.get("state") == "not_applicable"
+        or planned == 0
+    ):
+        return "not_applicable", None
+
+    if (
+        task_doc.get("state") == "success"
+        and planned >= 1
+        and succeeded_cnt >= 1
+        and task_doc.get("ufm_run_status") not in {"failed", "error", "not_applicable"}
+        and task_doc.get("publication_status") != "failed"
+    ):
+        return "success", None
+
+    return (
+        "failed",
+        f"ufm_slow incomplete task receipt (state={task_doc.get('state')!r}, "
+        f"planned={raw_planned!r}, succeeded={raw_succeeded!r}, ufm_run_status={task_doc.get('ufm_run_status')!r})",
+    )
 
 
 def _ufm_slow_worker_loop(
@@ -6293,10 +6371,10 @@ def _ufm_slow_worker_loop(
             bound_seq = int(ufm_blk.get("bound_link_seq") or 0)
             attempt_seq = int(ufm_blk.get("attempt_seq") or 0)
 
-        succeeded = False
+        attempt_outcome = "failed"
         err_reason: str | None = None
         try:
-            succeeded, err_reason = _execute_single_ufm_slow_attempt(
+            attempt_outcome, err_reason = _execute_single_ufm_slow_attempt(
                 eff_scope,
                 timeout=timeout,
                 lock_wait=lock_wait,
@@ -6305,16 +6383,17 @@ def _ufm_slow_worker_loop(
                 runner_override=runner_override,
             )
         except subprocess.TimeoutExpired:
-            succeeded = False
+            attempt_outcome = "failed"
             err_reason = f"ufm_slow timed out after {timeout}s"
         except Exception as exc:
-            succeeded = False
+            attempt_outcome = "failed"
             err_reason = f"{type(exc).__name__}: {exc}"
         finally:
             with _AUTO_SCHEDULE_LOCK:
                 promoted = _complete_ufm_slow_attempt_locked(
-                    succeeded=succeeded,
+                    succeeded=(attempt_outcome == "success"),
                     error_reason=err_reason,
+                    outcome=attempt_outcome,
                     expected_project=proj,
                     expected_activation_epoch=act_epoch,
                 )

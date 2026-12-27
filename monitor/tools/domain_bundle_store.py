@@ -4224,6 +4224,7 @@ class VerifiedSnapshotHtmlCache:
 
     def __init__(self, cache_root: Path | None) -> None:
         self.cache_root = cache_root
+        self._mem_csv_cache: dict[tuple[str, str], tuple[list[str], dict[tuple, list[str]]]] = {}
         if cache_root is not None:
             try:
                 cache_root.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -4245,6 +4246,9 @@ class VerifiedSnapshotHtmlCache:
         if raw_bytes is None:
             raw_bytes = path.read_bytes()
         snap_sha = precomputed_sha256 or hashlib.sha256(raw_bytes).hexdigest()
+        mem_hit = self._mem_csv_cache.get((snap_sha, scope))
+        if mem_hit is not None:
+            return list(mem_hit[0]), dict(mem_hit[1]), snap_sha
         cache_file: Path | None = None
         if self.cache_root is not None:
             sub = self.cache_root / "l1-csv" / snap_sha[:2]
@@ -4255,7 +4259,8 @@ class VerifiedSnapshotHtmlCache:
                     if isinstance(cached, dict) and cached.get("sha256") == snap_sha:
                         hdrs = [str(x) for x in cached["headers"]]
                         rows_map = {tuple(item[0]): list(item[1]) for item in cached["items"]}
-                        return hdrs, rows_map, snap_sha
+                        self._mem_csv_cache[(snap_sha, scope)] = (hdrs, rows_map)
+                        return list(hdrs), dict(rows_map), snap_sha
                 except Exception:
                     pass
 
@@ -4293,7 +4298,42 @@ class VerifiedSnapshotHtmlCache:
                 _atomic_write_same_dir(cache_file, json.dumps(doc, separators=(",", ":")).encode("utf-8"), mode=0o600)
             except OSError:
                 pass
+        self._mem_csv_cache[(snap_sha, scope)] = (headers, data)
         return headers, data, snap_sha
+
+    def load_or_parse_cvt_endpoints(
+        self,
+        path: Path,
+        *,
+        loader_fn: Callable[[Path], list[tuple[str, str]]],
+    ) -> list[tuple[str, str]]:
+        if self.cache_root is None or not path.is_file():
+            return loader_fn(path)
+        try:
+            raw_bytes = path.read_bytes()
+        except OSError:
+            return loader_fn(path)
+        c_sha = hashlib.sha256(raw_bytes).hexdigest()
+        cfile = self.cache_root / "l1-cvt" / c_sha[:2] / f"{c_sha}.{HTML_CACHE_SCHEMA_VERSION}.json"
+        if cfile.is_file():
+            try:
+                doc = _loads_strict_json(cfile.read_bytes())
+                if isinstance(doc, dict) and doc.get("sha256") == c_sha and isinstance(doc.get("endpoints"), list):
+                    return [(str(pair[0]), str(pair[1])) for pair in doc["endpoints"] if isinstance(pair, list) and len(pair) == 2]
+            except Exception:
+                pass
+        eps = loader_fn(path)
+        try:
+            cfile.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(cfile.parent, 0o700)
+            _atomic_write_same_dir(
+                cfile,
+                json.dumps({"sha256": c_sha, "endpoints": [[a, b] for a, b in eps]}, separators=(",", ":")).encode("utf-8"),
+                mode=0o600,
+            )
+        except Exception:
+            pass
+        return eps
 
     def load_or_parse_xlsx_report(
         self,

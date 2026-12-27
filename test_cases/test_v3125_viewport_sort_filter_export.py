@@ -581,6 +581,9 @@ class MiniElement {
     while ((bm = btnRe.exec(s)) !== null) {
       const b = _elFromAttrs('BUTTON', bm[1]);
       b._text = bm[2].replace(/<[^>]*>/g, '');
+      if (b.attributes.onclick === 'toggleSwitchShowGood()') {
+        b.onclick = () => global.toggleSwitchShowGood();
+      }
       this.appendChild(b);
     }
   }
@@ -717,6 +720,18 @@ function _populateCellsIntoRow(tr, inner) {
     const cell = _elFromAttrs(cm[1].toUpperCase(), cm[2]);
     cell._html = cm[3];
     cell._text = _unescapeHtml(cm[3].replace(/<[^>]*>/g, ''));
+    if (/<button\b/i.test(cm[3])) {
+      const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
+      let bm;
+      while ((bm = btnRe.exec(cm[3])) !== null) {
+        const b = _elFromAttrs('BUTTON', bm[1]);
+        b._text = _unescapeHtml(bm[2].replace(/<[^>]*>/g, ''));
+        if (b.attributes.onclick === 'selectGroupButton(this)') {
+          b.onclick = () => global.selectGroupButton(b);
+        }
+        cell.appendChild(b);
+      }
+    }
     tr.appendChild(cell);
   }
 }
@@ -864,11 +879,14 @@ function mountRenderedHtmlSkeleton(htmlText) {
   const topbar = new MiniElement('DIV', 'topbar');
   topbar.appendChild(new MiniElement('H1'));
   topbar.appendChild(new MiniElement('SPAN', '', ['meta']));
+  topbar.appendChild(new MiniElement('SPAN', 'monitor-refresh-banner', ['monitor-refresh-banner', 'hidden']));
   bodyEl.appendChild(topbar);
 
   const tabs = new MiniElement('DIV', 'tabs');
   ['ztp','eth','etop','spx','itop','ibl','nvl','p2p','air'].forEach(t => {
-    tabs.appendChild(new MiniElement('BUTTON', '', ['tab'], { 'data-tab': t }));
+    const b = new MiniElement('BUTTON', '', ['tab'], { 'data-tab': t });
+    b.onclick = () => global.switchTab(t);
+    tabs.appendChild(b);
   });
   bodyEl.appendChild(tabs);
 
@@ -881,11 +899,29 @@ function mountRenderedHtmlSkeleton(htmlText) {
   ethTb.appendChild(new MiniElement('SPAN', 'yaml-backup-state'));
   ethTb.appendChild(new MiniElement('BUTTON', 'auto-schedule-button'));
   ethTb.appendChild(new MiniElement('SPAN', 'auto-schedule-state'));
+  const btnPie = new MiniElement('BUTTON', 'btn-pie', ['vtbtn', 'active']);
+  btnPie.onclick = () => global.setView('pie');
+  const btnList = new MiniElement('BUTTON', 'btn-list', ['vtbtn']);
+  btnList.onclick = () => global.setView('list');
+  ethTb.appendChild(btnPie);
+  ethTb.appendChild(btnList);
   pEth.appendChild(ethTb);
   pEth.appendChild(new MiniElement('DIV', 'pie-view'));
   const lv = new MiniElement('DIV', 'list-view');
+  const swCtrls = new MiniElement('DIV', 'switch-list-controls');
+  swCtrls.appendChild(new MiniElement('INPUT', 'eth-search'));
+  const swClr = new MiniElement('BUTTON', 'switch-clear');
+  swClr.onclick = () => global.clearSwitchFilters();
+  swCtrls.appendChild(swClr);
+  lv.appendChild(swCtrls);
+  lv.appendChild(new MiniElement('DIV', 'switch-pie-tag'));
   const lstTbl = new MiniElement('TABLE', '', ['lst-tbl']);
-  lstTbl.appendChild(new MiniElement('TBODY', 'lst-body'));
+  const lstBody = new MiniElement('TBODY', 'lst-body');
+  const lstMatch = htmlText.match(/<tbody id="lst-body">([\s\S]*?)<\/tbody>/);
+  if (lstMatch && lstMatch[1].trim()) {
+    lstBody.innerHTML = lstMatch[1];
+  }
+  lstTbl.appendChild(lstBody);
   lv.appendChild(lstTbl);
   pEth.appendChild(lv);
 
@@ -1863,6 +1899,382 @@ global.fetch = async (url, opts = {{}}) => {{
         self.assertNotIn("intervals", stop_body)
         self.assertEqual("", out["ibPwAfterCancel"])
         self.assertTrue(out["cancelZeroPosts"])
+
+
+class CodexR29FullPageClickBudgetSwitchStatusAndPollTests(unittest.TestCase):
+    """Codex R29 (`29-01`, `29-02`, `29-04`): 907-switch full-HTML click/scroll, Switch Status 433/907, & lazy/500 poll."""
+
+    def test_r29_01_and_02_offline_907_switches_pure_click_five_tables_scroll_last_row_and_433_907_list(self) -> None:
+        """Open full HTML with 907 Switch Status rows (>17,500 static tds) on `file:#ztp` and click tabs WITHOUT helpers."""
+        bundles, bins, shas, summary_doc, base_html = _build_full_9domain_artifacts()
+
+        # Build a realistic 3,500-row `eth_val` bundle (> 60,000 cells!) to prove Topology Validation virtual scrolling
+        # reaches the exact 3,500th row without truncating via `break`, and a 600-port `nvl` bundle:
+        eth_hdrs = [
+            "ID", "SU/POD", "Link Type", "Status", "Device A", "Interface A", "A Oper",
+            "Expected Device B", "Expected_DstDevice_Alias", "Expected Interface B",
+            "A Remote Host", "A Remote Port", "B Oper", "B Remote Host", "B Remote Port",
+            "Detail", "Fix_Group", "Suggested_Action", "Source-Ref",
+        ]
+        miswired_rows = [
+            [str(200000 + i), f"SU{(i % 8) + 1}", "SW-HOST", "SW_LLDP_PRESENT", f"oob-leaf-{i % 40:03d}", f"swp{(i % 48) + 1}", "up", f"gpu-{i:04d}", "", "eth0", "rogue", "eth9", "", "", "", f"row-{i:04d}", "", "", f"P2P!{i}"]
+            for i in range(1, 3501)
+        ]
+        large_eth_topo = {
+            "path": "eth.xlsx", "source": "eth.xlsx", "generated": "2026-12-27 01:00", "result": "FAIL",
+            "counts": {"Matching": 10, "Loose_Matching": 5, "Miswired": 3500, "Down": 0, "Undefined": 0},
+            "sections": [
+                {"label": "Matching", "sheet": "Matching_Links", "headers": eth_hdrs, "rows": []},
+                {"label": "Loose_Matching", "sheet": "Loose_Matching_Links", "headers": eth_hdrs, "rows": []},
+                {"label": "Miswired", "sheet": "Miswired_Links", "headers": eth_hdrs, "rows": miswired_rows},
+                {"label": "Down", "sheet": "Down_Links", "headers": eth_hdrs, "rows": []},
+                {"label": "Undefined", "sheet": "Undefined_Links", "headers": eth_hdrs, "rows": []},
+            ],
+        }
+        eth_val_b, _ = dbs.build_validation_domain_bundle_v1(
+            "eth_val", large_eth_topo, network="eth", project="proj-v25", scope="prod",
+            row_env_fn=lambda _r: "production", row_sort_key_fn=lambda r, _h: str(r[0]), ascii_fn=str,
+        )
+        nvl_large_b = _build_40col_link_bundle(600, domain="nvl", project="proj-v25", scope="prod")
+
+        # Build a 907-device `switch_status` bundle & matching 907 static `tr.lst-row` rows (19 tds each = 17,233 tds!):
+        #   - 124 Problem (2 hardware notok + 122 link-fault switches where hardware bucket='ok', e.g. mgmt-leaf001/002)
+        #   - 10 Warning (bucket='ok', warning_ports > 0)
+        #   - 299 Unverified (290 NVLink MISSING + 9 zero-port IB/SPX)
+        #   - 474 Good (bucket='ok', verdict=0, is_switch_all_good=1)
+        sw_rollups: list[hc.DeviceRollup] = []
+        static_tr_parts: list[str] = [
+            '<tr class="lst-env" data-environment="production"><td colspan="27">Production (907)</td></tr>',
+            '<tr class="lst-sec lst-grp" data-group="production-eth" data-family="eth"><td colspan="27">Production / ETH (907)</td></tr>',
+            '<tr class="lst-btns" data-group="production-eth"><td colspan="27">'
+            '<button type="button" class="grp-btn grp-warn" data-group="production-eth" data-button="all" onclick="selectGroupButton(this)">All</button>'
+            '<button type="button" class="grp-btn grp-warn" data-group="production-eth" data-button="check" onclick="selectGroupButton(this)">Check Needed</button>'
+            '</td></tr>',
+            '<tr class="lst-cat" data-group="production-eth" data-cat="eth-leaf"><td colspan="27">Leaf (907)</td></tr>',
+        ]
+        filler_18_tds = "".join("<td>-</td>" for _ in range(18))
+        for idx in range(907):
+            if idx == 0:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = "mgmt-leaf001", "ok", 2, 0, "OK", "ok", 48, True
+            elif idx == 1:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = "mgmt-leaf002", "ok", 1, 0, "OK", "ok", 48, True
+            elif idx < 4:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = f"hw-bad-{idx:03d}", "notok", 0, 0, "NOT OK", "ok", 0, False
+            elif idx < 124:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = f"link-prob-{idx:03d}", "ok", 1, 0, "OK", "ok", 64, True
+            elif idx < 134:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = f"link-warn-{idx:03d}", "ok", 0, 2, "OK", "ok", 64, True
+            elif idx < 424:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = f"nvl-miss-{idx:03d}", "offline", 0, 0, "MISSING", "due_but_missing", 0, True
+            elif idx < 433:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = f"unv-zero-{idx:03d}", "ok", 0, 0, "OK", "ok", 0, True
+            else:
+                hn, bkt, prob_p, warn_p, raw_h, disp, m_ports, link_app = f"good-sw-{idx:03d}", "ok", 0, 0, "OK", "ok", 0, False
+            dr = hc.rollup_device_health(
+                hostname=hn, disposition=disp, dev_qual_bits=0, link_applicable=link_app,
+                online=True, raw_health=raw_h, measured_ports=m_ports, problem_ports=prob_p, warning_ports=warn_p,
+                good_up_ports=(m_ports - prob_p - warn_p) if m_ports else 0,
+            )
+            sw_rollups.append(dr)
+            avail = "MISSING" if disp == "due_but_missing" else "Online"
+            static_tr_parts.append(
+                f'<tr class="lst-row" data-hn="{hn}" data-hostname="{hn}" data-availability="{avail}" '
+                f'data-env="production" data-family="eth" data-group="production-eth" data-cat="eth-leaf" '
+                f'data-bucket="{bkt}" data-verdict="{dr.verdict}" data-disposition="{dr.disposition}" '
+                f'data-is-good="{int(dr.is_switch_all_good)}" data-upgrade="0" data-problem="{int(bkt != "ok")}">'
+                f'<td class="lst-hn">{hn}</td>{filler_18_tds}</tr>'
+            )
+
+        sw_b, _ = dbs.build_switch_status_domain_bundle_v1([], ["Hostname"], sw_rollups, project="proj-v25", scope="prod")
+        for dom_k, b_new in (("eth_val", eth_val_b), ("nvl", nvl_large_b), ("switch_status", sw_b)):
+            b_bytes, b_sha, _ = _pack_custom_mdb1(b_new)
+            bins[dom_k], shas[dom_k] = b_bytes, b_sha
+            summary_doc["domains"][dom_k]["content_sha256"] = b_sha
+            summary_doc["domains"][dom_k]["bundle"] = f"data/{dom_k}-{b_sha[:16]}.bin"
+
+        summary_doc["content_sha256"] = dbs.compute_summary_content_sha256(summary_doc)
+        script_tags = {
+            dom: (
+                f'<script type="application/x-mdb1-base64" id="bundle-{dom}" '
+                f'data-encoding="mdb1-deflate-raw-base64" data-content-sha256="{shas[dom]}">'
+                f'{base64.b64encode(bins[dom]).decode("ascii")}</script>'
+            )
+            for dom in dbs.CANONICAL_DOMAINS
+        }
+        clean_shell = re.sub(r'<meta\s+name="monitor-bundle-generation"[^>]*>\s*', '', base_html)
+        clean_shell = re.sub(r'<script type="application/(?:json|x-mdb1-base64)"[^>]*>[\s\S]*?</script>\s*', '', clean_shell)
+        html_with_907 = re.sub(r'<tbody id="lst-body">[\s\S]*?</tbody>', '<tbody id="lst-body">' + "".join(static_tr_parts) + "</tbody>", clean_shell, count=1)
+        full_html = dbs.inject_bundles_into_shell_html(html_with_907, summary_doc, script_tags)
+        app_js = _extract_last_script(full_html)
+
+        driver = f"""
+{_node_dom_prelude()}
+const HTML_DOC = {json.dumps(full_html)};
+global.window.location.protocol = 'file:';
+global.window.location.hash = '#ztp';
+global.window.location.href = 'file:///tmp/monitor.html#ztp';
+global.fetch = async () => {{ throw new Error('offline file: must never fetch'); }};
+mountRenderedHtmlSkeleton(HTML_DOC);
+const rawCountBeforeBoot = document.querySelectorAll('td').length;
+{app_js}
+
+(async () => {{
+  const res = {{ rawCountBeforeBoot }};
+  // 1) Initial #ztp state: #lst-body (17,233+ tds) MUST be detached to 0 live tds!
+  res.ztpInitialTds = document.querySelectorAll('td').length;
+  res.ztpInitialLstRows = document.getElementById('lst-body').children.length;
+
+  // 2) Click Switch Status -> List using ONLY real .click() (NO helper calls!):
+  const tabBtns = document.querySelectorAll('button.tab');
+  tabBtns[TAB_NAMES.indexOf('eth')].click();
+  res.ethPieTds = document.querySelectorAll('td').length;
+  document.getElementById('btn-list').click();
+  const matched433 = getSwitchMatchedRows().map(r => r.dataset.hostname);
+  res.ethListDefaultCount = matched433.length;
+  res.ethListDefaultTds = document.querySelectorAll('td').length;
+  res.hasMgmt001 = matched433.includes('mgmt-leaf001');
+  res.hasMgmt002 = matched433.includes('mgmt-leaf002');
+  res.hasAnyGoodInDefault = matched433.some(h => h.startsWith('good-sw-'));
+
+  // Toggle Show Good ON -> 907, scroll to bottom, then OFF -> 433:
+  document.getElementById('switch-show-good-btn').click();
+  res.ethListExpandedCount = getSwitchMatchedRows().length;
+  res.ethListExpandedTds = document.querySelectorAll('td').length;
+  const lv = document.getElementById('list-view');
+  lv.scrollTop = 1000000;
+  lv.dispatchEvent('scroll');
+  res.ethListBottomTds = document.querySelectorAll('td').length;
+  const botLstRows = document.getElementById('lst-body').querySelectorAll('tr.lst-row');
+  res.ethListLastRenderedHost = botLstRows[botLstRows.length - 1]?.dataset?.hostname || '';
+  document.getElementById('switch-show-good-btn').click();
+  res.ethListCollapsedBackCount = getSwitchMatchedRows().length;
+
+  // Click Check Needed button -> must match all 433 non-Good (NOT miss the 141 link-fault/warn/unv switches!):
+  const chkBtn = _switchQueryAll('#lst-body button.grp-btn[data-button="check"]')[0];
+  chkBtn.click();
+  res.checkNeededCount = getSwitchMatchedRows().length;
+  document.getElementById('switch-clear').click();
+
+  // 3) Click all 5 Link & Validation tabs via pure button.tab.click() (ZERO ensureActiveTabHydrated calls!):
+  res.tabs = {{}};
+  for (const t of ['nvl', 'ibl', 'spx', 'etop', 'itop']) {{
+    tabBtns[TAB_NAMES.indexOf(t)].click();
+    const panel = document.getElementById('panel-' + t);
+    const rowsTop = panel.querySelectorAll('tbody tr:not(.virtual-spacer-top):not(.virtual-spacer-bottom)');
+    const tdsTop = document.querySelectorAll('td').length;
+    const wrap = document.getElementById(t + '-wrap') || panel.querySelector('.topo-table-wrap');
+    if (wrap) {{
+      wrap.scrollTop = 10000000;
+      wrap.dispatchEvent('scroll');
+    }}
+    const rowsBot = panel.querySelectorAll('tbody tr:not(.virtual-spacer-top):not(.virtual-spacer-bottom)');
+    const tdsBot = document.querySelectorAll('td').length;
+    const lastTr = rowsBot[rowsBot.length - 1];
+    res.tabs[t] = {{
+      rowsTop: rowsTop.length,
+      tdsTop,
+      rowsBot: rowsBot.length,
+      tdsBot,
+      lastText: lastTr ? lastTr.textContent : '',
+    }};
+  }}
+  console.log(JSON.stringify(res));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        out = _run_node_json(driver)
+        self.assertGreater(out["rawCountBeforeBoot"], 17000)
+        self.assertLessEqual(out["ztpInitialTds"], 100)
+        self.assertEqual(0, out["ztpInitialLstRows"])
+        self.assertEqual(433, out["ethListDefaultCount"])
+        self.assertLessEqual(out["ethListDefaultTds"], 8000)
+        self.assertTrue(out["hasMgmt001"])
+        self.assertTrue(out["hasMgmt002"])
+        self.assertFalse(out["hasAnyGoodInDefault"])
+        self.assertEqual(907, out["ethListExpandedCount"])
+        self.assertLessEqual(out["ethListExpandedTds"], 8000)
+        self.assertLessEqual(out["ethListBottomTds"], 8000)
+        self.assertEqual("good-sw-906", out["ethListLastRenderedHost"])
+        self.assertEqual(433, out["ethListCollapsedBackCount"])
+        self.assertEqual(433, out["checkNeededCount"])
+
+        for tab_name in ("nvl", "ibl", "spx", "etop", "itop"):
+            t_info = out["tabs"][tab_name]
+            self.assertGreater(t_info["rowsTop"], 0, f"{tab_name} rendered 0 rows on pure tab click!")
+            self.assertLessEqual(t_info["tdsTop"], 8000, f"{tab_name} exceeded 8,000 td budget at top!")
+            self.assertGreater(t_info["rowsBot"], 0, f"{tab_name} rendered 0 rows at bottom scroll!")
+            self.assertLessEqual(t_info["tdsBot"], 8000, f"{tab_name} exceeded 8,000 td budget at bottom!")
+        # Verify 3,500-row `etop` scrolled all the way to the final 3,500th row (`row-3500` / `203500`)!
+        self.assertIn("row-3500", out["tabs"]["etop"]["lastText"])
+
+    def test_r29_04_online_poll_lazy_background_s5_http_500_honesty_and_live_switch_status_remount(self) -> None:
+        """Verify Codex R29 `29-04`: background domains stay lazy, HTTP 500/degraded returns false, & switch_status live-updates."""
+        bundles, bins, shas, summary_doc, full_html = _build_full_9domain_artifacts()
+        app_js = _extract_last_script(full_html)
+
+        # Build v2 bundles for `nvl` (background), `ibl` (active), and `switch_status`:
+        nvl_v2 = _build_40col_link_bundle(20, domain="nvl", project="proj-v25", scope="prod")
+        nvl_v2_bin, nvl_v2_sha, _ = _pack_custom_mdb1(nvl_v2)
+
+        ibl_v2 = _build_40col_link_bundle(24, domain="ibl", project="proj-v25", scope="prod")
+        ibl_v2_bin, ibl_v2_sha, _ = _pack_custom_mdb1(ibl_v2)
+
+        sw_v2_rollups = [
+            hc.rollup_device_health(
+                hostname="spx-leaf01", disposition="ok", dev_qual_bits=0, link_applicable=True,
+                online=True, raw_health="OK", measured_ports=4, problem_ports=2, warning_ports=0, good_up_ports=2,
+            )
+        ]
+        sw_v2, _ = dbs.build_switch_status_domain_bundle_v1([["spx-leaf01"]], ["Hostname"], sw_v2_rollups, project="proj-v25", scope="prod")
+        sw_v2_bin, sw_v2_sha, _ = _pack_custom_mdb1(sw_v2)
+
+        sum_bg_change = json.loads(json.dumps(summary_doc))
+        sum_bg_change["domains"]["nvl"]["content_sha256"] = nvl_v2_sha
+        sum_bg_change["domains"]["nvl"]["bundle"] = f"data/nvl-{nvl_v2_sha[:16]}.bin"
+
+        sum_ibl_change = json.loads(json.dumps(sum_bg_change))
+        sum_ibl_change["domains"]["ibl"]["content_sha256"] = ibl_v2_sha
+        sum_ibl_change["domains"]["ibl"]["bundle"] = f"data/ibl-{ibl_v2_sha[:16]}.bin"
+
+        sum_ibl_degraded = json.loads(json.dumps(sum_ibl_change))
+        sum_ibl_degraded["domains"]["ibl"]["state"] = "error"
+
+        sum_sw_change = json.loads(json.dumps(sum_ibl_change))
+        sum_sw_change["domains"]["switch_status"]["content_sha256"] = sw_v2_sha
+        sum_sw_change["domains"]["switch_status"]["bundle"] = f"data/switch_status-{sw_v2_sha[:16]}.bin"
+
+        html_sw1 = re.sub(
+            r'<tbody id="lst-body">[\s\S]*?</tbody>',
+            '<tbody id="lst-body">'
+            '<tr class="lst-env" data-environment="production"><td colspan="27">Production (1)</td></tr>'
+            '<tr class="lst-sec lst-grp" data-group="production-eth" data-family="eth"><td colspan="27">ETH (1)</td></tr>'
+            '<tr class="lst-cat" data-group="production-eth" data-cat="eth-leaf"><td colspan="27">Leaf (1)</td></tr>'
+            '<tr class="lst-row" data-hn="spx-leaf01" data-hostname="spx-leaf01" data-env="production" data-family="eth" data-group="production-eth" data-cat="eth-leaf" data-bucket="ok" data-verdict="0" data-is-good="1"><td>spx-leaf01</td></tr>'
+            '</tbody>',
+            full_html,
+            count=1,
+        )
+
+        driver = f"""
+{_node_dom_prelude()}
+const HTML_DOC = {json.dumps(html_sw1)};
+const SUM_BG = {json.dumps(sum_bg_change)};
+const SUM_IBL = {json.dumps(sum_ibl_change)};
+const SUM_DEG = {json.dumps(sum_ibl_degraded)};
+const SUM_SW = {json.dumps(sum_sw_change)};
+const NVL_V2_B64 = {json.dumps(base64.b64encode(nvl_v2_bin).decode("ascii"))};
+const IBL_V2_B64 = {json.dumps(base64.b64encode(ibl_v2_bin).decode("ascii"))};
+const SW_V2_B64 = {json.dumps(base64.b64encode(sw_v2_bin).decode("ascii"))};
+
+let curSummary = SUM_BG;
+let binMode = 'ok';
+const fetchedUrls = [];
+
+global.window.location.protocol = 'http:';
+global.window.location.hash = '#nvl';
+global.window.location.href = 'http://192.0.2.10/monitor/monitor.html#nvl';
+global.fetch = async (url) => {{
+  fetchedUrls.push(String(url));
+  if (String(url).includes('summary.json')) {{
+    return {{ ok: true, status: 200, headers: {{ get: () => null }}, json: async () => curSummary }};
+  }}
+  if (binMode === '500') {{
+    return {{ ok: false, status: 500, headers: {{ get: () => null }} }};
+  }}
+  if (binMode === 'throw') {{
+    throw new Error('network down');
+  }}
+  const b64 = String(url).includes('nvl-') ? NVL_V2_B64 : (String(url).includes('ibl-') ? IBL_V2_B64 : SW_V2_B64);
+  const raw = Buffer.from(b64, 'base64');
+  return {{
+    ok: true, status: 200, headers: {{ get: () => null }},
+    arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
+  }};
+}};
+
+mountRenderedHtmlSkeleton(HTML_DOC);
+document.getElementById('panel-nvl').classList.add('active');
+{app_js}
+
+(async () => {{
+  const res = {{}};
+  // First visit `nvl` (hydrates v1), then switch to `ibl` (hydrates v1):
+  switchTab('ibl');
+  fetchedUrls.length = 0;
+
+  // 1) Poll while on `ibl`, ONLY background `nvl` changed -> 0 `.bin` fetches!
+  curSummary = SUM_BG;
+  res.bgPollOk = await RefreshCoordinator.pollSummaryNow();
+  res.bgPollFetches = fetchedUrls.slice();
+  res.nvlMarkedStale = RefreshCoordinator.isDomainStale('nvl');
+
+  // 2) Active `ibl` changes, but `.bin` returns HTTP 500 -> pollSummaryNow MUST return false & keep v1!
+  fetchedUrls.length = 0;
+  curSummary = SUM_IBL;
+  binMode = '500';
+  res.ibl500Ok = await RefreshCoordinator.pollSummaryNow();
+  res.iblPortsDuring500 = RefreshCoordinator.getBundle('ibl')?.ports?.count;
+  res.bannerAfter500 = document.getElementById('monitor-refresh-banner').textContent;
+
+  // 3) Network throw via `reloadActiveTab(false)` -> sets `_lastAutoRefreshCheckFailed = true` & does NOT crash!
+  binMode = 'throw';
+  reloadActiveTab(false);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  res.checkFailedAfterThrow = _lastAutoRefreshCheckFailed;
+
+  // 4) Recover `binMode = 'ok'` -> `pollSummaryNow()` installs `ibl` v2 (24 ports) and clears banner!
+  binMode = 'ok';
+  res.iblRecoverOk = await RefreshCoordinator.pollSummaryNow();
+  res.iblPortsAfterRecover = RefreshCoordinator.getBundle('ibl')?.ports?.count;
+  res.bannerAfterRecover = document.getElementById('monitor-refresh-banner').textContent;
+
+  // 5) Active domain becomes non-ready (`state='error'`) -> returns false & retains last valid bundle!
+  curSummary = SUM_DEG;
+  res.degradedOk = await RefreshCoordinator.pollSummaryNow();
+  res.iblPortsRetainedOnDegraded = RefreshCoordinator.getBundle('ibl')?.ports?.count;
+
+  // 6) Switch to `nvl` -> now lazily fetches `nvl` v2 (20 ports)!
+  curSummary = SUM_IBL;
+  fetchedUrls.length = 0;
+  switchTab('nvl');
+  await RefreshCoordinator.ensureActiveTabHydrated();
+  res.nvlLazyPorts = RefreshCoordinator.getBundle('nvl')?.ports?.count;
+  res.nvlLazyFetchedBin = fetchedUrls.some(u => u.includes('nvl-'));
+
+  // 7) Switch to `eth` (`List` view: `spx-leaf01` starts Good=hidden -> 0 visible), then poll `SUM_SW` flipping it to Problem -> 1 visible!
+  switchTab('eth');
+  setView('list');
+  res.swMatchedBefore = getSwitchMatchedRows().length;
+  curSummary = SUM_SW;
+  res.swPollOk = await RefreshCoordinator.pollSummaryNow();
+  res.swMatchedAfter = getSwitchMatchedRows().length;
+
+  console.log(JSON.stringify(res));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        out = _run_node_json(driver)
+        self.assertTrue(out["bgPollOk"])
+        self.assertEqual(["data/summary.json"], out["bgPollFetches"])
+        self.assertTrue(out["nvlMarkedStale"])
+
+        self.assertFalse(out["ibl500Ok"])
+        self.assertEqual(12, out["iblPortsDuring500"])
+        self.assertIn("retaining last valid snapshot", out["bannerAfter500"])
+        self.assertTrue(out["checkFailedAfterThrow"])
+
+        self.assertTrue(out["iblRecoverOk"])
+        self.assertEqual(24, out["iblPortsAfterRecover"])
+        self.assertEqual("", out["bannerAfterRecover"])
+
+        self.assertFalse(out["degradedOk"])
+        self.assertEqual(24, out["iblPortsRetainedOnDegraded"])
+
+        self.assertEqual(20, out["nvlLazyPorts"])
+        self.assertTrue(out["nvlLazyFetchedBin"])
+
+        self.assertEqual(0, out["swMatchedBefore"])
+        self.assertTrue(out["swPollOk"])
+        self.assertEqual(1, out["swMatchedAfter"])
 
 
 if __name__ == "__main__":

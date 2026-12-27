@@ -319,11 +319,17 @@ function reloadActiveTab() {
     window.history.replaceState(null, '', window.location.pathname + window.location.search + target);
   if (window.location.protocol === 'file:') return;
   if (!forceReload && typeof RefreshCoordinator !== 'undefined' && RefreshCoordinator.isManagedOnline()) {
-    RefreshCoordinator.pollSummaryNow().then(ok => {
-      _lastAutoRefreshCheckFailed = !ok;
-      if (ok) _lastAutoRefreshCheckedAt = _formatRefreshClockTime(new Date());
-      scheduleAutoRefresh();
-    });
+    RefreshCoordinator.pollSummaryNow()
+      .then(ok => {
+        _lastAutoRefreshCheckFailed = !ok;
+        if (ok) _lastAutoRefreshCheckedAt = _formatRefreshClockTime(new Date());
+      })
+      .catch(() => {
+        _lastAutoRefreshCheckFailed = true;
+      })
+      .finally(() => {
+        scheduleAutoRefresh();
+      });
     return;
   }
   if (!forceReload) {
@@ -2209,9 +2215,19 @@ function switchTab(name, persist = true) {
   if (typeof _unmountInactivePanelTables === 'function') {
     _unmountInactivePanelTables(name);
   }
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.hydrateTabSyncIfEmbedded === 'function') {
+    RefreshCoordinator.hydrateTabSyncIfEmbedded(name);
+  }
   ensurePanelReady(name);
   if (typeof _remountActivePanelTable === 'function') {
     _remountActivePanelTable(name);
+  }
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.ensureActiveTabHydrated === 'function') {
+    RefreshCoordinator.ensureActiveTabHydrated().then(ok => {
+      if (ok && activeTabName() === name && typeof _remountActivePanelTable === 'function') {
+        _remountActivePanelTable(name);
+      }
+    }).catch(() => {});
   }
   if (persist) {
     storageSet(ACTIVE_TAB_KEY, name);
@@ -2672,13 +2688,15 @@ function filterTopology(prefix) {
 }
 
 function toggleListEnvironment(header) {
-  const collapsed = header.classList.toggle('collapsed');
-  header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  let sibling = header.nextElementSibling;
+  const target = typeof _masterSwitchTr === 'function' ? (_masterSwitchTr(header) || header) : header;
+  const collapsed = target.classList.toggle('collapsed');
+  target.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  let sibling = target.nextElementSibling;
   while (sibling && !sibling.classList.contains('lst-env')) {
     sibling.classList.toggle('lst-env-hidden', collapsed);
     sibling = sibling.nextElementSibling;
   }
+  if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom();
 }
 
 function handleListEnvironmentKey(event, header) {
@@ -2689,14 +2707,16 @@ function handleListEnvironmentKey(event, header) {
 }
 
 function toggleListSwitchType(header) {
-  const collapsed = header.classList.toggle('collapsed');
-  header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  let sibling = header.nextElementSibling;
+  const target = typeof _masterSwitchTr === 'function' ? (_masterSwitchTr(header) || header) : header;
+  const collapsed = target.classList.toggle('collapsed');
+  target.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  let sibling = target.nextElementSibling;
   while (sibling && !sibling.classList.contains('lst-sec') &&
          !sibling.classList.contains('lst-env')) {
     sibling.classList.toggle('lst-switch-hidden', collapsed);
     sibling = sibling.nextElementSibling;
   }
+  if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom();
 }
 
 function handleListSwitchTypeKey(event, header) {
@@ -2709,7 +2729,8 @@ function handleListSwitchTypeKey(event, header) {
 // -- Tab1: Subcategory collapse --
 function _syncNestedCatCollapsedVisibility() {
   const stack = [];
-  Array.from(document.getElementById('lst-body')?.children || []).forEach(row => {
+  const root = typeof _getSwitchMasterBody === 'function' ? _getSwitchMasterBody() : document.getElementById('lst-body');
+  Array.from(root?.children || []).forEach(row => {
     if (row.classList.contains('lst-env') || row.classList.contains('lst-sec')) {
       stack.length = 0;
       return;
@@ -2730,9 +2751,11 @@ function _syncNestedCatCollapsedVisibility() {
 }
 
 function toggleCat(tr) {
-  tr.classList.toggle('collapsed');
+  const target = typeof _masterSwitchTr === 'function' ? (_masterSwitchTr(tr) || tr) : tr;
+  target.classList.toggle('collapsed');
   _syncNestedCatCollapsedVisibility();
   if (typeof syncGroupLeafCollapseButtons === 'function') syncGroupLeafCollapseButtons();
+  if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom();
 }
 
 
@@ -2747,10 +2770,166 @@ const SWITCH_RECLASS_META = __SWITCH_RECLASS_META__;
 const SWITCH_COLS_KEY_PREFIX = 'network-monitor:switch-cols:';
 const SWITCH_MANUAL_RECLASS_KEY = 'network-monitor:manual-reclass:'
   + (typeof MANUAL_ZTP_INTENTS_KEY === 'string' ? MANUAL_ZTP_INTENTS_KEY.slice(27) : '');
-let switchState = {view: 'pie', q: '', pie: '', btn: {}};
+let switchState = {view: 'pie', q: '', pie: '', btn: {}, showGood: false};
+
+let _switchShadowBody = null;
+let _switchShadowUnsupported = false;
+let _switchMasterByIdx = new Map();
+let _switchScrollBound = false;
+
+function _ensureSwitchShadowBody() {
+  if (_switchShadowBody) return _switchShadowBody;
+  if (_switchShadowUnsupported) return null;
+  if (typeof RefreshCoordinator === 'undefined' || typeof document.createElement !== 'function') {
+    _switchShadowUnsupported = true;
+    return null;
+  }
+  const lstBody = document.getElementById('lst-body');
+  if (!lstBody || !lstBody.children || lstBody.children.length === 0) return null;
+  const probeShadow = document.createElement('tbody');
+  const probeTr = document.createElement('tr');
+  if (!probeShadow || typeof probeShadow.querySelectorAll !== 'function' || !probeTr) {
+    _switchShadowUnsupported = true;
+    return null;
+  }
+  probeShadow.appendChild(probeTr);
+  if (probeShadow.querySelectorAll('tr').length !== 1) {
+    _switchShadowUnsupported = true;
+    return null;
+  }
+  const shadow = document.createElement('tbody');
+  _switchMasterByIdx = new Map();
+  const initialRows = Array.from(lstBody.children);
+  initialRows.forEach((tr, idx) => {
+    const mKey = String(idx);
+    if (typeof tr.setAttribute === 'function') tr.setAttribute('data-sw-midx', mKey);
+    else if (tr.dataset) tr.dataset.swMidx = mKey;
+    _switchMasterByIdx.set(mKey, tr);
+    shadow.appendChild(tr);
+  });
+  lstBody.innerHTML = '';
+  _switchShadowBody = shadow;
+  if (!_switchScrollBound) {
+    _switchScrollBound = true;
+    const onScroll = () => {
+      if (activeTabName() === 'eth' && switchState.view === 'list') _syncSwitchViewportToDom('eth');
+    };
+    const listView = document.getElementById('list-view');
+    if (listView && typeof listView.addEventListener === 'function') listView.addEventListener('scroll', onScroll);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('scroll', onScroll);
+  }
+  return _switchShadowBody;
+}
+
+function _clearSwitchShadowBody() {
+  if (_switchShadowBody) {
+    _switchShadowBody.innerHTML = '';
+    _switchMasterByIdx.clear();
+  }
+}
+
+function _getSwitchMasterBody() {
+  return _ensureSwitchShadowBody() || document.getElementById('lst-body');
+}
+
+function _switchQueryAll(selector) {
+  if (_ensureSwitchShadowBody()) {
+    const scoped = selector.replace(/^#lst-body\s+/, '');
+    return Array.from(_switchShadowBody.querySelectorAll(scoped));
+  }
+  return Array.from(document.querySelectorAll(selector));
+}
+
+function _masterSwitchTr(el) {
+  if (!_switchShadowBody || !el) return el;
+  const tr = el.tagName === 'TR' ? el : (typeof el.closest === 'function' ? el.closest('tr') : null);
+  const midx = tr?.dataset?.swMidx ?? (typeof tr?.getAttribute === 'function' ? tr.getAttribute('data-sw-midx') : null);
+  return (midx !== null && midx !== undefined && _switchMasterByIdx.has(String(midx)))
+    ? _switchMasterByIdx.get(String(midx))
+    : tr;
+}
+
+function _serializeSwitchTr(tr) {
+  if (typeof tr.outerHTML === 'string' && tr.outerHTML) return tr.outerHTML;
+  const attrs = [];
+  const rawAttrs = tr.attributes || {};
+  for (const [k, v] of Object.entries(rawAttrs)) {
+    if (k === 'class') continue;
+    attrs.push(`${k}="${escapeHtml(String(v))}"`);
+  }
+  const cls = tr.className || '';
+  if (cls) attrs.unshift(`class="${escapeHtml(cls)}"`);
+  const cellsHtml = (tr.cells || tr.children || []).map(c => {
+    const cCls = c.className ? ` class="${escapeHtml(c.className)}"` : '';
+    const cSpan = c.colSpan ? ` colspan="${c.colSpan}"` : '';
+    return `<${(c.tagName || 'td').toLowerCase()}${cCls}${cSpan}>${c.innerHTML || escapeHtml(c.textContent || '')}</${(c.tagName || 'td').toLowerCase()}>`;
+  }).join('');
+  return `<tr${attrs.length ? ' ' + attrs.join(' ') : ''}>${cellsHtml}</tr>`;
+}
+
+function _isSwitchRowHidden(tr) {
+  const cl = tr.classList;
+  return cl.contains('hidden') || cl.contains('cat-hidden') || cl.contains('sec-hidden')
+    || cl.contains('lst-switch-hidden') || cl.contains('lst-env-hidden');
+}
+
+function getSwitchMatchedRows() {
+  return _switchQueryAll('#lst-body tr.lst-row').filter(r => !_isSwitchRowHidden(r));
+}
+
+function _syncSwitchViewportToDom(forcedTab) {
+  if (!_ensureSwitchShadowBody()) return;
+  const lstBody = document.getElementById('lst-body');
+  if (!lstBody) return;
+  const curTab = forcedTab || activeTabName();
+  if (curTab !== 'eth' || switchState.view !== 'list') {
+    lstBody.innerHTML = '';
+    return;
+  }
+  const allChildren = Array.from(_switchShadowBody.children || []);
+  const visItems = [];
+  for (const tr of allChildren) {
+    if (_isSwitchRowHidden(tr)) continue;
+    const cellLen = (tr.cells ? tr.cells.length : (tr.children ? tr.children.length : 1)) || 1;
+    visItems.push({ tr, tdCost: Math.max(1, cellLen) });
+  }
+  lstBody.innerHTML = '';
+  const maxCols = 27;
+  const budgetCap = typeof MAX_TOTAL_PAGE_TDS === 'number' ? MAX_TOTAL_PAGE_TDS : 8000;
+  const otherTds = document.querySelectorAll('td').length;
+  const maxAvailable = Math.max(0, budgetCap - otherTds);
+  const rowBudget = Math.max(0, maxAvailable - 2);
+  const rowHeight = 30;
+  const totalFlat = visItems.length;
+  const listView = document.getElementById('list-view');
+  const scrollTop = Math.max(0, Number(listView?.scrollTop || 0), Number(typeof window !== 'undefined' ? (window.scrollY || 0) : 0));
+  let startIdx = Math.min(totalFlat, Math.max(0, Math.floor(scrollTop / rowHeight)));
+  let usedTds = 0;
+  let endIdx = startIdx;
+  while (endIdx < totalFlat && usedTds + visItems[endIdx].tdCost <= rowBudget) {
+    usedTds += visItems[endIdx].tdCost;
+    endIdx++;
+  }
+  while (startIdx > 0 && usedTds + visItems[startIdx - 1].tdCost <= rowBudget) {
+    startIdx--;
+    usedTds += visItems[startIdx].tdCost;
+  }
+  const htmlParts = [];
+  if (startIdx > 0 && usedTds + 1 <= maxAvailable) {
+    htmlParts.push(`<tr class="virtual-spacer-top"><td colspan="${maxCols}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
+    usedTds += 1;
+  }
+  for (let i = startIdx; i < endIdx; i++) {
+    htmlParts.push(_serializeSwitchTr(visItems[i].tr));
+  }
+  if (endIdx < totalFlat && usedTds + 1 <= maxAvailable) {
+    htmlParts.push(`<tr class="virtual-spacer-bottom"><td colspan="${maxCols}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
+  }
+  lstBody.innerHTML = htmlParts.join('');
+}
 
 function switchGroupExists(group) {
-  return !!group && Array.from(document.querySelectorAll('tr.lst-grp'))
+  return !!group && _switchQueryAll('#lst-body tr.lst-grp')
     .some(row => row.dataset.group === group);
 }
 
@@ -2819,8 +2998,16 @@ function setView(view, persist = true) {
 }
 
 function switchRowMatchesButton(row, button) {
-  if (!button || button === 'all') return true;
-  if (button === 'check') return row.dataset.bucket !== 'ok';
+  if (!button) {
+    if (!switchState.showGood && row.dataset.isGood !== undefined) {
+      return row.dataset.isGood !== '1';
+    }
+    return true;
+  }
+  if (button === 'all') return true;
+  if (button === 'check') {
+    return row.dataset.isGood !== undefined ? row.dataset.isGood !== '1' : row.dataset.bucket !== 'ok';
+  }
   if (button === 'upgrade') return row.dataset.upgrade === '1';
   return (row.dataset.diff || '').split(' ').includes(button);
 }
@@ -2851,7 +3038,7 @@ function switchCatHasVisibleRow(cat) {
 
 function _groupVisibleLeafCats(groupId) {
   if (!groupId) return [];
-  return Array.from(document.querySelectorAll('#lst-body tr.lst-cat')).filter(cat => {
+  return _switchQueryAll('#lst-body tr.lst-cat').filter(cat => {
     if ((cat.dataset.group || '') !== groupId) return false;
     if (cat.classList.contains('hidden') || cat.classList.contains('cat-hidden')) return false;
     let sib = cat.nextElementSibling;
@@ -2864,7 +3051,7 @@ function _groupVisibleLeafCats(groupId) {
 }
 
 function syncGroupLeafCollapseButtons() {
-  document.querySelectorAll('button.sw-cat-collapse-btn').forEach(btn => {
+  const updateBtns = btns => btns.forEach(btn => {
     const grp = btn.dataset.group || '';
     const leafCats = _groupVisibleLeafCats(grp);
     const allCollapsed = leafCats.length > 0 && leafCats.every(c => c.classList.contains('collapsed'));
@@ -2872,6 +3059,8 @@ function syncGroupLeafCollapseButtons() {
     btn.setAttribute('aria-pressed', allCollapsed ? 'true' : 'false');
     btn.textContent = allCollapsed ? 'Expand All' : 'Collapse All';
   });
+  updateBtns(_switchQueryAll('#lst-body button.sw-cat-collapse-btn'));
+  updateBtns(Array.from(document.querySelectorAll('button.sw-cat-collapse-btn')));
 }
 
 function toggleGroupLeafCategories(button) {
@@ -2888,6 +3077,41 @@ function toggleGroupLeafCategories(button) {
   });
   _syncNestedCatCollapsedVisibility();
   syncGroupLeafCollapseButtons();
+  _syncSwitchViewportToDom();
+}
+
+function toggleSwitchShowGood() {
+  switchState.showGood = !switchState.showGood;
+  applySwitchFilters();
+  writeSwitchHash();
+}
+
+function _renderSwitchGoodBar(allRows, matchedRows) {
+  if (typeof RefreshCoordinator === 'undefined' || typeof document.createElement !== 'function') return;
+  const listView = document.getElementById('list-view');
+  if (!listView) return;
+  const hasGoodAttr = allRows.some(r => r.dataset.isGood !== undefined);
+  if (!hasGoodAttr) return;
+  const goodCount = allRows.filter(r => r.dataset.isGood === '1').length;
+  let bar = document.getElementById('switch-good-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.setAttribute('id', 'switch-good-bar');
+    bar.className = 'switch-good-bar';
+    const pieTag = document.getElementById('switch-pie-tag');
+    if (pieTag && pieTag.parentNode === listView && pieTag.nextSibling) {
+      listView.insertBefore(bar, pieTag.nextSibling);
+    } else if (pieTag && pieTag.parentNode === listView) {
+      listView.appendChild(bar);
+    } else {
+      listView.insertBefore(bar, listView.firstChild);
+    }
+  }
+  const showingCls = switchState.showGood ? ' showing' : '';
+  const pressed = switchState.showGood ? 'true' : 'false';
+  const btnText = switchState.showGood ? `Hide Good (${goodCount})` : `Show Good (${goodCount})`;
+  bar.innerHTML = `<span id="switch-vis-summary">Showing <strong>${matchedRows.length}</strong> of <strong>${allRows.length}</strong> switches</span>` +
+    `<button id="switch-show-good-btn" type="button" class="switch-good-btn${showingCls}" aria-pressed="${pressed}" onclick="toggleSwitchShowGood()">${btnText}</button>`;
 }
 
 function applySwitchFilters() {
@@ -2895,23 +3119,25 @@ function applySwitchFilters() {
   const search = document.getElementById('eth-search');
   if (search && search.value !== switchState.q) search.value = switchState.q;
   const [pieGroup, pieCat, pieBucket] = switchState.pie ? switchState.pie.split('|') : ['', '', ''];
-  document.querySelectorAll('#lst-body tr.lst-row').forEach(row => {
+  const allMasterRows = _switchQueryAll('#lst-body tr.lst-row');
+  const hasV25Good = allMasterRows.some(r => r.dataset.isGood !== undefined);
+  allMasterRows.forEach(row => {
     let visible = !q || (row.dataset.hn || '').includes(q);
     const group = row.dataset.group || '';
     if (visible) {
       if (pieGroup) {
         visible = group === pieGroup && row.dataset.cat === pieCat && row.dataset.bucket === pieBucket;
-      } else if (group) {
-        visible = switchRowMatchesButton(row, switchState.btn[group]);
+      } else {
+        visible = switchRowMatchesButton(row, group ? switchState.btn[group] : '');
       }
     }
     row.classList.toggle('hidden', !visible);
   });
-  const filtering = !!(q || switchState.pie || Object.keys(switchState.btn).length);
-  document.querySelectorAll('#lst-body tr.lst-cat').forEach(cat => {
+  const filtering = !!(q || switchState.pie || Object.keys(switchState.btn).length || (hasV25Good && !switchState.showGood));
+  _switchQueryAll('#lst-body tr.lst-cat').forEach(cat => {
     cat.classList.toggle('hidden', filtering && !switchCatHasVisibleRow(cat));
   });
-  document.querySelectorAll('#lst-body tr.lst-sec').forEach(section => {
+  _switchQueryAll('#lst-body tr.lst-sec').forEach(section => {
     const group = section.dataset.group || '';
     const own = group && (pieGroup ? pieGroup === group : Boolean(switchState.btn[group]));
     const hide = filtering && !own && !switchSectionHasVisibleRow(section, ['lst-sec', 'lst-env']);
@@ -2923,17 +3149,20 @@ function applySwitchFilters() {
       sibling = sibling.nextElementSibling;
     }
   });
-  document.querySelectorAll('#lst-body tr.lst-env').forEach(envRow => {
+  _switchQueryAll('#lst-body tr.lst-env').forEach(envRow => {
     const envName = envRow.dataset.environment || '';
     const hasVisible = switchSectionHasVisibleRow(envRow, ['lst-env'])
       || Boolean(pieGroup && envName && pieGroup.startsWith(envName + '-'));
     envRow.classList.toggle('hidden', filtering && !hasVisible);
   });
-  document.querySelectorAll('button.grp-btn').forEach(button => {
+  const syncGrpBtns = btns => btns.forEach(button => {
     const group = button.dataset.group;
-    const selected = pieGroup === group ? '' : (switchState.btn[group] || 'all');
+    const defaultSel = hasV25Good ? (switchState.showGood ? 'all' : '') : 'all';
+    const selected = pieGroup === group ? '' : (switchState.btn[group] || defaultSel);
     button.classList.toggle('grp-active', button.dataset.button === selected);
   });
+  syncGrpBtns(_switchQueryAll('#lst-body button.grp-btn'));
+  syncGrpBtns(Array.from(document.querySelectorAll('button.grp-btn')));
   const tag = document.getElementById('switch-pie-tag');
   if (tag) {
     tag.textContent = '';
@@ -2953,6 +3182,9 @@ function applySwitchFilters() {
     }
   }
   syncGroupLeafCollapseButtons();
+  const matchedNow = allMasterRows.filter(r => !_isSwitchRowHidden(r));
+  _renderSwitchGoodBar(allMasterRows, matchedNow);
+  _syncSwitchViewportToDom();
 }
 
 function selectPieSlice(element) {
@@ -2966,7 +3198,7 @@ function selectPieSlice(element) {
   setView('list');
 
   // Auto-expand collapsed ancestor env, section, and location/category rows for matched slice (#30)
-  document.querySelectorAll('#lst-body tr.lst-sec').forEach(sec => {
+  _switchQueryAll('#lst-body tr.lst-sec').forEach(sec => {
     if ((sec.dataset.group || '') !== targetGroup) return;
     let prev = sec.previousElementSibling;
     while (prev && !prev.classList.contains('lst-env')) prev = prev.previousElementSibling;
@@ -2992,7 +3224,7 @@ function selectPieSlice(element) {
     }
   });
 
-  document.querySelectorAll('#lst-body tr.lst-cat').forEach(cat => {
+  _switchQueryAll('#lst-body tr.lst-cat').forEach(cat => {
     if ((cat.dataset.group || '') !== targetGroup) return;
     if (!cat.classList.contains('hidden') || cat.dataset.cat === targetCat) {
       if (cat.classList.contains('collapsed')) {
@@ -3003,7 +3235,7 @@ function selectPieSlice(element) {
     }
   });
   _syncNestedCatCollapsedVisibility();
-  document.querySelectorAll('#lst-body tr.lst-row').forEach(row => {
+  _switchQueryAll('#lst-body tr.lst-row').forEach(row => {
     if ((row.dataset.group || '') === targetGroup && row.dataset.cat === targetCat && row.dataset.bucket === targetBucket) {
       row.classList.remove('cat-hidden', 'sec-hidden', 'lst-switch-hidden', 'lst-env-hidden');
     }
@@ -3011,14 +3243,24 @@ function selectPieSlice(element) {
   syncGroupLeafCollapseButtons();
   const listView = document.getElementById('list-view');
   if (listView) listView.scrollTop = 0;
+  _syncSwitchViewportToDom();
 }
 
 function selectGroupButton(button) {
   if (button.disabled) return;
   const group = button.dataset.group;
   if (switchState.pie.split('|')[0] === group) switchState.pie = '';
-  if (button.dataset.button === 'all') delete switchState.btn[group];
-  else switchState.btn[group] = button.dataset.button;
+  const hasV25Good = _switchQueryAll('#lst-body tr.lst-row').some(r => r.dataset.isGood !== undefined);
+  if (button.dataset.button === 'all') {
+    if (hasV25Good && !switchState.showGood) {
+      if (switchState.btn[group] === 'all') delete switchState.btn[group];
+      else switchState.btn[group] = 'all';
+    } else {
+      delete switchState.btn[group];
+    }
+  } else {
+    switchState.btn[group] = button.dataset.button;
+  }
   applySwitchFilters();
   writeSwitchHash();
 }
@@ -3039,12 +3281,13 @@ function clearSwitchFilters() {
   switchState.q = '';
   switchState.pie = '';
   switchState.btn = {};
+  switchState.showGood = false;
   applySwitchFilters();
   writeSwitchHash();
 }
 
 function toggleProblemsFirst(checkbox) {
-  document.querySelectorAll('#lst-body tr.lst-cat').forEach(cat => {
+  _switchQueryAll('#lst-body tr.lst-cat').forEach(cat => {
     const rows = [];
     let sibling = cat.nextElementSibling;
     while (sibling && sibling.classList.contains('lst-row')) {
@@ -3058,6 +3301,7 @@ function toggleProblemsFirst(checkbox) {
     });
     rows.forEach(row => cat.parentNode.insertBefore(row, sibling));
   });
+  _syncSwitchViewportToDom();
 }
 
 function copySwitchText(text) {
@@ -3076,9 +3320,10 @@ function copySwitchText(text) {
 }
 
 function copyVisibleHostnames() {
-  const names = Array.from(document.querySelectorAll('#lst-body tr.lst-row'))
-    .filter(row => !row.classList.contains('hidden') && row.offsetParent !== null)
-    .map(row => row.dataset.hostname);
+  const names = (_ensureSwitchShadowBody()
+    ? getSwitchMatchedRows()
+    : Array.from(document.querySelectorAll('#lst-body tr.lst-row')).filter(row => !row.classList.contains('hidden') && row.offsetParent !== null)
+  ).map(row => row.dataset.hostname);
   copySwitchText(names.join(' '));
 }
 
@@ -3140,10 +3385,11 @@ function applyFamilyColumns(family) {
   });
   const visibleMiddleCount = Math.max(1, middleKeys.filter(k => visible.has(k)).length);
 
-  document.querySelectorAll(`#lst-body tr.lst-repeat-head[data-family="${family}"] th[data-col]`).forEach(th => {
+  const qAll = sel => (typeof _switchQueryAll === 'function' ? _switchQueryAll(sel) : Array.from(document.querySelectorAll(sel)));
+  qAll(`#lst-body tr.lst-repeat-head[data-family="${family}"] th[data-col]`).forEach(th => {
     th.classList.toggle('sw-col-hidden', !visible.has(th.dataset.col));
   });
-  document.querySelectorAll(`#lst-body tr.lst-row[data-family="${family}"]`).forEach(row => {
+  qAll(`#lst-body tr.lst-row[data-family="${family}"]`).forEach(row => {
     const missCell = row.querySelector('td.lst-miss-summary');
     if (missCell) {
       missCell.colSpan = visibleMiddleCount;
@@ -3154,10 +3400,15 @@ function applyFamilyColumns(family) {
       if (tds[idx]) tds[idx].classList.toggle('sw-col-hidden', !visible.has(col.key));
     });
   });
+  qAll(`#lst-body .sw-col-picker[data-family="${family}"] input[data-col]`).forEach(inp => {
+    const colSpec = specs.find(c => c.key === inp.dataset.col);
+    inp.checked = colSpec?.fixed ? true : visible.has(inp.dataset.col);
+  });
   document.querySelectorAll(`.sw-col-picker[data-family="${family}"] input[data-col]`).forEach(inp => {
     const colSpec = specs.find(c => c.key === inp.dataset.col);
     inp.checked = colSpec?.fixed ? true : visible.has(inp.dataset.col);
   });
+  if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom();
 }
 
 function toggleSwitchColumn(checkbox) {
@@ -3277,11 +3528,11 @@ function _ensureManualTargetCatRow(tbody, env, family, group, cat, catLabel) {
 }
 
 function applyManualReclassifications() {
-  const tbody = document.getElementById('lst-body');
+  const tbody = _getSwitchMasterBody();
   if (!tbody || !SWITCH_RECLASS_META?.eligible_devices) return;
   const map = loadManualReclassMap();
 
-  document.querySelectorAll('#lst-body tr.lst-row[data-reclass-eligible="1"]').forEach(row => {
+  _switchQueryAll('#lst-body tr.lst-row[data-reclass-eligible="1"]').forEach(row => {
     const host = row.dataset.hostname || '';
     const devMeta = SWITCH_RECLASS_META.eligible_devices[host];
     if (!devMeta) return;
@@ -3366,7 +3617,7 @@ function applyManualReclassifications() {
   });
 
   // Clean up empty dynamically created manual cat rows
-  document.querySelectorAll('#lst-body tr.lst-manual-cat').forEach(catRow => {
+  _switchQueryAll('#lst-body tr.lst-manual-cat').forEach(catRow => {
     const next = catRow.nextElementSibling;
     if (!next || !next.classList.contains('lst-row')) catRow.remove();
   });
@@ -3374,7 +3625,8 @@ function applyManualReclassifications() {
 }
 
 function initSwitchStatus() {
-  document.querySelectorAll('#lst-body tr.lst-row').forEach((row, index) => {
+  _ensureSwitchShadowBody();
+  _switchQueryAll('#lst-body tr.lst-row').forEach((row, index) => {
     row.dataset.order = String(index);
   });
   initSwitchColumnPickers();
@@ -3384,7 +3636,7 @@ function initSwitchStatus() {
   // An old 'card' preference (R-027 removed the card view) falls back to the pie view.
   const view = fromHash?.view || (stored === 'list' ? 'list' : 'pie');
   if (stored === 'card') storageSet(SWITCH_VIEW_KEY, 'pie');
-  switchState = {view, q: fromHash?.q || '', pie: fromHash?.pie || '', btn: fromHash?.btn || {}};
+  switchState = {view, q: fromHash?.q || '', pie: fromHash?.pie || '', btn: fromHash?.btn || {}, showGood: false};
   setView(view, false);
 }
 
@@ -5097,27 +5349,65 @@ function _filterTopologyWithBundleV25(prefix) {
 
   if (tbodies.length === 0) return true;
   const targetTb = tbodies[0];
-  const otherTds = document.querySelectorAll('td').length;
-  const budget = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds - 2);
-  let usedTds = 0;
+  const wrapEl = targetTb.closest?.('.topo-table-wrap') || panel.querySelector?.('.topo-table-wrap') || null;
+  if (wrapEl && !wrapEl._v25TopoScrollBound && typeof wrapEl.addEventListener === 'function') {
+    wrapEl._v25TopoScrollBound = true;
+    wrapEl.addEventListener('scroll', () => _filterTopologyWithBundleV25(prefix));
+  }
+
+  const flatItems = [];
   let prevCat = null;
-  const htmlRows = [];
   for (const r of plan.matchedRows) {
     if (r.categorySlug !== prevCat) {
-      if (usedTds + 1 > budget) break;
-      htmlRows.push(`<tr class="lst-cat" data-category="${escapeHtml(r.categorySlug)}"><td colspan="${colCount}">${escapeHtml(r.category)}</td></tr>`);
-      usedTds += 1;
+      flatItems.push({ kind: 'cat', categorySlug: r.categorySlug, category: r.category, tdCost: 1 });
       prevCat = r.categorySlug;
     }
-    if (usedTds + colCount > budget) break;
-    htmlRows.push(
-      `<tr class="topo-row" data-category="${escapeHtml(r.categorySlug)}" data-status="${escapeHtml(r.status)}">` +
-      r.cells.map(c => `<td>${escapeHtml(c)}</td>`).join('') +
-      `</tr>`
-    );
-    usedTds += colCount;
+    flatItems.push({ kind: 'row', row: r, tdCost: colCount });
+  }
+
+  const otherTds = document.querySelectorAll('td').length;
+  const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
+  const reserveSpacerTds = 2;
+  const rowBudget = Math.max(0, maxAvailable - reserveSpacerTds);
+  const rowHeight = 28;
+  const totalFlat = flatItems.length;
+  const scrollTop = Math.max(0, Number(wrapEl?.scrollTop || 0));
+  let startIdx = Math.min(totalFlat, Math.max(0, Math.floor(scrollTop / rowHeight)));
+  let usedTds = 0;
+  let endIdx = startIdx;
+  while (endIdx < totalFlat && usedTds + flatItems[endIdx].tdCost <= rowBudget) {
+    usedTds += flatItems[endIdx].tdCost;
+    endIdx++;
+  }
+  while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
+    startIdx--;
+    usedTds += flatItems[startIdx].tdCost;
+  }
+
+  const htmlRows = [];
+  if (startIdx > 0 && usedTds + 1 <= maxAvailable) {
+    htmlRows.push(`<tr class="virtual-spacer-top"><td colspan="${colCount}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
+    usedTds += 1;
+  }
+  for (let i = startIdx; i < endIdx; i++) {
+    const it = flatItems[i];
+    if (it.kind === 'cat') {
+      htmlRows.push(`<tr class="lst-cat" data-category="${escapeHtml(it.categorySlug)}"><td colspan="${colCount}">${escapeHtml(it.category)}</td></tr>`);
+    } else {
+      const r = it.row;
+      htmlRows.push(
+        `<tr class="topo-row" data-category="${escapeHtml(r.categorySlug)}" data-status="${escapeHtml(r.status)}">` +
+        r.cells.map(c => `<td>${escapeHtml(c)}</td>`).join('') +
+        `</tr>`
+      );
+    }
+  }
+  if (endIdx < totalFlat && usedTds + 1 <= maxAvailable) {
+    htmlRows.push(`<tr class="virtual-spacer-bottom"><td colspan="${colCount}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
   }
   targetTb.innerHTML = htmlRows.join('');
+  const infoEl = document.getElementById(prefix + '-row-info');
+  if (infoEl) infoEl.textContent = `${plan.matchedRows.length} / ${plan.totalRows ?? plan.matchedRows.length} rows`;
   return true;
 }
 
@@ -5192,6 +5482,9 @@ const _TAB_TO_BUNDLE_DOMAIN = {
 };
 
 function _unmountInactivePanelTables(activeTab) {
+  if (activeTab !== 'eth' && typeof _syncSwitchViewportToDom === 'function') {
+    _syncSwitchViewportToDom(activeTab);
+  }
   for (const dom of ['spx', 'ibl', 'nvl']) {
     if (dom !== activeTab && RefreshCoordinator.getBundle(dom)) {
       const tb = document.getElementById(dom + '-tbody');
@@ -5206,8 +5499,47 @@ function _unmountInactivePanelTables(activeTab) {
   }
 }
 
+function _applySwitchStatusBundleToDom(bObj) {
+  if (!bObj || !bObj.devices || typeof _getSwitchMasterBody !== 'function') return;
+  const s = idx => bObj.strings[idx] || '';
+  const devs = bObj.devices;
+  const byHost = new Map();
+  for (let i = 0; i < devs.count; i++) {
+    const hn = s(devs.hostname_s[i]).toLowerCase();
+    const rec = {
+      verdict: devs.verdict[i],
+      disposition: s(devs.disposition_s[i]),
+      isGood: devs.is_switch_all_good ? (devs.is_switch_all_good[i] ? 1 : 0) : (devs.verdict[i] === 0 ? 1 : 0),
+    };
+    const list = byHost.get(hn) || [];
+    list.push(rec);
+    byHost.set(hn, list);
+  }
+  const seenCount = new Map();
+  const root = _getSwitchMasterBody();
+  if (root) {
+    Array.from(root.querySelectorAll('tr.lst-row')).forEach(row => {
+      const hn = (row.dataset.hn || row.dataset.hostname || '').toLowerCase();
+      const hits = byHost.get(hn);
+      if (hits && hits.length) {
+        const occ = seenCount.get(hn) || 0;
+        seenCount.set(hn, occ + 1);
+        const rec = hits[Math.min(occ, hits.length - 1)];
+        row.setAttribute('data-verdict', String(rec.verdict));
+        row.setAttribute('data-disposition', String(rec.disposition));
+        row.setAttribute('data-is-good', String(rec.isGood));
+      }
+    });
+  }
+  if (typeof applySwitchFilters === 'function') applySwitchFilters();
+}
+
 function _remountActivePanelTable(activeTab) {
-  if (activeTab === 'spx' || activeTab === 'ibl' || activeTab === 'nvl') {
+  if (activeTab === 'eth') {
+    const swBundle = RefreshCoordinator.getBundle('switch_status');
+    if (swBundle) _applySwitchStatusBundleToDom(swBundle);
+    else if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom('eth');
+  } else if (activeTab === 'spx' || activeTab === 'ibl' || activeTab === 'nvl') {
     if (RefreshCoordinator.getBundle(activeTab)) {
       const ctx = activeTab === 'spx' ? spx : (activeTab === 'ibl' ? ibl : nvl);
       ctx.applyFilters();
@@ -5216,6 +5548,22 @@ function _remountActivePanelTable(activeTab) {
     if (RefreshCoordinator.getBundle('eth_val')) _filterTopologyWithBundleV25('etop-topo');
   } else if (activeTab === 'itop') {
     if (RefreshCoordinator.getBundle('ib_val')) _filterTopologyWithBundleV25('itop-topo');
+  } else if (activeTab === 'ztp') {
+    if (typeof filterZtpStatus === 'function') filterZtpStatus();
+  }
+}
+
+function _setMonitorRefreshBanner(text, isWarning = false) {
+  const banner = document.getElementById('monitor-refresh-banner');
+  if (!banner) return;
+  if (!text) {
+    banner.textContent = '';
+    banner.classList.add('hidden');
+    banner.classList.remove('stale-warn');
+  } else {
+    banner.textContent = text;
+    banner.classList.remove('hidden');
+    banner.classList.toggle('stale-warn', Boolean(isWarning));
   }
 }
 
@@ -5226,6 +5574,7 @@ const RefreshCoordinator = (() => {
   let authHalted = false;
   const decodedBundles = new Map();
   const domainShaMap = new Map();
+  const staleDomains = new Set();
   const searchCache = new Map();
   const exportCache = new Map();
   const inFlightControllers = new Set();
@@ -5255,12 +5604,16 @@ const RefreshCoordinator = (() => {
         topbar.appendChild(badge);
       }
     }
+    if (typeof _ensureSwitchShadowBody === 'function') {
+      _ensureSwitchShadowBody();
+      if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom(activeTabName());
+    }
     const initDom = _TAB_TO_BUNDLE_DOMAIN[activeTabName()];
     if (initDom) _hydrateFromEmbeddedSync(initDom);
   }
 
   function _hydrateFromEmbeddedSync(dom) {
-    if (decodedBundles.has(dom)) return true;
+    if (decodedBundles.has(dom) && !staleDomains.has(dom)) return true;
     const tag = document.getElementById('bundle-' + dom);
     if (!tag || !tag.textContent.trim()) return false;
     const tagSha = tag.getAttribute('data-content-sha256') || '';
@@ -5271,10 +5624,17 @@ const RefreshCoordinator = (() => {
       const obj = decodeMdb1BytesSync(u8, tagSha || null);
       decodedBundles.set(dom, obj);
       if (tagSha) domainShaMap.set(dom, tagSha);
+      staleDomains.delete(dom);
       return true;
     } catch (_e) {
       return false;
     }
+  }
+
+  function hydrateTabSyncIfEmbedded(tabName) {
+    const dom = _TAB_TO_BUNDLE_DOMAIN[tabName];
+    if (!dom) return false;
+    return _hydrateFromEmbeddedSync(dom);
   }
 
   function purgeAllState() {
@@ -5284,8 +5644,10 @@ const RefreshCoordinator = (() => {
     inFlightControllers.clear();
     decodedBundles.clear();
     domainShaMap.clear();
+    staleDomains.clear();
     searchCache.clear();
     exportCache.clear();
+    if (typeof _clearSwitchShadowBody === 'function') _clearSwitchShadowBody();
     Array.from(document.querySelectorAll('script[type="application/x-mdb1-base64"]')).forEach(el => {
       el.textContent = '';
     });
@@ -5352,10 +5714,13 @@ const RefreshCoordinator = (() => {
       const obj = await decodeMdb1Bytes(new Uint8Array(ab), dInfo.content_sha256);
       decodedBundles.set(dom, obj);
       domainShaMap.set(dom, dInfo.content_sha256);
+      staleDomains.delete(dom);
       searchCache.clear();
       exportCache.clear();
       _remountActivePanelTable(activeTabName());
       return true;
+    } catch (_err) {
+      return false;
     } finally {
       inFlightControllers.delete(ctrl);
     }
@@ -5365,18 +5730,21 @@ const RefreshCoordinator = (() => {
     const tab = activeTabName();
     const dom = _TAB_TO_BUNDLE_DOMAIN[tab];
     if (!dom) return false;
-    if (decodedBundles.has(dom)) {
-      _remountActivePanelTable(tab);
-      return true;
-    }
-    if (_hydrateFromEmbeddedSync(dom)) {
-      _remountActivePanelTable(tab);
-      return true;
-    }
-    if (window.location?.protocol === 'file:') return false;
     const dInfo = currentSummary?.domains?.[dom];
-    if (dInfo?.bundle && dInfo?.content_sha256) {
-      return await _fetchAndInstallDomainBin(dom, dInfo, true);
+    if (decodedBundles.has(dom) && !staleDomains.has(dom) && (!dInfo?.content_sha256 || domainShaMap.get(dom) === dInfo.content_sha256)) {
+      _remountActivePanelTable(tab);
+      return true;
+    }
+    if (_hydrateFromEmbeddedSync(dom) && (!dInfo?.content_sha256 || domainShaMap.get(dom) === dInfo.content_sha256)) {
+      _remountActivePanelTable(tab);
+      return true;
+    }
+    if (window.location?.protocol === 'file:') return decodedBundles.has(dom);
+    if (dInfo?.state === 'ready' && dInfo?.bundle && dInfo?.content_sha256) {
+      const ok = await _fetchAndInstallDomainBin(dom, dInfo, true);
+      if (!ok) _setMonitorRefreshBanner(`Refresh failed for ${dom} (showing last valid snapshot)`, true);
+      else _setMonitorRefreshBanner('', false);
+      return ok;
     }
     return false;
   }
@@ -5392,6 +5760,9 @@ const RefreshCoordinator = (() => {
         cache: 'no-store',
         signal: ctrl.signal,
       });
+    } catch (_err) {
+      _setMonitorRefreshBanner('Summary check failed (network error; retaining last valid snapshot)', true);
+      return false;
     } finally {
       inFlightControllers.delete(ctrl);
     }
@@ -5400,7 +5771,10 @@ const RefreshCoordinator = (() => {
       purgeAllState();
       return false;
     }
-    if (!resp.ok) return false;
+    if (!resp.ok) {
+      _setMonitorRefreshBanner(`Summary check failed (HTTP ${resp.status}; retaining last valid snapshot)`, true);
+      return false;
+    }
     const principal = resp.headers?.get?.('x-authenticated-principal') || null;
     if (currentPrincipal && principal && principal !== currentPrincipal) {
       currentPrincipal = principal;
@@ -5409,7 +5783,13 @@ const RefreshCoordinator = (() => {
     }
     if (principal) currentPrincipal = principal;
 
-    const nextSum = await resp.json();
+    let nextSum;
+    try {
+      nextSum = await resp.json();
+    } catch (_err) {
+      _setMonitorRefreshBanner('Invalid summary JSON; retaining last valid snapshot', true);
+      return false;
+    }
     const nextSig = _idSignature(nextSum);
     if (nextSum?.state === 'unbound' || !nextSum?.project || (currentIdentity && nextSig !== currentIdentity)) {
       currentSummary = nextSum;
@@ -5419,29 +5799,71 @@ const RefreshCoordinator = (() => {
     }
     currentSummary = nextSum;
     currentIdentity = nextSig;
-    _updateObservedMetaInPlace(nextSum);
 
-    const activeDom = _TAB_TO_BUNDLE_DOMAIN[activeTabName()];
-    const candidateDoms = new Set(decodedBundles.keys());
-    if (activeDom) candidateDoms.add(activeDom);
+    const activeTab = activeTabName();
+    const activeDom = _TAB_TO_BUNDLE_DOMAIN[activeTab];
 
-    for (const dom of candidateDoms) {
-      const dInfo = nextSum?.domains?.[dom];
-      if (!dInfo || dInfo.state !== 'ready' || !dInfo.content_sha256) continue;
-      const curSha = domainShaMap.get(dom);
-      if (curSha === dInfo.content_sha256 && decodedBundles.has(dom)) continue;
-      if (_hydrateFromEmbeddedSync(dom) && domainShaMap.get(dom) === dInfo.content_sha256) {
-        _remountActivePanelTable(activeTabName());
-        continue;
+    // S5: Background domains are NEVER fetched during polling -- only mark stale / evict outdated cache!
+    for (const [dom, cachedSha] of Array.from(domainShaMap.entries())) {
+      if (dom === activeDom) continue;
+      const bgInfo = nextSum?.domains?.[dom];
+      if (!bgInfo || bgInfo.state !== 'ready') {
+        decodedBundles.delete(dom);
+        domainShaMap.delete(dom);
+        staleDomains.add(dom);
+      } else if (bgInfo.content_sha256 && bgInfo.content_sha256 !== cachedSha) {
+        decodedBundles.delete(dom);
+        domainShaMap.delete(dom);
+        staleDomains.add(dom);
       }
-      await _fetchAndInstallDomainBin(dom, dInfo, true);
     }
+
+    if (!activeDom) {
+      _updateObservedMetaInPlace(nextSum);
+      _setMonitorRefreshBanner('', false);
+      return true;
+    }
+
+    const dInfo = nextSum?.domains?.[activeDom];
+    if (!dInfo || dInfo.state !== 'ready' || !dInfo.content_sha256) {
+      const stLabel = dInfo?.state || 'missing';
+      if (decodedBundles.has(activeDom)) {
+        staleDomains.add(activeDom);
+        _setMonitorRefreshBanner(`Domain ${activeDom} state is ${stLabel}; retaining last valid snapshot`, true);
+      } else {
+        _setMonitorRefreshBanner(`Domain ${activeDom} unavailable (${stLabel})`, true);
+      }
+      return false;
+    }
+
+    const curSha = domainShaMap.get(activeDom);
+    if (curSha === dInfo.content_sha256 && decodedBundles.has(activeDom) && !staleDomains.has(activeDom)) {
+      _updateObservedMetaInPlace(nextSum);
+      _setMonitorRefreshBanner('', false);
+      return true;
+    }
+
+    if (_hydrateFromEmbeddedSync(activeDom) && domainShaMap.get(activeDom) === dInfo.content_sha256) {
+      _updateObservedMetaInPlace(nextSum);
+      _remountActivePanelTable(activeTabName());
+      _setMonitorRefreshBanner('', false);
+      return true;
+    }
+
+    const installedOk = await _fetchAndInstallDomainBin(activeDom, dInfo, true);
+    if (!installedOk) {
+      _setMonitorRefreshBanner(`Failed to fetch updated ${activeDom} data; retaining last valid snapshot`, true);
+      return false;
+    }
+    _updateObservedMetaInPlace(nextSum);
+    _setMonitorRefreshBanner('', false);
     return true;
   }
 
   function injectDecodedBundleForTest(dom, sha, obj) {
     decodedBundles.set(dom, obj);
     domainShaMap.set(dom, sha);
+    staleDomains.delete(dom);
     searchCache.clear();
     exportCache.clear();
   }
@@ -5465,6 +5887,7 @@ const RefreshCoordinator = (() => {
 
   return {
     bootstrapFromDom,
+    hydrateTabSyncIfEmbedded,
     ensureActiveTabHydrated,
     pollSummaryNow,
     purgeAllState,
@@ -5473,6 +5896,7 @@ const RefreshCoordinator = (() => {
       ? { project: currentSummary.project, scope: currentSummary.scope, activation_epoch: currentSummary.activation_epoch }
       : null,
     getBundle: dom => decodedBundles.get(dom) || null,
+    isDomainStale: dom => staleDomains.has(dom),
     viewStorageKey,
     injectDecodedBundleForTest,
     registerInFlightControllerForTest,
@@ -5482,6 +5906,7 @@ const RefreshCoordinator = (() => {
     _setExportCache: (k, v) => exportCache.set(k, v),
     debugState: () => ({
       cachedDomains: Array.from(decodedBundles.keys()),
+      staleDomains: Array.from(staleDomains),
       searchCacheSize: searchCache.size,
       exportCacheSize: exportCache.size,
       authHalted,

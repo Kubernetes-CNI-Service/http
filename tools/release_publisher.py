@@ -1314,6 +1314,41 @@ def _resolve_authoritative_system_dhcp(
     )
 
 
+@dataclass(frozen=True)
+class DhcpCutoverOutcome:
+    system_action_required: bool
+    dhcp_files_installed: bool
+    dhcp_reload_executed: bool
+    dhcp_active_confirmed: bool
+
+    @property
+    def dhcp_reloaded(self) -> bool:
+        return bool(self.dhcp_reload_executed and self.dhcp_active_confirmed)
+
+    @property
+    def dhcp_installed_and_reloaded(self) -> bool:
+        if not self.system_action_required:
+            return True
+        return bool(self.dhcp_files_installed and self.dhcp_reload_executed and self.dhcp_active_confirmed)
+
+
+class DhcpCutoverError(ReleasePublishError):
+    """Raised when system DHCP install, service reload, or active state confirmation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        dhcp_files_installed: bool,
+        dhcp_reload_executed: bool,
+        dhcp_active_confirmed: bool = False,
+    ) -> None:
+        self.dhcp_files_installed = bool(dhcp_files_installed)
+        self.dhcp_reload_executed = bool(dhcp_reload_executed)
+        self.dhcp_active_confirmed = bool(dhcp_active_confirmed)
+        super().__init__(message)
+
+
 def _resolve_target_etc_dhcp_dir(
     *,
     etc_dhcp_dir: Path | None,
@@ -1322,19 +1357,19 @@ def _resolve_target_etc_dhcp_dir(
     if etc_dhcp_dir is not None:
         return etc_dhcp_dir
     if authoritative_system_dhcp:
-        sys_etc = Path("/etc/dhcp")
-        if sys_etc.is_dir():
-            return sys_etc
+        return Path("/etc/dhcp")
     return None
 
 
 def _system_dhcp_matches_candidate(
     candidate_dhcp_dir: Path,
     target_etc: Path | None,
+    *,
+    require_target: bool = False,
 ) -> bool:
     """Verify every `DHCP_OUTPUT_NAMES` file in `target_etc` exists as a regular file matching `candidate_dhcp_dir`."""
     if target_etc is None:
-        return True
+        return not require_target
     if not target_etc.is_dir() or target_etc.is_symlink():
         return False
     for name in DHCP_OUTPUT_NAMES:
@@ -1350,33 +1385,73 @@ def _system_dhcp_matches_candidate(
     return True
 
 
+def _rollback_dhcp_backups(backups: Mapping[Path, bytes | None]) -> None:
+    for dst, prev_bytes in backups.items():
+        try:
+            if prev_bytes is None:
+                if os.path.lexists(dst):
+                    os.unlink(dst)
+            else:
+                _atomic_write_bytes(dst, prev_bytes, mode=0o644)
+        except OSError:
+            pass
+
+
 def _install_and_reload_system_dhcp(
     staged_dhcp_dir: Path,
     *,
     etc_dhcp_dir: Path | None,
     dhcp_service_reloader: Callable[..., Any] | None,
     authoritative_system_dhcp: bool,
-) -> bool:
-    """Atomically install DHCP outputs into `etc_dhcp_dir` (if active), reload `isc-dhcp-server`, and post-verify bytes."""
+) -> DhcpCutoverOutcome:
+    """Atomically install DHCP outputs into `etc_dhcp_dir` (if active), reload `isc-dhcp-server`, and confirm active state."""
     target_etc = _resolve_target_etc_dhcp_dir(
         etc_dhcp_dir=etc_dhcp_dir,
         authoritative_system_dhcp=authoritative_system_dhcp,
     )
+    sys_mode = bool(authoritative_system_dhcp or etc_dhcp_dir is not None or dhcp_service_reloader is not None)
+    if not sys_mode:
+        return DhcpCutoverOutcome(
+            system_action_required=False,
+            dhcp_files_installed=False,
+            dhcp_reload_executed=False,
+            dhcp_active_confirmed=False,
+        )
 
     backups: dict[Path, bytes | None] = {}
-    installed_any = False
-    reloaded_confirmed = False
-    try:
-        if target_etc is not None:
+    files_installed = False
+    if target_etc is not None:
+        try:
             target_etc.mkdir(parents=True, exist_ok=True)
             for name in DHCP_OUTPUT_NAMES:
                 src = staged_dhcp_dir / name
                 dst = target_etc / name
                 backups[dst] = dst.read_bytes() if dst.is_file() and not dst.is_symlink() else None
                 _atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
-            installed_any = True
+        except BaseException as exc:
+            _rollback_dhcp_backups(backups)
+            if isinstance(exc, DhcpCutoverError):
+                raise
+            raise DhcpCutoverError(
+                f"写入系统 DHCP 目录 {target_etc} 失败：{exc}",
+                dhcp_files_installed=False,
+                dhcp_reload_executed=False,
+                dhcp_active_confirmed=False,
+            ) from exc
+        if not _system_dhcp_matches_candidate(staged_dhcp_dir, target_etc, require_target=True):
+            _rollback_dhcp_backups(backups)
+            raise DhcpCutoverError(
+                f"系统 DHCP 写后校验失败：{target_etc} 文件内容与候选版本不一致",
+                dhcp_files_installed=False,
+                dhcp_reload_executed=False,
+                dhcp_active_confirmed=False,
+            )
+        files_installed = True
+    else:
+        files_installed = True
 
-        if dhcp_service_reloader is not None:
+    if dhcp_service_reloader is not None:
+        try:
             sig = inspect.signature(dhcp_service_reloader)
             pos_params = [
                 p for p in sig.parameters.values()
@@ -1388,11 +1463,40 @@ def _install_and_reload_system_dhcp(
             else:
                 res = dhcp_service_reloader()
             _invoke_hook_result_ok(res, label="isc-dhcp-server 服务重载")
-            reloaded_confirmed = True
-        elif authoritative_system_dhcp:
-            systemctl_bin = shutil.which("systemctl")
-            if not systemctl_bin:
-                raise ReleasePublishError("管理服务器未找到 systemctl，无法重载 isc-dhcp-server")
+        except BaseException as exc:
+            _rollback_dhcp_backups(backups)
+            raise DhcpCutoverError(
+                str(exc),
+                dhcp_files_installed=False,
+                dhcp_reload_executed=True,
+                dhcp_active_confirmed=False,
+            ) from exc
+        if target_etc is not None and not _system_dhcp_matches_candidate(staged_dhcp_dir, target_etc, require_target=True):
+            _rollback_dhcp_backups(backups)
+            raise DhcpCutoverError(
+                f"系统 DHCP 写后校验失败：{target_etc} 文件内容与候选版本不一致",
+                dhcp_files_installed=False,
+                dhcp_reload_executed=True,
+                dhcp_active_confirmed=False,
+            )
+        return DhcpCutoverOutcome(
+            system_action_required=True,
+            dhcp_files_installed=files_installed,
+            dhcp_reload_executed=True,
+            dhcp_active_confirmed=True,
+        )
+
+    if authoritative_system_dhcp:
+        systemctl_bin = shutil.which("systemctl")
+        if not systemctl_bin:
+            raise DhcpCutoverError(
+                "管理服务器未找到 systemctl，无法重载并确认 isc-dhcp-server 运行状态；"
+                "请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+                dhcp_files_installed=files_installed,
+                dhcp_reload_executed=False,
+                dhcp_active_confirmed=False,
+            )
+        try:
             active_proc = subprocess.run(
                 [systemctl_bin, "is-active", "--quiet", "isc-dhcp-server"],
                 capture_output=True,
@@ -1411,33 +1515,108 @@ def _install_and_reload_system_dhcp(
                     check=False,
                 )
             )
-            if active_proc.returncode == 0 or failed_proc.returncode == 0:
-                reload_proc = subprocess.run(
-                    [systemctl_bin, "reload-or-restart", "isc-dhcp-server"],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise DhcpCutoverError(
+                f"查询 isc-dhcp-server 服务状态异常或超时 ({exc})，拒绝误报已生效；"
+                "请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+                dhcp_files_installed=files_installed,
+                dhcp_reload_executed=False,
+                dhcp_active_confirmed=False,
+            ) from exc
+
+        if active_proc.returncode != 0 and failed_proc.returncode != 0:
+            if active_proc.returncode == 3:
+                reason_msg = (
+                    "isc-dhcp-server 当前处于 inactive（停服/未启动）状态，"
+                    "禁止擅自拉起人工停服的服务或误报已生效；"
+                    "请先检查/启动系统 DHCP 服务再重跑相同换机命令"
                 )
-                _invoke_hook_result_ok(reload_proc, label="systemctl reload-or-restart isc-dhcp-server")
-                reloaded_confirmed = True
+            elif active_proc.returncode == 4:
+                reason_msg = (
+                    "系统未安装或未找到 isc-dhcp-server 服务单元 (rc=4)，DHCP 新绑定尚未生效；"
+                    "请先检查/启动系统 DHCP 服务再重跑相同换机命令"
+                )
+            else:
+                reason_msg = (
+                    f"无法确认 isc-dhcp-server 服务状态 "
+                    f"(is-active rc={active_proc.returncode}, is-failed rc={failed_proc.returncode})，"
+                    "拒绝误报已生效；请先检查/启动系统 DHCP 服务再重跑相同换机命令"
+                )
+            raise DhcpCutoverError(
+                reason_msg,
+                dhcp_files_installed=files_installed,
+                dhcp_reload_executed=False,
+                dhcp_active_confirmed=False,
+            )
 
-        if target_etc is not None and not _system_dhcp_matches_candidate(staged_dhcp_dir, target_etc):
-            raise ReleasePublishError(f"系统 DHCP 写后校验失败：{target_etc} 文件内容与候选版本不一致")
+        try:
+            reload_proc = subprocess.run(
+                [systemctl_bin, "reload-or-restart", "isc-dhcp-server"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            _invoke_hook_result_ok(reload_proc, label="systemctl reload-or-restart isc-dhcp-server")
+        except BaseException as exc:
+            _rollback_dhcp_backups(backups)
+            raise DhcpCutoverError(
+                f"{exc}；请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+                dhcp_files_installed=False,
+                dhcp_reload_executed=True,
+                dhcp_active_confirmed=False,
+            ) from exc
 
-        return reloaded_confirmed or installed_any
-    except BaseException:
-        # Roll back `/etc/dhcp` files on reload or post-check failure
-        for dst, prev_bytes in backups.items():
-            try:
-                if prev_bytes is None:
-                    if os.path.lexists(dst):
-                        os.unlink(dst)
-                else:
-                    _atomic_write_bytes(dst, prev_bytes, mode=0o644)
-            except OSError:
-                pass
-        raise
+        try:
+            post_active_proc = subprocess.run(
+                [systemctl_bin, "is-active", "--quiet", "isc-dhcp-server"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise DhcpCutoverError(
+                f"systemctl reload-or-restart isc-dhcp-server 后复核运行状态超时或异常 ({exc})；"
+                "请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+                dhcp_files_installed=files_installed,
+                dhcp_reload_executed=True,
+                dhcp_active_confirmed=False,
+            ) from exc
+
+        if post_active_proc.returncode != 0:
+            raise DhcpCutoverError(
+                f"systemctl reload-or-restart isc-dhcp-server 已执行，但复核未处于 active 状态 "
+                f"(is-active rc={post_active_proc.returncode})；"
+                "请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+                dhcp_files_installed=files_installed,
+                dhcp_reload_executed=True,
+                dhcp_active_confirmed=False,
+            )
+
+        if target_etc is not None and not _system_dhcp_matches_candidate(staged_dhcp_dir, target_etc, require_target=True):
+            _rollback_dhcp_backups(backups)
+            raise DhcpCutoverError(
+                f"系统 DHCP 写后校验失败：{target_etc} 文件内容与候选版本不一致",
+                dhcp_files_installed=False,
+                dhcp_reload_executed=True,
+                dhcp_active_confirmed=False,
+            )
+
+        return DhcpCutoverOutcome(
+            system_action_required=True,
+            dhcp_files_installed=files_installed,
+            dhcp_reload_executed=True,
+            dhcp_active_confirmed=True,
+        )
+
+    raise DhcpCutoverError(
+        "未配置 DHCP 服务重载器且未进入系统 systemctl 分支，无法确认 isc-dhcp-server 已生效；"
+        "请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+        dhcp_files_installed=files_installed,
+        dhcp_reload_executed=False,
+        dhcp_active_confirmed=False,
+    )
 
 
 def _execute_dhcp_cutover_step(
@@ -1450,13 +1629,18 @@ def _execute_dhcp_cutover_step(
     dhcp_syntax_checker: Callable[[Path], Any] | None,
     dhcp_service_reloader: Callable[..., Any] | None,
     authoritative_system_dhcp: bool,
-) -> bool:
+) -> DhcpCutoverOutcome:
     """Shared DHCP cutover step for both initial commit and interrupted retry recovery."""
     target_etc = _resolve_target_etc_dhcp_dir(
         etc_dhcp_dir=etc_dhcp_dir,
         authoritative_system_dhcp=authoritative_system_dhcp,
     )
-    dhcp_reloaded = False
+    outcome = DhcpCutoverOutcome(
+        system_action_required=False,
+        dhcp_files_installed=False,
+        dhcp_reload_executed=False,
+        dhcp_active_confirmed=False,
+    )
     if need_system_install_reload:
         if run_syntax_precheck:
             _run_dhcp_syntax_precheck(
@@ -1464,16 +1648,27 @@ def _execute_dhcp_cutover_step(
                 dhcp_syntax_checker=dhcp_syntax_checker,
                 authoritative_system_dhcp=authoritative_system_dhcp,
             )
-        dhcp_reloaded = _install_and_reload_system_dhcp(
+        outcome = _install_and_reload_system_dhcp(
             candidate_dhcp_dir,
             etc_dhcp_dir=etc_dhcp_dir,
             dhcp_service_reloader=dhcp_service_reloader,
             authoritative_system_dhcp=authoritative_system_dhcp,
         )
-        if not _system_dhcp_matches_candidate(candidate_dhcp_dir, target_etc):
-            raise ReleasePublishError(f"系统 DHCP 写后校验失败：{target_etc} 未更新为候选新绑定")
-        if dhcp_service_reloader is not None and not dhcp_reloaded:
-            raise ReleasePublishError("isc-dhcp-server 服务重载未确认成功")
+        require_target = bool(authoritative_system_dhcp or etc_dhcp_dir is not None)
+        if not _system_dhcp_matches_candidate(candidate_dhcp_dir, target_etc, require_target=require_target):
+            raise DhcpCutoverError(
+                f"系统 DHCP 写后校验失败：{target_etc} 未更新为候选新绑定",
+                dhcp_files_installed=False,
+                dhcp_reload_executed=outcome.dhcp_reload_executed,
+                dhcp_active_confirmed=False,
+            )
+        if outcome.system_action_required and not outcome.dhcp_installed_and_reloaded:
+            raise DhcpCutoverError(
+                "isc-dhcp-server 服务重载与运行态未确认成功；请先检查/启动系统 DHCP 服务再重跑相同换机命令",
+                dhcp_files_installed=outcome.dhcp_files_installed,
+                dhcp_reload_executed=outcome.dhcp_reload_executed,
+                dhcp_active_confirmed=outcome.dhcp_active_confirmed,
+            )
 
     flat_dhcp = project_dir / "99-output-dhcp"
     if flat_dhcp.is_dir() and not flat_dhcp.is_symlink():
@@ -1481,7 +1676,7 @@ def _execute_dhcp_cutover_step(
             src_d = candidate_dhcp_dir / dname
             if src_d.is_file():
                 _copy_single_link_regular(src_d, flat_dhcp / dname, mode=0o644, owner_ref=project_dir)
-    return dhcp_reloaded
+    return outcome
 
 
 def _switch_child_latest_links(
@@ -1866,6 +2061,9 @@ class PublishedIdentityResult:
     dhcp_reloaded: bool
     new_child_dirs: dict[str, Path]
     journal_path: Path
+    dhcp_files_installed: bool = False
+    dhcp_reload_executed: bool = False
+    dhcp_active_confirmed: bool = False
 
 
 def stage_and_publish_identity_release(
@@ -2254,6 +2452,7 @@ def stage_and_publish_identity_release(
             "sealed_generation": sealed_mode,
             "dhcp_enabled": dhcp_enabled,
             "dhcp_bindings_changed": dhcp_bindings_changed,
+            "authoritative_system_dhcp": bool(authoritative_system_dhcp),
             "original_csv_sha256": original_csv_sha256,
             "candidate_csv_sha256": target_csv_sha256,
             "target_csv_sha256": target_csv_sha256,
@@ -2279,6 +2478,9 @@ def stage_and_publish_identity_release(
             "new_child_dirs": {k: v.relative_to(project_dir).as_posix() for k, v in new_child_dirs.items()},
             "steps": {
                 "devices_csv_replaced": False,
+                "dhcp_files_installed": False,
+                "dhcp_reload_executed": False,
+                "dhcp_active_confirmed": False,
                 "dhcp_installed_and_reloaded": not dhcp_enabled,
                 "child_latest_switched": False,
                 "current_selector_switched": not sealed_mode,
@@ -2304,9 +2506,14 @@ def stage_and_publish_identity_release(
         write_replace_transaction_journal(project_dir, txn_doc)
 
         # Step B: `/etc/dhcp` atomic install + `isc-dhcp-server` reload + post-write verify + DHCP flat output update
-        dhcp_reloaded = False
+        dhcp_outcome = DhcpCutoverOutcome(
+            system_action_required=False,
+            dhcp_files_installed=False,
+            dhcp_reload_executed=False,
+            dhcp_active_confirmed=False,
+        )
         if dhcp_enabled and staged_dhcp_dir is not None and (staged_dhcp_dir / "dhcp-release-manifest.json").is_file():
-            dhcp_reloaded = _execute_dhcp_cutover_step(
+            dhcp_outcome = _execute_dhcp_cutover_step(
                 project_dir,
                 staged_dhcp_dir,
                 need_system_install_reload=dhcp_bindings_changed,
@@ -2316,7 +2523,10 @@ def stage_and_publish_identity_release(
                 dhcp_service_reloader=dhcp_service_reloader,
                 authoritative_system_dhcp=authoritative_system_dhcp,
             )
-            txn_doc["steps"]["dhcp_installed_and_reloaded"] = True
+            txn_doc["steps"]["dhcp_files_installed"] = dhcp_outcome.dhcp_files_installed
+            txn_doc["steps"]["dhcp_reload_executed"] = dhcp_outcome.dhcp_reload_executed
+            txn_doc["steps"]["dhcp_active_confirmed"] = dhcp_outcome.dhcp_active_confirmed
+            txn_doc["steps"]["dhcp_installed_and_reloaded"] = dhcp_outcome.dhcp_installed_and_reloaded
             txn_doc["updated_at"] = eff_iso
             write_replace_transaction_journal(project_dir, txn_doc)
 
@@ -2372,11 +2582,14 @@ def stage_and_publish_identity_release(
             sealed_generation=sealed_mode,
             dhcp_enabled=dhcp_enabled,
             dhcp_bindings_changed=dhcp_bindings_changed,
-            dhcp_reloaded=dhcp_reloaded,
+            dhcp_reloaded=dhcp_outcome.dhcp_reloaded,
             new_child_dirs=new_child_dirs,
             journal_path=txn_journal_path,
+            dhcp_files_installed=dhcp_outcome.dhcp_files_installed,
+            dhcp_reload_executed=dhcp_outcome.dhcp_reload_executed,
+            dhcp_active_confirmed=dhcp_outcome.dhcp_active_confirmed,
         )
-    except BaseException:
+    except BaseException as exc:
         if not cutover_started:
             for cdir in new_child_dirs.values():
                 shutil.rmtree(cdir, ignore_errors=True)
@@ -2384,6 +2597,19 @@ def stage_and_publish_identity_release(
                 shutil.rmtree(created_gen_dir, ignore_errors=True)
             if staged_eff_dir is not None:
                 shutil.rmtree(staged_eff_dir, ignore_errors=True)
+        else:
+            if isinstance(exc, DhcpCutoverError):
+                txn_doc["steps"]["dhcp_files_installed"] = exc.dhcp_files_installed
+                txn_doc["steps"]["dhcp_reload_executed"] = exc.dhcp_reload_executed
+                txn_doc["steps"]["dhcp_active_confirmed"] = exc.dhcp_active_confirmed
+                txn_doc["steps"]["dhcp_installed_and_reloaded"] = False
+            txn_doc["status"] = "failed_retryable"
+            txn_doc["last_error"] = str(exc)
+            txn_doc["updated_at"] = eff_iso
+            try:
+                write_replace_transaction_journal(project_dir, txn_doc)
+            except OSError:
+                pass
         raise
     finally:
         if staged_dhcp_tmp is not None:
@@ -2435,18 +2661,22 @@ def is_cutover_complete(
     dhcp_enabled = bool(txn_doc.get("dhcp_enabled"))
     gen_dhcp_dir = ztp_out / "generations" / target_rel_id / "dhcp"
     if dhcp_enabled and bool(txn_doc.get("dhcp_bindings_changed", True)) and gen_dhcp_dir.is_dir():
-        auth_dhcp = _resolve_authoritative_system_dhcp(
+        auth_dhcp = bool(txn_doc.get("authoritative_system_dhcp")) or _resolve_authoritative_system_dhcp(
             project_dir,
             dhcp_enabled=dhcp_enabled,
             etc_dhcp_dir=etc_dhcp_dir,
             dhcp_syntax_checker=dhcp_syntax_checker,
             dhcp_service_reloader=dhcp_service_reloader,
         )
+        sys_dhcp_mode = bool(auth_dhcp or etc_dhcp_dir is not None or dhcp_service_reloader is not None)
+        if sys_dhcp_mode and "dhcp_active_confirmed" in steps and not bool(steps.get("dhcp_active_confirmed")):
+            return False
         target_etc = _resolve_target_etc_dhcp_dir(
             etc_dhcp_dir=etc_dhcp_dir,
             authoritative_system_dhcp=auth_dhcp,
         )
-        if not _system_dhcp_matches_candidate(gen_dhcp_dir, target_etc):
+        require_target = bool(auth_dhcp or etc_dhcp_dir is not None)
+        if not _system_dhcp_matches_candidate(gen_dhcp_dir, target_etc, require_target=require_target):
             return False
 
     return True
@@ -2542,7 +2772,7 @@ def resume_incomplete_cutover_if_needed(
         return None
 
     dhcp_enabled = bool(txn_doc.get("dhcp_enabled"))
-    authoritative_system_dhcp = _resolve_authoritative_system_dhcp(
+    authoritative_system_dhcp = bool(txn_doc.get("authoritative_system_dhcp")) or _resolve_authoritative_system_dhcp(
         project_dir,
         dhcp_enabled=dhcp_enabled,
         etc_dhcp_dir=etc_dhcp_dir,
@@ -2566,11 +2796,16 @@ def resume_incomplete_cutover_if_needed(
         gen_dhcp_dir = gen_dir / "dhcp"
         if dhcp_enabled and gen_dhcp_dir.is_dir():
             dhcp_bindings_changed = bool(txn_doc.get("dhcp_bindings_changed", True))
+            sys_dhcp_mode = bool(
+                authoritative_system_dhcp or etc_dhcp_dir is not None or dhcp_service_reloader is not None
+            )
+            require_target = bool(authoritative_system_dhcp or etc_dhcp_dir is not None)
             need_sys_dhcp = dhcp_bindings_changed and (
                 not bool(steps.get("dhcp_installed_and_reloaded"))
-                or not _system_dhcp_matches_candidate(gen_dhcp_dir, target_etc)
+                or (sys_dhcp_mode and not bool(steps.get("dhcp_active_confirmed")))
+                or not _system_dhcp_matches_candidate(gen_dhcp_dir, target_etc, require_target=require_target)
             )
-            _execute_dhcp_cutover_step(
+            dhcp_outcome = _execute_dhcp_cutover_step(
                 project_dir,
                 gen_dhcp_dir,
                 need_system_install_reload=need_sys_dhcp,
@@ -2580,7 +2815,16 @@ def resume_incomplete_cutover_if_needed(
                 dhcp_service_reloader=dhcp_service_reloader,
                 authoritative_system_dhcp=authoritative_system_dhcp,
             )
-            steps["dhcp_installed_and_reloaded"] = True
+            if need_sys_dhcp:
+                steps["dhcp_files_installed"] = dhcp_outcome.dhcp_files_installed
+                steps["dhcp_reload_executed"] = dhcp_outcome.dhcp_reload_executed
+                steps["dhcp_active_confirmed"] = dhcp_outcome.dhcp_active_confirmed
+                steps["dhcp_installed_and_reloaded"] = dhcp_outcome.dhcp_installed_and_reloaded
+            else:
+                steps.setdefault("dhcp_files_installed", False)
+                steps.setdefault("dhcp_reload_executed", False)
+                steps.setdefault("dhcp_active_confirmed", False)
+                steps["dhcp_installed_and_reloaded"] = True
             txn_doc["updated_at"] = eff_iso
             write_replace_transaction_journal(project_dir, txn_doc)
 
@@ -2618,6 +2862,11 @@ def resume_incomplete_cutover_if_needed(
         write_replace_transaction_journal(project_dir, txn_doc)
         return target_rel_id
     except BaseException as exc:
+        if isinstance(exc, DhcpCutoverError):
+            steps["dhcp_files_installed"] = exc.dhcp_files_installed
+            steps["dhcp_reload_executed"] = exc.dhcp_reload_executed
+            steps["dhcp_active_confirmed"] = exc.dhcp_active_confirmed
+            steps["dhcp_installed_and_reloaded"] = False
         txn_doc["status"] = "failed_retryable"
         txn_doc["last_error"] = str(exc)
         txn_doc["updated_at"] = eff_iso

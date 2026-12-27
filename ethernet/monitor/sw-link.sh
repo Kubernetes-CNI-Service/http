@@ -282,22 +282,60 @@ import re
 import sys
 
 hostname, if_path, xcvr_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+class DuplicateJsonKeyError(ValueError):
+    pass
+
+
+def reject_duplicate_keys(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise DuplicateJsonKeyError(str(k))
+        obj[k] = v
+    return obj
+
+
 try:
     with open(if_path, "r", encoding="utf-8", errors="replace") as fh:
-        if_raw = json.load(fh)
+        if_txt = fh.read().strip()
 except Exception:
     sys.exit(2)
-if not isinstance(if_raw, (dict, list)) or not if_raw:
+
+if not if_txt or not if_txt.startswith(("{", "[")):
     sys.exit(2)
+
+try:
+    if_raw = json.loads(if_txt, object_pairs_hook=reject_duplicate_keys)
+except DuplicateJsonKeyError as exc:
+    print(
+        f"{hostname}: duplicate json-fast telemetry key {exc!r} in nv show interface --view detail -o json",
+        file=sys.stderr,
+    )
+    sys.exit(4)
+except Exception as exc:
+    print(f"{hostname}: malformed json-fast interface payload: {exc}", file=sys.stderr)
+    sys.exit(3)
+
+if not isinstance(if_raw, (dict, list)) or not if_raw:
+    print(f"{hostname}: empty json-fast interface payload", file=sys.stderr)
+    sys.exit(3)
 
 xcvr_map = {}
 try:
     with open(xcvr_path, "r", encoding="utf-8", errors="replace") as fh:
         txt = fh.read().strip()
-    if txt:
-        loaded_x = json.loads(txt)
+    if txt and txt.startswith(("{", "[")):
+        loaded_x = json.loads(txt, object_pairs_hook=reject_duplicate_keys)
         if isinstance(loaded_x, dict):
             xcvr_map = {str(k).strip().lower(): v for k, v in loaded_x.items() if isinstance(v, dict)}
+except DuplicateJsonKeyError as exc:
+    print(
+        f"{hostname}: duplicate json-fast telemetry key {exc!r} in nv show platform transceiver detail -o json",
+        file=sys.stderr,
+    )
+    sys.exit(4)
 except Exception:
     xcvr_map = {}
 
@@ -390,6 +428,7 @@ def walk_leaves(node, path=()):
             yield path, s
 
 
+rows = []
 for ifname, pobj in ports:
     link_obj = pobj.get("link") if isinstance(pobj.get("link"), dict) else {}
     state = (
@@ -404,16 +443,36 @@ for ifname, pobj in ports:
     qp1_drops = ""
     for path, val in walk_leaves(pobj):
         last = path[-1]
-        if not state and last in ("oper-status", "operational-status", "oper-state"):
-            state = val
-        elif not ber and last in ("effective-ber", "eff-ber"):
-            ber = val
-        elif not err and last in ("effective-errors", "effective-error", "eff-errs"):
-            err = val
-        elif not link_downed and last == "link-downed":
-            link_downed = val
-        elif not qp1_drops and last == "qp1-drops":
-            qp1_drops = val
+        if last in ("oper-status", "operational-status", "oper-state"):
+            if not state:
+                state = val
+            elif state != val:
+                print(f"{hostname}: conflicting json-fast state on {ifname}: {state!r} vs {val!r}", file=sys.stderr)
+                sys.exit(4)
+        elif last in ("effective-ber", "eff-ber"):
+            if not ber:
+                ber = val
+            elif ber != val:
+                print(f"{hostname}: conflicting json-fast effective-ber on {ifname}: {ber!r} vs {val!r}", file=sys.stderr)
+                sys.exit(4)
+        elif last in ("effective-errors", "effective-error", "eff-errs"):
+            if not err:
+                err = val
+            elif err != val:
+                print(f"{hostname}: conflicting json-fast effective-errors on {ifname}: {err!r} vs {val!r}", file=sys.stderr)
+                sys.exit(4)
+        elif last == "link-downed":
+            if not link_downed:
+                link_downed = val
+            elif link_downed != val:
+                print(f"{hostname}: conflicting json-fast link-downed on {ifname}: {link_downed!r} vs {val!r}", file=sys.stderr)
+                sys.exit(4)
+        elif last == "qp1-drops":
+            if not qp1_drops:
+                qp1_drops = val
+            elif qp1_drops != val:
+                print(f"{hostname}: conflicting json-fast qp1-drops on {ifname}: {qp1_drops!r} vs {val!r}", file=sys.stderr)
+                sys.exit(4)
 
     xmod = xcvr_map.get(ifname.lower())
     if isinstance(xmod, dict) and (not ber or not err):
@@ -424,12 +483,33 @@ for ifname, pobj in ports:
             elif not err and last in ("effective-errors", "effective-error", "eff-errs"):
                 err = val
 
-    print(f"{hostname},{ifname},{ber},{err},{link_downed},{qp1_drops},{state}")
+    missing_fields = [
+        fname
+        for fname, fval in (
+            ("state", state),
+            ("effective-ber", ber),
+            ("effective-errors", err),
+            ("link-downed", link_downed),
+            ("qp1-drops", qp1_drops),
+        )
+        if fval == ""
+    ]
+    if missing_fields:
+        print(
+            f"{hostname}: incomplete json-fast telemetry on {ifname} (missing: {', '.join(missing_fields)})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+
+    rows.append(f"{hostname},{ifname},{ber},{err},{link_downed},{qp1_drops},{state}")
+
+for row in rows:
+    print(row)
 PY
             py_rc=$?
             if [[ "$py_rc" -eq 0 ]]; then
                 nvl_fast_done=1
-            elif [[ "$py_rc" -eq 3 ]]; then
+            elif [[ "$py_rc" -eq 3 || "$py_rc" -eq 4 ]]; then
                 exit 1
             else
                 echo "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State" > "$OUT"

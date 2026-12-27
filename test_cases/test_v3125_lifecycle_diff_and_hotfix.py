@@ -1235,6 +1235,331 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
         self.assertIn("02:00:00:00:07:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
         self.assertNotIn("02:00:00:00:06:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
 
+    def test_r29_03_real_systemctl_subprocess_three_facts_inactive_query_error_post_check_and_zero_action(self) -> None:
+        """Codex R29-03: Subprocess-boundary `systemctl` replacement through `run_replace_device` verifying 3 DHCP facts."""
+        stub_bin = self.base / "sys-dhcp-bin"
+        stub_bin.mkdir(parents=True, mode=0o755)
+        systemctl_plan_file = self.base / "systemctl-plan.json"
+        systemctl_log_file = self.base / "systemctl-calls.jsonl"
+        dhcpd_log_file = self.base / "dhcpd-calls.jsonl"
+
+        dhcpd_stub = stub_bin / "dhcpd"
+        dhcpd_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"with open({str(dhcpd_log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        dhcpd_stub.chmod(0o755)
+
+        systemctl_stub = stub_bin / "systemctl"
+        systemctl_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"log_p = pathlib.Path({str(systemctl_log_file)!r})\n"
+            f"plan_p = pathlib.Path({str(systemctl_plan_file)!r})\n"
+            "with log_p.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "plan = json.loads(plan_p.read_text(encoding='utf-8')) if plan_p.is_file() else []\n"
+            "rc = int(plan.pop(0)) if plan else 1\n"
+            "plan_p.write_text(json.dumps(plan), encoding='utf-8')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        systemctl_stub.chmod(0o755)
+
+        def set_systemctl_plan(rcs: list[int]) -> None:
+            systemctl_plan_file.write_text(json.dumps(list(rcs)), encoding="utf-8")
+            systemctl_log_file.write_text("", encoding="utf-8")
+            dhcpd_log_file.write_text("", encoding="utf-8")
+
+        def read_systemctl_calls() -> list[list[str]]:
+            if not systemctl_log_file.is_file():
+                return []
+            return [json.loads(ln) for ln in systemctl_log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        def read_dhcpd_calls() -> list[list[str]]:
+            if not dhcpd_log_file.is_file():
+                return []
+            return [json.loads(ln) for ln in dhcpd_log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        rid_0 = self._seed_sealed_release(
+            [{"hostname": "eth-leaf-01", "type": "eth", "eth0_ip": "192.0.2.11", "eth0_mac": "02:00:00:00:01:11", "sn": "MT2401ETH001"}],
+            dhcp_status="enabled",
+            child_stamp="20261227_090000",
+        )
+        clean_leases = self.base / "r29-03-clean.leases"
+        clean_leases.write_text("", encoding="utf-8")
+        etc_dhcp = self.base / "r29-03-etc-dhcp"
+        etc_dhcp.mkdir(parents=True, mode=0o755)
+        for dname in ("dhcpd.conf", "dhcpd_eth.hosts", "dhcpd_ib.hosts", "dhcpd_nvl.hosts"):
+            shutil.copy2(self.proj / "99-output-dhcp" / dname, etc_dhcp / dname)
+
+        orig_path = os.environ.get("PATH", "/usr/bin:/bin")
+        with (
+            mock.patch.dict(os.environ, {"PATH": f"{stub_bin}:{orig_path}"}),
+            mock.patch.object(
+                release_publisher,
+                "_resolve_authoritative_system_dhcp",
+                side_effect=lambda _proj, *, dhcp_enabled, **_kw: bool(dhcp_enabled),
+            ),
+        ):
+            # ① Positive: `is-active=0 -> reload-or-restart=0 -> post is-active=0`
+            set_systemctl_plan([0, 0, 0])
+            out_1 = io.StringIO()
+            with redirect_stdout(out_1):
+                rc_1 = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:02:11",
+                    new_sn="MT2401ETH211",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_dir=etc_dhcp,
+                    now="2026-12-27T09:01:00Z",
+                )
+            self.assertEqual(0, rc_1, out_1.getvalue())
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["reload-or-restart", "isc-dhcp-server"],
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+            )
+            self.assertEqual(1, len(read_dhcpd_calls()))
+            rid_1 = json.loads(out_1.getvalue())["release_id"]
+            self.assertNotEqual(rid_0, rid_1)
+            self.assertEqual(f"generations/{rid_1}", os.readlink(self.proj / "99-output-ztp/current"))
+            txn_1 = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("completed", txn_1["status"])
+            self.assertTrue(txn_1["steps"]["dhcp_files_installed"])
+            self.assertTrue(txn_1["steps"]["dhcp_reload_executed"])
+            self.assertTrue(txn_1["steps"]["dhcp_active_confirmed"])
+            self.assertTrue(txn_1["steps"]["dhcp_installed_and_reloaded"])
+            self.assertIn("02:00:00:00:02:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+
+            # ② Inactive service (`is-active=3, is-failed=1`): must NOT run `reload-or-restart`, must NOT advance `current`,
+            #    and must record `dhcp_files_installed=True, dhcp_reload_executed=False, dhcp_active_confirmed=False`!
+            set_systemctl_plan([3, 1])
+            out_2, err_2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_2), redirect_stderr(err_2):
+                rc_2 = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:03:11",
+                    new_sn="MT2401ETH311",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_dir=etc_dhcp,
+                    now="2026-12-27T09:02:00Z",
+                )
+            self.assertEqual(1, rc_2)
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["is-failed", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+                "inactive service must NEVER be auto-started via reload-or-restart!",
+            )
+            self.assertEqual(f"generations/{rid_1}", os.readlink(self.proj / "99-output-ztp/current"))
+            cur_rel_doc_2 = json.loads((self.proj / "99-output-ztp/current-release.json").read_text(encoding="utf-8"))
+            self.assertEqual(rid_1, cur_rel_doc_2["release_id"])
+            txn_2 = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed_retryable", txn_2["status"])
+            self.assertTrue(txn_2["steps"]["dhcp_files_installed"])
+            self.assertFalse(txn_2["steps"]["dhcp_reload_executed"])
+            self.assertFalse(txn_2["steps"]["dhcp_active_confirmed"])
+            self.assertFalse(txn_2["steps"]["dhcp_installed_and_reloaded"])
+            self.assertIn("inactive", txn_2["last_error"])
+            self.assertIn("请先检查/启动系统 DHCP 服务再重跑相同换机命令", txn_2["last_error"])
+
+            # Also verify missing target file detection (`_system_dhcp_matches_candidate` with `require_target=True`) + retry:
+            (etc_dhcp / "dhcpd_eth.hosts").unlink()
+            self.assertFalse(
+                release_publisher._system_dhcp_matches_candidate(
+                    self.proj / "99-output-ztp/generations" / txn_2["target_release_id"] / "dhcp",
+                    etc_dhcp,
+                    require_target=True,
+                )
+            )
+            self.assertFalse(
+                release_publisher._system_dhcp_matches_candidate(
+                    self.proj / "99-output-ztp/generations" / txn_2["target_release_id"] / "dhcp",
+                    None,
+                    require_target=True,
+                )
+            )
+
+            # ③ Status query error (`is-active=1, is-failed=1`) on retry also blocks without advancing `current`!
+            set_systemctl_plan([1, 1])
+            out_3, err_3 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_3), redirect_stderr(err_3):
+                rc_3 = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:03:11",
+                    new_sn="MT2401ETH311",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_dir=etc_dhcp,
+                    now="2026-12-27T09:03:00Z",
+                )
+            self.assertEqual(1, rc_3)
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["is-failed", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+            )
+            self.assertEqual(f"generations/{rid_1}", os.readlink(self.proj / "99-output-ztp/current"))
+            txn_3 = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed_retryable", txn_3["status"])
+            self.assertTrue(txn_3["steps"]["dhcp_files_installed"])
+            self.assertFalse(txn_3["steps"]["dhcp_reload_executed"])
+            self.assertFalse(txn_3["steps"]["dhcp_active_confirmed"])
+            self.assertFalse(txn_3["steps"]["dhcp_installed_and_reloaded"])
+
+            # ④ Post-reload `is-active != 0` (`is-active=0 -> reload-or-restart=0 -> post is-active=3`) blocks,
+            #    recording `dhcp_files_installed=True, dhcp_reload_executed=True, dhcp_active_confirmed=False`;
+            #    then service recovers to `active` (`0, 0, 0`) and re-running identical command completes!
+            set_systemctl_plan([0, 0, 3])
+            out_4a, err_4a = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_4a), redirect_stderr(err_4a):
+                rc_4a = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:03:11",
+                    new_sn="MT2401ETH311",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_dir=etc_dhcp,
+                    now="2026-12-27T09:04:00Z",
+                )
+            self.assertEqual(1, rc_4a)
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["reload-or-restart", "isc-dhcp-server"],
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+            )
+            self.assertEqual(f"generations/{rid_1}", os.readlink(self.proj / "99-output-ztp/current"))
+            txn_4a = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed_retryable", txn_4a["status"])
+            self.assertTrue(txn_4a["steps"]["dhcp_files_installed"])
+            self.assertTrue(txn_4a["steps"]["dhcp_reload_executed"])
+            self.assertFalse(txn_4a["steps"]["dhcp_active_confirmed"])
+            self.assertFalse(txn_4a["steps"]["dhcp_installed_and_reloaded"])
+
+            # Service now healthy -> retry identical command even though `etc_dhcp` bytes already match candidate!
+            set_systemctl_plan([0, 0, 0])
+            out_4b = io.StringIO()
+            with redirect_stdout(out_4b):
+                rc_4b = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:03:11",
+                    new_sn="MT2401ETH311",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_dir=etc_dhcp,
+                    now="2026-12-27T09:05:00Z",
+                )
+            self.assertEqual(0, rc_4b, out_4b.getvalue())
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["reload-or-restart", "isc-dhcp-server"],
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+            )
+            rid_2 = json.loads(out_4b.getvalue())["release_id"]
+            self.assertNotEqual(rid_1, rid_2)
+            self.assertEqual(f"generations/{rid_2}", os.readlink(self.proj / "99-output-ztp/current"))
+            txn_4b = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("completed", txn_4b["status"])
+            self.assertTrue(txn_4b["steps"]["dhcp_files_installed"])
+            self.assertTrue(txn_4b["steps"]["dhcp_reload_executed"])
+            self.assertTrue(txn_4b["steps"]["dhcp_active_confirmed"])
+            self.assertTrue(txn_4b["steps"]["dhcp_installed_and_reloaded"])
+            self.assertIn("02:00:00:00:03:11", (etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+
+            # ⑤a Zero system DHCP action when DHCP bindings are unchanged (ETH SN-only update keeps MAC `02:00:00:00:03:11`):
+            set_systemctl_plan([])
+            out_5a = io.StringIO()
+            with redirect_stdout(out_5a):
+                rc_5a = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:03:11",
+                    new_sn="MT2401ETH399",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_dir=etc_dhcp,
+                    now="2026-12-27T09:06:00Z",
+                )
+            self.assertEqual(0, rc_5a, out_5a.getvalue())
+            self.assertEqual([], read_systemctl_calls())
+            self.assertEqual([], read_dhcpd_calls())
+            txn_5a = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("completed", txn_5a["status"])
+            self.assertFalse(txn_5a["dhcp_bindings_changed"])
+            self.assertFalse(txn_5a["steps"]["dhcp_files_installed"])
+            self.assertFalse(txn_5a["steps"]["dhcp_reload_executed"])
+            self.assertFalse(txn_5a["steps"]["dhcp_active_confirmed"])
+            self.assertTrue(txn_5a["steps"]["dhcp_installed_and_reloaded"])
+
+            # ⑤b Zero system DHCP action when `dhcp_status == "disabled"`:
+            self._seed_sealed_release(
+                [{"hostname": "eth-leaf-01", "type": "eth", "eth0_ip": "192.0.2.11", "eth0_mac": "02:00:00:00:01:11", "sn": "MT2401ETH001"}],
+                dhcp_status="disabled",
+                child_stamp="20261227_091000",
+            )
+            set_systemctl_plan([])
+            out_5b = io.StringIO()
+            with redirect_stdout(out_5b):
+                rc_5b = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:09:11",
+                    new_sn="MT2401ETH911",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    now="2026-12-27T09:11:00Z",
+                )
+            self.assertEqual(0, rc_5b, out_5b.getvalue())
+            self.assertEqual([], read_systemctl_calls())
+            self.assertEqual([], read_dhcpd_calls())
+            txn_5b = json.loads((self.proj / "99-output-ztp/.replace-journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("completed", txn_5b["status"])
+            self.assertFalse(txn_5b["dhcp_enabled"])
+            self.assertFalse(txn_5b["steps"]["dhcp_files_installed"])
+            self.assertFalse(txn_5b["steps"]["dhcp_reload_executed"])
+            self.assertFalse(txn_5b["steps"]["dhcp_active_confirmed"])
+            self.assertTrue(txn_5b["steps"]["dhcp_installed_and_reloaded"])
+
 
 class LoadDiffFourDeviationsRegressionTests(unittest.TestCase):
     """`R25-30` & `R25-14` regression tests for `11-load.py --diff` four deviations."""

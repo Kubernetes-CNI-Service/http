@@ -236,22 +236,154 @@ def project_to_legacy_link_csv_rows(snapshot: SwitchFactSnapshot | Mapping[str, 
     return rows
 
 
+def _render_xcvr_cli_section(ifaces: Mapping[str, Any]) -> str:
+    rendered_mods: dict[str, list[str]] = {}
+    for ifname in sorted(ifaces.keys(), key=_natural_key):
+        ibody = ifaces.get(ifname)
+        if not isinstance(ibody, Mapping) or not isinstance(ibody.get("transceiver"), Mapping):
+            continue
+        xcvr = ibody["transceiver"]
+        if not xcvr.get("present") and not xcvr.get("channels"):
+            continue
+        mod_key = str(xcvr.get("module") or ifname).strip().lower()
+        if mod_key in rendered_mods:
+            continue
+        lines = [f"{mod_key}:", f"  status: {'Inserted' if xcvr.get('present') else 'Absent'}"]
+        if xcvr.get("vendor"):
+            lines.append(f"  vendor-name: {xcvr['vendor']}")
+        if xcvr.get("part_number"):
+            lines.append(f"  part-number: {xcvr['part_number']}")
+        if xcvr.get("serial_number"):
+            lines.append(f"  serial-number: {xcvr['serial_number']}")
+        if xcvr.get("cable_type"):
+            lines.append(f"  cable-type: {xcvr['cable_type']}")
+        t_th = xcvr.get("temperature_thresholds_c") if isinstance(xcvr.get("temperature_thresholds_c"), Mapping) else {}
+        if xcvr.get("temperature_c") is not None or any(v is not None for v in t_th.values()):
+            lines.append("  temperature:")
+            if xcvr.get("temperature_c") is not None:
+                lines.append(f"    temperature: {xcvr['temperature_c']} C")
+            for tk in ("high_alarm", "high_warn", "low_warn", "low_alarm"):
+                if t_th.get(tk) is not None:
+                    lines.append(f"    {tk.replace('_', '-')}-threshold: {t_th[tk]} C")
+        nf = xcvr.get("native_flags") if isinstance(xcvr.get("native_flags"), Mapping) else {}
+        if nf.get("alarm") and not any(
+            isinstance(c, Mapping) and isinstance(c.get("native_flags"), Mapping) and c["native_flags"].get("alarm")
+            for c in (xcvr.get("channels") or ())
+        ):
+            lines.append("  temp-flags:")
+            lines.append("    high-alarm: True")
+        if nf.get("warning") and not any(
+            isinstance(c, Mapping) and isinstance(c.get("native_flags"), Mapping) and c["native_flags"].get("warning")
+            for c in (xcvr.get("channels") or ())
+        ):
+            lines.append("  temp-flags:")
+            lines.append("    high-warning: True")
+        by_ch: dict[int, dict[str, Mapping[str, Any]]] = {}
+        for ch in (xcvr.get("channels") or ()):
+            if isinstance(ch, Mapping):
+                cnum = int(ch.get("channel") or 1)
+                cdir = str(ch.get("direction") or "rx").strip().lower()
+                by_ch.setdefault(cnum, {})[cdir] = ch
+        for cnum in sorted(by_ch.keys()):
+            lines.append(f"  channel-{cnum}:")
+            for cdir, sec_key in (("rx", "rx-power"), ("tx", "tx-power")):
+                cobj = by_ch[cnum].get(cdir)
+                if not isinstance(cobj, Mapping):
+                    continue
+                lines.append(f"    {sec_key}:")
+                pmw, pdbm = cobj.get("power_mw"), cobj.get("power_dbm")
+                cnf = cobj.get("native_flags") if isinstance(cobj.get("native_flags"), Mapping) else {}
+                raw_rsn = str(cnf.get("raw_reason") or "")
+                if f"{cdir}_no_light" in raw_rsn:
+                    lines.append(f"      power: {pmw if pmw is not None else 0.0} mW / -inf dBm")
+                elif pmw is not None and pdbm is not None:
+                    lines.append(f"      power: {pmw} mW / {pdbm} dBm")
+                elif pdbm is not None:
+                    lines.append(f"      power: {pdbm} dBm")
+                elif pmw is not None:
+                    lines.append(f"      power: {pmw} mW")
+                cth = cobj.get("thresholds_dbm") if isinstance(cobj.get("thresholds_dbm"), Mapping) else {}
+                for tk in ("high_alarm", "high_warn", "low_warn", "low_alarm"):
+                    if cth.get(tk) is not None:
+                        lines.append(f"      {tk.replace('_', '-')}-threshold: {cth[tk]} dBm")
+                tokens = {t.strip() for t in raw_rsn.split(",") if t.strip()}
+                for tok, cli_flag in (
+                    (f"{cdir}_los", f"{cdir}-los"),
+                    (f"{cdir}_fault", f"{cdir}-fault"),
+                    (f"{cdir}_cdr_lol", f"{cdir}-cdr-lol"),
+                    ("high_alarm", "high-alarm"),
+                    ("low_alarm", "low-alarm"),
+                    ("high_warn", "high-warn"),
+                    ("low_warn", "low-warn"),
+                ):
+                    if tok in tokens:
+                        lines.append(f"      {cli_flag}: true")
+                if cnf.get("alarm") and not (tokens & {f"{cdir}_los", f"{cdir}_fault", f"{cdir}_cdr_lol", "high_alarm", "low_alarm"}):
+                    lines.append("      high-alarm: true")
+                if cnf.get("warning") and not (tokens & {"high_warn", "low_warn"}):
+                    lines.append("      high-warn: true")
+        rendered_mods[mod_key] = lines
+    return ("\n".join(ln for mlines in rendered_mods.values() for ln in mlines) + "\n") if rendered_mods else ""
+
+
+def _render_lldp_json_section(ifaces: Mapping[str, Any]) -> str:
+    entries: list[dict[str, Any]] = []
+    for ifname in sorted(ifaces.keys(), key=_natural_key):
+        ibody = ifaces.get(ifname)
+        if not isinstance(ibody, Mapping) or not isinstance(ibody.get("lldp_neighbors"), list):
+            continue
+        for idx, nbr in enumerate(ibody["lldp_neighbors"], 1):
+            if not isinstance(nbr, Mapping):
+                continue
+            rh = str(nbr.get("remote_host") or "").strip()
+            rp = str(nbr.get("remote_port") or "").strip()
+            rpid = str(nbr.get("remote_port_id") or rp).strip()
+            rpds = str(nbr.get("remote_port_descr") or "").strip()
+            cid = str(nbr.get("chassis_id") or "").strip()
+            ctype = str(nbr.get("chassis_id_type") or "mac").strip()
+            sdescr = str(nbr.get("sys_descr") or "").strip()
+            mips = [str(ip).strip() for ip in (nbr.get("mgmt_ips") or ()) if str(ip).strip()]
+            rid = str(nbr.get("rid") or idx).strip()
+            ch_body: dict[str, Any] = {}
+            if cid:
+                ch_body["id"] = {"type": ctype, "value": cid}
+            if sdescr:
+                ch_body["descr"] = sdescr
+            if mips:
+                ch_body["mgmt-ip"] = mips
+            chassis_obj = {rh: ch_body} if rh else ch_body
+            port_obj: dict[str, Any] = {"id": {"type": "ifname", "value": rpid or rp}}
+            if rpds:
+                port_obj["descr"] = rpds
+            entries.append({str(ifname): {"chassis": chassis_obj, "port": port_obj, "rid": rid}})
+    if not entries:
+        return ""
+    return json.dumps({"lldp": {"interface": entries}}, ensure_ascii=False, sort_keys=True) + "\n"
+
+
 def project_to_legacy_info_sections(snapshot: SwitchFactSnapshot | Mapping[str, Any]) -> LegacyInfoSections:
     """Project `SwitchFactSnapshot` into legacy `.info` sections keeping `# Execute Command: nv config show`."""
     snap = _as_snapshot_dict(snapshot)
     dev = snap.get("device") if isinstance(snap.get("device"), Mapping) else {}
     ifaces = snap.get("interfaces") if isinstance(snap.get("interfaces"), Mapping) else {}
     hostname = str(dev.get("canonical_id") or "unknown").strip()
-    platform = str(dev.get("platform") or "ETH").strip()
+    domain = _detect_link_domain(dev, ifaces)
+    sw_label = "NVLINK" if domain == "nvl" else ("IB" if domain == "ib" else "ETH")
+    platform = str(dev.get("platform") or sw_label).strip()
     model, os_ver = str(dev.get("model") or platform).strip(), str(dev.get("os_version") or "").strip()
+    serial_num = str(dev.get("serial_number") or "").strip()
 
     header_block = "\n".join([
         "====================================================",
         f"Device:       {hostname}",
-        f"Switch Type:  ETH ({platform})",
+        f"Switch Type:  {sw_label} ({platform})",
         "====================================================",
     ])
-    plat_lines = [f"system-type    {platform}", f"product-name   {model}", f"os-version     {os_ver}"]
+    plat_lines = [f"system-type    {platform}", f"product-name   {model}"]
+    if serial_num:
+        plat_lines.append(f"serial-number  {serial_num}")
+    if os_ver:
+        plat_lines.append(f"os-version     {os_ver}")
     iface_lines = [
         f"{'Interface':<14}  {'Admin Status':<12}  {'Oper Status':<11}  {'Speed':<8}  {'MTU':<6}  {'Type':<8}  {'Remote Host':<28}  {'Remote Port':<16}  {'Summary':<12}",
         f"{'-' * 14}  {'-' * 12}  {'-' * 11}  {'-' * 8}  {'-' * 6}  {'-' * 8}  {'-' * 28}  {'-' * 16}  {'-' * 12}",
@@ -268,11 +400,21 @@ def project_to_legacy_info_sections(snapshot: SwitchFactSnapshot | Mapping[str, 
             )
 
     cfg_text = json.dumps([{"set": project_to_feedback_config_map(snap)}], ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    sections = {
+    sections: dict[str, str] = {
         "# Execute Command: nv show platform": "\n".join(plat_lines) + "\n",
-        "# Execute Command: nv show interface": "\n".join(iface_lines) + "\n",
-        "# Execute Command: nv config show": cfg_text,
     }
+    if os_ver:
+        sections["# Execute Command: nv show system version"] = (
+            "                 operational\n"
+            "---------------  ----------------------------\n"
+            f"product-release  {os_ver}\n"
+        )
+    sections["# Execute Command: nv show interface"] = "\n".join(iface_lines) + "\n"
+    if xcvr_txt := _render_xcvr_cli_section(ifaces):
+        sections["# Execute Command: nv show platform transceiver detail"] = xcvr_txt
+    if lldp_txt := _render_lldp_json_section(ifaces):
+        sections["# Execute Command: lldpcli -f json show neighbors details"] = lldp_txt
+    sections["# Execute Command: nv config show"] = cfg_text
     if snap.get("bridge_fdb"):
         sections["# Execute Command: bridge -j fdb show"] = json.dumps(snap["bridge_fdb"], ensure_ascii=False, sort_keys=True) + "\n"
     return LegacyInfoSections(sections, device_header=header_block)
