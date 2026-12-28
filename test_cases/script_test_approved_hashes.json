@@ -24,9 +24,9 @@
       "root-entrypoint-workflow": "NOT COVERED (requires Linux EUID 0 private namespace)"
     },
     "schema_version": 1,
-    "snapshot_sha256": "efcc39a5451000e4d22d0497cb87499b1a6033ddeb7607f86b4137d31ec2087d"
+    "snapshot_sha256": "e506c2dc85d9a93deadbb0beca54740826de2e7094574be4b7281fc29fb547d6"
   },
-  "impact_manifest_sha256": "6dc7e21f239a96c397fcf17b2105005c9aaba51fdec007b97391f0d78d3ba523",
+  "impact_manifest_sha256": "b7058d0f1996e0da57f4809af7dafa5dc92d55fe43bafab38683adeecdac2b98",
   "schema_version": 1,
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": {
@@ -115,7 +115,7 @@
     },
     "infiniband/bringup/xdr-initial-setup/initial-setup.py": {
       "canonical": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-      "sha256": "93b054f49d2e4490966108ca12259e0a9ea0f3bfb0a25760d95372c3a6261116"
+      "sha256": "2800b6ba0b1f05a5ae2be3f2467faebb911cc3f1ac75ff09c05339750d5f0335"
     },
     "infiniband/bringup/xdr-upgrade/ibsw-check.sh": {
       "canonical": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
@@ -131,7 +131,7 @@
     },
     "infiniband/bringup/xdr-upgrade/upgrade.py": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.py",
-      "sha256": "fa6285a6b7d074501b212bcd8457840f1fded2963260ae985f852d697e88222f"
+      "sha256": "ce37e2408cf1db793c0dae77106435d5381166ac24f0653a09934380b16f9df4"
     },
     "infiniband/bringup/xdr-upgrade/upgrade.sh": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.sh",
@@ -199,11 +199,11 @@
     },
     "monitor/collector-cron.py": {
       "canonical": "monitor/collector-cron.py",
-      "sha256": "663ce1a3e4ea6f746af9c69585a0aaf1436cd0f09736c8b87cbbfa9a5f04d4cb"
+      "sha256": "333ce5b6b3a8684daff7b2794b6576b63f0b89b3604c997a4303089bd4cfc81b"
     },
     "monitor/generate-monitor-html.py": {
       "canonical": "monitor/generate-monitor-html.py",
-      "sha256": "0d2945abb60697464cd6989ef98c3540e39e890d67fbcf495a8a47f6e6c0a17c"
+      "sha256": "c23a0f5a8817e813098ae19be406d62071e93dbd173ff5c52c14274cf00b3714"
     },
     "monitor/issue-tracker/cabletracker/cabletracker_runner.py": {
       "canonical": "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
@@ -247,7 +247,7 @@
     },
     "monitor/switch-collection-worker.py": {
       "canonical": "monitor/switch-collection-worker.py",
-      "sha256": "781af8f3446298d0513ead8745f157e0e216265f5109741c6e25c35bb5c9a306"
+      "sha256": "3b523e45eedaab24d04f7e02616189daa5c44c6f99def0b7625583a2efb78e4b"
     },
     "monitor/tools/alias_extractor.py": {
       "canonical": "monitor/tools/alias_extractor.py",
@@ -267,7 +267,7 @@
     },
     "monitor/tools/domain_bundle_store.py": {
       "canonical": "monitor/tools/domain_bundle_store.py",
-      "sha256": "2a9e353b2f0b482537e92c649a98bcfbf292074f83aa57976df03c5db66b82e3"
+      "sha256": "7c12d771e499d0cbf7326910ea272e15a0368be90f60ae336e9d3f2a552e11e5"
     },
     "monitor/tools/dot_to_html.py": {
       "canonical": "monitor/tools/dot_to_html.py",
@@ -295,7 +295,7 @@
     },
     "monitor/tools/nvue_json_normalizer.py": {
       "canonical": "monitor/tools/nvue_json_normalizer.py",
-      "sha256": "f6f89b9410c1f68d54e9c953d942ba9236545b62d81f74fbed1f0d0f088d32d3"
+      "sha256": "9076482a26c0433335d9f2aab14d4043814b7c504808d79ee006d4aca1e28faa"
     },
     "monitor/tools/switch_collection_gate.py": {
       "canonical": "monitor/tools/switch_collection_gate.py",
@@ -303,7 +303,7 @@
     },
     "monitor/tools/switch_status_xlsx.py": {
       "canonical": "monitor/tools/switch_status_xlsx.py",
-      "sha256": "46b632dacb1ac659496536eb98ad528a3a8d8a64579e6643706a52faa2d5b91d"
+      "sha256": "07a714b22d3ba69a4858ff049791d67aba7509c5eb305212c329018c2d03196b"
     },
     "monitor/ztp-monitor-control.cgi": {
       "canonical": "monitor/ztp-monitor-control.cgi",
@@ -315,7 +315,7 @@
     },
     "nvlink/bringup/initial-setup/initial-setup.py": {
       "canonical": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-      "sha256": "93b054f49d2e4490966108ca12259e0a9ea0f3bfb0a25760d95372c3a6261116"
+      "sha256": "2800b6ba0b1f05a5ae2be3f2467faebb911cc3f1ac75ff09c05339750d5f0335"
     },
     "nvlink/bringup/nmx-setup/nmx-setup.py": {
       "canonical": "nvlink/bringup/nmx-setup/nmx-setup.py",
@@ -323,7 +323,7 @@
     },
     "nvlink/bringup/upgrade/upgrade.py": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.py",
-      "sha256": "fa6285a6b7d074501b212bcd8457840f1fded2963260ae985f852d697e88222f"
+      "sha256": "ce37e2408cf1db793c0dae77106435d5381166ac24f0653a09934380b16f9df4"
     },
     "nvlink/monitor/cron.sh": {
       "canonical": "ethernet/monitor/cron.sh",
@@ -403,7 +403,7 @@
     },
     "tools/device_lifecycle.py": {
       "canonical": "tools/device_lifecycle.py",
-      "sha256": "369b10fea21c7934df4355a1efec6a9fd696e62a9f46c6e54ed9fdcdc15a7be9"
+      "sha256": "b951059f664b755b829c7602dde3dcd666a0f2243ad213cc2c9f5a36e310450c"
     },
     "tools/devices_csv.py": {
       "canonical": "tools/devices_csv.py",
@@ -415,7 +415,7 @@
     },
     "tools/exec_trace.py": {
       "canonical": "tools/exec_trace.py",
-      "sha256": "d3abe392f752b3156826e56cf61bb92537f2e4cdf7a6d27d937a9d45cf7cec3b"
+      "sha256": "7828b7da9f15fd4eb8f6ea8dac9f400a95d478d5cda8f68fe2753c9689da6477"
     },
     "tools/fleet_distribution.py": {
       "canonical": "tools/fleet_distribution.py",
@@ -443,7 +443,7 @@
     },
     "tools/fs_atomic.py": {
       "canonical": "tools/fs_atomic.py",
-      "sha256": "5ff1eeba4c3c8e1e0065f8acb08d32805ee01ff4d0d50e959356c534c5c0d2ad"
+      "sha256": "f643f8263cec51d1d2f01ece351a4a56d21e64f8908d819ac605247bf95a1a14"
     },
     "tools/generation_report.py": {
       "canonical": "tools/generation_report.py",
@@ -699,7 +699,7 @@
     },
     "tools/release_publisher.py": {
       "canonical": "tools/release_publisher.py",
-      "sha256": "1c8aaae83f5bdff4cec92b52802f8ad1458e3bc7b9c1a855409b2f2a8c07b3e3"
+      "sha256": "b08a856af87b5270555f397f06ad86e2f9b77da87e485f9dc795607913fc7468"
     },
     "tools/ssh_key_preparation.py": {
       "canonical": "tools/ssh_key_preparation.py",
@@ -1166,10 +1166,10 @@
     "docker/logrotate-http-ztp.conf": "40a40f0274aa31b8500fa3bcf97c78f0099f778778294fdc7b16756d4c8b62be",
     "docker/rsyslog-dhcp.conf": "4405518d80794097e25b1e1f235c96a29a7373c8b750a275ec7d18c260e435c2",
     "docker/supervisord.conf": "49291b2755fb8a955b44c1f279fe89b01d27b37dc06698c5ec03469b89ed7db7",
-    "docs/scripts/README.md": "275f561567bd66083a5c0b2c01bcfd5f98f0672cea07e96b6ea3c2320e2afb0e",
+    "docs/scripts/README.md": "5f7cd17cd2ddb879c9dc02f2ab960f915adf1f03b943b1d0a040a02d78d7dbcd",
     "firmware/README.md": "2a52f832336d504b5c5a311a8bbd54e6f91f9be2e51d5f4714025477c4adb2ef",
     "image/README.md": "1c09d4fee8eee1f748f3bdc3b97b9d3d36f97abc0fd83a9ffcd44e2123ebe4e9",
-    "index.html": "fd2297313b9af68783ae62acf58ede8763864a517e8f9818ce0aba3a7954b728",
+    "index.html": "82873bbd23bb058ac50b7156880f846461a0855b13492b304f07afecb3c4eac2",
     "infiniband/bringup/xdr-initial-setup/infra-neutral.conf": "238bec3c9be34fc5a7bf097e36012133da4a30b90cabdf17d758796ecdab24f8",
     "infra/dependencies.json": "26c6cf95dc907ddb4e6071fca36ffbda1e1ef4dfc02e1d112276a5344a4e0985",
     "infra/infra-neutral.conf": "238bec3c9be34fc5a7bf097e36012133da4a30b90cabdf17d758796ecdab24f8",
@@ -1178,12 +1178,12 @@
     "infra/requirements-issue-tracker-engine.txt": "a61ddec33a76627447fde78fab81ca9bf3f3b8df4bb9357b0776c0ccbc5312f3",
     "monitor/issue-tracker/cabletracker/mapping_v4.json": "fa8ec80d39c6a968b74059cd79978fef5bee6ec823dd4a6b2321191acd4300f7",
     "monitor/issue-tracker/engine.lock.json": "066394e98c46bd0d5a4b17d8d2cb30c00f4f522554652a82a0096154246bfd15",
-    "monitor/templates/monitor_app.js": "67860d5a50f05e66c841719680684510f6096493252ef709b2736861134f98f7",
-    "monitor/templates/monitor_shell.html": "7927355ba128e554f0389562701a97d0028eb2360b9eebff0ee1caeaa70c59aa",
-    "monitor/templates/monitor_styles.css": "27286469dfd1264e463cff8b058ea5dade4c7ec1c054d326de1151e9623c19cb",
+    "monitor/templates/monitor_app.js": "15c0b31e6fd5a57404d98f8284279c5e46140c5ebd56917987aa7dcf5945f97e",
+    "monitor/templates/monitor_shell.html": "cbb38615183e69654270e8aa3aea061240e5988628123b52d7cfd3c8c6f176e0",
+    "monitor/templates/monitor_styles.css": "b149a2e9709520875314b5c8c2c7860fc873fcd9cf36ba35b383a5ecfeb98376",
     "monitor/templates/topology_viewer.html": "2d3d5b4b42efdb10f04a2944eca1841339c03c66127ac9b02355387eab127c28",
     "requirements-dev.txt": "2047cfeb6e7d7c3b02380624cd212528fb8416cf3e76dd924d2e2cba8567a50a",
-    "test_cases/REAL_ENVIRONMENT.md": "de110b903c8ca21f4fbe2225208ba19daa8cf699edc17089cd5781e50e8b1dfe",
+    "test_cases/REAL_ENVIRONMENT.md": "7c88ffe51ad0154f258e520731538e8f072bc35ebd5d3ae31a2d7af2296aa5a7",
     "test_cases/audit_public_tree.py": "454dfd0aa44262a98e2e2f231066ef018481d264283ec24bdfccc1dab014357d",
     "test_cases/fixtures/bounded_inner_fd_fixture.py": "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",
     "test_cases/fixtures/mac_spellings.tsv": "c39ae4160f2d296864db7993819118e96b141ea2fde775c9d10082a70df23411",
@@ -1193,7 +1193,7 @@
     "test_cases/fixtures/public-project/01-global.yaml.example": "539fc9ba304e21c465e2dcbbb1bdb8e2afb1063d421e3f947b05add144733928",
     "test_cases/fixtures/public-project/02-devices_config.csv.example": "29be52a23309b415d8cbd9b314844aa4a4e6a0ad70f32b7bcce510a13fa39fd1",
     "test_cases/fixtures/public-project/02-dhcp-subnet_config.csv.example": "f99e2e7e1ff7b7fb2089c1fe6bda42ac24394c0d04f89bfab3cc0dacd72b097c",
-    "test_cases/full_shard_plan.json": "6ba998dfdab53a99182bc05c6631f0caf468a12edb7ae19fb5bf0b3669ff81c8",
+    "test_cases/full_shard_plan.json": "d6a53b69b68697b5c0ca9c357c4e6a143e1421b80c5496b0df435d0c46f35020",
     "test_cases/ibsw_linux_fixture_tools.py": "daca91990e4ca3a3b75e664337d2b6d3edc7566f8054144c0e27fd4c2a4a309d",
     "test_cases/ibsw_switch_sim.py": "d957fbe3cb562584251387b16110b613aa6d7b81844155de8c7b7a04d59fd64f",
     "test_cases/ibsw_upgrade_runtime_fixture.py": "1a6d2bce087669eb2208ef92a26d19871579276bcfeeb6681ad11cadb5bf2810",
@@ -1231,7 +1231,7 @@
     "tools/ibdiagnet-analyze-tool/config/port_profiles.csv": "e7ae6b43105be68b6d1fc58403de22cd6e06ab2977f6657948abe1228a648c57",
     "tools/lldp-analyze-tool/04-lldp-device-aliases.json": "595529fac28098b504d67809026a59ecfa0345375ada9b16057ff069e5179250",
     "tools/os-image-sources.json": "961e178483e7b537ab6ed4db7fc015e2cf9caeaa9d544bb8c52fde1e4afaefa7",
-    "user-manual.html": "53b460d747c6c32b295d459b4b91c6d5a452a2e4cbec147aa8df31b563101c09",
+    "user-manual.html": "e8c461fad3a66d0220251f0fe129192c1a0fb485603711f586a4e0c8c7d52bcd",
     "ztp/config/cumulus/ar_profile_custom.conf": "9316fe81c3238ef99076ee598abf303c955dc38343df4176ba22bc4c27729c1c",
     "ztp/config/cumulus/default.yaml": "6e3f950a5c964fabbac8106720920d3061e90bf94436f22b6ad049c64c1b5934",
     "ztp/config/cumulus/default_5.16.5.yaml": "6e3f950a5c964fabbac8106720920d3061e90bf94436f22b6ad049c64c1b5934",
@@ -1466,7 +1466,7 @@
     "test_cases.test_ib_post_collect": "0b3554ee2700cadfd325be0f5f392ee001e9704816206a77144698f3d15a51a3",
     "test_cases.test_ibdiagnet_analyzer_shipping_workflow": "3f1c38b51707fc9796934d4284b08c363940daeefb9026d1c1dc504a8fdae696",
     "test_cases.test_ibsw225_ib_alias_derivation_workflow": "e35fcbbcd2c17164d867017b7622291509a85bfbc46eeef3122eb5c181551886",
-    "test_cases.test_ibsw225_initializer_help_guard": "cacf4226615d82610737841e1e8f135072e31b459d92555845e9a5fe14c5feaf",
+    "test_cases.test_ibsw225_initializer_help_guard": "4030f0bc937cd26ba001afbdb0328c009d0a65752629ee13c1ff894d60d5a2ae",
     "test_cases.test_ibsw225_initializer_report_finally_direct": "dc6384a95ae64892d4d2793f2527a06ba5c0bc4e502d893c1f11961d05d285b1",
     "test_cases.test_ibsw225_managed_outer_guard_workflow": "a494e71210e6094772e4921f8a7a2e5bf703dd3e6177ccf1c6c0dbe83afb54b7",
     "test_cases.test_ibsw225_runtime_guard_exception_priority": "326281015227d5b2c556f2e8d82b28bfb2612be4f428e8865d055f7b9f7029d3",
@@ -1588,7 +1588,7 @@
     "test_cases.test_login_path": "4abe10c624be694fcf5384da94986f48a1aac383025c02c2120b84194630efc1",
     "test_cases.test_mac_entry_points_workflow": "0201d976c38e7c651ace2ff0ce79f1106b2374981d03a546223c314345a2c43b",
     "test_cases.test_manual_applied_config": "ccd588ec487e811472846e000ddc557f39d0490753ddafb29cbffd0ae0ff483e",
-    "test_cases.test_mini_target_producer_workflow": "7e887fa99f51b163b4b31d3e74f73d1f95f2ae34ecb73bacd49a281b96db866a",
+    "test_cases.test_mini_target_producer_workflow": "5fa88b010015590365a7a280414045edacee3f1783ccdcb50e2f018995094895",
     "test_cases.test_mlag_evpn_generation": "a7e706713f9684f6dc0546e835ab7228bc81425a5d0aacf7fb5d5fd7212a8e60",
     "test_cases.test_module_loader_contract": "70f5910689d83a83367c6618aad27c8ec94884b175e1188e4f34eea7dccbbcc0",
     "test_cases.test_monitor_authority_entrypoints": "5d244e470790a74718eaebf21ab4ee2c5f4e5697d8cf3d8cc29fe6cc31cc1588",
@@ -1630,7 +1630,7 @@
     "test_cases.test_p2p_selection_workflow": "977394f5590f943b875498e4cc8931530295a2f4117b2ad3726b15b3d106593f",
     "test_cases.test_password_update": "5beb88f5adede2768940a3dbed2e52af56c556498d1f9abb2afa92b5edb78c6b",
     "test_cases.test_private_public_fixture_input": "410e5c91cfc02ff8d41d859a486e29b184e917c10c3933bd56a48759e0cb7b6a",
-    "test_cases.test_project_contracts": "4726e8037118269ae7e36a3698efaf199ddf662cb4cf815919d9472b9a4712fc",
+    "test_cases.test_project_contracts": "aaf9dbbed2a4c88fbd9e141eddb0de59153c8d987b09272de0fa2b53c513e9ca",
     "test_cases.test_project_link_inputs_workflow": "c40d3d5a6aa23ddd8cef1bf9625aad1bfcc4014cdcece0d4362231c2779ffe93",
     "test_cases.test_project_pointer_contract": "c5e354aa04bf36aba21b24f7146c5698014def711c74fc6225f1f82347252f7e",
     "test_cases.test_project_pointer_entry_workflow": "0bed5fc37bb5dfa619b0acbd4bdfed82e9b9f89e3b3f42d4a2317f98d975763e",
@@ -1717,7 +1717,7 @@
     "test_cases.test_v3116_wt2b2_load_sync_air": "758bda99d8f264871c997131475d4eeb1e828cfb9927439b48a6ecc135049760",
     "test_cases.test_v3116_wt2c_cfg_k16_bug07": "2d6c6b5e6dc5e80fa4268e74184d44d836fac0cf1ae3432f2f7b491840ebfe43",
     "test_cases.test_v3116_wt2d_ops_bug06": "2ab00e0811b6c17d737cbc10333c00d68c081dfae20352706059bed884d29e29",
-    "test_cases.test_v3116_wt2e_format_bug08": "ddadac1f78ff953db2b9226e5fcb669848e08ee46bb584b57838b5fdbe184de7",
+    "test_cases.test_v3116_wt2e_format_bug08": "6cc1a07f2aebed69ecc3f0c09d95d9a63a0cfd09bb39f477c66841e61100b94b",
     "test_cases.test_v3116_wt3a_eth_analyzer": "0a17f33175d59744867ca0ccd6da746c690cfe7cbe5e4c873841a2f045ce8149",
     "test_cases.test_v3116_wt3b_ib_sync": "406bcdf731112cdf9b4bdb1d20f812c434bd9455ab654d633f079791fce2ec31",
     "test_cases.test_v3116_wt3c1_collect_point_a": "717138c2b7bcdd27ca8a468ec32242eb2f00a27466059645ebc15524ab3fa156",
@@ -1728,9 +1728,9 @@
     "test_cases.test_v3121_bios_auto_update": "c154970f26aca999703641b7e2556f68c93e3a66d9bedf258811860a7a80cc0c",
     "test_cases.test_v3121_bringup_cli_workflow": "fad131b468fb1e8dc08469f81b62f3c71e7715723a3f195554af9a146de21de6",
     "test_cases.test_v3121_day0_owner_lock": "70cacb92738920e1fe2417661b5349072a4e763027c47b716468538da825d803",
-    "test_cases.test_v3121_mk_auth_atomic": "89ead82e3fddf9d39849962b39928b0aac56ccebbbb3645ae29bfaf09423a86a",
+    "test_cases.test_v3121_mk_auth_atomic": "b4530876f0e3f1e7d841d5b5530c3b68fbae914a7f6e20c7b6f5e694496c316a",
     "test_cases.test_v3121_mk_bringup_state": "dae3ec63b1642d4d1175493d466594fd4a9026bca988387d3f920ba10cc941b2",
-    "test_cases.test_v3121_monitor_link_status_xlsx": "73c3a86315dda17e27e540cc90f0ce6dc92ae8699b76c64958c84e93ceac1894",
+    "test_cases.test_v3121_monitor_link_status_xlsx": "0293e669e260ac0ba0d2fb1be9861f25b1bad27f4c68357a2c59450e54dcb40e",
     "test_cases.test_v3121_monitor_tpl_extract": "ccc2f7e7ea99d592dcfc1eab1c786165e07ff779a9434a51d21f37cb11c75ef4",
     "test_cases.test_v3121_ndr_and_jump_probes": "72dc3a3220e8f50b0de16a63977e10e21a52f79b65bb1e75f3a7785b4db77f5b",
     "test_cases.test_v3121_retention_168h": "a6e03976bd49e6b86209c76462b5319780aa38787a53bfb5fb3b6ab3c19b3526",
@@ -1742,10 +1742,10 @@
     "test_cases.test_v3122_generic_docker_deploy": "ced70936bad3c9a97044b8735392ab1d3b8b201db75ebd31ec1bc82df6f156e8",
     "test_cases.test_v3122_hotfix_doctor_download": "e73f0948b45f41542a6d2b8e3a8b1cd98334e5c1e50115b1195b9c61da2057c8",
     "test_cases.test_v3122_legacy_retire": "c6388670f64d19203e2ab5c38ac7fc175a3f94978ed85de7563011edf45c8732",
-    "test_cases.test_v3122_manual_slim": "50fe524d6bd9a546516236f1fbdc442d148560f9dd0b26202b9d69d38312d061",
+    "test_cases.test_v3122_manual_slim": "b153613ad7137a20f2caaa514a433ead67b47fb088063458530a7d60fda93e0c",
     "test_cases.test_v3122_miswire_attribution": "9d6e81bcb4c425566c3479eae4f553a38e895bb83bfd2f081a6b88e7dc8dbfda",
     "test_cases.test_v3122_mk_project_loader": "7e387703d584da02303f18cae0e422148206a11f1a2a2dde4d1af7ecbce347d7",
-    "test_cases.test_v3122_monitor_5in1": "e4e5d7c6c7b238fc114d7d8c07562c5add5df607b269817d364415dd977ce515",
+    "test_cases.test_v3122_monitor_5in1": "352d285bc7828e5bb4039c13b50725a1026e89363a4b6fd64be1f668bbdb0a08",
     "test_cases.test_v3122_nmx_setup": "7b157df4e5739c3273ae562e8cbe4486ea42aa1abf1270334849950ff3d0fc91",
     "test_cases.test_v3122_nvsw_bringup_relay": "2de1d6f304d3ca5d08b0b30fba09798c447f2f8f6ba856f7bc341f4330519c0b",
     "test_cases.test_v3122_offline_wheelhouse": "af80b9ea85c313f27ec8abfd6fcd031336ad56fc0d7294da95f06ab296c6a430",
@@ -1762,12 +1762,12 @@
     "test_cases.test_v3123_fb13_collector_identity_docker": "8f7e18514631bb8caa6dac323b879726b2684a76c3cf31d57e645f9dfc97d6aa",
     "test_cases.test_v3123_fb13_lifecycle_load_unload": "885c677c135b810c916859da821d2489cf8b8de4a30eabe6bce8b1148c6373ea",
     "test_cases.test_v3123_load_diff_drift": "e8f0772116d869ceb5357b8815b17b702616d6811f67c097ccfd5765a4f686ec",
-    "test_cases.test_v3123_mk_exec_trace": "9d663100b12370ca966f00b021cabe11068c24ee2bccc48f9d4db885017bb4a3",
+    "test_cases.test_v3123_mk_exec_trace": "4e3005ea53110750eb6c00c6046a59178c0f74f082fb5872fa0583de289e260f",
     "test_cases.test_v3123_owner_drift_closure": "79c872b5a143b6b46aa27fbe5306b644b37ba6a4658f4c3f438480bd5717a165",
     "test_cases.test_v3123_real_project_bringup_ops_fixes": "ffd875f70f56185d0bcd8146e72f66a4afc984b2d6a428c6df2029c9e2cc57ed",
     "test_cases.test_v3123_real_project_load_fixes": "5c1e47b5d7e37f170077d75ab2015615fba505a0b6d35a4088cb439fc634bb35",
     "test_cases.test_v3123_real_project_monitor_scale_fixes": "fe682911d3a02b719a660ad88944e11c255748edf209042ac59876a63552826d",
-    "test_cases.test_v3123_topology_refresh": "a7bc55d45147f7b5cb364b8ada801b9c03e1283bdde38a917014910903ea1568",
+    "test_cases.test_v3123_topology_refresh": "8accc1ae143ace9a4134602399c7b53c6a6c026e419ebca4c66b9a15e0b3dfd3",
     "test_cases.test_v3123_ufm_obs_collector": "57be695a13b3030f51d99d3a895db3cd10f85ba50407c8285dce3d55f35c8c2c",
     "test_cases.test_v3123_ufm_obs_unhealthy_port": "8ba6253d61e3f28600659dd687723a73bc91f7143a465cfeb36f2d12cbeb04b4",
     "test_cases.test_v3123_ztp_timeline_unassociated": "e6b25991419b2ea77163799c8483a29a4906e9f508890c150cc254fac1f04e06",
@@ -1778,16 +1778,16 @@
     "test_cases.test_v3124_lldp_bf3_asu_and_refresh": "fe7b81860a37729509562cd817ba32c01299b10fcba903f95215892f04c6123f",
     "test_cases.test_v3124_load_home_acl_and_perms": "5ac24d232eef1496aa18d45d7005d9439cc545f298bdd3fb6bc36648b756ecb0",
     "test_cases.test_v3124_mk24a_core": "c09f9f9bd3f95f8fb35a491c7250f59a2c283395aaa411f15a9412af8d345e41",
-    "test_cases.test_v3124_monitor_ui_and_switch_status": "c308f98211fc960c9c2daafd58d1f3e835cde10ffe3feb2e89feef66b1ed9477",
+    "test_cases.test_v3124_monitor_ui_and_switch_status": "8dfd8817a41e9918bfbb6c4f7c781544effbee58cc77b0f15e444ecd19c387b4",
     "test_cases.test_v3124_parallel_worker_and_collector": "1b49c00af2f434690c0f12de4add3039fb253051e17f92acd879b46cdf530b5c",
-    "test_cases.test_v3125_auto_scheduler_and_ram_auth": "f5c72d1e3f6c2b8f33ecbab7fe3025cd6e44fe2926d6a278872ba80a759fc962",
-    "test_cases.test_v3125_deflate_bundle_and_incremental_ui": "c4646a68e323dcdd65c28bd227cfcd05e4af29299b31436c54c3468e6f4223aa",
-    "test_cases.test_v3125_joint_multifreq_workflow": "46c5b1bfb431fd769b6c4cd2ec4cd342b00e40aee08330ee27ba370f366b0e43",
-    "test_cases.test_v3125_json_collectors_and_normalizer": "26e32fdeb99488350550a690a653a9f0914d47517e981c0d3058a28cd4a9478a",
-    "test_cases.test_v3125_lifecycle_diff_and_hotfix": "76a9efaf7af0d885381db889284f266776af40f70ed77c7d90f09845dce4b0a3",
-    "test_cases.test_v3125_mk25a_health_and_summary": "eff62562c3c71487962c6c84639c35e9b1895fc5d56f5f84f057d6ca8f7cef16",
-    "test_cases.test_v3125_switch_json_collectors_and_cron": "6285e4c9e81940aea117df7c5d3e6125942196792094e0da2464d19c72a69b1b",
-    "test_cases.test_v3125_viewport_sort_filter_export": "7681b28fae575d3281c40e5f0ce239e521e8c318b2aaae6956b80a0d6cbbcb40",
+    "test_cases.test_v3125_auto_scheduler_and_ram_auth": "40a735f95b810ae6ae6870b7c5dee6e4839db2b3c5290aa9a310e8400f0eaabb",
+    "test_cases.test_v3125_deflate_bundle_and_incremental_ui": "d8f4a25a239af7b99f48ede1ac38b26a4bb12a7f2980907d15502dd369165651",
+    "test_cases.test_v3125_joint_multifreq_workflow": "d54ad8dac35067edb5c969ad932e0ddc18ef038a640e43aab9752886142561f3",
+    "test_cases.test_v3125_json_collectors_and_normalizer": "5448991e2289022d2360a26cee6edde50bec0044c31e477f87ef7c7f3f3a1210",
+    "test_cases.test_v3125_lifecycle_diff_and_hotfix": "735e4d3c04d2785c6c29f6a55b239cab3a0e6ff45683f52b8a2c314ad924b0e5",
+    "test_cases.test_v3125_mk25a_health_and_summary": "5527726c28b679f4393b583818c2691b2299b98df2a678b4f5270e71ddea815d",
+    "test_cases.test_v3125_switch_json_collectors_and_cron": "ab0e7c366b48023efa5318dc7ff3c6db6f84da5bb526d90470c54d62df4d8683",
+    "test_cases.test_v3125_viewport_sort_filter_export": "56a413b90b292b9d60d0b189c496f71d6ebfd7ef0ba5f77e70310d049b06943a",
     "test_cases.test_v5r_page_lock_workflow": "d1b6c08f48c48230df490808251cce92fe8ad957dc84f0b732dd24b8e7694294",
     "test_cases.test_vm_validation_runner": "69f9f4c2d56302cea2e89bed3c3376660badd4ab9cfb15bf2826f3c7dca10d58",
     "test_cases.test_worker_status_publication": "314560fdaa1ee5aa710d4aeb29f8f66831d16a28eaaa0149d81c4b774b4295b5",
