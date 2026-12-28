@@ -29,6 +29,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 import zipfile
 
@@ -502,14 +503,18 @@ class MiniInventorySelectionLayerTests(unittest.TestCase):
         self.selected.write_bytes(self.selected.read_bytes() + b"\n")
 
     def test_drift_while_the_html_inventory_rows_are_read_is_refused(self):
-        real = self.html.csv.DictReader
+        real = self.html.csv.reader
         def drifting(*args, **kwargs):
+            self.assertTrue(self.selected.samefile(args[0].name))
             self.drift_selected()
             return real(*args, **kwargs)
+        # Only inject at the HTML consumer, after the independent seal check.
+        reader = mock.Mock(side_effect=drifting)
         with mock.patch.object(self.html, "DEVICES_CSV", self.source), \
-                mock.patch.object(self.html.csv, "DictReader", side_effect=drifting):
+                mock.patch.object(self.html, "csv", SimpleNamespace(reader=reader, Error=self.html.csv.Error)):
             with self.assertRaisesRegex(ValueError, "inventory"):
                 self.html.load_ztp_inventory(self.source)
+        reader.assert_called_once()
 
     def test_drift_while_the_html_host_list_is_read_is_refused(self):
         real = self.html.csv.reader
@@ -543,11 +548,15 @@ class MiniInventorySelectionLayerTests(unittest.TestCase):
 
     def test_unreadable_committed_csv_is_refused_not_an_empty_inventory(self):
         def unreadable(*_args, **_kwargs):
+            self.assertTrue(self.selected.samefile(_args[0].name))
             raise self.html.csv.Error("independent unreadable committed CSV")
+        # Only inject at the HTML consumer, after the independent seal check.
+        reader = mock.Mock(side_effect=unreadable)
         with mock.patch.object(self.html, "DEVICES_CSV", self.source), \
-                mock.patch.object(self.html.csv, "DictReader", side_effect=unreadable):
+                mock.patch.object(self.html, "csv", SimpleNamespace(reader=reader, Error=self.html.csv.Error)):
             with self.assertRaisesRegex(ValueError, "committed inventory"):
                 self.html.load_ztp_inventory(self.source)
+        reader.assert_called_once()
 
     def test_published_member_without_topology_identity_is_a_diagnostic_not_a_target(self):
         output, report_path = self._published_report()

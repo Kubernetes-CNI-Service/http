@@ -535,6 +535,9 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
         node_bin = shutil.which("node")
         if node_bin:
             app_js = (TEMPLATES_DIR / "monitor_app.js").read_text(encoding="utf-8")
+            # Reclassification works on the master body even when only a
+            # viewport is mounted. Include its real accessors in the Node slice.
+            body_js = app_js[app_js.index("let _switchShadowBody ="):app_js.index("function _masterSwitchTr(")]
             p7_js = app_js.split("// -- P7-1:", 1)[1].split("\n", 1)[1].split("function initSwitchStatus()", 1)[0]
             driver = (
                 "const store = new Map();\n"
@@ -547,7 +550,7 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
                 "const SWITCH_COLS_KEY_PREFIX = 'network-monitor:switch-cols:';\n"
                 "const SWITCH_MANUAL_RECLASS_KEY = 'network-monitor:manual-reclass:all|demo';\n"
                 "function applySwitchFilters() {}\n"
-                + p7_js
+                + body_js + p7_js
                 + "\nconst pickerEth = { dataset: { family: 'eth' } };\n"
                 "toggleSwitchColumn({ checked: false, dataset: { col: 'hostname' }, closest: () => pickerEth });\n"
                 "toggleSwitchColumn({ checked: false, dataset: { col: 'bgp' }, closest: () => pickerEth });\n"
@@ -562,7 +565,9 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
                 "const mapAfterReset = loadManualReclassMap();\n"
                 "console.log(JSON.stringify({afterHide, ibCols, afterReset, mapAfterSet, mapAfterReset}));\n"
             )
-            res = json.loads(subprocess.run([node_bin, "-e", driver], capture_output=True, text=True, timeout=20, check=True).stdout)
+            proc = subprocess.run([node_bin, "-e", driver], capture_output=True, text=True, timeout=20)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            res = json.loads(proc.stdout)
             self.assertIn("hostname", res["afterHide"], "fixed column hostname can never be hidden")
             self.assertNotIn("bgp", res["afterHide"], "optional column bgp hidden in eth")
             self.assertIn("asic_lid", res["ibCols"], "per-family localStorage is isolated")
