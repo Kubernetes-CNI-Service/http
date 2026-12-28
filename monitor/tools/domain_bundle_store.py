@@ -39,6 +39,7 @@ import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -77,7 +78,7 @@ MAX_SUMMARY_GZIP_BYTES = 2_048           # 2 KiB
 MAX_SELF_CONTAINED_HTML_BYTES = 8_388_608  # 8.0 MiB
 MAX_CONVERGENCE_RETRIES = 3
 
-BUNDLE_MODEL_VERSION = "v3.1.25-1"
+BUNDLE_MODEL_VERSION = "v3.1.26-1"
 
 CANONICAL_DOMAINS: tuple[str, ...] = (
     "ztp",
@@ -435,16 +436,27 @@ def decode_mdb1_bundle(
     return parsed
 
 
+def _write_all_fd(fd: int, payload: bytes | bytearray | memoryview, *, label: str = "temp file") -> None:
+    """Write 100% of ``payload`` to ``fd``, retrying ``EINTR`` and failing closed on zero-progress (`R26-09`)."""
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        try:
+            count = os.write(fd, view[written:])
+        except InterruptedError:
+            continue
+        if count <= 0:
+            raise OSError(errno.EIO, f"short/zero-progress write to {label} ({written}/{len(view)} bytes)")
+        written += count
+
+
 def _atomic_write_same_dir(target: Path, payload: bytes, *, mode: int = 0o644) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_str)
     try:
         os.fchmod(fd, mode)
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
+        _write_all_fd(fd, payload, label=str(target))
         os.fsync(fd)
         os.close(fd)
         fd = -1
@@ -1277,13 +1289,13 @@ def _commit_manifest_and_html_atomic(
     h_tmp = Path(h_tmp_str)
     try:
         os.fchmod(s_fd, 0o644)
-        os.write(s_fd, summary_bytes)
+        _write_all_fd(s_fd, summary_bytes, label=str(summary_path))
         os.fsync(s_fd)
         os.close(s_fd)
         s_fd = -1
 
         os.fchmod(h_fd, 0o644)
-        os.write(h_fd, html_bytes)
+        _write_all_fd(h_fd, html_bytes, label=str(html_path))
         os.fsync(h_fd)
         os.close(h_fd)
         h_fd = -1
@@ -1711,7 +1723,7 @@ def inspect_bundle_generation_parity(monitor_dir: Path) -> dict[str, object]:
 # ==============================================================================
 
 STATIC_HTML_ROW_CAP = 200
-HTML_CACHE_SCHEMA_VERSION = "v3.1.25-cache-2"
+HTML_CACHE_SCHEMA_VERSION = "v3.1.26-cache-1"
 CSV_SNAP_PARSER_VERSION = "v3.1.25-csv-1"
 
 TOPOLOGY_FIVE_CATEGORIES: tuple[tuple[str, str], ...] = (
@@ -4128,11 +4140,13 @@ def compute_link_dependency_digest(
     switch_uptimes: Mapping[str, object] | None,
     ber_threshold: object,
     timezone_name: str = "UTC",
+    transceiver_pn_fw: Mapping[str, object] | None = None,
 ) -> tuple[str, bool, str]:
     """Compute `(link_dep_sha256, plan_available, plan_sha256)` over ALL Link classification & UI inputs."""
     plan_avail, plan_sha = normalize_planned_port_map_digest(planned_port_map)
     inv_sha = _canonical_json_sha256([str(h).strip() for h in expected_inventory_hosts if str(h or "").strip()])
     temps_sha = _canonical_json_sha256(transceiver_temps or {})
+    pn_fw_sha = _canonical_json_sha256(transceiver_pn_fw or {})
     sigs_sha = _canonical_json_sha256(transceiver_signals or {})
     unh_sha = _canonical_json_sha256((unhealthy_ports_by_host or {}) if domain == "ibl" else {})
     up_sha = _canonical_json_sha256(switch_uptimes or {})
@@ -4153,6 +4167,7 @@ def compute_link_dependency_digest(
         "plan_sha256": plan_sha,
         "inventory_sha256": inv_sha,
         "temps_sha256": temps_sha,
+        "pn_fw_sha256": pn_fw_sha,
         "signals_sha256": sigs_sha,
         "unhealthy_sha256": unh_sha,
         "uptimes_sha256": up_sha,
@@ -4718,6 +4733,8 @@ def build_link_domain_bundle_v1(
     p_err_s: list[int] = []
     p_flap_s: list[int] = []
     p_temp_s: list[int] = []
+    p_pn_s: list[int] = []
+    p_fw_s: list[int] = []
     p_obs_override_s: list[int] = []
     p_cong_cols_s: list[list[int]] = []
     p_delta_cols_s: list[list[int]] = []
@@ -4747,6 +4764,8 @@ def build_link_domain_bundle_v1(
         p_err_s.append(pool.intern(pr.get("err") or "0"))
         p_flap_s.append(pool.intern(pr.get("flap") or "0"))
         p_temp_s.append(pool.intern(pr.get("temp") or "-"))
+        p_pn_s.append(pool.intern(pr.get("pn") or "-"))
+        p_fw_s.append(pool.intern(pr.get("fw") or "-"))
         p_obs_override_s.append(pool.intern(pr.get("obs_override") or ""))
         p_cong_cols_s.append([pool.intern(x) for x in (pr.get("cong_cols") or [])])  # type: ignore[union-attr]
         p_delta_cols_s.append([pool.intern(x) for x in (pr.get("delta_cols") or [])])  # type: ignore[union-attr]
@@ -4862,6 +4881,8 @@ def build_link_domain_bundle_v1(
             "err_s": p_err_s,
             "flap_s": p_flap_s,
             "temp_s": p_temp_s,
+            "pn_s": p_pn_s,
+            "fw_s": p_fw_s,
             "obs_override_s": p_obs_override_s,
             "cong_cols_s": p_cong_cols_s,
             "delta_cols_s": p_delta_cols_s,

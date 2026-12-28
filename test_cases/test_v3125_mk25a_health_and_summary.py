@@ -982,6 +982,144 @@ class DomainBundleStoreAndSharedLockTests(unittest.TestCase):
             self.assertEqual("synced", parity_after["parity_state"])
             self.assertEqual([], parity_after["missing_or_corrupt_bins"])
 
+    def test_r26_09_short_write_resumes_to_full_bytes_and_zero_progress_preserves_prior_generation(self) -> None:
+        """R26-09 (`34-4.8`): Partial `os.write` on `summary.json` / `monitor.html` loops to full completion; 0-byte stall raises `EIO` without corrupting prior generation."""
+        import errno
+        from unittest import mock
+
+        for target_prefix in ("summary.json", "monitor.html"):
+            with self.subTest(short_write_target=target_prefix), tempfile.TemporaryDirectory(prefix="mk26-sw-", dir=_temp_root_dir()) as td:
+                http_root = Path(td) / "http-root"
+                mon_dir = http_root / "monitor"
+                proj_dir = Path(td) / "DAY0-Prepare/proj-sw"
+                proj_dir.mkdir(parents=True)
+                ident = dbs.activate_publication_identity(mon_dir, project="proj-sw", scope="prod")
+
+                def _pub(seq: int, dom_name: str) -> str:
+                    src_meta = {"attempt_seq": seq, "published_seq": seq, "effective_observed_seq": seq, "status": "ok"}
+                    art = dbs.StagedDomainArtifact(domain=dom_name, bundle_obj={"schema_version": 1, "domain": dom_name, "v": seq}, bound_seq={"device": seq})
+                    return dbs.publish_domain_updates_locked(
+                        http_root=http_root, project_dir=proj_dir, bound_identity=ident,
+                        owned_sources={"device": src_meta}, initial_bundles={dom_name: art},
+                    ).outcome
+
+                self.assertEqual("published", _pub(1, "ztp"))
+                real_mk, real_w = tempfile.mkstemp, os.write
+                pending_fds: set[int] = set()
+                short_hits: list[int] = []
+
+                def _track_mk(*a: object, **kw: object) -> tuple[int, str]:
+                    fd, p = real_mk(*a, **kw)  # type: ignore[arg-type]
+                    if Path(p).name.startswith("." + target_prefix + "."):
+                        pending_fds.add(fd)
+                    return fd, p
+
+                def _partial_write(fd: int, buf: bytes | memoryview) -> int:
+                    if fd in pending_fds and not short_hits:
+                        pending_fds.remove(fd)
+                        half = max(1, len(buf) // 2)
+                        n = real_w(fd, buf[:half])
+                        short_hits.append(n)
+                        return n
+                    return real_w(fd, buf)
+
+                with mock.patch("tempfile.mkstemp", _track_mk), mock.patch("os.write", _partial_write):
+                    self.assertEqual("published", _pub(2, "ztp"))
+                self.assertEqual(1, len(short_hits))
+                p_mid = dbs.inspect_bundle_generation_parity(mon_dir)
+                self.assertEqual("OK", p_mid["status"], p_mid)
+                self.assertEqual("synced", p_mid["parity_state"])
+                self.assertEqual("published", _pub(3, "bringup"))
+                self.assertEqual("synced", dbs.inspect_bundle_generation_parity(mon_dir)["parity_state"])
+
+                # Zero-progress write (`return 0`) must raise `OSError(EIO)` and keep generation 3 intact & synced!
+                prev_sum_bytes = (mon_dir / "data/summary.json").read_bytes()
+                prev_html_bytes = (mon_dir / "monitor.html").read_bytes()
+                pending_zero: set[int] = set()
+
+                def _track_zero(*a: object, **kw: object) -> tuple[int, str]:
+                    fd, p = real_mk(*a, **kw)  # type: ignore[arg-type]
+                    if Path(p).name.startswith("." + target_prefix + "."):
+                        pending_zero.add(fd)
+                    return fd, p
+
+                def _zero_write(fd: int, buf: bytes | memoryview) -> int:
+                    if fd in pending_zero:
+                        return 0
+                    return real_w(fd, buf)
+
+                with mock.patch("tempfile.mkstemp", _track_zero), mock.patch("os.write", _zero_write):
+                    with self.assertRaises(OSError) as z_ctx:
+                        _pub(4, "ztp")
+                self.assertEqual(errno.EIO, z_ctx.exception.errno)
+                p_zero = dbs.inspect_bundle_generation_parity(mon_dir)
+                self.assertIn(p_zero["parity_state"], ("synced", "interrupted_publish_pending_rollforward"))
+                self.assertNotEqual("ERROR", p_zero["status"])
+                self.assertEqual(prev_sum_bytes, (mon_dir / "data/summary.json").read_bytes())
+                self.assertEqual(prev_html_bytes, (mon_dir / "monitor.html").read_bytes())
+                jpath = next(mon_dir.rglob(".publish-journal.json"))
+                self.assertIs(False, json.loads(jpath.read_text(encoding="utf-8"))["completed"])
+
+                # Recovery publish after clearing fault succeeds cleanly
+                self.assertEqual("published", _pub(5, "ztp"))
+                self.assertEqual("synced", dbs.inspect_bundle_generation_parity(mon_dir)["parity_state"])
+
+    def test_r26_11_link_bundle_v1_interns_pn_s_and_fw_s_and_tracks_dep_digest(self) -> None:
+        """R26-11: `build_link_domain_bundle_v1` interns `pn_s` and `fw_s` per port and `compute_link_dependency_digest` tracks `transceiver_pn_fw`."""
+        meta = {
+            "total_ports": 2,
+            "front_headers": ["Hostname", "Transceiver Temp", "PN", "FW", "Interface", "State", "Signal"],
+            "export_headers": ["Hostname", "Transceiver Temp", "PN", "FW", "Interface", "State", "Signal"],
+            "cong_headers": [],
+            "diff_headers": [],
+            "inventory_match": {"verified": True, "matched_csv_devices": 1, "planned_devices": 1},
+            "bundle_device_records": [
+                {
+                    "hostname": "ib-sw01",
+                    "environment": "production",
+                    "su_rack": "SU1/R1",
+                    "uptime": "10d",
+                    "disposition": "ok",
+                    "dev_qual_bits": 0,
+                    "verdict": 0,
+                    "problem_ports": 0,
+                    "warning_ports": 0,
+                    "good_up_ports": 2,
+                    "unused_down_ports": 0,
+                    "port_offset": 0,
+                    "port_count": 2,
+                    "link_group_all_good": True,
+                }
+            ],
+            "bundle_port_records": [
+                {"dev_idx": 0, "orig_idx": 0, "port": "sw1p1", "oper": "Active", "temp": "42C", "pn": "MMS4X00-NM-T", "fw": "130.13.0", "signal": "Normal", "ber": "0", "err": "0", "flap": "0", "severity": 0, "reason_bits": 0, "tone_bits": 0},
+                {"dev_idx": 0, "orig_idx": 1, "port": "sw2p1", "oper": "Down", "temp": "-", "signal": "-", "ber": "-", "err": "0", "flap": "0", "severity": 0, "reason_bits": 0, "tone_bits": 0, "is_unused": True},
+            ],
+        }
+        bundle, _ = dbs.build_link_domain_bundle_v1("ibl", meta, project="demo", scope="prod")
+        strings = bundle["strings"]
+        ports = bundle["ports"]
+        self.assertEqual(["MMS4X00-NM-T", "-"], [strings[i] for i in ports["pn_s"]])
+        self.assertEqual(["130.13.0", "-"], [strings[i] for i in ports["fw_s"]])
+
+        d1, _, _ = dbs.compute_link_dependency_digest(
+            domain="ibl", scope="prod", snapshot_lineage_sha256="a" * 64,
+            diff_hours=[1, 24], watch_fields=["Effective-Error"], show_transceiver_temp=True,
+            planned_port_map=None, expected_inventory_hosts=["ib-sw01"],
+            transceiver_temps={}, transceiver_signals={}, unhealthy_ports_by_host=None,
+            switch_uptimes={}, ber_threshold="1e-5",
+            transceiver_pn_fw={"ib-sw01": {"sw1": ["MMS4X00-NM-T", "130.13.0"]}},
+        )
+        d2, _, _ = dbs.compute_link_dependency_digest(
+            domain="ibl", scope="prod", snapshot_lineage_sha256="a" * 64,
+            diff_hours=[1, 24], watch_fields=["Effective-Error"], show_transceiver_temp=True,
+            planned_port_map=None, expected_inventory_hosts=["ib-sw01"],
+            transceiver_temps={}, transceiver_signals={}, unhealthy_ports_by_host=None,
+            switch_uptimes={}, ber_threshold="1e-5",
+            transceiver_pn_fw={"ib-sw01": {"sw1": ["MMS4X00-NM-T", "130.57.0"]}},
+        )
+        self.assertNotEqual(d1, d2)
+
 
 class AutoScheduleContractAndLoadExemptionTests(unittest.TestCase):
     """Direct tests for monitor/tools/auto_schedule_contract.py."""

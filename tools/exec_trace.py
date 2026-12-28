@@ -2241,14 +2241,67 @@ def record_subprocess(
         )
 
 
+_OPERATOR_HOME_PATH_RE = re.compile(r"/(Users|home)/(?!anon-op\b)([A-Za-z0-9._-]+)")
+_PURE_IPV4_FAST_RE = re.compile(r"^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$")
+_ANON_IPV4_POOL_CAPACITY = 4_291_584  # 130,048 (198.18.0.0/15) + 4,161,536 (100.64.0.0/10)
+
+
+def _alloc_anon_ipv4(idx: int) -> str:
+    """Map 1-based ``idx`` onto collision-free RFC 2544 (`198.18.0.0/15`) + RFC 6598 (`100.64.0.0/10`) unicast IPv4s."""
+    if idx < 1 or idx > _ANON_IPV4_POOL_CAPACITY:
+        raise RuntimeError(
+            f"IPv4 anonymizer pool exhausted at index {idx} (max {_ANON_IPV4_POOL_CAPACITY} unique IPs)"
+        )
+    off = idx - 1
+    if off < 130_048:
+        b1 = 18 + (off // 65_024)
+        rem = off % 65_024
+        b2 = rem // 254
+        b3 = (rem % 254) + 1
+        return f"198.{b1}.{b2}.{b3}"
+    rem2 = off - 130_048
+    b1 = 64 + (rem2 // 65_024)
+    rem3 = rem2 % 65_024
+    b2 = rem3 // 254
+    b3 = (rem3 % 254) + 1
+    return f"100.{b1}.{b2}.{b3}"
+
+
 class _TraceAnonymizer:
-    """Deterministic one-way session anonymizer for `exec_trace.py export --anonymize`."""
+    """Deterministic one-way session anonymizer for `exec_trace.py export --anonymize` (`R26-07b`)."""
 
     def __init__(self, project_dir: Path | None) -> None:
         self._host_map: dict[str, str] = {}
         self._ip_map: dict[str, str] = {}
         self._mac_map: dict[str, str] = {}
         self.project_name = project_dir.name if project_dir is not None else None
+        self._path_replacements: list[tuple[str, str]] = []
+
+        seen_prefixes: set[str] = set()
+        if project_dir is not None:
+            for p_cand in (str(project_dir), str(project_dir.resolve(strict=False))):
+                p_clean = p_cand.rstrip("/")
+                if len(p_clean) > 4 and p_clean not in seen_prefixes:
+                    seen_prefixes.add(p_clean)
+                    self._path_replacements.append((p_clean, "<PROJECT_DIR>"))
+
+        raw_env_home = (os.environ.get("HOME") or "").strip()
+        home_cands = [raw_env_home]
+        try:
+            home_cands.append(str(Path.home()))
+        except Exception:
+            pass
+        for h_raw in home_cands:
+            if not h_raw:
+                continue
+            for h_cand in (h_raw, str(Path(h_raw).resolve(strict=False))):
+                h_clean = h_cand.rstrip("/")
+                if len(h_clean) > 4 and h_clean not in seen_prefixes:
+                    seen_prefixes.add(h_clean)
+                    self._path_replacements.append((h_clean, "<HOME>"))
+
+        self._path_replacements.sort(key=lambda kv: -len(kv[0]))
+        self._sorted_hosts: list[tuple[re.Pattern[str], str]] = []
 
         if project_dir is not None:
             csv_file = project_dir / "02-devices_config.csv"
@@ -2263,17 +2316,27 @@ class _TraceAnonymizer:
                                 self._host_map[hn] = f"host-{len(self._host_map) + 1:03d}"
                 except Exception:
                     pass
+            self._sorted_hosts = [
+                (re.compile(re.escape(real_hn), flags=re.IGNORECASE), anon_hn)
+                for real_hn, anon_hn in sorted(self._host_map.items(), key=lambda kv: -len(kv[0]))
+            ]
 
-    def _anon_ip(self, match: re.Match[str]) -> str:
-        ip = match.group(0)
-        if ip == "127.0.0.1":
+    def _map_single_ip_str(self, ip: str) -> str:
+        if ip in ("127.0.0.1", "0.0.0.0", "255.255.255.255"):
+            return ip
+        parts = ip.split(".")
+        if len(parts) != 4 or any(not p.isdigit() or int(p) > 255 for p in parts):
+            return ip
+        if parts[0] == "127":
             return ip
         mapped = self._ip_map.get(ip)
         if mapped is None:
-            idx = len(self._ip_map) + 1
-            mapped = f"192.0.2.{(idx % 250) + 1}"
+            mapped = _alloc_anon_ipv4(len(self._ip_map) + 1)
             self._ip_map[ip] = mapped
         return mapped
+
+    def _anon_ip(self, match: re.Match[str]) -> str:
+        return self._map_single_ip_str(match.group(0))
 
     def _anon_mac(self, match: re.Match[str]) -> str:
         mac = match.group(0).lower().replace("-", ":")
@@ -2282,16 +2345,26 @@ class _TraceAnonymizer:
             idx = len(self._mac_map) + 1
             hi = (idx >> 8) & 0xFF
             lo = idx & 0xFF
-            mapped = f"02:00:aa:bb:{hi:02x}:{lo:02x}"
+            if idx <= 0xFFFF:
+                mapped = f"02:00:aa:bb:{hi:02x}:{lo:02x}"
+            else:
+                b3 = (idx >> 16) & 0xFF
+                mapped = f"02:00:ac:{b3:02x}:{hi:02x}:{lo:02x}"
             self._mac_map[mac] = mapped
         return mapped
 
     def transform(self, text: str) -> str:
+        if len(text) <= 15 and _PURE_IPV4_FAST_RE.fullmatch(text):
+            return self._map_single_ip_str(text)
         out = scrub_trace_text(text)
+        for src_p, dst_tok in self._path_replacements:
+            if src_p in out:
+                out = out.replace(src_p, dst_tok)
+        out = _OPERATOR_HOME_PATH_RE.sub(r"/\1/anon-op", out)
         if self.project_name:
             out = out.replace(self.project_name, "anon-project")
-        for real_hn, anon_hn in sorted(self._host_map.items(), key=lambda kv: -len(kv[0])):
-            out = re.sub(re.escape(real_hn), anon_hn, out, flags=re.IGNORECASE)
+        for pat_hn, anon_hn in self._sorted_hosts:
+            out = pat_hn.sub(anon_hn, out)
         out = _MAC_ANON_RE.sub(self._anon_mac, out)
         out = _IPV4_ANON_RE.sub(self._anon_ip, out)
         return out

@@ -647,6 +647,8 @@ class ControlAuthRoleMatrixDirectTests(unittest.TestCase):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 auth_dir = Path(tmp) / "etc-http-ztp"
                 auth_dir.mkdir(mode=0o750)
+                auth_dir.chmod(0o750)
+                self.assertEqual(0o750, stat.S_IMODE(auth_dir.stat().st_mode))
                 auth_file = auth_dir / "control-users.htpasswd"
                 uid, gid = os.getuid(), os.getgid()
                 auth_file.write_bytes(legacy_bytes)
@@ -1028,6 +1030,40 @@ class MicroKernelCrossScriptWorkflowTests(unittest.TestCase):
             self.assertEqual(2, len(persisted["images"]))
             self.assertEqual("yes", persisted["images"][0]["Current"])
             self.assertEqual("no", persisted["images"][1]["Current"])
+
+    def test_r26_09_directory_fsync_propagates_eio_enospc_erofs_and_tolerates_einval(self) -> None:
+        """R26-09: Directory `os.fsync(dir_fd)` must surface real storage faults (`EIO/ENOSPC/EROFS`) while tolerating `EINVAL/ENOTSUP`."""
+        import errno
+        from unittest import mock
+        from tools import fs_atomic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_fsync = os.fsync
+
+            for fatal_err in (errno.EIO, errno.ENOSPC, errno.EROFS):
+                def _fail_dir(fd: int, code: int = fatal_err) -> None:
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        raise OSError(code, f"simulated dir fsync errno={code}")
+                    real_fsync(fd)
+
+                with self.subTest(errno_code=fatal_err):
+                    with mock.patch("os.fsync", side_effect=_fail_dir):
+                        with self.assertRaises(OSError) as ctx:
+                            fs_atomic.atomic_write_bytes(base / f"err-{fatal_err}.json", b'{"ok":true}')
+                    self.assertEqual(fatal_err, ctx.exception.errno)
+
+            for benign_err in (errno.EINVAL, errno.ENOTSUP):
+                def _unsup_dir(fd: int, code: int = benign_err) -> None:
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        raise OSError(code, "filesystem does not support directory fsync")
+                    real_fsync(fd)
+
+                with self.subTest(benign_errno=benign_err):
+                    out_p = base / f"ok-{benign_err}.json"
+                    with mock.patch("os.fsync", side_effect=_unsup_dir):
+                        fs_atomic.atomic_write_bytes(out_p, b'{"ok":true}')
+                    self.assertEqual(b'{"ok":true}', out_p.read_bytes())
 
 
 if __name__ == "__main__":

@@ -53,13 +53,14 @@ def atomic_write_bytes(
         except OSError:
             pass
         raise
+    _unsup = (errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EBADF, errno.EISDIR)
     dir_fd = -1
     try:
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-        dir_fd = os.open(os.fspath(parent), dir_flags)
+        dir_fd = os.open(os.fspath(parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
         os.fsync(dir_fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in _unsup:
+            raise
     finally:
         if dir_fd >= 0:
             os.close(dir_fd)

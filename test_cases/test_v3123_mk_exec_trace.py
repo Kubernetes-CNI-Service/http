@@ -1451,6 +1451,87 @@ class ExecTraceEt1AndEt2Tests(unittest.TestCase):
                 self.assertEqual(1, len(matching_metrics))
                 self.assertEqual(expected_rc, matching_metrics[0]["rc"], f"{slug}: metrics-30d.jsonl rc mismatch")
 
+    def test_r26_07b_anonymizer_130k_collision_free_ips_and_operator_home_path_scrub(self) -> None:
+        """R26-07b: `export --anonymize` maps >= 130,000 distinct IPs without modulo collision and scrubs operator/HOME/project paths."""
+        import re
+        from tools import exec_trace
+
+        anon = exec_trace._TraceAnonymizer(None)
+        ipv4_re = re.compile(r"^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$")
+        mapped_130k = []
+        first_in = "10.1.1.1"
+        for i in range(130_000):
+            ip_in = f"10.{((i // (254 * 254)) % 250) + 1}.{((i // 254) % 254) + 1}.{(i % 254) + 1}"
+            if i == 0:
+                first_in = ip_in
+            m = anon.transform(ip_in)
+            if i in (0, 250, 65023, 65024, 129999):
+                self.assertRegex(m, ipv4_re)
+            mapped_130k.append(m)
+        self.assertEqual(130_000, len(set(mapped_130k)))
+        self.assertNotEqual(mapped_130k[0], mapped_130k[250])
+        self.assertEqual(mapped_130k[0], anon.transform(first_in))
+        self.assertEqual("127.0.0.1", anon.transform("127.0.0.1"))
+
+        # End-to-end CLI `export --anonymize` workflow with 1,000 IPs + macOS/Linux/custom HOME operator paths
+        _repo, proj = _make_day0_tree(self.workdir, project_name="2026-secret-customer-site")
+        tdir = proj / "99-output-trace"
+        sdir = tdir / "sessions/20261228T100000Z-demo"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (tdir / ".trace-mode").write_text("on\n", encoding="utf-8")
+        fake_home = self.workdir / "custom-op-home-secret99"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        raw_1k = [f"172.25.{(i // 254) + 1}.{(i % 254) + 1}" for i in range(1000)]
+        rows_txt = "\n".join(
+            json.dumps({
+                "seq": idx,
+                "mgmt_ip": ip_v,
+                "mac_cwd": "/Users/aliceOperator99/Desktop/http/run",
+                "linux_cwd": "/home/bobOperator99/http/run",
+                "home_dir": str(fake_home),
+                "proj_path": str(proj),
+            })
+            for idx, ip_v in enumerate([*raw_1k, raw_1k[0]])
+        ) + "\n"
+        (tdir / "metrics-30d.jsonl").write_text(rows_txt, encoding="utf-8")
+        (sdir / "session.json").write_text(
+            json.dumps({"cwd": "/Users/aliceOperator99/work", "linux": "/home/bobOperator99/work", "home": str(fake_home)}),
+            encoding="utf-8",
+        )
+        import site
+        out_tar = self.workdir / "anon-1k.tar.gz"
+        user_sp = site.getusersitepackages()
+        sub_env = {**os.environ, "HOME": str(fake_home)}
+        if user_sp and os.path.isdir(user_sp):
+            sub_env["PYTHONPATH"] = f"{user_sp}:{sub_env.get('PYTHONPATH', '')}".rstrip(":")
+        cp = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools/exec_trace.py"), "export", "--anonymize", "-p", str(proj), "-o", str(out_tar), "--json"],
+            capture_output=True, text=True, check=False,
+            env=sub_env,
+        )
+        self.assertEqual(0, cp.returncode, cp.stderr)
+        self.assertEqual(0o600, stat.S_IMODE(out_tar.lstat().st_mode))
+        seen_ips: list[str] = []
+        with tarfile.open(out_tar, "r:gz") as tf:
+            for mem in tf.getmembers():
+                if not mem.isfile():
+                    continue
+                fh = tf.extractfile(mem)
+                assert fh is not None
+                txt = fh.read().decode("utf-8")
+                self.assertNotIn("aliceOperator99", txt)
+                self.assertNotIn("bobOperator99", txt)
+                self.assertNotIn("custom-op-home-secret99", txt)
+                self.assertNotIn("2026-secret-customer-site", txt)
+                if mem.name.endswith("metrics-30d.jsonl"):
+                    for ln in txt.splitlines():
+                        if ln.strip():
+                            seen_ips.append(json.loads(ln)["mgmt_ip"])
+        self.assertEqual(1001, len(seen_ips))
+        self.assertEqual(1000, len(set(seen_ips[:1000])))
+        self.assertEqual(seen_ips[0], seen_ips[-1])
+        self.assertNotEqual(seen_ips[0], seen_ips[250])
+
 
 if __name__ == "__main__":
     unittest.main()
