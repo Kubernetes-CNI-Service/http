@@ -15,6 +15,8 @@
   - **远端设备侧探针**：向交换机与主备 UFM 投递对应网络目录下的只读采集脚本（`eth-info.sh`、`spx-link.sh`、`ib-info.sh`、`ib-link.sh`、`ufm-info.sh` + `tools/ufm_rest_snapshot.py`、`nvsw-info.sh`、`nvsw-link.sh`）；
   - **后处理与状态聚合**：调用 `ethernet/monitor/post-collect.py` / `infiniband/monitor/post-collect.py`（核线分析与 `latest-b.json` 发布）、[`monitor/issue-tracker/switch-status.py`](issue-tracker/switch-status.md)（设备健康历史与异常行生成）、[`monitor/generate-monitor-html.py`](generate-monitor-html.md)（渲染 `/monitor/monitor.html`）以及在满足全量条件时按 `publish_every_cycles` 触发 [`monitor/issue-tracker/issue-tracker-sync.py`](issue-tracker/issue-tracker-sync.md)。
 
+`ufm_slow` 回执携带 `bound_link_seq` 和 `attempt_seq` 两个整数。Worker 核对两者以及目标数、成功数和失败数，拒绝过期或计数不一致的回执。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

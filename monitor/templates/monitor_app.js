@@ -60,6 +60,34 @@ let yamlBackupDialogMode = 'manual';
 let manualZtpStates = {};
 let manualZtpIntents = loadManualZtpIntents();
 let manualZtpPollTimer = null;
+let _switchCollectPollTimer = null;
+let _yamlBackupPollTimer = null;
+let _contCollectPollTimer = null;
+let _contBackupPollTimer = null;
+let _switchCooldownTimer = null;
+let _yamlCooldownTimer = null;
+
+function clearAllControlPollTimers() {
+  clearRefreshTimers();
+  [
+    manualZtpPollTimer,
+    _switchCollectPollTimer,
+    _yamlBackupPollTimer,
+    _contCollectPollTimer,
+    _contBackupPollTimer,
+    _switchCooldownTimer,
+    _yamlCooldownTimer,
+  ].forEach(tid => {
+    if (tid !== null) window.clearTimeout(tid);
+  });
+  manualZtpPollTimer = null;
+  _switchCollectPollTimer = null;
+  _yamlBackupPollTimer = null;
+  _contCollectPollTimer = null;
+  _contBackupPollTimer = null;
+  _switchCooldownTimer = null;
+  _yamlCooldownTimer = null;
+}
 const PAGE_SOURCE_TIME_ZONE = __TPL_PAGE_SOURCE_TIME_ZONE__;
 const _SOURCE_TZ_FORMATTER = (() => {
   try {
@@ -310,6 +338,10 @@ async function _fetchPageHeadSig() {
 }
 
 function reloadActiveTab() {
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) {
+    clearRefreshTimers();
+    return;
+  }
   const forceReload = Boolean(arguments[0]);
   const tab = activeTabName();
   storageSet(ACTIVE_TAB_KEY, tab);
@@ -328,12 +360,18 @@ function reloadActiveTab() {
         _lastAutoRefreshCheckFailed = true;
       })
       .finally(() => {
-        scheduleAutoRefresh();
+        if (typeof RefreshCoordinator === 'undefined' || typeof RefreshCoordinator.isAuthHalted !== 'function' || !RefreshCoordinator.isAuthHalted()) {
+          scheduleAutoRefresh();
+        }
       });
     return;
   }
   if (!forceReload) {
     _fetchPageHeadSig().then(curSig => {
+      if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) {
+        clearRefreshTimers();
+        return;
+      }
       if (!curSig) {
         _lastAutoRefreshCheckFailed = true;
         scheduleAutoRefresh();
@@ -420,6 +458,7 @@ function updateRefreshCountdown() {
 
 function scheduleAutoRefresh() {
   clearRefreshTimers();
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return;
   syncRefreshControls();
   const tab = activeTabName();
   if (!AUTO_REFRESH_TABS.has(tab)) return;
@@ -580,7 +619,7 @@ async function requestSwitchCollection() {
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     renderSwitchCollectionControl(payload);
-    window.setTimeout(pollSwitchCollection, 1000);
+    _switchCollectPollTimer = window.setTimeout(pollSwitchCollection, 1000);
   } catch (error) {
     window.alert(`Collection request result: ${formatControlError(error)}`);
     await refreshSwitchCollectionControl();
@@ -704,7 +743,7 @@ function renderSwitchCollectionControl(payload) {
     label.textContent = switchCollectionState === 'partial'
       ? `Completed with warnings (${failedDeviceSummary(payload)}); 10m cooldown (~${Math.ceil(remaining / 60)}m left)`
       : `Switch: 10m cooldown (~${Math.ceil(remaining / 60)}m left)`;
-    window.setTimeout(refreshSwitchCollectionControl, Math.min(remaining, 60) * 1000);
+    _switchCooldownTimer = window.setTimeout(refreshSwitchCollectionControl, Math.min(remaining, 60) * 1000);
   } else {
     button.textContent = 'Collect Now';
     button.disabled = false;
@@ -735,7 +774,9 @@ async function refreshSwitchCollectionControl() {
       credentials: 'same-origin', cache: 'no-store',
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    renderSwitchCollectionControl(await response.json());
+    const data = await response.json();
+    if (RefreshCoordinator.isAuthHalted()) return false;
+    renderSwitchCollectionControl(data);
     return true;
   } catch (error) {
     const button = document.getElementById('switch-collect-button');
@@ -748,11 +789,15 @@ async function refreshSwitchCollectionControl() {
 }
 
 async function pollSwitchCollection() {
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return;
   if (!await refreshSwitchCollectionControl()) return;
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return;
   if (['queued', 'collecting'].includes(switchCollectionState)) {
-    window.setTimeout(pollSwitchCollection, 2000);
+    _switchCollectPollTimer = window.setTimeout(pollSwitchCollection, 2000);
   } else if (['success', 'partial'].includes(switchCollectionState)) {
-    reloadActiveTab(true);
+    if (typeof RefreshCoordinator !== 'undefined' && RefreshCoordinator.isManagedOnline()) {
+      await RefreshCoordinator.pollSummaryNow();
+    }
   }
 }
 
@@ -871,7 +916,7 @@ async function requestYamlBackup(password, platformPws = null) {
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     renderYamlBackupControl(payload);
-    window.setTimeout(pollYamlBackup, 1000);
+    _yamlBackupPollTimer = window.setTimeout(pollYamlBackup, 1000);
   } catch (error) {
     window.alert(`Config backup request result: ${formatControlError(error)}`);
     await refreshYamlBackupControl();
@@ -903,7 +948,7 @@ function renderYamlBackupControl(payload) {
     label.textContent = yamlBackupState === 'partial'
       ? `YAML: Completed with warnings (${failedDeviceSummary(payload)}); 10m cooldown (~${Math.ceil(remaining / 60)}m left)`
       : `YAML: 10m cooldown (~${Math.ceil(remaining / 60)}m left)`;
-    window.setTimeout(refreshYamlBackupControl, Math.min(remaining, 60) * 1000);
+    _yamlCooldownTimer = window.setTimeout(refreshYamlBackupControl, Math.min(remaining, 60) * 1000);
   } else {
     button.textContent = 'Backup Config';
     label.textContent = yamlBackupState === 'partial'
@@ -924,7 +969,9 @@ async function refreshYamlBackupControl() {
       }
     );
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    renderYamlBackupControl(await response.json());
+    const data = await response.json();
+    if (RefreshCoordinator.isAuthHalted()) return false;
+    renderYamlBackupControl(data);
     return true;
   } catch (error) {
     yamlBackupState = 'stopped';
@@ -936,11 +983,12 @@ async function refreshYamlBackupControl() {
 }
 
 async function pollYamlBackup() {
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return;
   if (!await refreshYamlBackupControl()) return;
-  if (['queued', 'collecting'].includes(yamlBackupState))
-    window.setTimeout(pollYamlBackup, 2000);
-  else if (['success', 'partial'].includes(yamlBackupState))
-    reloadActiveTab(true);
+  if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return;
+  if (['queued', 'collecting'].includes(yamlBackupState)) {
+    _yamlBackupPollTimer = window.setTimeout(pollYamlBackup, 2000);
+  }
 }
 
 function renderContinuousCollectionControl(payload) {
@@ -1077,7 +1125,7 @@ async function requestContinuousCollectionStart() {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     continuousCollectionStartPending = true;
     renderContinuousCollectionControl(payload);
-    window.setTimeout(pollContinuousCollection, 1000);
+    _contCollectPollTimer = window.setTimeout(pollContinuousCollection, 1000);
   } catch (error) {
     window.alert(`Auto Collect start result: ${formatControlError(error)}`);
     await refreshContinuousCollectionControl();
@@ -1106,7 +1154,7 @@ async function requestContinuousBackupStart(password, platformPws = null) {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     continuousBackupStartPending = true;
     renderContinuousBackupControl(payload);
-    window.setTimeout(pollContinuousBackup, 1000);
+    _contBackupPollTimer = window.setTimeout(pollContinuousBackup, 1000);
   } catch (error) {
     window.alert(`Auto Backup start result: ${formatControlError(error)}`);
     await refreshContinuousBackupControl();
@@ -1131,7 +1179,7 @@ async function toggleContinuousCollection() {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     continuousCollectionStartPending = false;
     renderContinuousCollectionControl(payload);
-    window.setTimeout(pollContinuousCollection, 1000);
+    _contCollectPollTimer = window.setTimeout(pollContinuousCollection, 1000);
   } catch (error) {
     window.alert(`Auto Collect stop result: ${formatControlError(error)}`);
   }
@@ -1159,9 +1207,10 @@ async function refreshContinuousCollectionControl() {
 }
 
 async function pollContinuousCollection() {
+  if (RefreshCoordinator.isAuthHalted()) return;
   if (!await refreshContinuousCollectionControl()) return;
-  if (continuousCollectionEnabled || continuousCollectionState === 'stopping')
-    window.setTimeout(
+  if (!RefreshCoordinator.isAuthHalted() && (continuousCollectionEnabled || continuousCollectionState === 'stopping'))
+    _contCollectPollTimer = window.setTimeout(
       pollContinuousCollection,
       continuousCollectionState === 'running' ? 2000 : 30000,
     );
@@ -1185,7 +1234,7 @@ async function toggleContinuousBackup() {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     continuousBackupStartPending = false;
     renderContinuousBackupControl(payload);
-    window.setTimeout(pollContinuousBackup, 1000);
+    _contBackupPollTimer = window.setTimeout(pollContinuousBackup, 1000);
   } catch (error) {
     window.alert(`Auto Backup stop result: ${formatControlError(error)}`);
   }
@@ -1213,9 +1262,10 @@ async function refreshContinuousBackupControl() {
 }
 
 async function pollContinuousBackup() {
+  if (RefreshCoordinator.isAuthHalted()) return;
   if (!await refreshContinuousBackupControl()) return;
-  if (continuousBackupEnabled || continuousBackupState === 'stopping')
-    window.setTimeout(
+  if (!RefreshCoordinator.isAuthHalted() && (continuousBackupEnabled || continuousBackupState === 'stopping'))
+    _contBackupPollTimer = window.setTimeout(
       pollContinuousBackup,
       continuousBackupState === 'running' ? 2000 : 30000,
     );
@@ -2192,11 +2242,13 @@ async function pollManualZtp() {
   const busy = Object.values(manualZtpStates)
     .some(device => MANUAL_ZTP_BUSY_STATES.has(device?.state))
     || Object.keys(manualZtpIntents).length > 0;
+  if (RefreshCoordinator.isAuthHalted()) return;
   if (busy) scheduleManualZtpPoll(2000);
   else reloadActiveTab(true);
 }
 
 function scheduleManualZtpPoll(delay) {
+  if (RefreshCoordinator.isAuthHalted()) return;
   if (manualZtpPollTimer !== null) window.clearTimeout(manualZtpPollTimer);
   manualZtpPollTimer = window.setTimeout(() => {
     manualZtpPollTimer = null;
@@ -2776,6 +2828,352 @@ let _switchShadowBody = null;
 let _switchShadowUnsupported = false;
 let _switchMasterByIdx = new Map();
 let _switchScrollBound = false;
+let _switchSyncingScroll = false;
+
+function _swEsc(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const _SW_TH_CLS_MAP = {
+  hostname: 'th-sw-id', serial: 'th-sw-id', model: 'th-sw-id',
+  sw_version: 'th-sw-ver', bios_version: 'th-sw-ver', ssd_version: 'th-sw-ver', cpld_version: 'th-sw-ver',
+  bmc_version: 'th-sw-ver', fpga_version: 'th-sw-ver', erot_version: 'th-sw-ver', asic_version: 'th-sw-ver',
+  asic_temp: 'th-sw-env', psu_temp: 'th-sw-env', psu: 'th-sw-env', fan: 'th-sw-env', leaking: 'th-sw-env',
+  cpu_use: 'th-sw-res', disk_use: 'th-sw-res', mem_use: 'th-sw-res',
+  asic_lid: 'th-sw-net', ntp_sync: 'th-sw-net', interfaces: 'th-sw-net', bgp: 'th-sw-net', bond: 'th-sw-net',
+  upgrade: 'th-sw-hlth', health: 'th-sw-hlth', uptime: 'th-sw-ops', collect: 'th-sw-ops',
+};
+
+function _resolveSwCatSlug(family, group, catLabel, pieCatMap) {
+  const mapHit = pieCatMap.get(`${group}|${String(catLabel || '').trim().toLowerCase()}`);
+  if (mapHit) return mapHit;
+  const low = String(catLabel || '').trim().toLowerCase();
+  if (family === 'eth') {
+    if (low.includes('oobofoob')) return 'oob2';
+    if (low.startsWith('oob') || low.includes('border')) return 'oob';
+    if (low.startsWith('tan')) return 'tan';
+    if (low.includes('spx')) return 'spx';
+  } else if (family === 'ib') {
+    if (low.includes('ufm')) return 'ib-ufm';
+    if (low.includes('spine')) return 'ib-spine';
+    if (low.includes('leaf')) return 'ib-leaf';
+  } else if (family === 'nvl') {
+    const slug = low.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    return slug ? `nv-group-${slug}` : 'nv-group-default';
+  }
+  return low.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
+}
+
+function _renderSwColPickerHtml(family, group) {
+  const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
+  if (!specs.length) return '';
+  const famEsc = _swEsc(family);
+  const grpEsc = _swEsc(group);
+  const opts = specs.map(c => {
+    const fixed = Boolean(c.fixed);
+    const defOn = fixed || c.default !== false;
+    return `<label class="${fixed ? 'sw-col-opt sw-col-fixed' : 'sw-col-opt'}">` +
+      `<input type="checkbox" data-col="${_swEsc(c.key)}"${defOn ? ' checked' : ''}${fixed ? ' disabled' : ''} onchange="toggleSwitchColumn(this)">` +
+      `<span>${_swEsc(c.label)}</span></label>`;
+  }).join('');
+  return `<details class="sw-col-picker" data-family="${famEsc}" data-group="${grpEsc}"><summary class="sw-col-picker-btn">Columns v</summary>` +
+    `<div class="sw-col-picker-menu"><div class="sw-col-picker-hdr"><span>Columns (${famEsc.toUpperCase()})</span>` +
+    `<button type="button" class="sw-col-reset" onclick="resetSwitchColumns(this)">Reset</button></div>${opts}</div></details>`;
+}
+
+function _renderSwFamilyHeadersHtml(family) {
+  const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) && SWITCH_FAMILY_COLUMNS[family].length
+    ? SWITCH_FAMILY_COLUMNS[family]
+    : [{ key: 'hostname', label: 'Hostname', fixed: true, default: true }];
+  return specs.map(c => {
+    const cls = [_SW_TH_CLS_MAP[c.key] || '', (!c.fixed && c.default === false) ? 'sw-col-hidden' : ''].filter(Boolean).join(' ');
+    return `<th data-col="${_swEsc(c.key)}"${cls ? ` class="${cls}"` : ''}>${_swEsc(c.label)}</th>`;
+  }).join('');
+}
+
+function _populateSwitchShadowFromBundle(bObj, shadow) {
+  if (!bObj || !shadow) return false;
+  const s = idx => bObj.strings?.[idx] ?? '';
+  const devs = bObj.devices || { count: 0 };
+  const devQueueByHost = new Map();
+  for (let i = 0; i < (devs.count || 0); i++) {
+    const hn = String(s(devs.hostname_s?.[i]) || '').trim();
+    const hKey = hn.toLowerCase();
+    const rec = {
+      hostname: hn,
+      verdict: Number(devs.verdict?.[i] ?? 0),
+      disposition: String(s(devs.disposition_s?.[i]) || 'ok'),
+      priorityRule: String(s(devs.priority_rule_s?.[i]) || ''),
+      bucket: String(s(devs.bucket_s?.[i]) || 'ok'),
+      isGood: devs.is_switch_all_good
+        ? (devs.is_switch_all_good[i] ? 1 : 0)
+        : (Number(devs.verdict?.[i] ?? 0) === 0 ? 1 : 0),
+    };
+    const q = devQueueByHost.get(hKey) || [];
+    q.push(rec);
+    devQueueByHost.set(hKey, q);
+  }
+
+  let hdrs = Array.isArray(bObj.xlsx_headers) && bObj.xlsx_headers.length
+    ? bObj.xlsx_headers.map(String)
+    : [];
+  let rawRows = Array.isArray(bObj.table_rows_s) && bObj.table_rows_s.length
+    ? bObj.table_rows_s.map(r => Array.from(r || [], ix => String(s(ix))))
+    : [];
+  if (!rawRows.length && (devs.count || 0) > 0 && Array.isArray(SWITCH_XLSX_PAYLOAD?.rows) && SWITCH_XLSX_PAYLOAD.rows.length) {
+    hdrs = Array.isArray(SWITCH_XLSX_PAYLOAD.headers) ? SWITCH_XLSX_PAYLOAD.headers.map(String) : hdrs;
+    rawRows = SWITCH_XLSX_PAYLOAD.rows.map(r => Array.from(r || [], v => String(v ?? '')));
+  }
+  if (!rawRows.length && (devs.count || 0) > 0) {
+    hdrs = ['Category', 'Hostname', 'Health', 'Collection'];
+    for (let i = 0; i < devs.count; i++) {
+      const hn = String(s(devs.hostname_s?.[i]) || '');
+      const bkt = String(s(devs.bucket_s?.[i]) || 'ok');
+      const disp = String(s(devs.disposition_s?.[i]) || 'ok');
+      rawRows.push([
+        'Production / Ethernet / OOB / Border',
+        hn,
+        bkt === 'ok' ? 'OK' : 'NOT OK',
+        disp === 'due_but_missing' ? 'Failed | - (MISSING: uncollected)' : 'OK | -',
+      ]);
+    }
+  }
+  if (!rawRows.length) return false;
+
+  const colIdx = {};
+  hdrs.forEach((h, i) => { colIdx[h] = i; });
+  const cellAt = (vals, name, fallback = '-') => {
+    const ix = colIdx[name];
+    return ix !== undefined && vals[ix] !== undefined && vals[ix] !== '' ? String(vals[ix]) : fallback;
+  };
+
+  const pieCatMap = new Map();
+  document.querySelectorAll('figure.pie').forEach(fig => {
+    const grp = fig.getAttribute?.('data-group') || fig.dataset?.group || '';
+    const cat = fig.getAttribute?.('data-cat') || fig.dataset?.cat || '';
+    const lbl = fig.getAttribute?.('data-label') || fig.dataset?.label || '';
+    const sub = lbl.includes('|') ? lbl.split('|').slice(1).join('|').trim() : lbl.trim();
+    if (grp && cat && sub) pieCatMap.set(`${grp}|${sub.toLowerCase()}`, cat);
+  });
+
+  const envMap = new Map();
+  const seenHostOcc = new Map();
+
+  rawRows.forEach((vals, rowOrder) => {
+    const catFull = cellAt(vals, 'Category', 'Production / Ethernet / OOB / Border');
+    const hn = cellAt(vals, 'Hostname', '-').trim();
+    const hKey = hn.toLowerCase();
+    const occ = seenHostOcc.get(hKey) || 0;
+    seenHostOcc.set(hKey, occ + 1);
+    const recs = devQueueByHost.get(hKey) || [];
+    const rec = recs.length ? recs[Math.min(occ, recs.length - 1)] : null;
+
+    const parts = catFull.split(' / ');
+    const envLabel = (parts[0] || 'Production').trim();
+    const envLow = envLabel.toLowerCase();
+    const env = envLow === 'air' ? 'air' : (envLow === 'unknown' ? 'unknown' : 'production');
+    const secPart = (parts[1] || 'Ethernet').trim();
+    const isUncounted = secPart.toLowerCase().startsWith('unbound');
+
+    let family = 'eth';
+    let famLabel = 'Ethernet';
+    let group = '';
+    let catLabel = '';
+    let cat = '';
+    if (!isUncounted) {
+      const famLow = secPart.toLowerCase();
+      if (famLow.includes('infiniband') || famLow === 'ib') {
+        family = 'ib'; famLabel = 'InfiniBand';
+      } else if (famLow.includes('nvlink') || famLow === 'nvl') {
+        family = 'nvl'; famLabel = 'NVLink';
+      } else {
+        family = 'eth'; famLabel = 'Ethernet';
+      }
+      group = `${env}-${family}`;
+      catLabel = parts.slice(2).join(' / ').trim() || 'Default';
+      cat = _resolveSwCatSlug(family, group, catLabel, pieCatMap);
+    }
+
+    const collTxt = cellAt(vals, 'Collection', '-');
+    const healthTxt = cellAt(vals, 'Health', '-');
+    const avail = collTxt.startsWith('Offline')
+      ? 'Offline'
+      : ((collTxt.includes('(MISSING:') || rec?.disposition === 'due_but_missing') ? 'MISSING' : 'Online');
+    const bucket = rec?.bucket || (avail !== 'Online' ? 'offline' : (healthTxt.toUpperCase() === 'OK' ? 'ok' : 'notok'));
+    const verdict = rec ? rec.verdict : (avail === 'MISSING' ? 3 : (bucket !== 'ok' ? 2 : 0));
+    const disposition = rec?.disposition || (avail === 'MISSING' ? 'due_but_missing' : 'ok');
+    const isGood = rec ? rec.isGood : (verdict === 0 ? 1 : 0);
+    const isUpgrade = rec?.priorityRule === 'VERSION_DIFF';
+    const problem = isUpgrade || bucket !== 'ok';
+
+    if (!envMap.has(env)) {
+      envMap.set(env, { env, envLabel, groups: new Map(), uncounted: [] });
+    }
+    const envEntry = envMap.get(env);
+    const item = {
+      vals, rowOrder, hn, avail, bucket, verdict, disposition, isGood, isUpgrade, problem,
+      env, family, famLabel, group, cat, catLabel, isUncounted,
+    };
+    if (isUncounted) {
+      envEntry.uncounted.push(item);
+    } else {
+      if (!envEntry.groups.has(group)) {
+        envEntry.groups.set(group, { group, env, envLabel, family, famLabel, cats: new Map(), count: 0, notokCnt: 0, offlineCnt: 0, upgCnt: 0 });
+      }
+      const gEntry = envEntry.groups.get(group);
+      gEntry.count += 1;
+      if (bucket === 'notok') gEntry.notokCnt += 1;
+      if (bucket === 'offline') gEntry.offlineCnt += 1;
+      if (isUpgrade) gEntry.upgCnt += 1;
+      if (!gEntry.cats.has(cat)) {
+        gEntry.cats.set(cat, { cat, catLabel, items: [] });
+      }
+      gEntry.cats.get(cat).items.push(item);
+    }
+  });
+
+  const renderItemRow = item => {
+    const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[item.family]) && SWITCH_FAMILY_COLUMNS[item.family].length
+      ? SWITCH_FAMILY_COLUMNS[item.family]
+      : [{ key: 'hostname', label: 'Hostname', fixed: true, default: true }];
+    const elig = Boolean(item.isUncounted && SWITCH_RECLASS_META?.eligible_devices?.[item.hn]);
+    let attrs = `data-hn="${_swEsc(item.hn.toLowerCase())}" data-hostname="${_swEsc(item.hn)}" data-availability="${_swEsc(item.avail)}"`;
+    if (!item.isUncounted) {
+      attrs += ` data-env="${_swEsc(item.env)}" data-family="${_swEsc(item.family)}" data-group="${_swEsc(item.group)}" data-cat="${_swEsc(item.cat)}"`;
+    } else if (elig) {
+      const em = SWITCH_RECLASS_META.eligible_devices[item.hn];
+      attrs += ` data-reclass-eligible="1" data-orig-env="${_swEsc(em.env || item.env)}" data-orig-family="${_swEsc(em.family || 'eth')}"`;
+    }
+    attrs += ` data-bucket="${_swEsc(item.bucket)}" data-verdict="${item.verdict}" data-disposition="${_swEsc(item.disposition)}"`;
+    attrs += ` data-is-good="${item.isGood}" data-diff="${item.isUpgrade ? 'sw' : ''}" data-upgrade="${item.isUpgrade ? 1 : 0}" data-problem="${item.problem ? 1 : 0}" data-order="${item.rowOrder}"`;
+
+    const hnCls = item.problem ? ' hn-problem' : '';
+    const snTxt = _swEsc(cellAt(item.vals, 'SN', '-'));
+    const upTxt = _swEsc(cellAt(item.vals, 'Uptime', '-'));
+    const healthRaw = cellAt(item.vals, 'Health', '-');
+    const hBadgeCls = item.avail === 'Offline' ? 'h-miss h-offline' : (item.avail === 'MISSING' ? 'h-miss' : (healthRaw.toUpperCase() === 'OK' ? 'h-ok' : 'h-err'));
+    const collRaw = cellAt(item.vals, 'Collection', '-');
+    const cCls = collRaw.startsWith('OK') ? 'collect-ok' : (collRaw.startsWith('Not Started') ? 'collect-pending' : 'collect-fail');
+    const upgHtml = item.isUpgrade ? '<span class="upg-tag upg-warn">SW</span>' : '<span class="upg-tag upg-ok">OK</span>';
+
+    if (item.avail === 'MISSING') {
+      const defVis = specs.filter(c => c.fixed || c.default !== false).length;
+      const missSpan = Math.max(1, defVis - 6);
+      return `<tr class="lst-row lst-row-miss" ${attrs}>` +
+        `<td class="lst-hn${hnCls}">${_swEsc(item.hn)}</td>` +
+        `<td class="lst-num">${snTxt}</td>` +
+        `<td class="lst-miss-summary" colspan="${missSpan}" style="color:#9b2335;font-style:italic">No data collected (MISSING)</td>` +
+        `<td class="lst-num upg-cell">${upgHtml}</td>` +
+        `<td><span class="h-badge ${hBadgeCls}">${_swEsc(healthRaw)}</span></td>` +
+        `<td class="lst-num">${upTxt}</td>` +
+        `<td class="collect-cell"><span class="collect-result ${cCls}">${_swEsc(collRaw)}</span></td>` +
+        `</tr>`;
+    }
+
+    const rowCls = item.avail === 'Offline' ? 'lst-row lst-row-offline' : 'lst-row';
+    const byKey = {
+      hostname: `<td class="lst-hn${hnCls}">${_swEsc(item.hn)}</td>`,
+      serial: `<td class="lst-num">${snTxt}</td>`,
+      model: `<td class="lst-model">${_swEsc(cellAt(item.vals, 'Model', '-'))}</td>`,
+      sw_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'SW Version', '-'))}</td>`,
+      bios_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'BIOS Version', '-'))}</td>`,
+      ssd_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'SSD Version', '-'))}</td>`,
+      cpld_version: '<td class="lst-num">-</td>',
+      bmc_version: '<td class="lst-num">-</td>',
+      fpga_version: '<td class="lst-num">-</td>',
+      erot_version: '<td class="lst-num">-</td>',
+      asic_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'ASIC Version', '-'))}</td>`,
+      asic_lid: '<td class="lst-num">-</td>',
+      asic_temp: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'ASIC Temp', '-'))}</td>`,
+      psu_temp: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${_swEsc(cellAt(item.vals, 'PSU Temp', '-'))}</td>`,
+      psu: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${_swEsc(cellAt(item.vals, 'PSU', '-'))}</td>`,
+      fan: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${_swEsc(cellAt(item.vals, 'FAN', '-'))}</td>`,
+      leaking: '<td class="lst-num">-</td>',
+      cpu_use: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'CPU Use', '-'))}</td>`,
+      disk_use: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'Disk Use', '-'))}</td>`,
+      mem_use: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'Mem Use', '-'))}</td>`,
+      ntp_sync: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'NTP Sync', '-'))}</td>`,
+      interfaces: `<td class="lst-num if-cell">${_swEsc(cellAt(item.vals, 'Interfaces', '-'))}</td>`,
+      bgp: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'BGP', '-'))}</td>`,
+      bond: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'HA', '-'))}</td>`,
+      upgrade: `<td class="lst-num upg-cell">${upgHtml}</td>`,
+      health: `<td class="lst-num"><span class="h-badge ${hBadgeCls}">${_swEsc(healthRaw)}</span></td>`,
+      uptime: `<td class="lst-num">${upTxt}</td>`,
+      collect: `<td class="collect-cell"><span class="collect-result ${cCls}">${_swEsc(collRaw)}</span></td>`,
+    };
+    const tds = specs.map(c => byKey[c.key] || '<td class="lst-num">-</td>').join('');
+    return `<tr class="${rowCls}" ${attrs}>${tds}</tr>`;
+  };
+
+  const htmlParts = [];
+  for (const envKey of ['air', 'production', 'unknown']) {
+    const envEntry = envMap.get(envKey);
+    if (!envEntry) continue;
+    let envTotal = envEntry.uncounted.length;
+    envEntry.groups.forEach(g => { envTotal += g.count; });
+    htmlParts.push(
+      `<tr class="lst-env" data-environment="${_swEsc(envEntry.env)}" role="button" tabindex="0" aria-expanded="true" onclick="toggleListEnvironment(this)" onkeydown="handleListEnvironmentKey(event, this)"><td colspan="27">${_swEsc(envEntry.envLabel)} (${envTotal})</td></tr>`
+    );
+    envEntry.groups.forEach(g => {
+      const checkCnt = g.notokCnt + g.offlineCnt;
+      const warnAll = (g.upgCnt + checkCnt) > 0 ? 'grp-warn' : 'grp-ok';
+      const warnChk = checkCnt > 0 ? 'grp-warn' : 'grp-ok';
+      const btnsHtml =
+        `<button type="button" class="grp-btn ${warnAll}" data-group="${_swEsc(g.group)}" data-button="all" onclick="selectGroupButton(this)">All <span class="grp-num">${g.count}</span></button>` +
+        `<button type="button" class="grp-btn ${g.upgCnt > 0 ? 'grp-warn' : 'grp-ok'}" data-group="${_swEsc(g.group)}" data-button="upgrade" onclick="selectGroupButton(this)">Upgrade Needed <span class="grp-num">${g.upgCnt}</span></button>` +
+        `<button type="button" class="grp-btn ${warnChk}" data-group="${_swEsc(g.group)}" data-button="check" onclick="selectGroupButton(this)">Check Needed <span class="grp-num">${checkCnt}</span> (NO DATA <span class="grp-nodata">${g.offlineCnt}</span>, NOT OK <span class="grp-notok">${g.notokCnt}</span>)</button>` +
+        `<button type="button" class="sw-cat-collapse-btn" data-group="${_swEsc(g.group)}" onclick="toggleGroupLeafCategories(this)">Collapse All</button>` +
+        _renderSwColPickerHtml(g.family, g.group);
+      htmlParts.push(
+        `<tr class="lst-sec lst-grp lst-sec-${_swEsc(g.family)}" data-group="${_swEsc(g.group)}" data-family="${_swEsc(g.family)}" role="button" tabindex="0" aria-expanded="true" onclick="toggleListSwitchType(this)" onkeydown="handleListSwitchTypeKey(event, this)"><td colspan="27">${_swEsc(`${g.envLabel} / ${g.famLabel} (${g.count})`)}</td></tr>`,
+        `<tr class="lst-btns" data-group="${_swEsc(g.group)}"><td colspan="27">${btnsHtml}</td></tr>`,
+        `<tr class="lst-repeat-head" data-group="${_swEsc(g.group)}" data-family="${_swEsc(g.family)}">${_renderSwFamilyHeadersHtml(g.family)}</tr>`
+      );
+      g.cats.forEach(cEntry => {
+        htmlParts.push(
+          `<tr class="lst-cat" data-group="${_swEsc(g.group)}" data-cat="${_swEsc(cEntry.cat)}" data-loc-depth="0" onclick="toggleCat(this)"><td colspan="27">${_swEsc(cEntry.catLabel)} (${cEntry.items.length})</td></tr>`
+        );
+        cEntry.items.forEach(it => htmlParts.push(renderItemRow(it)));
+      });
+    });
+    if (envEntry.uncounted.length) {
+      htmlParts.push(
+        `<tr class="lst-sec lst-uncounted" role="button" tabindex="0" aria-expanded="true" onclick="toggleListSwitchType(this)" onkeydown="handleListSwitchTypeKey(event, this)"><td colspan="27">Unbound / Unclassified Devices (Excluded from Pies) (${envEntry.uncounted.length})</td></tr>`,
+        `<tr class="lst-repeat-head" data-family="eth">${_renderSwFamilyHeadersHtml('eth')}</tr>`
+      );
+      envEntry.uncounted.forEach(it => htmlParts.push(renderItemRow(it)));
+    }
+  }
+
+  shadow.innerHTML = htmlParts.join('');
+  _switchMasterByIdx = new Map();
+  Array.from(shadow.children || []).forEach((tr, idx) => {
+    const mKey = String(idx);
+    if (typeof tr.setAttribute === 'function') tr.setAttribute('data-sw-midx', mKey);
+    else if (tr.dataset) tr.dataset.swMidx = mKey;
+    _switchMasterByIdx.set(mKey, tr);
+  });
+  shadow._builtFromBundle = true;
+  shadow._bundleRef = bObj;
+  return _switchMasterByIdx.size > 0;
+}
+
+function _bindSwitchScrollOnce() {
+  if (_switchScrollBound) return;
+  _switchScrollBound = true;
+  const onScroll = () => {
+    if (_switchSyncingScroll) return;
+    if (activeTabName() === 'eth' && switchState.view === 'list') _syncSwitchViewportToDom('eth');
+  };
+  const listView = document.getElementById('list-view');
+  if (listView && typeof listView.addEventListener === 'function') listView.addEventListener('scroll', onScroll);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('scroll', onScroll);
+}
 
 function _ensureSwitchShadowBody() {
   if (_switchShadowBody) return _switchShadowBody;
@@ -2785,7 +3183,7 @@ function _ensureSwitchShadowBody() {
     return null;
   }
   const lstBody = document.getElementById('lst-body');
-  if (!lstBody || !lstBody.children || lstBody.children.length === 0) return null;
+  if (!lstBody || !lstBody.children) return null;
   const probeShadow = document.createElement('tbody');
   const probeTr = document.createElement('tr');
   if (!probeShadow || typeof probeShadow.querySelectorAll !== 'function' || !probeTr) {
@@ -2797,27 +3195,40 @@ function _ensureSwitchShadowBody() {
     _switchShadowUnsupported = true;
     return null;
   }
+
+  const hasStaticRows = lstBody.querySelectorAll('tr.lst-row').length > 0;
+  if (hasStaticRows) {
+    const shadow = document.createElement('tbody');
+    _switchMasterByIdx = new Map();
+    const initialRows = Array.from(lstBody.children);
+    initialRows.forEach((tr, idx) => {
+      const mKey = String(idx);
+      if (typeof tr.setAttribute === 'function') tr.setAttribute('data-sw-midx', mKey);
+      else if (tr.dataset) tr.dataset.swMidx = mKey;
+      _switchMasterByIdx.set(mKey, tr);
+      shadow.appendChild(tr);
+    });
+    lstBody.innerHTML = '';
+    shadow._builtFromBundle = false;
+    _switchShadowBody = shadow;
+    _bindSwitchScrollOnce();
+    return _switchShadowBody;
+  }
+
+  if (typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return null;
+  let swBundle = RefreshCoordinator.getBundle('switch_status');
+  if (!swBundle && typeof RefreshCoordinator.hydrateTabSyncIfEmbedded === 'function') {
+    RefreshCoordinator.hydrateTabSyncIfEmbedded('eth');
+    swBundle = RefreshCoordinator.getBundle('switch_status');
+  }
+  if (!swBundle) return null;
+
   const shadow = document.createElement('tbody');
-  _switchMasterByIdx = new Map();
-  const initialRows = Array.from(lstBody.children);
-  initialRows.forEach((tr, idx) => {
-    const mKey = String(idx);
-    if (typeof tr.setAttribute === 'function') tr.setAttribute('data-sw-midx', mKey);
-    else if (tr.dataset) tr.dataset.swMidx = mKey;
-    _switchMasterByIdx.set(mKey, tr);
-    shadow.appendChild(tr);
-  });
+  if (!_populateSwitchShadowFromBundle(swBundle, shadow)) return null;
   lstBody.innerHTML = '';
   _switchShadowBody = shadow;
-  if (!_switchScrollBound) {
-    _switchScrollBound = true;
-    const onScroll = () => {
-      if (activeTabName() === 'eth' && switchState.view === 'list') _syncSwitchViewportToDom('eth');
-    };
-    const listView = document.getElementById('list-view');
-    if (listView && typeof listView.addEventListener === 'function') listView.addEventListener('scroll', onScroll);
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('scroll', onScroll);
-  }
+  _bindSwitchScrollOnce();
+  ['eth', 'ib', 'nvl'].forEach(fam => applyFamilyColumns(fam));
   return _switchShadowBody;
 }
 
@@ -2825,6 +3236,7 @@ function _clearSwitchShadowBody() {
   if (_switchShadowBody) {
     _switchShadowBody.innerHTML = '';
     _switchMasterByIdx.clear();
+    _switchShadowBody = null;
   }
 }
 
@@ -2886,6 +3298,17 @@ function _syncSwitchViewportToDom(forcedTab) {
     lstBody.innerHTML = '';
     return;
   }
+  const listView = document.getElementById('list-view');
+  const savedScrollTop = Math.max(
+    0,
+    Number(listView?.scrollTop || 0),
+    Number(typeof window !== 'undefined' ? (window.scrollY || 0) : 0)
+  );
+  const prevClientH = Number(listView?.clientHeight || 0);
+  const prevScrollH = Number(listView?.scrollHeight || 0);
+  const pinnedToBottom = savedScrollTop > 0 && prevClientH > 0 && prevScrollH > prevClientH
+    && (savedScrollTop + prevClientH >= prevScrollH - 4);
+
   const allChildren = Array.from(_switchShadowBody.children || []);
   const visItems = [];
   for (const tr of allChildren) {
@@ -2893,39 +3316,61 @@ function _syncSwitchViewportToDom(forcedTab) {
     const cellLen = (tr.cells ? tr.cells.length : (tr.children ? tr.children.length : 1)) || 1;
     visItems.push({ tr, tdCost: Math.max(1, cellLen) });
   }
-  lstBody.innerHTML = '';
+
   const maxCols = 27;
   const budgetCap = typeof MAX_TOTAL_PAGE_TDS === 'number' ? MAX_TOTAL_PAGE_TDS : 8000;
-  const otherTds = document.querySelectorAll('td').length;
+  const totalPageTds = document.querySelectorAll('td').length;
+  const ownTableTds = lstBody.querySelectorAll('td').length;
+  const otherTds = Math.max(0, totalPageTds - ownTableTds);
   const maxAvailable = Math.max(0, budgetCap - otherTds);
   const rowBudget = Math.max(0, maxAvailable - 2);
   const rowHeight = 30;
   const totalFlat = visItems.length;
-  const listView = document.getElementById('list-view');
-  const scrollTop = Math.max(0, Number(listView?.scrollTop || 0), Number(typeof window !== 'undefined' ? (window.scrollY || 0) : 0));
-  let startIdx = Math.min(totalFlat, Math.max(0, Math.floor(scrollTop / rowHeight)));
+
+  let startIdx = 0;
+  let endIdx = 0;
   let usedTds = 0;
-  let endIdx = startIdx;
-  while (endIdx < totalFlat && usedTds + visItems[endIdx].tdCost <= rowBudget) {
-    usedTds += visItems[endIdx].tdCost;
-    endIdx++;
+  if (pinnedToBottom) {
+    endIdx = totalFlat;
+    startIdx = totalFlat;
+    while (startIdx > 0 && usedTds + visItems[startIdx - 1].tdCost <= rowBudget) {
+      startIdx--;
+      usedTds += visItems[startIdx].tdCost;
+    }
+  } else {
+    const anchorIdx = Math.min(totalFlat, Math.max(0, Math.floor(savedScrollTop / rowHeight)));
+    startIdx = Math.max(0, anchorIdx - 20);
+    endIdx = startIdx;
+    while (endIdx < totalFlat && usedTds + visItems[endIdx].tdCost <= rowBudget) {
+      usedTds += visItems[endIdx].tdCost;
+      endIdx++;
+    }
+    while (startIdx > 0 && usedTds + visItems[startIdx - 1].tdCost <= rowBudget) {
+      startIdx--;
+      usedTds += visItems[startIdx].tdCost;
+    }
   }
-  while (startIdx > 0 && usedTds + visItems[startIdx - 1].tdCost <= rowBudget) {
-    startIdx--;
-    usedTds += visItems[startIdx].tdCost;
-  }
+
   const htmlParts = [];
   if (startIdx > 0 && usedTds + 1 <= maxAvailable) {
-    htmlParts.push(`<tr class="virtual-spacer-top"><td colspan="${maxCols}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
+    htmlParts.push(`<tr class="virtual-spacer-top virt-spacer-top"><td colspan="${maxCols}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
     usedTds += 1;
   }
   for (let i = startIdx; i < endIdx; i++) {
     htmlParts.push(_serializeSwitchTr(visItems[i].tr));
   }
   if (endIdx < totalFlat && usedTds + 1 <= maxAvailable) {
-    htmlParts.push(`<tr class="virtual-spacer-bottom"><td colspan="${maxCols}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
+    htmlParts.push(`<tr class="virtual-spacer-bottom virt-spacer-bottom"><td colspan="${maxCols}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
   }
-  lstBody.innerHTML = htmlParts.join('');
+  _switchSyncingScroll = true;
+  try {
+    lstBody.innerHTML = htmlParts.join('');
+    if (listView) {
+      listView.scrollTop = pinnedToBottom ? (listView.scrollHeight || savedScrollTop) : savedScrollTop;
+    }
+  } finally {
+    _switchSyncingScroll = false;
+  }
 }
 
 function switchGroupExists(group) {
@@ -3629,6 +4074,13 @@ function initSwitchStatus() {
   _switchQueryAll('#lst-body tr.lst-row').forEach((row, index) => {
     row.dataset.order = String(index);
   });
+  const ethSearch = document.getElementById('eth-search');
+  if (ethSearch && !ethSearch._swInputBound && !ethSearch.getAttribute?.('oninput')) {
+    ethSearch._swInputBound = true;
+    if (typeof ethSearch.addEventListener === 'function') {
+      ethSearch.addEventListener('input', () => searchSwitches(ethSearch));
+    }
+  }
   initSwitchColumnPickers();
   applyManualReclassifications();
   const fromHash = tabFromLocation() === 'eth' ? parseSwitchHash(window.location.hash) : null;
@@ -3832,15 +4284,107 @@ function buildSwitchXlsxBytes(xlsxPayload) {
 }
 // -- END Switch Status XLSX Export --
 
-function downloadSwitchStatusXlsx() {
-  if (!SWITCH_XLSX_PAYLOAD?.rows?.length) return;
-  const bytes = buildSwitchXlsxBytes(SWITCH_XLSX_PAYLOAD);
+function _resolveSwitchStatusXlsxExportData(scope = 'all') {
+  if (typeof RefreshCoordinator !== 'undefined') {
+    if (typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) {
+      return null;
+    }
+    if (typeof RefreshCoordinator.isDomainEmptyOrNa === 'function' && RefreshCoordinator.isDomainEmptyOrNa('switch_status')) {
+      return null;
+    }
+    if (!RefreshCoordinator.getBundle('switch_status') && typeof RefreshCoordinator.hydrateTabSyncIfEmbedded === 'function') {
+      RefreshCoordinator.hydrateTabSyncIfEmbedded('eth');
+    }
+  }
+  const swBundle = typeof RefreshCoordinator !== 'undefined' ? RefreshCoordinator.getBundle('switch_status') : null;
+  const s = idx => swBundle?.strings?.[idx] ?? '';
+  let headers = [];
+  let allRows = [];
+  if (swBundle && Array.isArray(swBundle.table_rows_s) && swBundle.table_rows_s.length > 0) {
+    headers = Array.isArray(swBundle.xlsx_headers) && swBundle.xlsx_headers.length
+      ? swBundle.xlsx_headers.map(String)
+      : (Array.isArray(SWITCH_XLSX_PAYLOAD?.headers) ? SWITCH_XLSX_PAYLOAD.headers.map(String) : []);
+    allRows = swBundle.table_rows_s.map(r => Array.from(r || [], ix => String(s(ix))));
+  } else if (Array.isArray(SWITCH_XLSX_PAYLOAD?.rows) && SWITCH_XLSX_PAYLOAD.rows.length > 0) {
+    headers = Array.isArray(SWITCH_XLSX_PAYLOAD.headers) ? SWITCH_XLSX_PAYLOAD.headers.map(String) : [];
+    allRows = SWITCH_XLSX_PAYLOAD.rows.map(r => Array.from(r || [], v => String(v ?? '')));
+  }
+  if (!headers.length || !allRows.length) return null;
+
+  const normScope = scope === 'attention' || scope === 'filtered' ? scope : 'all';
+  const hnColIdx = Math.max(0, headers.indexOf('Hostname'));
+
+  let filteredRows = allRows;
+  if (normScope === 'attention') {
+    const attHosts = new Set();
+    const devs = swBundle?.devices;
+    if (devs && Number.isInteger(devs.count) && devs.count > 0) {
+      for (let i = 0; i < devs.count; i++) {
+        const hn = String(s(devs.hostname_s?.[i]) || '').trim().toLowerCase();
+        const isGood = devs.is_switch_all_good
+          ? Boolean(devs.is_switch_all_good[i])
+          : Number(devs.verdict?.[i] ?? 0) === 0;
+        if (hn && !isGood) attHosts.add(hn);
+      }
+    } else {
+      _switchQueryAll('#lst-body tr.lst-row').forEach(r => {
+        if (r.dataset.isGood !== '1') {
+          const hn = String(r.dataset.hostname || r.dataset.hn || '').trim().toLowerCase();
+          if (hn) attHosts.add(hn);
+        }
+      });
+    }
+    filteredRows = allRows.filter(r => attHosts.has(String(r[hnColIdx] ?? '').trim().toLowerCase()));
+  } else if (normScope === 'filtered') {
+    const searchEl = document.getElementById('eth-search')
+      || document.getElementById('switch-search')
+      || document.getElementById('lst-search');
+    if (searchEl && searchEl.value !== switchState.q) {
+      switchState.q = searchEl.value;
+      if (typeof applySwitchFilters === 'function') applySwitchFilters();
+    } else if (_ensureSwitchShadowBody() && typeof applySwitchFilters === 'function') {
+      applySwitchFilters();
+    }
+    const domRows = _switchQueryAll('#lst-body tr.lst-row');
+    if (domRows.length > 0) {
+      const visHosts = new Set(
+        getSwitchMatchedRows()
+          .map(r => String(r.dataset.hostname || r.dataset.hn || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      filteredRows = allRows.filter(r => visHosts.has(String(r[hnColIdx] ?? '').trim().toLowerCase()));
+    } else if (swBundle?.devices?.count) {
+      const q = String(switchState.q || '').trim().toLowerCase();
+      const fltHosts = new Set();
+      const devs = swBundle.devices;
+      for (let i = 0; i < devs.count; i++) {
+        const hn = String(s(devs.hostname_s?.[i]) || '').trim().toLowerCase();
+        const isGood = devs.is_switch_all_good
+          ? Boolean(devs.is_switch_all_good[i])
+          : Number(devs.verdict?.[i] ?? 0) === 0;
+        if (!switchState.showGood && isGood) continue;
+        if (q && !hn.includes(q)) continue;
+        if (hn) fltHosts.add(hn);
+      }
+      filteredRows = allRows.filter(r => fltHosts.has(String(r[hnColIdx] ?? '').trim().toLowerCase()));
+    }
+  }
+
+  const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const filename = `switch-status-${normScope}-${ts}.xlsx`;
+  return { headers, rows: filteredRows, filename };
+}
+
+function downloadSwitchStatusXlsx(scope = 'all') {
+  const payload = _resolveSwitchStatusXlsxExportData(scope);
+  if (!payload) return;
+  const bytes = buildSwitchXlsxBytes(payload);
   const blob = new Blob([bytes], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
   const a = Object.assign(document.createElement('a'), {
     href: URL.createObjectURL(blob),
-    download: SWITCH_XLSX_PAYLOAD.filename || 'switch-status.xlsx',
+    download: payload.filename,
   });
   document.body.appendChild(a);
   a.click();
@@ -3901,6 +4445,16 @@ function makeCtx(pfx) {
   function syncCollapseDevicesButton() {
     const btn = document.getElementById(`${pfx}-collapse-dev-btn`);
     if (!btn) return;
+    const bObj = _activeBundle();
+    if (bObj && typeof deriveDisplayPlan === 'function') {
+      const plan = deriveDisplayPlan(bObj, _currentViewSpec());
+      const measDevs = (plan.visibleGroups || []).map(g => g.dev?.hostname || '').filter(Boolean);
+      const allCollapsed = measDevs.length > 0 && measDevs.every(hn => collapsedDevs.has(hn));
+      btn.classList.toggle('collapsed-all', allCollapsed);
+      btn.setAttribute('aria-pressed', allCollapsed ? 'true' : 'false');
+      btn.textContent = allCollapsed ? 'Expand Devices' : 'Collapse Devices';
+      return;
+    }
     const grps = _visibleExpandableGroups();
     const allCollapsed = grps.length > 0 && grps.every(g => g.classList.contains('collapsed'));
     btn.classList.toggle('collapsed-all', allCollapsed);
@@ -4014,6 +4568,24 @@ function makeCtx(pfx) {
   }
 
   function toggleCollapseDevices() {
+    const bObj = _activeBundle();
+    if (bObj && typeof deriveDisplayPlan === 'function') {
+      const plan = deriveDisplayPlan(bObj, _currentViewSpec());
+      const measDevs = (plan.visibleGroups || []).map(g => g.dev?.hostname || '').filter(Boolean);
+      if (!measDevs.length) {
+        syncCollapseDevicesButton();
+        return;
+      }
+      const shouldCollapse = !measDevs.every(hn => collapsedDevs.has(hn));
+      if (shouldCollapse) {
+        measDevs.forEach(hn => collapsedDevs.add(hn));
+      } else {
+        measDevs.forEach(hn => collapsedDevs.delete(hn));
+      }
+      applyFilters();
+      syncCollapseDevicesButton();
+      return;
+    }
     const tbody = document.getElementById(pfx + '-tbody');
     if (!tbody) return;
     const grps = _visibleExpandableGroups();
@@ -4032,6 +4604,15 @@ function makeCtx(pfx) {
         r.classList.toggle('grp-hidden', shouldCollapse);
       }
     });
+    syncCollapseDevicesButton();
+  }
+
+  function toggleSingleDevice(devName) {
+    const hn = String(devName || '').trim();
+    if (!hn) return;
+    if (collapsedDevs.has(hn)) collapsedDevs.delete(hn);
+    else collapsedDevs.add(hn);
+    applyFilters();
     syncCollapseDevicesButton();
   }
 
@@ -4055,6 +4636,20 @@ function makeCtx(pfx) {
   }
 
   function applyFilters() {
+    if (typeof RefreshCoordinator !== 'undefined') {
+      if ((typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted())
+          || (typeof RefreshCoordinator.isDomainEmptyOrNa === 'function' && RefreshCoordinator.isDomainEmptyOrNa(pfx))) {
+        const tb = document.getElementById(pfx + '-tbody');
+        if (tb) tb.innerHTML = '';
+        const ri = document.getElementById(pfx + '-row-info');
+        if (ri) ri.innerHTML = '<span class="row-vis">0</span> / <span class="row-total">0</span> ports';
+        document.querySelectorAll('#panel-' + pfx + ' .dl-btn').forEach(b => { b.disabled = true; });
+        return;
+      }
+      if (!RefreshCoordinator.getBundle(pfx) && typeof RefreshCoordinator.hydrateTabSyncIfEmbedded === 'function') {
+        RefreshCoordinator.hydrateTabSyncIfEmbedded(pfx);
+      }
+    }
     const bObj = _activeBundle();
     if (bObj && typeof _v25ApplyLinkBundleFilters === 'function') {
       if (!_scrollBound) {
@@ -4062,11 +4657,13 @@ function makeCtx(pfx) {
         if (wrapEl) {
           _scrollBound = true;
           wrapEl.addEventListener('scroll', () => {
+            if (wrapEl._syncingLinkScroll) return;
             if (_activeBundle()) _v25ApplyLinkBundleFilters(pfx, _currentViewSpec(), syncGoodDevicesButton);
           });
         }
       }
       _v25ApplyLinkBundleFilters(pfx, _currentViewSpec(), syncGoodDevicesButton);
+      syncCollapseDevicesButton();
       return;
     }
     const q     = (document.getElementById(pfx + '-search')?.value || '').toLowerCase();
@@ -4250,7 +4847,58 @@ function makeCtx(pfx) {
       .replace(/\r?\n/g, ' ').replace(/"/g, '""').trim() + '"').join(',');
   }
 
+  function _emitCsvDownload(csvBody, suffix) {
+    if (!csvBody) return;
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const name = `${pfx}-${suffix}-${ts}.csv`;
+    const a = Object.assign(document.createElement('a'), {
+      href: URL.createObjectURL(new Blob([csvBody], { type: 'text/csv;charset=utf-8;' })),
+      download: name,
+    });
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  function _resolveBundleForExport() {
+    if (typeof RefreshCoordinator === 'undefined') return null;
+    if (typeof RefreshCoordinator.isAuthHalted === 'function' && RefreshCoordinator.isAuthHalted()) return null;
+    if (typeof RefreshCoordinator.isDomainEmptyOrNa === 'function' && RefreshCoordinator.isDomainEmptyOrNa(pfx)) return null;
+    let bObj = RefreshCoordinator.getBundle(pfx);
+    if (!bObj && typeof RefreshCoordinator.hydrateTabSyncIfEmbedded === 'function') {
+      RefreshCoordinator.hydrateTabSyncIfEmbedded(pfx);
+      bObj = RefreshCoordinator.getBundle(pfx);
+    }
+    return bObj || null;
+  }
+
+  function downloadAttentionCsv() {
+    const bObj = _resolveBundleForExport();
+    if (!bObj || typeof _v25BuildLinkAttentionCsv !== 'function') return;
+    _emitCsvDownload(_v25BuildLinkAttentionCsv(bObj), 'attention');
+  }
+
+  function downloadFilteredCsv() {
+    const bObj = _resolveBundleForExport();
+    if (!bObj || typeof _v25BuildLinkExportCsv !== 'function') return;
+    _emitCsvDownload(_v25BuildLinkExportCsv(bObj, 'current', _currentViewSpec()), 'filtered');
+  }
+
   function downloadCsv(problemsOnly) {
+    if (problemsOnly === 'current' || problemsOnly === 'filtered') {
+      downloadFilteredCsv();
+      return;
+    }
+    if (typeof RefreshCoordinator !== 'undefined') {
+      const bObj = _resolveBundleForExport();
+      if (!bObj || typeof _v25BuildLinkExportCsv !== 'function') return;
+      const mode = problemsOnly ? 'problems' : 'all';
+      _emitCsvDownload(
+        _v25BuildLinkExportCsv(bObj, mode, _currentViewSpec()),
+        problemsOnly ? 'problems' : 'export'
+      );
+      return;
+    }
     const meta = MONITOR_LINK_META?.[pfx];
     const hdrs = Array.isArray(meta?.export_headers) ? meta.export_headers : [];
     const rows = Array.isArray(meta?.export_rows)
@@ -4381,8 +5029,9 @@ function makeCtx(pfx) {
 
   return {
     filterBadge, toggleProblem, toggleUnused, toggleGoodDevices, toggleCollapseDevices,
-    syncCollapseDevicesButton, onShowSelectChange, applyFilters, srt: doSort,
-    downloadCsv, initCollapse, restoreSort, restoreSessionState,
+    toggleSingleDevice, syncCollapseDevicesButton, onShowSelectChange, applyFilters, srt: doSort,
+    downloadCsv, downloadAttentionCsv, downloadFilteredCsv, downloadCurrentCsv: downloadFilteredCsv,
+    initCollapse, restoreSort, restoreSessionState,
     resetToAttention, expandAllGroups, collapseAllGroups, revealMatchedGood,
     getDisplayPlan, buildExportCsvText, buildAttentionCsvText, _clearInternalState,
   };
@@ -4779,7 +5428,8 @@ function sanitizeCsvCell(val) {
   const s = String(val ?? '');
   const trimmed = s.replace(/^[\s]+/, '');
   let safe = s;
-  if (s !== '-' && trimmed.length > 0 && ('=+-@\t\r'.includes(trimmed[0]) || s[0] === '\t' || s[0] === '\r')) {
+  const isNegativeNumericOrTemp = /^-\d+(?:\.\d+)?(?:\s*[Cc])?$/.test(trimmed);
+  if (s !== '-' && !isNegativeNumericOrTemp && trimmed.length > 0 && ('=+-@\t\r'.includes(trimmed[0]) || s[0] === '\t' || s[0] === '\r')) {
     safe = "'" + s;
   }
   return '"' + safe.replace(/\r?\n/g, ' ').replace(/"/g, '""') + '"';
@@ -4801,7 +5451,9 @@ function _buildPortCellsFromBundle(bObj, pIdx) {
 
   function valForHeader(h) {
     if (h === 'Hostname') return hn;
-    if (h === 'Transceiver Temp') return s(ports.temp_s[pIdx]);
+    if (h === 'Transceiver Temp') return s(ports.temp_s[pIdx]) || '-';
+    if (h === 'PN') return (ports.pn_s ? s(ports.pn_s[pIdx]) : '') || '-';
+    if (h === 'FW') return (ports.fw_s ? s(ports.fw_s[pIdx]) : '') || '-';
     if (h === 'Interface') return s(ports.port_s[pIdx]);
     if (h === 'Oper-Status' || h === 'State') return s(ports.oper_s[pIdx]);
     if (h === 'Signal') return s(ports.signal_s[pIdx]);
@@ -4814,11 +5466,15 @@ function _buildPortCellsFromBundle(bObj, pIdx) {
     return '-';
   }
 
-  const frontCells = frontHdrs.map(valForHeader);
+  const frontCells = frontHdrs.map(h => {
+    const value = valForHeader(h);
+    return h === 'Time' ? value.replace(/^(\d\d:\d\d:\d\d)\.\d+$/, '$1') : value;
+  });
   const displayCells = frontCells.concat(deltaVals);
   let dCursor = 0;
   const exportCells = exportHdrs.map(h => {
-    if (h === 'Hostname' || h === 'Transceiver Temp' || h === 'Interface' || h === 'Oper-Status'
+    if (h === 'Hostname' || h === 'Transceiver Temp' || h === 'PN' || h === 'FW'
+        || h === 'Interface' || h === 'Oper-Status'
         || h === 'State' || h === 'Signal' || h === 'Effective-BER' || h === 'Effective-Error'
         || h === 'Carrier-Transitions' || h === 'Carrier-Down-Count' || h === 'Link-Downed'
         || h === 'UFM_Unhealthy' || h === 'UFM_Condition' || congMap.has(h)) {
@@ -4842,7 +5498,7 @@ function _portReasonChipTags(rb, ufmUnh) {
 
 function deriveDisplayPlan(bObj, spec) {
   if (!bObj || !bObj.devices || !bObj.ports) {
-    return { matchedPorts: [], visibleGroups: [], unverifiedDevices: [], hiddenGoodHitCount: 0, hiddenAttentionCount: 0, totalPorts: 0 };
+    return { matchedPorts: [], visibleGroups: [], unverifiedDevices: [], orderedEntities: [], hiddenGoodHitCount: 0, hiddenAttentionCount: 0, totalPorts: 0 };
   }
   const s = idx => bObj.strings[idx] || '';
   const devs = bObj.devices;
@@ -4857,6 +5513,25 @@ function deriveDisplayPlan(bObj, spec) {
   const badge = spec.badge || null;
   const scol = Number.isInteger(spec.scol) ? spec.scol : -1;
   const sdir = spec.sdir === -1 ? -1 : 1;
+
+  const frontHdrs = bObj.headers?.front_headers || [];
+  const diffHdrs = bObj.headers?.diff_headers || [];
+  const sortHdrName = scol >= 0 ? (scol < frontHdrs.length ? frontHdrs[scol] : (diffHdrs[scol - frontHdrs.length] || '')) : '';
+  const isNumericSortCol = scol > 0 && (
+    sortHdrName === 'Transceiver Temp'
+    || sortHdrName === 'Effective-BER'
+    || sortHdrName === 'Effective-Error'
+    || sortHdrName === 'Carrier-Transitions'
+    || sortHdrName === 'Carrier-Down-Count'
+    || sortHdrName === 'Link-Downed'
+    || sortHdrName === 'ECN-Marked'
+    || sortHdrName === 'PFC-Receive'
+    || sortHdrName === 'PFC-Send'
+    || sortHdrName === 'QP1-Drops'
+    || sortHdrName === 'QP1-Drops-Receive'
+    || sortHdrName === 'QP1-Drops-Transmit'
+    || /^\d+[hd]\s+/.test(sortHdrName)
+  );
 
   const devOrder = [];
   for (let d = 0; d < devs.count; d++) {
@@ -4884,12 +5559,16 @@ function deriveDisplayPlan(bObj, spec) {
   const matchedPorts = [];
   const visibleGroups = [];
   const unverifiedDevices = [];
+  const orderedEntities = [];
   let hiddenGoodDevs = 0;
   let hiddenAttentionCount = 0;
 
   for (const dev of devOrder) {
     if (dev.isUnverified) {
-      if (!q || dev.hostname.toLowerCase().includes(q)) unverifiedDevices.push(dev);
+      if (!q || dev.hostname.toLowerCase().includes(q)) {
+        unverifiedDevices.push(dev);
+        orderedEntities.push({ kind: 'unverified', dev });
+      }
       continue;
     }
     const devPortsMatched = [];
@@ -4923,15 +5602,19 @@ function deriveDisplayPlan(bObj, spec) {
       }
 
       if (isAttention) {
-        const chipTags = _portReasonChipTags(rb, ufmUnh);
-        const nonChipWarn = (rb & ((1 << 9) | (1 << 10) | (1 << 11) | (1 << 14) | (1 << 15))) !== 0;
         let passProb = false;
-        if (isUnused) {
-          passProb = isDefaultProbs || showUnused || chipTags.some(t => activeProbs.has(t));
-        } else if (chipTags.length > 0) {
-          passProb = chipTags.some(t => activeProbs.has(t));
-        } else if (nonChipWarn) {
-          passProb = activeProbs.size > 0;
+        if (isDefaultProbs) {
+          passProb = true;
+        } else {
+          const chipTags = _portReasonChipTags(rb, ufmUnh);
+          const nonChipWarn = (rb & ((1 << 9) | (1 << 10) | (1 << 11) | (1 << 14) | (1 << 15))) !== 0;
+          if (isUnused) {
+            passProb = showUnused || chipTags.some(t => activeProbs.has(t));
+          } else if (chipTags.length > 0) {
+            passProb = chipTags.some(t => activeProbs.has(t));
+          } else if (nonChipWarn) {
+            passProb = activeProbs.size > 0;
+          }
         }
         if (passProb) {
           devPortsMatched.push(pIdx);
@@ -4954,19 +5637,45 @@ function deriveDisplayPlan(bObj, spec) {
     if (devGoodSearchHit && devPortsMatched.length === 0) hiddenGoodDevs++;
 
     if (devPortsMatched.length > 0 || (dev.isAllGood && showGoodDevices && (!q || dev.hostname.toLowerCase().includes(q)))) {
+      const sortMeta = scol > 0 ? new Map() : null;
+      if (sortMeta) {
+        for (const pIdx of devPortsMatched) {
+          const rawVal = String(_buildPortCellsFromBundle(bObj, pIdx).displayCells[scol] ?? '').trim();
+          const low = rawVal.toLowerCase();
+          const missing = rawVal === '' || rawVal === '-' || low === 'n/a' || low === 'na';
+          let numVal = NaN;
+          if (!missing && isNumericSortCol) {
+            const stripped = sortHdrName === 'Transceiver Temp'
+              ? rawVal.replace(/[\sCc]+$/g, '')
+              : rawVal;
+            numVal = Number(stripped);
+          }
+          sortMeta.set(pIdx, { rawVal, missing, numVal });
+        }
+      }
       devPortsMatched.sort((ia, ib) => {
-        if (scol > 0) {
-          const ca = _buildPortCellsFromBundle(bObj, ia).displayCells[scol] || '';
-          const cb = _buildPortCellsFromBundle(bObj, ib).displayCells[scol] || '';
-          const c = naturalCompare(ca, cb) * sdir;
-          if (c) return c;
+        if (sortMeta) {
+          const ma = sortMeta.get(ia);
+          const mb = sortMeta.get(ib);
+          if (ma.missing !== mb.missing) return ma.missing ? 1 : -1;
+          if (!ma.missing) {
+            if (isNumericSortCol && Number.isFinite(ma.numVal) && Number.isFinite(mb.numVal)) {
+              const diff = (ma.numVal - mb.numVal) * sdir;
+              if (diff) return diff;
+            } else {
+              const cmp = ma.rawVal.localeCompare(mb.rawVal, undefined, { numeric: true }) * sdir;
+              if (cmp) return cmp;
+            }
+          }
         }
         const pa = s(ports.port_s[ia]), pb = s(ports.port_s[ib]);
         const nc = naturalCompare(pa, pb);
         if (nc) return nc;
         return ports.orig_idx[ia] - ports.orig_idx[ib];
       });
-      visibleGroups.push({ dev, portIndices: devPortsMatched });
+      const grpEntry = { dev, portIndices: devPortsMatched };
+      visibleGroups.push(grpEntry);
+      orderedEntities.push({ kind: 'grp', grp: grpEntry });
       for (const pIdx of devPortsMatched) {
         const portName = s(ports.port_s[pIdx]);
         matchedPorts.push({
@@ -4985,19 +5694,22 @@ function deriveDisplayPlan(bObj, spec) {
     matchedPorts,
     visibleGroups,
     unverifiedDevices,
+    orderedEntities,
     hiddenGoodHitCount: hiddenGoodDevs,
     hiddenAttentionCount,
     totalPorts: ports.count,
   };
 }
 
-function _ensurePanelBanner(panelEl, bannerId) {
+function _ensurePanelBanner(panelEl, bannerId, extraClass = '') {
   let el = document.getElementById(bannerId);
   if (!el && panelEl) {
     el = document.createElement('div');
     el.setAttribute('id', bannerId);
-    el.className = 'v25-filter-banner hidden';
+    el.className = `v25-filter-banner ${extraClass} hidden`.replace(/\s+/g, ' ').trim();
     panelEl.appendChild(el);
+  } else if (el && extraClass) {
+    extraClass.split(/\s+/).filter(Boolean).forEach(cls => el.classList.add(cls));
   }
   return el;
 }
@@ -5013,16 +5725,42 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
   const frontHdrs = bObj.headers?.front_headers || [];
   const diffHdrs = bObj.headers?.diff_headers || [];
   const colCount = Math.max(1, frontHdrs.length + diffHdrs.length);
-  if (tbl.tHead && frontHdrs.length > 0 && diffHdrs.length === 0) {
-    const curThs = tbl.tHead.querySelectorAll('th').length;
-    if (curThs !== colCount) {
-      tbl.tHead.innerHTML = '<tr>' + frontHdrs.map(
-        (h, idx) => `<th class="sc th-lm-basic" data-sort-kind="text" aria-sort="none" onclick="srt(this,${idx})">${escapeHtml(h)}</th>`
-      ).join('') + '</tr>';
+  if (tbl.tHead && frontHdrs.length > 0) {
+    const firstTr = tbl.tHead.rows?.[0] || tbl.tHead.querySelector('tr');
+    const curFrontNames = firstTr
+      ? Array.from(firstTr.querySelectorAll('th.sc')).map(th => (th.textContent || '').trim())
+      : [];
+    if (diffHdrs.length === 0) {
+      const curThs = tbl.tHead.querySelectorAll('th').length;
+      if (curThs !== colCount || curFrontNames.join('|') !== frontHdrs.join('|')) {
+        tbl.tHead.innerHTML = '<tr>' + frontHdrs.map((h, idx) => {
+          const isSorted = spec.scol === idx;
+          const sortCls = isSorted ? (spec.sdir === 1 ? ' sa' : ' sd') : '';
+          const ariaSort = isSorted ? (spec.sdir === 1 ? 'ascending' : 'descending') : 'none';
+          return `<th class="sc th-lm-basic${sortCls}" data-sort-kind="text" aria-sort="${ariaSort}" onclick="srt(this,${idx})">${escapeHtml(h)}</th>`;
+        }).join('') + '</tr>';
+      }
+    } else if (curFrontNames.join('|') !== frontHdrs.join('|')) {
+      const existingDiffGroupHtml = firstTr
+        ? Array.from(firstTr.querySelectorAll('th.diff-th')).map(th => th.outerHTML || `<th class="diff-th th-lm-hist">${escapeHtml(th.textContent || '')}</th>`).join('')
+        : '';
+      const secondTr = tbl.tHead.rows?.[1];
+      const subRowHtml = secondTr
+        ? (secondTr.outerHTML || `<tr>${diffHdrs.map(dh => `<th class="diff-sub">${escapeHtml(dh)}</th>`).join('')}</tr>`)
+        : `<tr>${diffHdrs.map(dh => `<th class="diff-sub">${escapeHtml(dh)}</th>`).join('')}</tr>`;
+      const frontRowHtml = frontHdrs.map((h, idx) => {
+        const isSorted = spec.scol === idx;
+        const sortCls = isSorted ? (spec.sdir === 1 ? ' sa' : ' sd') : '';
+        const ariaSort = isSorted ? (spec.sdir === 1 ? 'ascending' : 'descending') : 'none';
+        return `<th rowspan="2" class="sc th-lm-basic${sortCls}" data-sort-kind="text" aria-sort="${ariaSort}" onclick="srt(this,${idx})">${escapeHtml(h)}</th>`;
+      }).join('');
+      const fallbackDiffGroup = existingDiffGroupHtml || `<th class="diff-th th-lm-hist" colspan="${diffHdrs.length}">History Deltas</th>`;
+      tbl.tHead.innerHTML = `<tr>${frontRowHtml}${fallbackDiffGroup}</tr>${subRowHtml}`;
     }
   }
 
-  const cacheKey = `${pfx}|${spec.query}|${Array.from(spec.activeProbs).sort().join(',')}|${spec.showUnused}|${spec.showGoodDevices}|${spec.showMode}|${spec.badge}|${spec.scol}|${spec.sdir}`;
+  const shaPart = bObj._bundleSha || '';
+  const cacheKey = `${pfx}|${shaPart}|${spec.query}|${Array.from(spec.activeProbs).sort().join(',')}|${spec.showUnused}|${spec.showGoodDevices}|${spec.showMode}|${spec.badge}|${spec.scol}|${spec.sdir}`;
   let plan = RefreshCoordinator._getSearchCache(cacheKey);
   if (!plan) {
     plan = deriveDisplayPlan(bObj, spec);
@@ -5033,22 +5771,26 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
     syncGoodBtnFn(Number(bObj.summary?.good_devices || 0));
   }
 
-  const customBanner = _ensurePanelBanner(panel, pfx + '-custom-filter-banner');
+  const customBanner = _ensurePanelBanner(panel, pfx + '-custom-filter-banner', 'custom-filter-banner');
   if (customBanner) {
     if (plan.hiddenAttentionCount > 0) {
       customBanner.classList.remove('hidden');
-      customBanner.textContent = `Custom filter active - Hiding ${plan.hiddenAttentionCount} attention items - [Reset to Default Attention]`;
+      customBanner.innerHTML =
+        `<span>Custom filter active - Hiding ${plan.hiddenAttentionCount} attention items - </span>` +
+        `<button type="button" class="v25-banner-btn" onclick="${pfx}.resetToAttention()">Reset to Default Attention</button>`;
     } else {
       customBanner.classList.add('hidden');
       customBanner.textContent = '';
     }
   }
 
-  const hiddenGoodBanner = _ensurePanelBanner(panel, pfx + '-hidden-good-banner');
+  const hiddenGoodBanner = _ensurePanelBanner(panel, pfx + '-hidden-good-banner', 'hidden-good-banner');
   if (hiddenGoodBanner) {
     if (spec.query && plan.matchedPorts.length === 0 && plan.hiddenGoodHitCount > 0) {
       hiddenGoodBanner.classList.remove('hidden');
-      hiddenGoodBanner.textContent = `0 attention items matched "${spec.query}" - ${plan.hiddenGoodHitCount} healthy device(s) matched in hidden Good - [Reveal Matched Good]`;
+      hiddenGoodBanner.innerHTML =
+        `<span>0 attention items matched "${escapeHtml(spec.query)}" - ${plan.hiddenGoodHitCount} healthy device(s) matched in hidden Good - </span>` +
+        `<button type="button" class="v25-banner-btn" onclick="${pfx}.revealMatchedGood()">Reveal Matched Good</button>`;
     } else {
       hiddenGoodBanner.classList.add('hidden');
       hiddenGoodBanner.textContent = '';
@@ -5057,52 +5799,72 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
 
   const flatItems = [];
   let prevEnv = null;
-  for (const unv of plan.unverifiedDevices) {
-    if (unv.env !== prevEnv) {
-      flatItems.push({ kind: 'env', env: unv.env, tdCost: 1 });
-      prevEnv = unv.env;
+  const entities = plan.orderedEntities || [
+    ...plan.visibleGroups.map(grp => ({ kind: 'grp', grp })),
+    ...plan.unverifiedDevices.map(dev => ({ kind: 'unverified', dev })),
+  ];
+  for (const ent of entities) {
+    const dev = ent.kind === 'unverified' ? ent.dev : ent.grp.dev;
+    if (dev.env !== prevEnv) {
+      flatItems.push({ kind: 'env', env: dev.env, tdCost: 1 });
+      prevEnv = dev.env;
     }
-    flatItems.push({ kind: 'unverified', dev: unv, tdCost: 1 });
-  }
-  for (const grp of plan.visibleGroups) {
-    if (grp.dev.env !== prevEnv) {
-      flatItems.push({ kind: 'env', env: grp.dev.env, tdCost: 1 });
-      prevEnv = grp.dev.env;
-    }
-    const isCollapsed = spec.collapsedDevs?.has(grp.dev.hostname);
-    flatItems.push({ kind: 'grp', dev: grp.dev, collapsed: isCollapsed, tdCost: 1 });
-    if (!isCollapsed) {
-      for (const pIdx of grp.portIndices) {
-        flatItems.push({ kind: 'port', dev: grp.dev, pIdx, tdCost: colCount });
+    if (ent.kind === 'unverified') {
+      flatItems.push({ kind: 'unverified', dev, tdCost: 1 });
+    } else {
+      const isCollapsed = Boolean(spec.collapsedDevs?.has(dev.hostname));
+      flatItems.push({ kind: 'grp', dev, collapsed: isCollapsed, tdCost: 1 });
+      if (!isCollapsed) {
+        for (const pIdx of ent.grp.portIndices) {
+          flatItems.push({ kind: 'port', dev, pIdx, tdCost: colCount });
+        }
       }
     }
   }
 
-  tbody.innerHTML = '';
-  const otherTds = document.querySelectorAll('td').length;
-  const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
   const wrapEl = document.getElementById(pfx + '-wrap');
-  const scrollTop = Math.max(0, Number(wrapEl?.scrollTop || 0));
-  const rowHeight = 28;
-  const totalFlat = flatItems.length;
-  let startIdx = Math.min(totalFlat, Math.max(0, Math.floor(scrollTop / rowHeight)));
+  const savedScrollTop = Math.max(0, Number(wrapEl?.scrollTop || 0));
+  const prevClientH = Number(wrapEl?.clientHeight || 0);
+  const prevScrollH = Number(wrapEl?.scrollHeight || 0);
+  const pinnedToBottom = savedScrollTop > 0 && prevClientH > 0 && prevScrollH > prevClientH
+    && (savedScrollTop + prevClientH >= prevScrollH - 4);
 
+  const totalPageTds = document.querySelectorAll('td').length;
+  const ownTableTds = tbody.querySelectorAll('td').length;
+  const otherTds = Math.max(0, totalPageTds - ownTableTds);
+  const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
   const reserveSpacerTds = 2;
   const rowBudget = Math.max(0, maxAvailable - reserveSpacerTds);
+  const rowHeight = 28;
+  const totalFlat = flatItems.length;
+
+  let startIdx = 0;
+  let endIdx = 0;
   let usedTds = 0;
-  let endIdx = startIdx;
-  while (endIdx < totalFlat && usedTds + flatItems[endIdx].tdCost <= rowBudget) {
-    usedTds += flatItems[endIdx].tdCost;
-    endIdx++;
-  }
-  while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
-    startIdx--;
-    usedTds += flatItems[startIdx].tdCost;
+  if (pinnedToBottom) {
+    endIdx = totalFlat;
+    startIdx = totalFlat;
+    while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
+      startIdx--;
+      usedTds += flatItems[startIdx].tdCost;
+    }
+  } else {
+    const anchorIdx = Math.min(totalFlat, Math.max(0, Math.floor(savedScrollTop / rowHeight)));
+    startIdx = Math.max(0, anchorIdx - 20);
+    endIdx = startIdx;
+    while (endIdx < totalFlat && usedTds + flatItems[endIdx].tdCost <= rowBudget) {
+      usedTds += flatItems[endIdx].tdCost;
+      endIdx++;
+    }
+    while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
+      startIdx--;
+      usedTds += flatItems[startIdx].tdCost;
+    }
   }
 
   const htmlRows = [];
   if (startIdx > 0 && usedTds + 1 <= maxAvailable) {
-    htmlRows.push(`<tr class="virtual-spacer-top"><td colspan="${colCount}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
+    htmlRows.push(`<tr class="virtual-spacer-top virt-spacer-top"><td colspan="${colCount}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
     usedTds += 1;
   }
   for (let i = startIdx; i < endIdx; i++) {
@@ -5119,7 +5881,7 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
     } else if (it.kind === 'grp') {
       const cls = it.collapsed ? 'grp collapsed' : 'grp';
       htmlRows.push(
-        `<tr class="${cls}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-sort-value="${escapeHtml(it.dev.hostname)}">` +
+        `<tr class="${cls}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-sort-value="${escapeHtml(it.dev.hostname)}" onclick="${pfx}.toggleSingleDevice(this.dataset.dev)">` +
         `<td colspan="${colCount}"><span class="grp-title">${escapeHtml(it.dev.hostname)}</span> ` +
         `<span class="grp-pill">Problems: ${it.dev.probCnt} | Warnings: ${it.dev.warnCnt}</span></td></tr>`
       );
@@ -5135,18 +5897,28 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
     }
   }
   if (endIdx < totalFlat && usedTds + 1 <= maxAvailable) {
-    htmlRows.push(`<tr class="virtual-spacer-bottom"><td colspan="${colCount}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
+    htmlRows.push(`<tr class="virtual-spacer-bottom virt-spacer-bottom"><td colspan="${colCount}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
   }
-  tbody.innerHTML = htmlRows.join('');
+  if (wrapEl) wrapEl._syncingLinkScroll = true;
+  try {
+    tbody.innerHTML = htmlRows.join('');
+    if (wrapEl) {
+      wrapEl.scrollTop = pinnedToBottom ? (wrapEl.scrollHeight || savedScrollTop) : savedScrollTop;
+    }
+  } finally {
+    if (wrapEl) wrapEl._syncingLinkScroll = false;
+  }
 
   const rowInfo = document.getElementById(pfx + '-row-info');
   if (rowInfo) {
     rowInfo.innerHTML = `<span class="row-vis">${plan.matchedPorts.length}</span> / <span class="row-total">${plan.totalPorts}</span> ports`;
   }
+  document.querySelectorAll('#panel-' + pfx + ' .dl-btn').forEach(b => { b.disabled = false; });
 }
 
 function _v25BuildLinkAttentionCsv(bObj) {
-  const cacheKey = `attn:${bObj.domain}:${bObj.ports?.count || 0}:${bObj.devices?.count || 0}`;
+  const shaKey = bObj._bundleSha || (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.getDomainSha === 'function' ? (RefreshCoordinator.getDomainSha(bObj.domain) || '') : '');
+  const cacheKey = `attn:${bObj.domain}:${shaKey}:${bObj.ports?.count || 0}:${bObj.devices?.count || 0}`;
   const cached = RefreshCoordinator._getExportCache(cacheKey);
   if (cached) return cached;
 
@@ -5191,7 +5963,7 @@ function _v25BuildLinkAttentionCsv(bObj) {
       const sev = ports.severity[pIdx];
       const rb = ports.reason_bits[pIdx];
       const isUnused = ports.is_unused[pIdx] === 1;
-      const optEv = s(ports.optical_ev_s[pIdx]);
+      const optEv = s(ports.optical_ev_s[pIdx]) || '-';
       const built = _buildPortCellsFromBundle(bObj, pIdx);
       const row = [
         'port_attention',
@@ -5211,7 +5983,7 @@ function _v25BuildLinkAttentionCsv(bObj) {
         if (h === 'Hostname') return dev.hostname;
         return '-';
       });
-      const row = ['device_unverified', 'Unverified', '-', 'UNVERIFIED_ZERO_PORT', '', ...bizCells];
+      const row = ['device_unverified', 'Unverified', '-', 'UNVERIFIED_ZERO_PORT', '-', ...bizCells];
       lines.push(row.map(sanitizeCsvCell).join(','));
     }
   }
@@ -5314,21 +6086,42 @@ function getTopologyDisplayPlan(prefix) {
   return { matchedRows, hiddenLooseHitCount, hiddenMatchingHitCount, headers: bObj.headers || [] };
 }
 
+function _revealTopologyMatchedGood(prefix) {
+  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
+  set.add('loose_matching');
+  set.add('matching');
+  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
+  if (panel) {
+    panel.querySelectorAll('.topo-loose-chip, .topo-matching').forEach(btn => {
+      btn.setAttribute('aria-pressed', 'true');
+      btn.classList.add('showing');
+    });
+  }
+  _filterTopologyWithBundleV25(prefix);
+}
+
 function _filterTopologyWithBundleV25(prefix) {
   const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  if (typeof RefreshCoordinator !== 'undefined' && (RefreshCoordinator.isAuthHalted() || RefreshCoordinator.isDomainEmptyOrNa(dom))) {
+    const panelEmpty = document.getElementById('panel-' + prefix.split('-')[0]);
+    if (panelEmpty) panelEmpty.querySelectorAll('tbody').forEach(tb => { tb.innerHTML = ''; });
+    return true;
+  }
   const bObj = RefreshCoordinator.getBundle(dom);
   if (!bObj || !bObj.rows) return false;
   const panel = document.getElementById('panel-' + prefix.split('-')[0]);
   if (!panel) return false;
 
   const plan = getTopologyDisplayPlan(prefix);
-  const banner = _ensurePanelBanner(panel, prefix + '-hidden-hit-banner');
+  const banner = _ensurePanelBanner(panel, prefix + '-hidden-hit-banner', 'hidden-good-banner v25-hidden-good-banner');
   const q = String(document.getElementById(prefix + '-search')?.value || '').trim();
   if (banner) {
     const hiddenTotal = plan.hiddenLooseHitCount + plan.hiddenMatchingHitCount;
     if (q && hiddenTotal > 0) {
       banner.classList.remove('hidden');
-      banner.textContent = `${hiddenTotal} verified link(s) matched "${q}" in collapsed categories - [Reveal Matched Good]`;
+      banner.innerHTML =
+        `<span>${hiddenTotal} verified link(s) matched "${escapeHtml(q)}" in collapsed categories - </span>` +
+        `<button type="button" class="v25-banner-btn" onclick="_revealTopologyMatchedGood('${prefix}')">Reveal Matched Good</button>`;
     } else {
       banner.classList.add('hidden');
       banner.textContent = '';
@@ -5338,7 +6131,6 @@ function _filterTopologyWithBundleV25(prefix) {
   const tbodies = Array.from(panel.querySelectorAll('tbody')).filter(
     tb => !tb.dataset.bundleDomain || tb.dataset.bundleDomain === dom
   );
-  tbodies.forEach(tb => { tb.innerHTML = ''; });
   const hdrs = plan.headers;
   const colCount = Math.max(1, hdrs.length);
   panel.querySelectorAll('table.topo-tbl').forEach(tbl => {
@@ -5352,8 +6144,24 @@ function _filterTopologyWithBundleV25(prefix) {
   const wrapEl = targetTb.closest?.('.topo-table-wrap') || panel.querySelector?.('.topo-table-wrap') || null;
   if (wrapEl && !wrapEl._v25TopoScrollBound && typeof wrapEl.addEventListener === 'function') {
     wrapEl._v25TopoScrollBound = true;
-    wrapEl.addEventListener('scroll', () => _filterTopologyWithBundleV25(prefix));
+    wrapEl.addEventListener('scroll', () => {
+      if (wrapEl._syncingTopoScroll) return;
+      _filterTopologyWithBundleV25(prefix);
+    });
   }
+
+  const savedScrollTop = Math.max(0, Number(wrapEl?.scrollTop || 0));
+  const prevClientH = Number(wrapEl?.clientHeight || 0);
+  const prevScrollH = Number(wrapEl?.scrollHeight || 0);
+  const pinnedToBottom = savedScrollTop > 0 && prevClientH > 0 && prevScrollH > prevClientH
+    && (savedScrollTop + prevClientH >= prevScrollH - 4);
+
+  const totalPageTds = document.querySelectorAll('td').length;
+  const ownTableTds = tbodies.reduce((acc, tb) => acc + tb.querySelectorAll('td').length, 0);
+  const otherTds = Math.max(0, totalPageTds - ownTableTds);
+  const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
+  const reserveSpacerTds = 2;
+  const rowBudget = Math.max(0, maxAvailable - reserveSpacerTds);
 
   const flatItems = [];
   let prevCat = null;
@@ -5365,28 +6173,35 @@ function _filterTopologyWithBundleV25(prefix) {
     flatItems.push({ kind: 'row', row: r, tdCost: colCount });
   }
 
-  const otherTds = document.querySelectorAll('td').length;
-  const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
-  const reserveSpacerTds = 2;
-  const rowBudget = Math.max(0, maxAvailable - reserveSpacerTds);
   const rowHeight = 28;
   const totalFlat = flatItems.length;
-  const scrollTop = Math.max(0, Number(wrapEl?.scrollTop || 0));
-  let startIdx = Math.min(totalFlat, Math.max(0, Math.floor(scrollTop / rowHeight)));
+  let startIdx = 0;
+  let endIdx = 0;
   let usedTds = 0;
-  let endIdx = startIdx;
-  while (endIdx < totalFlat && usedTds + flatItems[endIdx].tdCost <= rowBudget) {
-    usedTds += flatItems[endIdx].tdCost;
-    endIdx++;
-  }
-  while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
-    startIdx--;
-    usedTds += flatItems[startIdx].tdCost;
+  if (pinnedToBottom) {
+    endIdx = totalFlat;
+    startIdx = totalFlat;
+    while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
+      startIdx--;
+      usedTds += flatItems[startIdx].tdCost;
+    }
+  } else {
+    const anchorIdx = Math.min(totalFlat, Math.max(0, Math.floor(savedScrollTop / rowHeight)));
+    startIdx = Math.max(0, anchorIdx - 20);
+    endIdx = startIdx;
+    while (endIdx < totalFlat && usedTds + flatItems[endIdx].tdCost <= rowBudget) {
+      usedTds += flatItems[endIdx].tdCost;
+      endIdx++;
+    }
+    while (startIdx > 0 && usedTds + flatItems[startIdx - 1].tdCost <= rowBudget) {
+      startIdx--;
+      usedTds += flatItems[startIdx].tdCost;
+    }
   }
 
   const htmlRows = [];
   if (startIdx > 0 && usedTds + 1 <= maxAvailable) {
-    htmlRows.push(`<tr class="virtual-spacer-top"><td colspan="${colCount}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
+    htmlRows.push(`<tr class="virtual-spacer-top virt-spacer-top"><td colspan="${colCount}" style="height:${startIdx * rowHeight}px;padding:0;border:0"></td></tr>`);
     usedTds += 1;
   }
   for (let i = startIdx; i < endIdx; i++) {
@@ -5403,9 +6218,18 @@ function _filterTopologyWithBundleV25(prefix) {
     }
   }
   if (endIdx < totalFlat && usedTds + 1 <= maxAvailable) {
-    htmlRows.push(`<tr class="virtual-spacer-bottom"><td colspan="${colCount}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
+    htmlRows.push(`<tr class="virtual-spacer-bottom virt-spacer-bottom"><td colspan="${colCount}" style="height:${(totalFlat - endIdx) * rowHeight}px;padding:0;border:0"></td></tr>`);
   }
-  targetTb.innerHTML = htmlRows.join('');
+  if (wrapEl) wrapEl._syncingTopoScroll = true;
+  try {
+    for (let k = 1; k < tbodies.length; k++) tbodies[k].innerHTML = '';
+    targetTb.innerHTML = htmlRows.join('');
+    if (wrapEl) {
+      wrapEl.scrollTop = pinnedToBottom ? (wrapEl.scrollHeight || savedScrollTop) : savedScrollTop;
+    }
+  } finally {
+    if (wrapEl) wrapEl._syncingTopoScroll = false;
+  }
   const infoEl = document.getElementById(prefix + '-row-info');
   if (infoEl) infoEl.textContent = `${plan.matchedRows.length} / ${plan.totalRows ?? plan.matchedRows.length} rows`;
   return true;
@@ -5572,6 +6396,8 @@ const RefreshCoordinator = (() => {
   let currentIdentity = null;
   let currentPrincipal = null;
   let authHalted = false;
+  let sessionEpoch = 0, pollSeq = 0;
+  const installSeq = new Map();
   const decodedBundles = new Map();
   const domainShaMap = new Map();
   const staleDomains = new Set();
@@ -5613,6 +6439,7 @@ const RefreshCoordinator = (() => {
   }
 
   function _hydrateFromEmbeddedSync(dom) {
+    if (isDomainEmptyOrNa(dom)) return false;
     if (decodedBundles.has(dom) && !staleDomains.has(dom)) return true;
     const tag = document.getElementById('bundle-' + dom);
     if (!tag || !tag.textContent.trim()) return false;
@@ -5625,6 +6452,7 @@ const RefreshCoordinator = (() => {
       decodedBundles.set(dom, obj);
       if (tagSha) domainShaMap.set(dom, tagSha);
       staleDomains.delete(dom);
+      syncExportControls(dom, true);
       return true;
     } catch (_e) {
       return false;
@@ -5637,87 +6465,129 @@ const RefreshCoordinator = (() => {
     return _hydrateFromEmbeddedSync(dom);
   }
 
-  function purgeAllState() {
-    for (const ctrl of Array.from(inFlightControllers)) {
-      try { ctrl.abort(); } catch (_e) {}
+  function isDomainEmptyOrNa(dom) {
+    const info = currentSummary?.domains?.[dom];
+    return authHalted || info?.state === 'empty' || info?.state === 'not_applicable';
+  }
+
+  function syncExportControls(dom, enabled) {
+    const tab = dom === 'switch_status' ? 'eth' : dom;
+    document.querySelectorAll('#panel-' + tab + ' .dl-btn').forEach(btn => {
+      btn.disabled = !enabled || authHalted;
+    });
+  }
+
+  function discardDomain(dom) {
+    decodedBundles.delete(dom);
+    domainShaMap.delete(dom);
+    staleDomains.add(dom);
+    installSeq.set(dom, (installSeq.get(dom) || 0) + 1);
+    syncExportControls(dom, false);
+    if (dom === 'switch_status') {
+      _clearSwitchShadowBody();
+      SWITCH_XLSX_PAYLOAD.rows = [];
+      const body = document.getElementById('lst-body');
+      if (body) body.innerHTML = '';
     }
+    const tab = Object.keys(_TAB_TO_BUNDLE_DOMAIN).find(key => _TAB_TO_BUNDLE_DOMAIN[key] === dom);
+    if (tab) document.querySelectorAll('#panel-' + tab + ' tbody').forEach(tb => { tb.innerHTML = ''; });
+    if (['spx', 'ibl', 'nvl'].includes(dom)) {
+      const body = document.getElementById(dom + '-tbody');
+      if (body) body.innerHTML = '';
+      delete MONITOR_LINK_META[dom];
+    }
+  }
+
+  function purgeAllState() {
+    for (const ctrl of inFlightControllers) ctrl.abort();
     inFlightControllers.clear();
     decodedBundles.clear();
     domainShaMap.clear();
     staleDomains.clear();
+    installSeq.clear();
     searchCache.clear();
     exportCache.clear();
-    if (typeof _clearSwitchShadowBody === 'function') _clearSwitchShadowBody();
-    Array.from(document.querySelectorAll('script[type="application/x-mdb1-base64"]')).forEach(el => {
+    _clearSwitchShadowBody();
+    SWITCH_XLSX_PAYLOAD.rows = [];
+    Object.keys(MONITOR_LINK_META).forEach(k => { delete MONITOR_LINK_META[k]; });
+    document.querySelectorAll('script[type="application/x-mdb1-base64"]').forEach(el => {
       el.textContent = '';
     });
-    Array.from(document.querySelectorAll('tbody')).forEach(tb => { tb.innerHTML = ''; });
-    Array.from(document.querySelectorAll('td')).forEach(td => {
-      if (td.parentNode) td.parentNode.removeChild(td);
-    });
-  }
-
-  function _updateObservedMetaInPlace(sumDoc) {
-    if (!sumDoc?.domains) return;
-    for (const dom of ['spx', 'ibl', 'nvl']) {
-      const dInfo = sumDoc.domains[dom];
-      if (!dInfo?.observed_at) continue;
-      const metaEl = document.querySelector(`#${dom}-topbar .link-meta`);
-      if (metaEl) {
-        metaEl.innerHTML = `Latest Snapshot: <strong>${escapeHtml(dInfo.observed_at)}</strong>`;
-      }
+    document.querySelectorAll('tbody').forEach(tb => { tb.innerHTML = ''; });
+    document.querySelectorAll('td').forEach(td => td.parentNode?.removeChild(td));
+    document.querySelectorAll('.dl-btn').forEach(b => { b.disabled = true; });
+    document.querySelectorAll('dialog').forEach(d => { if (d.open) d.close(); });
+    document.querySelectorAll('input[type="password"]').forEach(i => { i.value = ''; });
+    for (const id of ['pie-view', 'switch-pie-tag', 'monitor-summary-manifest']) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = '';
     }
   }
 
-  async function _fetchAndInstallDomainBin(dom, dInfo, allow404Retry = true) {
-    if (!dInfo?.bundle || !dInfo?.content_sha256) return false;
+  function revokeOnlineSession(reason) {
+    authHalted = true;
+    sessionEpoch++;
+    clearAllControlPollTimers();
+    currentSummary = currentPrincipal = currentIdentity = null;
+    purgeAllState();
+    _setMonitorRefreshBanner(reason + ' - reload to continue', true);
+    return false;
+  }
+
+  function validResponse(resp, epoch) {
+    if (authHalted || sessionEpoch !== epoch) return false;
+    if (resp.status === 401 || resp.status === 403) return revokeOnlineSession('Access denied');
+    const principal = resp.headers?.get?.('x-authenticated-principal');
+    if (principal && currentPrincipal && principal !== currentPrincipal)
+      return revokeOnlineSession('Authenticated user changed');
+    if (principal) currentPrincipal = principal;
+    return true;
+  }
+
+  function _updateObservedMetaInPlace(sumDoc) {
+    for (const dom of ['spx', 'ibl', 'nvl']) {
+      const info = sumDoc?.domains?.[dom];
+      if (!info?.observed_at || domainShaMap.get(dom) !== info.content_sha256 || staleDomains.has(dom)) continue;
+      const el = document.querySelector(`#${dom}-topbar .link-meta`);
+      if (el) el.innerHTML = `Latest Snapshot: <strong>${escapeHtml(info.observed_at)}</strong>`;
+    }
+  }
+
+  async function _fetchAndInstallDomainBin(dom, info, allow404Retry = true) {
+    if (!info?.bundle || !info.content_sha256 || authHalted) return false;
+    const epoch = sessionEpoch, request = (installSeq.get(dom) || 0) + 1;
+    const poll = pollSeq;
+    installSeq.set(dom, request);
+    const wanted = () => !authHalted && epoch === sessionEpoch && request === installSeq.get(dom)
+      && currentSummary?.domains?.[dom]?.content_sha256 === info.content_sha256;
     const ctrl = new AbortController();
     inFlightControllers.add(ctrl);
     try {
-      const resp = await fetch(dInfo.bundle, {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: ctrl.signal,
+      const resp = await fetch(info.bundle, {
+        credentials: 'same-origin', cache: 'no-store', signal: ctrl.signal,
       });
-      if (resp.status === 401 || resp.status === 403) {
-        authHalted = true;
-        purgeAllState();
-        return false;
-      }
-      if (resp.status === 404 && allow404Retry) {
-        const sumResp = await fetch('data/summary.json', { credentials: 'same-origin', cache: 'no-store' });
-        if (sumResp.status === 401 || sumResp.status === 403) {
-          authHalted = true;
-          purgeAllState();
-          return false;
-        }
-        if (sumResp.ok) {
-          const freshSum = await sumResp.json();
-          const freshSig = _idSignature(freshSum);
-          if (currentIdentity && freshSig !== currentIdentity) {
-            currentSummary = freshSum;
-            currentIdentity = freshSig;
-            purgeAllState();
-            return false;
-          }
-          currentSummary = freshSum;
-          currentIdentity = freshSig;
-          const freshDom = freshSum?.domains?.[dom];
-          if (freshDom?.bundle && freshDom?.content_sha256) {
-            return await _fetchAndInstallDomainBin(dom, freshDom, false);
-          }
-        }
-        return false;
-      }
+      if (!validResponse(resp, epoch) || !wanted()) return false;
+      // A rotated manifest can evict a referenced file. Re-enter the same identity checks once.
+      if (resp.status === 404 && allow404Retry && poll === pollSeq) return pollSummaryNow(false);
       if (!resp.ok) return false;
       const ab = await resp.arrayBuffer();
-      const obj = await decodeMdb1Bytes(new Uint8Array(ab), dInfo.content_sha256);
+      if (!wanted()) return false;
+      const obj = await decodeMdb1Bytes(new Uint8Array(ab), info.content_sha256);
+      if (!wanted()) return false;
+      if (dom === 'switch_status') {
+        _clearSwitchShadowBody();
+        const body = document.getElementById('lst-body');
+        if (body) body.innerHTML = '';
+        if (obj.table_rows_s) SWITCH_XLSX_PAYLOAD.rows = obj.table_rows_s.map(r => r.map(i => obj.strings[i]));
+      }
       decodedBundles.set(dom, obj);
-      domainShaMap.set(dom, dInfo.content_sha256);
+      domainShaMap.set(dom, info.content_sha256);
       staleDomains.delete(dom);
       searchCache.clear();
       exportCache.clear();
-      _remountActivePanelTable(activeTabName());
+      syncExportControls(dom, true);
+      _updateObservedMetaInPlace(currentSummary);
+      if (_TAB_TO_BUNDLE_DOMAIN[activeTabName()] === dom) _remountActivePanelTable(activeTabName());
       return true;
     } catch (_err) {
       return false;
@@ -5727,138 +6597,87 @@ const RefreshCoordinator = (() => {
   }
 
   async function ensureActiveTabHydrated() {
-    const tab = activeTabName();
-    const dom = _TAB_TO_BUNDLE_DOMAIN[tab];
-    if (!dom) return false;
-    const dInfo = currentSummary?.domains?.[dom];
-    if (decodedBundles.has(dom) && !staleDomains.has(dom) && (!dInfo?.content_sha256 || domainShaMap.get(dom) === dInfo.content_sha256)) {
+    const tab = activeTabName(), dom = _TAB_TO_BUNDLE_DOMAIN[tab];
+    if (!dom || isDomainEmptyOrNa(dom)) return false;
+    if (_hydrateFromEmbeddedSync(dom)) {
       _remountActivePanelTable(tab);
       return true;
     }
-    if (_hydrateFromEmbeddedSync(dom) && (!dInfo?.content_sha256 || domainShaMap.get(dom) === dInfo.content_sha256)) {
-      _remountActivePanelTable(tab);
-      return true;
-    }
-    if (window.location?.protocol === 'file:') return decodedBundles.has(dom);
-    if (dInfo?.state === 'ready' && dInfo?.bundle && dInfo?.content_sha256) {
-      const ok = await _fetchAndInstallDomainBin(dom, dInfo, true);
-      if (!ok) _setMonitorRefreshBanner(`Refresh failed for ${dom} (showing last valid snapshot)`, true);
-      else _setMonitorRefreshBanner('', false);
-      return ok;
-    }
-    return false;
+    const info = currentSummary?.domains?.[dom];
+    if (window.location?.protocol === 'file:' || info?.state !== 'ready') return false;
+    const ok = await _fetchAndInstallDomainBin(dom, info);
+    if (!authHalted && currentSummary?.domains?.[dom] === info && activeTabName() === tab)
+      _setMonitorRefreshBanner(ok ? '' : `Refresh failed for ${dom} (showing last valid snapshot)`, !ok);
+    return ok;
   }
 
-  async function pollSummaryNow() {
+  async function pollSummaryNow(allow404Retry = true) {
     if (window.location?.protocol === 'file:') return false;
+    if (authHalted) { purgeAllState(); return false; }
+    const epoch = sessionEpoch, poll = ++pollSeq;
+    const isCurrent = () => epoch === sessionEpoch && !authHalted && poll === pollSeq;
     const ctrl = new AbortController();
     inFlightControllers.add(ctrl);
-    let resp;
+    let nextSum;
     try {
-      resp = await fetch('data/summary.json', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: ctrl.signal,
+      const resp = await fetch('data/summary.json', {
+        credentials: 'same-origin', cache: 'no-store', signal: ctrl.signal,
       });
+      if (!validResponse(resp, epoch) || !isCurrent()) return false;
+      if (!resp.ok) {
+        _setMonitorRefreshBanner(`Summary check failed (HTTP ${resp.status}; retaining last valid snapshot)`, true);
+        return false;
+      }
+      nextSum = await resp.json();
+      if (!isCurrent()) return false;
     } catch (_err) {
-      _setMonitorRefreshBanner('Summary check failed (network error; retaining last valid snapshot)', true);
+      if (isCurrent()) _setMonitorRefreshBanner('Summary check failed (retaining last valid snapshot)', true);
       return false;
     } finally {
       inFlightControllers.delete(ctrl);
     }
-    if (resp.status === 401 || resp.status === 403) {
-      authHalted = true;
-      purgeAllState();
-      return false;
-    }
-    if (!resp.ok) {
-      _setMonitorRefreshBanner(`Summary check failed (HTTP ${resp.status}; retaining last valid snapshot)`, true);
-      return false;
-    }
-    const principal = resp.headers?.get?.('x-authenticated-principal') || null;
-    if (currentPrincipal && principal && principal !== currentPrincipal) {
-      currentPrincipal = principal;
-      purgeAllState();
-      return false;
-    }
-    if (principal) currentPrincipal = principal;
-
-    let nextSum;
-    try {
-      nextSum = await resp.json();
-    } catch (_err) {
-      _setMonitorRefreshBanner('Invalid summary JSON; retaining last valid snapshot', true);
-      return false;
-    }
     const nextSig = _idSignature(nextSum);
-    if (nextSum?.state === 'unbound' || !nextSum?.project || (currentIdentity && nextSig !== currentIdentity)) {
-      currentSummary = nextSum;
-      currentIdentity = nextSig;
-      purgeAllState();
-      return false;
-    }
+    if (nextSum?.state === 'unbound' || !nextSum?.project || (currentIdentity && nextSig !== currentIdentity))
+      return revokeOnlineSession('Project binding changed');
+    const previous = currentSummary;
     currentSummary = nextSum;
     currentIdentity = nextSig;
-
-    const activeTab = activeTabName();
-    const activeDom = _TAB_TO_BUNDLE_DOMAIN[activeTab];
-
-    // S5: Background domains are NEVER fetched during polling -- only mark stale / evict outdated cache!
-    for (const [dom, cachedSha] of Array.from(domainShaMap.entries())) {
-      if (dom === activeDom) continue;
-      const bgInfo = nextSum?.domains?.[dom];
-      if (!bgInfo || bgInfo.state !== 'ready') {
-        decodedBundles.delete(dom);
-        domainShaMap.delete(dom);
-        staleDomains.add(dom);
-      } else if (bgInfo.content_sha256 && bgInfo.content_sha256 !== cachedSha) {
-        decodedBundles.delete(dom);
-        domainShaMap.delete(dom);
-        staleDomains.add(dom);
+    const activeDom = _TAB_TO_BUNDLE_DOMAIN[activeTabName()];
+    for (const dom of new Set([...Object.keys(previous?.domains || {}), ...domainShaMap.keys()])) {
+      const info = nextSum.domains?.[dom];
+      if (!info || isDomainEmptyOrNa(dom)) {
+        discardDomain(dom);
+      } else if (info.state === 'ready' && dom !== activeDom && domainShaMap.has(dom) && domainShaMap.get(dom) !== info.content_sha256) {
+        discardDomain(dom);
       }
     }
-
-    if (!activeDom) {
-      _updateObservedMetaInPlace(nextSum);
+    _updateObservedMetaInPlace(nextSum);
+    if (!activeDom || isDomainEmptyOrNa(activeDom)) {
       _setMonitorRefreshBanner('', false);
       return true;
     }
-
-    const dInfo = nextSum?.domains?.[activeDom];
-    if (!dInfo || dInfo.state !== 'ready' || !dInfo.content_sha256) {
-      const stLabel = dInfo?.state || 'missing';
-      if (decodedBundles.has(activeDom)) {
-        staleDomains.add(activeDom);
-        _setMonitorRefreshBanner(`Domain ${activeDom} state is ${stLabel}; retaining last valid snapshot`, true);
-      } else {
-        _setMonitorRefreshBanner(`Domain ${activeDom} unavailable (${stLabel})`, true);
-      }
+    const info = nextSum.domains?.[activeDom];
+    if (info?.state !== 'ready' || !info.content_sha256) {
+      _setMonitorRefreshBanner(`Domain ${activeDom} unavailable; retaining last valid snapshot`, true);
       return false;
     }
-
-    const curSha = domainShaMap.get(activeDom);
-    if (curSha === dInfo.content_sha256 && decodedBundles.has(activeDom) && !staleDomains.has(activeDom)) {
-      _updateObservedMetaInPlace(nextSum);
+    if (domainShaMap.get(activeDom) === info.content_sha256 && decodedBundles.has(activeDom)) {
       _setMonitorRefreshBanner('', false);
       return true;
     }
-
-    if (_hydrateFromEmbeddedSync(activeDom) && domainShaMap.get(activeDom) === dInfo.content_sha256) {
+    staleDomains.add(activeDom);
+    if (_hydrateFromEmbeddedSync(activeDom)) {
       _updateObservedMetaInPlace(nextSum);
       _remountActivePanelTable(activeTabName());
       _setMonitorRefreshBanner('', false);
       return true;
     }
-
-    const installedOk = await _fetchAndInstallDomainBin(activeDom, dInfo, true);
-    if (!installedOk) {
-      _setMonitorRefreshBanner(`Failed to fetch updated ${activeDom} data; retaining last valid snapshot`, true);
-      return false;
-    }
-    _updateObservedMetaInPlace(nextSum);
-    _setMonitorRefreshBanner('', false);
-    return true;
+    const ok = await _fetchAndInstallDomainBin(activeDom, info, allow404Retry);
+    if (isCurrent() && activeDom === _TAB_TO_BUNDLE_DOMAIN[activeTabName()])
+      _setMonitorRefreshBanner(ok ? '' : `Failed to fetch updated ${activeDom} data; retaining last valid snapshot`, !ok);
+    return ok;
   }
+
 
   function injectDecodedBundleForTest(dom, sha, obj) {
     decodedBundles.set(dom, obj);
@@ -5891,6 +6710,8 @@ const RefreshCoordinator = (() => {
     ensureActiveTabHydrated,
     pollSummaryNow,
     purgeAllState,
+    isAuthHalted: () => authHalted,
+    isDomainEmptyOrNa,
     isManagedOnline: () => Boolean(window.location?.protocol !== 'file:' && currentSummary),
     activeIdentity: () => currentSummary
       ? { project: currentSummary.project, scope: currentSummary.scope, activation_epoch: currentSummary.activation_epoch }
@@ -6009,7 +6830,9 @@ function ensurePanelReady(name) {
       if (hdr?.dataset.sortKind === sortSt.kind) sortZtpStatus(sortSt.column, sortSt.kind, sortSt.direction, false);
     }
   } else if (name === 'spx' || name === 'ibl' || name === 'nvl') {
-    hydrateDeferredTbody(document.getElementById(name + '-tbody'));
+    if (typeof RefreshCoordinator === 'undefined' || !RefreshCoordinator.isDomainEmptyOrNa(name)) {
+      hydrateDeferredTbody(document.getElementById(name + '-tbody'));
+    }
     const ctx = name === 'spx' ? spx : (name === 'ibl' ? ibl : nvl);
     ctx.initCollapse();
     ctx.restoreSort(readSortState()[name]);

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import copy
 import hashlib
 import importlib.machinery
@@ -1027,7 +1028,9 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             b34_slow_calls: list[tuple[int, list[str]]] = []
 
             def _b34_ufm_slow_runner(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
-                bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+                bseq = int(env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"])
+                aseq = int(env["HTTP_UFM_SLOW_ATTEMPT_SEQ"])
+                self.assertGreaterEqual(aseq, 1)
                 b34_slow_calls.append((bseq, list(cmd)))
                 if bseq == 1:
                     b34_r1_started.set()
@@ -1037,7 +1040,26 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                     self.assertTrue(b34_r3_release.wait(timeout=5.0))
                 return {
                     "returncode": 0,
-                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stdout": (
+                        "[HTTP_ZTP_TASK_RESULT] "
+                        + json.dumps(
+                            {
+                                "schema_version": 1,
+                                "task": "switch_collection",
+                                "category": "ufm_slow",
+                                "state": "success",
+                                "bound_link_seq": bseq,
+                                "attempt_seq": aseq,
+                                "planned": 1,
+                                "succeeded": 1,
+                                "failed_count": 0,
+                                "failed_devices": [],
+                                "ufm_run_status": "ok",
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ),
                     "stderr": "",
                 }
 
@@ -1311,22 +1333,63 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
         slow_invocations: list[tuple[int, list[str]]] = []
 
         def _low_level_ufm_slow(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
-            bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+            bseq = int(env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"])
+            aseq = int(env["HTTP_UFM_SLOW_ATTEMPT_SEQ"])
             slow_invocations.append((bseq, list(cmd)))
             if bseq == 1:
+                self.assertEqual(1, aseq)
                 r1_started.set()
                 self.assertTrue(r1_release.wait(timeout=5.0))
                 return {
                     "returncode": 0,
-                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stdout": (
+                        "[HTTP_ZTP_TASK_RESULT] "
+                        + json.dumps(
+                            {
+                                "schema_version": 1,
+                                "task": "switch_collection",
+                                "category": "ufm_slow",
+                                "state": "success",
+                                "bound_link_seq": bseq,
+                                "attempt_seq": aseq,
+                                "planned": 1,
+                                "succeeded": 1,
+                                "failed_count": 0,
+                                "failed_devices": [],
+                                "ufm_run_status": "ok",
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ),
                     "stderr": "",
                 }
             if bseq == 2:
+                self.assertEqual(2, aseq)
                 r2_started.set()
                 self.assertTrue(r2_release.wait(timeout=5.0))
                 return {
                     "returncode": 0,
-                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stdout": (
+                        "[HTTP_ZTP_TASK_RESULT] "
+                        + json.dumps(
+                            {
+                                "schema_version": 1,
+                                "task": "switch_collection",
+                                "category": "ufm_slow",
+                                "state": "success",
+                                "bound_link_seq": bseq,
+                                "attempt_seq": aseq,
+                                "planned": 1,
+                                "succeeded": 1,
+                                "failed_count": 0,
+                                "failed_devices": [],
+                                "ufm_run_status": "ok",
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ),
                     "stderr": "",
                 }
             if bseq == 3:
@@ -1550,15 +1613,59 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 self._done.wait(timeout=timeout)
                 return ("", "")
 
+        def _na_receipt(bseq: int, aseq: int) -> str:
+            return (
+                "[HTTP_ZTP_TASK_RESULT] "
+                + json.dumps(
+                    {
+                        "schema_version": 1,
+                        "task": "switch_collection",
+                        "category": "ufm_slow",
+                        "state": "success",
+                        "bound_link_seq": bseq,
+                        "attempt_seq": aseq,
+                        "planned": 0,
+                        "succeeded": 0,
+                        "failed_count": 0,
+                        "failed_devices": [],
+                        "ufm_run_status": "not_applicable",
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+
+        def _ok_receipt(bseq: int, aseq: int) -> str:
+            return (
+                "[HTTP_ZTP_TASK_RESULT] "
+                + json.dumps(
+                    {
+                        "schema_version": 1,
+                        "task": "switch_collection",
+                        "category": "ufm_slow",
+                        "state": "success",
+                        "bound_link_seq": bseq,
+                        "attempt_seq": aseq,
+                        "planned": 1,
+                        "succeeded": 1,
+                        "failed_count": 0,
+                        "failed_devices": [],
+                        "ufm_run_status": "ok",
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+
         receipt_queue: list[str] = [
             # ① `rc=0` with empty stdout -> `"failed"`, `published_seq` must stay `0`
             "",
             # ② `rc=0` with truncated JSON -> `"failed"`, `published_seq` must stay `0`
             "[HTTP_ZTP_TASK_RESULT] {\n",
             # ③ `rc=0` with `ufm_run_status="not_applicable", planned=0, succeeded=0` -> `"not_applicable"`, `published_seq` must stay `0`
-            '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":0,"succeeded":0,"failed_count":0,"failed_devices":[],"ufm_run_status":"not_applicable"}\n',
+            _na_receipt(3, 3),
             # ④ `rc=0` with complete valid receipt -> `"success"`, `published_seq` advances to `4`!
-            '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+            _ok_receipt(4, 4),
         ]
 
         # Direct unit checks on `_execute_single_ufm_slow_attempt` first:
@@ -1591,7 +1698,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 "prod", timeout=10, lock_wait=0, bound_link_seq=1, attempt_seq=1,
                 runner_override=lambda *_a, **_k: {
                     "returncode": 0,
-                    "stdout": receipt_queue[2],
+                    "stdout": _na_receipt(1, 1),
                     "stderr": "",
                 },
             )
@@ -1602,7 +1709,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 "prod", timeout=10, lock_wait=0, bound_link_seq=1, attempt_seq=1,
                 runner_override=lambda *_a, **_k: {
                     "returncode": 0,
-                    "stdout": receipt_queue[3],
+                    "stdout": _ok_receipt(1, 1),
                     "stderr": "",
                 },
             )
@@ -1610,7 +1717,13 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             self.assertIsNone(err_ok)
 
         # End-to-end Worker scheduler + `published_seq` / `ufm_slow.status` checks across all 4 `rc=0` cases:
-        def _queued_runner(cmd: list[str], _cwd: Path, _timeout: int, _env: dict[str, str]) -> dict[str, object]:
+        seen_env_seqs: list[tuple[int, int]] = []
+
+        def _queued_runner(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
+            seen_env_seqs.append((
+                int(env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"]),
+                int(env["HTTP_UFM_SLOW_ATTEMPT_SEQ"]),
+            ))
             out_s = receipt_queue.pop(0)
             return {"returncode": 0, "stdout": out_s, "stderr": ""}
 
@@ -1666,6 +1779,273 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             ufm_s4 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("idle", ufm_s4["status"])
             self.assertEqual(4, ufm_s4["published_seq"])
+            self.assertEqual([(1, 1), (2, 2), (3, 3), (4, 4)], seen_env_seqs)
+
+    def test_r26_08_real_ufm_slow_emitter_consumer_roundtrip_and_nine_negative_rejections(self) -> None:
+        """`R26-08` (`AG-06-UFM-SLOW-ROUNDTRIP`): Real `CollectorRun` emitter <-> strict Worker consumer sequence & count gates."""
+        cron_mod = _load_script_module("v3126_r26_08_cron", ROOT / "monitor/collector-cron.py")
+
+        def _emit_real_cron_stdout(bseq: str | None, aseq: str | None, *, planned: int = 2, run_status: str = "ok") -> tuple[int, str, dict[str, object]]:
+            dummy_cron = object.__new__(cron_mod.CollectorRun)
+            dummy_cron.area = "infiniband"
+            dummy_cron.ufm_planned = planned
+            dummy_cron.ufm_candidates = ["ufm01", "ufm02"]
+            dummy_cron.ufm_run_status = run_status
+            dummy_cron.ufm_run_reason = ""
+            dummy_cron.postprocess_status = "ok"
+            dummy_cron.publication_status = "ok"
+            dummy_cron.postprocess_errors = []
+            dummy_cron.publication_errors = []
+            dummy_cron.ufm_ib_analysis = "ok"
+            dummy_cron.ufm_run_record_file = "record.json"
+            dummy_cron.context_data = None
+            dummy_cron.category_target_plan = {}
+            dummy_cron.log = lambda *_a, **_k: None
+
+            env_updates: dict[str, str] = {}
+            if bseq is not None:
+                env_updates["HTTP_UFM_SLOW_BOUND_LINK_SEQ"] = bseq
+            if aseq is not None:
+                env_updates["HTTP_UFM_SLOW_ATTEMPT_SEQ"] = aseq
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"HTTP_UFM_SLOW_BOUND_LINK_SEQ", "HTTP_UFM_SLOW_ATTEMPT_SEQ"}
+            }
+            clean_env.update(env_updates)
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, clean_env, clear=True), contextlib.redirect_stdout(buf):
+                rc = dummy_cron._emit_ufm_slow_completion_result(
+                    env_scope="prod",
+                    collection_failed=False,
+                    ufm_failed=False,
+                    ufm_keys_rejected=False,
+                )
+            stdout_txt = buf.getvalue()
+            line = next((ln for ln in stdout_txt.splitlines() if ln.startswith("[HTTP_ZTP_TASK_RESULT] ")), "")
+            doc = json.loads(line[len("[HTTP_ZTP_TASK_RESULT] "):]) if line else {}
+            return rc, stdout_txt, doc
+
+        # 1) Real emitter invoked via Worker's subprocess env injection (`bound_link_seq=8, attempt_seq=3`):
+        self.worker._AUTO_SCHEDULE_STATE = {
+            "scope": "prod",
+            "project": "proj-a",
+            "categories": {
+                "link": {
+                    "enabled": True,
+                    "ufm_slow": {
+                        "status": "running",
+                        "bound_link_seq": 8,
+                        "attempt_seq": 3,
+                        "published_seq": 0,
+                        "pending": False,
+                        "pending_bound_link_seq": None,
+                    },
+                }
+            },
+        }
+
+        captured_env: dict[str, str] = {}
+
+        def _real_emitter_via_worker_env(_cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            captured_env.update(env)
+            rc, out_s, _doc = _emit_real_cron_stdout(
+                env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ"),
+                env.get("HTTP_UFM_SLOW_ATTEMPT_SEQ"),
+            )
+            return subprocess.CompletedProcess(["cron"], rc, out_s, "")
+
+        with (
+            mock.patch.object(self.worker, "HTTP_ROOT", self.root),
+            mock.patch.object(self.worker, "write_auto_schedule_status", lambda *_a, **_k: {}),
+            mock.patch.object(self.worker, "has_ufm_targets", lambda *_a, **_k: True),
+        ):
+            r1_st, r1_err = self.worker._execute_single_ufm_slow_attempt(
+                "prod",
+                timeout=60,
+                lock_wait=0,
+                bound_link_seq=8,
+                attempt_seq=3,
+                runner_override=_real_emitter_via_worker_env,
+            )
+            self.assertEqual(("8", "3"), (
+                captured_env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ"),
+                captured_env.get("HTTP_UFM_SLOW_ATTEMPT_SEQ"),
+            ))
+            self.assertEqual("success", r1_st, r1_err)
+            self.worker.complete_ufm_slow_run(succeeded=(r1_st == "success"), error_reason=r1_err)
+            ufm_state = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+            self.assertEqual(8, ufm_state["published_seq"])
+            self.assertEqual("idle", ufm_state["status"])
+
+            # 2) All 9 `AG-06-UFM-SLOW-ROUNDTRIP` negatives + strict bool/missing-field spoofs at `(bound_link_seq=9, attempt_seq=4)`
+            valid_rcpt: dict[str, object] = {
+                "schema_version": 1,
+                "task": "switch_collection",
+                "category": "ufm_slow",
+                "state": "success",
+                "planned": 2,
+                "succeeded": 2,
+                "failed_count": 0,
+                "ufm_run_status": "ok",
+                "bound_link_seq": 9,
+                "attempt_seq": 4,
+            }
+            negatives: dict[str, str] = {
+                "empty_stdout": "",
+                "truncated_json": "[HTTP_ZTP_TASK_RESULT] {\n",
+                "wrong_bound_link_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "bound_link_seq": 8}) + "\n",
+                "wrong_attempt_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "attempt_seq": 2}) + "\n",
+                "partial_failed_marked_success": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "succeeded": 1, "failed_count": 1}) + "\n",
+                "succeeded_gt_planned": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "succeeded": 3}) + "\n",
+                "zero_planned_nonzero_succeeded": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "planned": 0, "succeeded": 1}) + "\n",
+                "ufm_run_status_skipped": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "ufm_run_status": "skipped"}) + "\n",
+                "unknown_schema_version_99": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "schema_version": 99}) + "\n",
+                # Additional strict fail-closed invariants:
+                "ufm_run_status_partial": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "ufm_run_status": "partial"}) + "\n",
+                "zero_planned_ok_status": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "planned": 0, "succeeded": 0}) + "\n",
+                "missing_bound_link_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({k: v for k, v in valid_rcpt.items() if k != "bound_link_seq"}) + "\n",
+                "missing_attempt_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({k: v for k, v in valid_rcpt.items() if k != "attempt_seq"}) + "\n",
+                "missing_category": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({k: v for k, v in valid_rcpt.items() if k != "category"}) + "\n",
+                "bool_bound_link_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "bound_link_seq": True, "attempt_seq": 4}) + "\n",
+                "bool_attempt_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "bound_link_seq": 9, "attempt_seq": True}) + "\n",
+                "bool_schema_version": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "schema_version": True}) + "\n",
+                "bool_counts": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "planned": True, "succeeded": True, "failed_count": False}) + "\n",
+            }
+            for neg_name, bad_stdout in negatives.items():
+                with self.subTest(negative=neg_name):
+                    ufm_state["status"] = "running"
+                    ufm_state["bound_link_seq"] = 9
+                    ufm_state["attempt_seq"] = 4
+                    before_pub = int(ufm_state["published_seq"])
+                    proc_bad = subprocess.CompletedProcess(["cron"], 0, bad_stdout, "")
+                    st_bad, err_bad = self.worker._execute_single_ufm_slow_attempt(
+                        "prod",
+                        timeout=60,
+                        lock_wait=0,
+                        bound_link_seq=9 if not neg_name.startswith("bool_") else (1 if neg_name == "bool_bound_link_seq" else 9),
+                        attempt_seq=4 if neg_name != "bool_attempt_seq" else 1,
+                        runner_override=lambda *_a, _p=proc_bad, **_k: _p,
+                    )
+                    self.assertEqual("failed", st_bad, f"{neg_name} must fail closed, got {st_bad!r}")
+                    self.assertTrue(bool(err_bad))
+                    self.worker.complete_ufm_slow_run(succeeded=(st_bad == "success"), error_reason=err_bad)
+                    self.assertEqual(before_pub, int(ufm_state["published_seq"]), f"{neg_name} advanced published_seq!")
+                    self.assertEqual("failed", ufm_state["status"])
+
+            # 3) Also verify state-derived expected `(bound_link_seq, attempt_seq)` when omitted from kwargs,
+            #    and clean recovery on subsequent valid attempt (`bound_link_seq=10, attempt_seq=5` -> `published_seq == 10`)!
+            ufm_state["status"] = "running"
+            ufm_state["bound_link_seq"] = 10
+            ufm_state["attempt_seq"] = 5
+            emit_rc_10, real_out_10, emit_doc_10 = _emit_real_cron_stdout("10", "5")
+            self.assertEqual(0, emit_rc_10)
+            self.assertEqual((10, 5), (emit_doc_10["bound_link_seq"], emit_doc_10["attempt_seq"]))
+
+            st_mismatch_state, _ = self.worker._execute_single_ufm_slow_attempt(
+                "prod",
+                timeout=60,
+                lock_wait=0,
+                runner_override=lambda *_a, **_k: subprocess.CompletedProcess(
+                    ["cron"], 0, "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "bound_link_seq": 9, "attempt_seq": 5}) + "\n", ""
+                ),
+            )
+            self.assertEqual("failed", st_mismatch_state)
+
+            rec_st, rec_err = self.worker._execute_single_ufm_slow_attempt(
+                "prod",
+                timeout=60,
+                lock_wait=0,
+                bound_link_seq=10,
+                attempt_seq=5,
+                runner_override=lambda *_a, **_k: subprocess.CompletedProcess(["cron"], 0, real_out_10, ""),
+            )
+            self.assertEqual("success", rec_st, rec_err)
+            self.worker.complete_ufm_slow_run(succeeded=(rec_st == "success"), error_reason=rec_err)
+            self.assertEqual(10, int(ufm_state["published_seq"]))
+            self.assertEqual("idle", ufm_state["status"])
+            self.assertNotIn("last_error", ufm_state)
+
+    def test_r26_10_simultaneous_device_link_config_auto_due_non_starvation_under_shared_lock(self) -> None:
+        """`R26-10`: Simultaneous `Device + Link + Config` `Auto` due ticks execute deterministically without starvation under shared lock."""
+        (self.root / "DAY0-Prepare/proj-a/02-devices_config.csv").write_text(
+            "hostname,type,eth0_ip,eth0_mac\n"
+            "spx-leaf01,eth_spx,10.0.0.11,02:00:00:00:00:11\n",
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(self.worker, "HTTP_ROOT", self.root),
+            mock.patch.object(self.worker, "STATUS_DIR", self.status_dir),
+        ):
+            # Apply all 3 `Auto` categories simultaneously (`link=20m`, `device=1h`, `config=2h`) at `t=0`:
+            apply_resp, apply_code = self.worker.handle_auto_schedule_request(
+                {
+                    "action": "auto_schedule_apply",
+                    "request_id": "r26-10-multi-auto",
+                    "selected_categories": ["device", "link", "config"],
+                    "intervals": {"device": 1, "link": 20, "config": 2},
+                    "passwords": {"eth": "ValidRamPw", "ib": None, "nvl": None},
+                },
+                "prod",
+                now_mono=0.0,
+                now_epoch=10000.0,
+                dispatch_async=False,
+            )
+            self.assertEqual("200 OK", apply_code)
+            self.assertTrue(apply_resp["confirmed"])
+
+            # 1) Concurrent contender threads hitting `tick_auto_scheduler` at `t=0` under `_AUTO_SCHEDULE_LOCK`
+            #    must dispatch EXACTLY ONE winner (`link`), with zero double-dispatch!
+            barrier = threading.Barrier(6)
+
+            def _contend_tick(mono_t: float, epoch_t: float) -> str | None:
+                barrier.wait(timeout=5.0)
+                return self.worker.tick_auto_scheduler(
+                    "prod", 60, 0, now_mono=mono_t, now_epoch=epoch_t, dispatch_async=False,
+                )
+
+            t0_dispatched: list[str] = []
+            for step_idx, step_mono in enumerate((0.0, 30.0, 60.0)):
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    winners = [
+                        f.result(timeout=5.0)
+                        for f in [pool.submit(_contend_tick, step_mono, 10000.0 + step_mono) for _ in range(6)]
+                    ]
+                non_none = [w for w in winners if w is not None]
+                self.assertEqual(1, len(non_none), f"step {step_idx} concurrent ticks dispatched {non_none}")
+                won_cat = non_none[0]
+                t0_dispatched.append(won_cat)
+                run_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"][won_cat]["in_flight_run_id"])
+                self.worker.complete_auto_category_run(
+                    won_cat, run_id, now_mono=step_mono + 20.0, now_epoch=10020.0 + step_mono,
+                )
+
+            # Initial simultaneous `t=0` batch executes all 3 categories deterministically by shortest interval (`link -> device -> config`):
+            self.assertEqual(["link", "device", "config"], t0_dispatched)
+
+            # 2) Jump to common multi-due point `t=7260` (> 2h) where `link`, `device`, and `config` ALL contend repeatedly
+            #    while each run takes `1250s` (> `20m` `link` interval, so `link` becomes due again before every next tick!):
+            contend_order: list[str] = []
+            cur_mono = 7260.0
+            for _round in range(4):
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    winners = [
+                        f.result(timeout=5.0)
+                        for f in [pool.submit(_contend_tick, cur_mono, 10000.0 + cur_mono) for _ in range(6)]
+                    ]
+                non_none = [w for w in winners if w is not None]
+                self.assertEqual(1, len(non_none))
+                won_cat = non_none[0]
+                contend_order.append(won_cat)
+                run_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"][won_cat]["in_flight_run_id"])
+                cur_mono += 1250.0
+                self.worker.complete_auto_category_run(
+                    won_cat, run_id, now_mono=cur_mono, now_epoch=10000.0 + cur_mono,
+                )
+
+            # `link` wins at most 2 consecutive yields (`STARVATION_YIELD_THRESHOLD == 2`), after which BOTH `device` and `config`
+            # are promoted and guaranteed execution without starvation!
+            self.assertEqual(["link", "link", "device", "config"], contend_order)
 
 
 class V3125RamAuthPoolHaltAndRmaIsolationTests(unittest.TestCase):

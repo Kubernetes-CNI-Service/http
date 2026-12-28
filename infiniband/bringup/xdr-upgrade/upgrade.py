@@ -34,6 +34,7 @@ import os
 import shutil
 import stat
 from pathlib import Path
+import re
 import secrets
 import signal
 import sys
@@ -975,6 +976,44 @@ def _compare_nvl_subset(subset_path: Path, master_path: Path) -> list:
     return diffs
 
 
+def _sanitize_yaml_reason_fragment(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    line = raw.splitlines()[0].strip()
+    line = re.sub(r'"[^"]*"', '"<redacted>"', line)
+
+    def _redact_single_quoted(match: re.Match) -> str:
+        inner = match.group(1)
+        if len(inner) <= 1 or (
+            inner.startswith("<")
+            and inner.endswith(">")
+            and inner[1:-1].replace(" ", "").isalpha()
+        ):
+            return match.group(0)
+        return "'<redacted>'"
+
+    line = re.sub(r"'([^']*)'", _redact_single_quoted, line)
+    line = re.sub(r"[\x00-\x1f\x7f]", "", line)
+    return line[:160]
+
+
+def _format_sanitized_yaml_error(error: BaseException, *, global_path: str) -> str:
+    """Format a PyYAML error with file + 1-based line/col + problem type, stripping snippets & token literals."""
+    fname = Path(global_path).name if global_path else "01-global.yaml"
+    mark = getattr(error, "problem_mark", None) or getattr(error, "context_mark", None)
+    loc = ""
+    if mark is not None and isinstance(getattr(mark, "line", None), int) and isinstance(getattr(mark, "column", None), int):
+        loc = f" (line {int(mark.line) + 1}, column {int(mark.column) + 1})"
+    elif isinstance(getattr(error, "position", None), int):
+        loc = f" (offset {int(error.position)})"
+
+    problem = _sanitize_yaml_reason_fragment(getattr(error, "problem", None) or getattr(error, "reason", None))
+    context = _sanitize_yaml_reason_fragment(getattr(error, "context", None))
+    parts = [p for p in (problem, context) if p]
+    desc = "; ".join(parts) if parts else type(error).__name__
+    return f"YAML syntax error in {fname}{loc}: {desc}"
+
+
 def _emit_json_error(args, stdout, message: str) -> None:
     if getattr(args, "json", False):
         stream = sys.stdout if stdout is None else stdout
@@ -1072,10 +1111,32 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
                 from tools import exec_trace as _et
             except Exception:
                 import exec_trace as _et  # type: ignore[no-redef]
-            if "unittest" not in sys.modules or _et.resolve_trace_policy(
-                project_dir=project, caller_file=__file__, http_root=REPOSITORY
-            ).get("mode") != "off":
-                _et.install_entrypoint_trace(__file__, eff_av, project_dir=project, http_root=REPOSITORY)
+            global_cand = project / "01-global.yaml"
+            global_yaml_ok = True
+            if global_cand.is_file():
+                try:
+                    load_global_text(global_cand.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    global_yaml_ok = False
+            if global_yaml_ok:
+                if "unittest" not in sys.modules or _et.resolve_trace_policy(
+                    project_dir=project, caller_file=__file__, http_root=REPOSITORY
+                ).get("mode") != "off":
+                    _et.install_entrypoint_trace(__file__, eff_av, project_dir=project, http_root=REPOSITORY)
+            else:
+                env_mode = _et._parse_env_trace_mode(os.environ.get("HTTP_TRACE"))
+                tdir = project / "99-output-trace"
+                eff_mode = env_mode if env_mode is not None else _et._read_trace_mode_file(tdir)
+                if eff_mode in {"light", "verbose"}:
+                    sess = _et.TraceSession.start(
+                        caller_file=__file__,
+                        argv=eff_av,
+                        trace_dir=tdir,
+                        mode=eff_mode,
+                        install_process_hooks=True,
+                    )
+                    _et._ACTIVE_SESSION = sess
+                    _et._ACTIVE_SESSION_PID = os.getpid()
     except Exception:
         pass
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ") + "_upgrade_" + secrets.token_hex(16)
@@ -1137,10 +1198,17 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         print(f"ERROR: {msg}", file=out)
         _emit_json_error(args, stdout, msg)
         return EXIT_BAD_INPUT
-    except (ValueError, UnicodeError, yaml.YAMLError) as error:
-        msg = f"invalid project inputs: {paths.csv_path}; {paths.global_path}"
+    except yaml.YAMLError as error:
+        safe_detail = _format_sanitized_yaml_error(error, global_path=paths.global_path)
+        msg = f"invalid project inputs: {paths.csv_path}; {paths.global_path}: {safe_detail}"
         print(f"ERROR: {msg}", file=out)
-        _emit_json_error(args, stdout, f"{msg}: {error}")
+        _emit_json_error(args, stdout, msg)
+        return EXIT_BAD_INPUT
+    except (ValueError, UnicodeError) as error:
+        msg = f"invalid project inputs: {paths.csv_path}; {paths.global_path}"
+        detail = "invalid UTF-8 encoding" if isinstance(error, UnicodeError) else str(error)
+        print(f"ERROR: {msg}", file=out)
+        _emit_json_error(args, stdout, f"{msg}: {detail}")
         return EXIT_BAD_INPUT
     if clashes:
         msg = "duplicate short host names: " + "; ".join(f"{key}: {', '.join(names)}"

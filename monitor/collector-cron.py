@@ -5442,11 +5442,28 @@ class CollectorRun:
             if slow_failed
             else []
         )
+        def _parse_env_seq(var_name: str) -> int | None:
+            raw_val = os.environ.get(var_name)
+            if raw_val is None:
+                return None
+            cleaned = str(raw_val).strip()
+            if not cleaned or not re.fullmatch(r"[+-]?[0-9]+", cleaned):
+                return None
+            try:
+                return int(cleaned, 10)
+            except ValueError:
+                return None
+
+        bound_link_seq = _parse_env_seq("HTTP_UFM_SLOW_BOUND_LINK_SEQ")
+        attempt_seq = _parse_env_seq("HTTP_UFM_SLOW_ATTEMPT_SEQ")
+
         payload: dict[str, object] = {
             "schema_version": 1,
             "task": "switch_collection",
             "category": "ufm_slow",
             "state": "failed" if slow_failed else "success",
+            "bound_link_seq": bound_link_seq,
+            "attempt_seq": attempt_seq,
             "planned": planned_cnt,
             "succeeded": succeeded_cnt,
             "failed_count": failed_cnt,
@@ -5466,6 +5483,8 @@ class CollectorRun:
                 "category": "ufm_slow",
                 "source_slot": slot,
                 "identity": self.context_data.get("identity"),
+                "bound_link_seq": bound_link_seq,
+                "attempt_seq": attempt_seq,
                 "category_target_plan": self.category_target_plan,
                 "roles": validated_roles,
                 "ufm_run_status": eff_ufm_status,
@@ -5484,15 +5503,15 @@ class CollectorRun:
                     except OSError:
                         pass
 
+        if slow_failed:
+            self.log("========== cron finish with errors and UFM warnings ==========")
+        else:
+            self.log("========== cron finish ==========")
         print(
             TASK_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             flush=True,
         )
-        if slow_failed:
-            self.log("========== cron finish with errors and UFM warnings ==========")
-            return 1
-        self.log("========== cron finish ==========")
-        return 0
+        return 1 if slow_failed else 0
 
     def _refresh_lock_file_from_context_if_needed(self) -> None:
         if self.args.preheld_lock_fd is not None or self.args.worker_context_fd is None:

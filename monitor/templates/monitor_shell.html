@@ -93,7 +93,9 @@
       <button id="btn-pie" class="vtbtn active" onclick="setView('pie')">Pie</button>
       <button id="btn-list" class="vtbtn"       onclick="setView('list')">List</button>
     </div>
-    <button id="btn-export-xlsx" type="button" class="dl-btn" onclick="downloadSwitchStatusXlsx()"{{EXPORT_XLSX_DISABLED}}>Export XLSX</button>
+    <button id="btn-export-xlsx-attention" type="button" class="dl-btn" data-export-scope="attention" data-switch-export-scope="attention" onclick="downloadSwitchStatusXlsx('attention')"{{EXPORT_XLSX_DISABLED}}>Export Attention XLSX</button>
+    <button id="btn-export-xlsx-filtered" type="button" class="dl-btn" data-export-scope="filtered" data-switch-export-scope="filtered" onclick="downloadSwitchStatusXlsx('filtered')"{{EXPORT_XLSX_DISABLED}}>Export Filtered XLSX</button>
+    <button id="btn-export-xlsx" type="button" class="dl-btn" data-export-scope="all" data-switch-export-scope="all" onclick="downloadSwitchStatusXlsx('all')"{{EXPORT_XLSX_DISABLED}}>Export XLSX</button>
   </div>
   <dialog id="yaml-backup-dialog" class="yaml-backup-dialog">
     <form onsubmit="submitYamlBackupDialog(event)">
@@ -224,12 +226,13 @@
     {{SPX_PROBLEM_BUTTONS}}
     <span id="spx-snap-note" class="link-snap-note">{{SPX_SNAP_NOTE}}</span>
     <span id="spx-row-info" class="row-info"></span>
-    <button type="button" class="dl-btn" onclick="spx.downloadAttentionCsv()">Export Attention CSV</button>
-    <button type="button" class="dl-btn" onclick="spx.downloadCsv(false)">Export CSV</button>
-    <button type="button" class="dl-btn" onclick="spx.downloadCsv(true)">Export Problems</button>
+    <button type="button" class="dl-btn" data-export-scope="attention" onclick="spx.downloadAttentionCsv()">Export Attention CSV</button>
+    <button type="button" class="dl-btn" data-export-scope="filtered" onclick="spx.downloadFilteredCsv()">Export Filtered CSV</button>
+    <button type="button" class="dl-btn" data-export-scope="problems" onclick="spx.downloadCsv(true)">Export Problems</button>
+    <button type="button" class="dl-btn" data-export-scope="all" onclick="spx.downloadCsv(false)">Export CSV</button>
   </div>
-  <div id="spx-custom-filter-banner" class="v25-filter-banner hidden" role="status" aria-live="polite"></div>
-  <div id="spx-hidden-good-banner" class="v25-hidden-good-banner hidden" role="status" aria-live="polite"></div>
+  <div id="spx-custom-filter-banner" class="v25-filter-banner custom-filter-banner hidden" role="status" aria-live="polite"></div>
+  <div id="spx-hidden-good-banner" class="v25-hidden-good-banner hidden-good-banner hidden" role="status" aria-live="polite"></div>
   <div id="spx-wrap" class="link-wrap">
     <table id="spx-tbl" class="link-tbl">
       <thead>{{SPX_THEAD}}</thead>
@@ -266,12 +269,13 @@
     {{IBL_PROBLEM_BUTTONS}}
     <span id="ibl-snap-note" class="link-snap-note">{{IBL_SNAP_NOTE}}</span>
     <span id="ibl-row-info" class="row-info"></span>
-    <button type="button" class="dl-btn" onclick="ibl.downloadAttentionCsv()">Export Attention CSV</button>
-    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(false)">Export CSV</button>
-    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(true)">Export Problems</button>
+    <button type="button" class="dl-btn" data-export-scope="attention" onclick="ibl.downloadAttentionCsv()">Export Attention CSV</button>
+    <button type="button" class="dl-btn" data-export-scope="filtered" onclick="ibl.downloadFilteredCsv()">Export Filtered CSV</button>
+    <button type="button" class="dl-btn" data-export-scope="problems" onclick="ibl.downloadCsv(true)">Export Problems</button>
+    <button type="button" class="dl-btn" data-export-scope="all" onclick="ibl.downloadCsv(false)">Export CSV</button>
   </div>
-  <div id="ibl-custom-filter-banner" class="v25-filter-banner hidden" role="status" aria-live="polite"></div>
-  <div id="ibl-hidden-good-banner" class="v25-hidden-good-banner hidden" role="status" aria-live="polite"></div>
+  <div id="ibl-custom-filter-banner" class="v25-filter-banner custom-filter-banner hidden" role="status" aria-live="polite"></div>
+  <div id="ibl-hidden-good-banner" class="v25-hidden-good-banner hidden-good-banner hidden" role="status" aria-live="polite"></div>
   <div id="ibl-wrap" class="link-wrap">
     <table id="ibl-tbl" class="link-tbl">
       <thead>{{IBL_THEAD}}</thead>
@@ -308,12 +312,13 @@
     {{NVL_PROBLEM_BUTTONS}}
     <span id="nvl-snap-note" class="link-snap-note">{{NVL_SNAP_NOTE}}</span>
     <span id="nvl-row-info" class="row-info"></span>
-    <button type="button" class="dl-btn" onclick="nvl.downloadAttentionCsv()">Export Attention CSV</button>
-    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(false)">Export CSV</button>
-    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(true)">Export Problems</button>
+    <button type="button" class="dl-btn" data-export-scope="attention" onclick="nvl.downloadAttentionCsv()">Export Attention CSV</button>
+    <button type="button" class="dl-btn" data-export-scope="filtered" onclick="nvl.downloadFilteredCsv()">Export Filtered CSV</button>
+    <button type="button" class="dl-btn" data-export-scope="problems" onclick="nvl.downloadCsv(true)">Export Problems</button>
+    <button type="button" class="dl-btn" data-export-scope="all" onclick="nvl.downloadCsv(false)">Export CSV</button>
   </div>
-  <div id="nvl-custom-filter-banner" class="v25-filter-banner hidden" role="status" aria-live="polite"></div>
-  <div id="nvl-hidden-good-banner" class="v25-hidden-good-banner hidden" role="status" aria-live="polite"></div>
+  <div id="nvl-custom-filter-banner" class="v25-filter-banner custom-filter-banner hidden" role="status" aria-live="polite"></div>
+  <div id="nvl-hidden-good-banner" class="v25-hidden-good-banner hidden-good-banner hidden" role="status" aria-live="polite"></div>
   <div id="nvl-wrap" class="link-wrap">
     <table id="nvl-tbl" class="link-tbl">
       <thead>{{NVL_THEAD}}</thead>

@@ -120,11 +120,49 @@ def _xml_escape(text: str) -> str:
     )
 
 
-def build_switch_xlsx_filename(scope: str, gen_time_slug: str) -> str:
-    """Return canonical filename `switch-status-<prod|air|all>-YYYYMMDD-HHMM.xlsx`."""
+def build_switch_xlsx_filename(
+    scope: str,
+    gen_time_slug: str,
+    *,
+    export_range: str = "",
+) -> str:
+    """Return canonical filename `switch-status-<prod|air|all>[-<attention|filtered>]-YYYYMMDD-HHMM.xlsx`."""
     normalized_scope = scope if scope in {"prod", "air", "all"} else "all"
     clean_slug = re.sub(r"[^0-9-]", "", str(gen_time_slug or "")).strip("-") or "00000000-0000"
+    norm_range = str(export_range or "").strip().casefold()
+    if norm_range in {"attention", "filtered"}:
+        return f"switch-status-{normalized_scope}-{norm_range}-{clean_slug}.xlsx"
     return f"switch-status-{normalized_scope}-{clean_slug}.xlsx"
+
+
+def filter_switch_xlsx_rows_by_range(
+    rows: Iterable[Sequence[object]],
+    *,
+    export_range: str = "all",
+    is_good_flags: Optional[Sequence[object]] = None,
+    verdicts: Optional[Sequence[int]] = None,
+    matched_indices: Optional[Iterable[int]] = None,
+) -> list[list[str]]:
+    """Filter 22-column Switch Status XLSX rows for `all`, `attention`, or `filtered` scopes (`R26-04`)."""
+    materialized = [[sanitize_xlsx_text(c) for c in r] for r in rows]
+    norm_range = str(export_range or "all").strip().casefold()
+    if norm_range in {"", "all"}:
+        return materialized
+    if norm_range == "filtered":
+        if matched_indices is None:
+            return materialized
+        keep = set(int(i) for i in matched_indices)
+        return [r for idx, r in enumerate(materialized) if idx in keep]
+    if norm_range == "attention":
+        if is_good_flags is not None and len(is_good_flags) == len(materialized):
+            return [r for r, g in zip(materialized, is_good_flags) if not bool(g)]
+        if verdicts is not None and len(verdicts) == len(materialized):
+            return [r for r, v in zip(materialized, verdicts) if int(v) != 0]
+        return [
+            r for r in materialized
+            if (len(r) > 19 and r[19] != "OK") or (len(r) > 21 and not r[21].startswith("OK |"))
+        ]
+    raise ValueError(f"unsupported Switch Status XLSX export_range: {export_range!r}")
 
 
 def _plain_temperature_text(details: list[dict], values: list[float]) -> str:

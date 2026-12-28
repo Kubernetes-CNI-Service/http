@@ -28,6 +28,8 @@ Covers:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -870,6 +872,8 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                 "HTTP_COLLECTOR_UFM_IBDIAG_FIRST_WAIT": "0",
                 "HTTP_COLLECTOR_UFM_IBDIAG_POLL": "1",
                 "HTTP_COLLECTOR_UFM_IBDIAG_WAIT": "5",
+                "HTTP_UFM_SLOW_BOUND_LINK_SEQ": "7",
+                "HTTP_UFM_SLOW_ATTEMPT_SEQ": "2",
             }
             res_slow = subprocess.run(
                 [
@@ -884,6 +888,29 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(0, res_slow.returncode, res_slow.stdout + res_slow.stderr)
+            slow_marker_line = next(
+                (ln for ln in res_slow.stdout.splitlines() if ln.startswith("[HTTP_ZTP_TASK_RESULT] ")),
+                "",
+            )
+            self.assertTrue(bool(slow_marker_line), res_slow.stdout)
+            slow_marker_doc = json.loads(slow_marker_line[len("[HTTP_ZTP_TASK_RESULT] "):])
+            self.assertEqual((7, 2, 2, 2, 0, "ok"), (
+                slow_marker_doc["bound_link_seq"],
+                slow_marker_doc["attempt_seq"],
+                slow_marker_doc["planned"],
+                slow_marker_doc["succeeded"],
+                slow_marker_doc["failed_count"],
+                slow_marker_doc["ufm_run_status"],
+            ))
+            consumer_st, consumer_err = WORKER_MOD._execute_single_ufm_slow_attempt(
+                "prod",
+                timeout=30,
+                lock_wait=0,
+                bound_link_seq=7,
+                attempt_seq=2,
+                runner_override=lambda *_a, **_k: res_slow,
+            )
+            self.assertEqual("success", consumer_st, consumer_err)
             ssh_entries = [json.loads(ln) for ln in ssh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             contacted_ips = {e["host"] for e in ssh_entries if e["host"]}
             # Must ONLY contact UFM HA nodes + VIP; NEVER IB switch `192.0.2.21` and NEVER `ufm-info.sh`!
@@ -1152,7 +1179,9 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             tl_r3_release = threading.Event()
 
             def _timeline_ufm_slow_runner(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
-                bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+                bseq = int(env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"])
+                aseq = int(env["HTTP_UFM_SLOW_ATTEMPT_SEQ"])
+                self.assertGreaterEqual(aseq, 1)
                 self.assertIn("--category", cmd)
                 self.assertEqual("ufm_slow", cmd[cmd.index("--category") + 1])
                 if bseq == 1:
@@ -1163,7 +1192,26 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                     self.assertTrue(tl_r3_release.wait(timeout=5.0))
                 return {
                     "returncode": 0,
-                    "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                    "stdout": (
+                        "[HTTP_ZTP_TASK_RESULT] "
+                        + json.dumps(
+                            {
+                                "schema_version": 1,
+                                "task": "switch_collection",
+                                "category": "ufm_slow",
+                                "state": "success",
+                                "bound_link_seq": bseq,
+                                "attempt_seq": aseq,
+                                "planned": 1,
+                                "succeeded": 1,
+                                "failed_count": 0,
+                                "failed_devices": [],
+                                "ufm_run_status": "ok",
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ),
                     "stderr": "",
                 }
 
@@ -1513,7 +1561,9 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
         recorded_seqs: list[int] = []
 
         def _ufm_slow_standin(cmd: list[str], _cwd: Path, _timeout: int, env: dict[str, str]) -> dict[str, object]:
-            bseq = int(env.get("HTTP_UFM_SLOW_BOUND_LINK_SEQ", "0"))
+            bseq = int(env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"])
+            aseq = int(env["HTTP_UFM_SLOW_ATTEMPT_SEQ"])
+            self.assertGreaterEqual(aseq, 1)
             self.assertIn("--category", cmd)
             self.assertEqual("ufm_slow", cmd[cmd.index("--category") + 1])
             recorded_seqs.append(bseq)
@@ -1522,7 +1572,26 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                 self.assertTrue(release_by_seq[bseq].wait(timeout=5.0))
             return {
                 "returncode": 0,
-                "stdout": '[HTTP_ZTP_TASK_RESULT] {"schema_version":1,"task":"switch_collection","category":"ufm_slow","state":"success","planned":1,"succeeded":1,"failed_count":0,"failed_devices":[],"ufm_run_status":"ok"}\n',
+                "stdout": (
+                    "[HTTP_ZTP_TASK_RESULT] "
+                    + json.dumps(
+                        {
+                            "schema_version": 1,
+                            "task": "switch_collection",
+                            "category": "ufm_slow",
+                            "state": "success",
+                            "bound_link_seq": bseq,
+                            "attempt_seq": aseq,
+                            "planned": 1,
+                            "succeeded": 1,
+                            "failed_count": 0,
+                            "failed_devices": [],
+                            "ufm_run_status": "ok",
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                ),
                 "stderr": "",
             }
 
@@ -1819,6 +1888,386 @@ class SharedLockCrossProjectAndEndToEndHtmlWorkflowTests(unittest.TestCase):
             collected_ep3 = {arc: data for arc, data, _m in TAR_DOWNLOAD_MOD._collect_runtime_tree_files(http_root, notes_ep3)}
             self.assertIn("runtime-tree/monitor/data/summary.json", collected_ep3)
             self.assertIn("runtime-tree/monitor/monitor.html", collected_ep3)
+
+
+class R26MultiAutoZeroRecollectAndDuplicateMacWorkflowTests(unittest.TestCase):
+    """`R26-08` & `R26-10` workflow regressions: real `ufm_slow` roundtrip, 3-Auto non-starvation, zero-recollect parity & duplicate-MAC safety."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cron_mod = _load_script_module("v3126_wf_cron", ROOT / "monitor/collector-cron.py")
+        cls.topo_mod = _load_script_module("v3126_wf_topo_refresh", ROOT / "tools/topology_refresh.py")
+        cls.lldp_mod = _load_script_module("v3126_wf_analyze_lldp", ROOT / "tools/lldp-analyze-tool/analyze_lldp.py")
+
+    def tearDown(self) -> None:
+        WORKER_MOD.stop_ufm_slow_task(timeout=5.0)
+        WORKER_MOD.join_lane_tasks(timeout=5.0)
+        WORKER_MOD._clear_all_ram_passwords()
+        WORKER_MOD._AUTO_SCHEDULE_STATE = None
+        WORKER_MOD._REQUEST_ACK_CACHE.clear()
+        WORKER_MOD._ATTEMPT_OUTCOMES.clear()
+        WORKER_MOD._LINK_RUN_SEQ = 0
+
+    def _emit_from_real_collector_run(self, env: Mapping[str, str], *, planned: int = 2, run_status: str = "ok") -> subprocess.CompletedProcess[str]:
+        dummy_cron = object.__new__(self.cron_mod.CollectorRun)
+        dummy_cron.area = "infiniband"
+        dummy_cron.ufm_planned = planned
+        dummy_cron.ufm_candidates = ["ufm01", "ufm02"]
+        dummy_cron.ufm_run_status = run_status
+        dummy_cron.ufm_run_reason = ""
+        dummy_cron.postprocess_status = "ok"
+        dummy_cron.publication_status = "ok"
+        dummy_cron.postprocess_errors = []
+        dummy_cron.publication_errors = []
+        dummy_cron.ufm_ib_analysis = "ok"
+        dummy_cron.ufm_run_record_file = "record.json"
+        dummy_cron.context_data = None
+        dummy_cron.category_target_plan = {}
+        dummy_cron.log = lambda *_a, **_k: None
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, dict(env), clear=True), contextlib.redirect_stdout(buf):
+            rc = dummy_cron._emit_ufm_slow_completion_result(
+                env_scope="prod",
+                collection_failed=False,
+                ufm_failed=False,
+                ufm_keys_rejected=False,
+            )
+        return subprocess.CompletedProcess(["collector-cron.py"], rc, buf.getvalue(), "")
+
+    def test_r26_08_and_r26_10_real_emitter_worker_roundtrip_and_simultaneous_three_auto_non_starvation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wt26-1d-roundtrip-", dir=_owned_tmp_base()) as td:
+            http_root = Path(td).resolve() / "http-root"
+            inv_csv = (
+                "hostname,type,eth0_ip,eth0_mac,template\n"
+                "eth-oob01,eth,10.0.0.10,aa:bb:cc:00:00:10,oob\n"
+                "spx-leaf01,eth_spx,10.0.0.11,aa:bb:cc:00:00:11,spx\n"
+                "ib-sw01,ib,10.0.0.21,aa:bb:cc:00:00:21,ib\n"
+                "ufm01,server_ufm,10.0.0.31,aa:bb:cc:00:00:31,ufm\n"
+                "nvl-sw01,nvl,10.0.0.41,aa:bb:cc:00:00:41,nvl\n"
+            )
+            mon_dir, proj_dir = _setup_monitor_project_workspace(
+                http_root, project_name="proj-r26", inventory_csv=inv_csv,
+            )
+            _rebind_monitor_symlinks_to_project(http_root, proj_dir)
+            with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+                SETUP_MOD._advance_monitor_publication_identity(str(proj_dir))
+
+            status_dir = mon_dir / "status"
+            with (
+                mock.patch.object(WORKER_MOD, "HTTP_ROOT", http_root),
+                mock.patch.object(WORKER_MOD, "STATUS_DIR", status_dir),
+            ):
+                # ── Part 1 (`R26-08` / `AG-06-UFM-SLOW-ROUNDTRIP`): Real emitter <-> strict consumer sequence & count roundtrip
+                WORKER_MOD.initialize_auto_scheduler("prod", now_mono=0.0, now_epoch=1000.0)
+                ufm_blk = WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
+                WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["enabled"] = True
+
+                def _run_roundtrip_step(
+                    runner_fn,
+                    bseq: int,
+                    aseq: int,
+                ) -> tuple[bool, int, int]:
+                    ufm_blk["status"] = "running"
+                    ufm_blk["bound_link_seq"] = bseq
+                    ufm_blk["attempt_seq"] = aseq
+                    before_pub = int(ufm_blk["published_seq"])
+                    res_st, err_msg = WORKER_MOD._execute_single_ufm_slow_attempt(
+                        "prod",
+                        timeout=60,
+                        lock_wait=0,
+                        bound_link_seq=bseq,
+                        attempt_seq=aseq,
+                        runner_override=runner_fn,
+                    )
+                    ok_bool = res_st is True or res_st == "success"
+                    WORKER_MOD.complete_ufm_slow_run(
+                        succeeded=ok_bool,
+                        error_reason=None if ok_bool else (err_msg or "rejected"),
+                    )
+                    after_pub = int(ufm_blk["published_seq"])
+                    return ok_bool, before_pub, after_pub
+
+                r1_ok, r1_before, r1_after = _run_roundtrip_step(
+                    lambda _cmd, _cwd, _t, env: self._emit_from_real_collector_run(env, planned=2, run_status="ok"),
+                    8,
+                    3,
+                )
+                self.assertEqual((True, 0, 8), (r1_ok, r1_before, r1_after))
+
+                valid_rcpt = {
+                    "schema_version": 1,
+                    "task": "switch_collection",
+                    "category": "ufm_slow",
+                    "state": "success",
+                    "planned": 2,
+                    "succeeded": 2,
+                    "failed_count": 0,
+                    "ufm_run_status": "ok",
+                    "bound_link_seq": 9,
+                    "attempt_seq": 4,
+                }
+                nine_negatives = {
+                    "empty_stdout": "",
+                    "truncated_json": "[HTTP_ZTP_TASK_RESULT] {\n",
+                    "wrong_bound_link_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "bound_link_seq": 8}) + "\n",
+                    "wrong_attempt_seq": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "attempt_seq": 2}) + "\n",
+                    "partial_failed_marked_success": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "succeeded": 1, "failed_count": 1}) + "\n",
+                    "succeeded_gt_planned": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "succeeded": 3}) + "\n",
+                    "zero_planned_nonzero_succeeded": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "planned": 0, "succeeded": 1}) + "\n",
+                    "ufm_run_status_skipped": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "ufm_run_status": "skipped"}) + "\n",
+                    "unknown_schema_version_99": "[HTTP_ZTP_TASK_RESULT] " + json.dumps({**valid_rcpt, "schema_version": 99}) + "\n",
+                }
+                for neg_key, bad_out in nine_negatives.items():
+                    with self.subTest(negative=neg_key):
+                        bad_ok, b_pub, a_pub = _run_roundtrip_step(
+                            lambda *_a, _out=bad_out, **_k: subprocess.CompletedProcess(["cron"], 0, _out, ""),
+                            9,
+                            4,
+                        )
+                        self.assertFalse(bad_ok, f"{neg_key} was falsely accepted")
+                        self.assertEqual((8, 8), (b_pub, a_pub), f"{neg_key} mutated published_seq")
+                        self.assertEqual("failed", ufm_blk["status"])
+
+                rec_ok, rec_before, rec_after = _run_roundtrip_step(
+                    lambda _cmd, _cwd, _t, env: self._emit_from_real_collector_run(env, planned=2, run_status="ok"),
+                    10,
+                    5,
+                )
+                self.assertEqual((True, 8, 10), (rec_ok, rec_before, rec_after))
+                self.assertEqual("idle", ufm_blk["status"])
+
+                # ── Part 2 (`R26-10`): Simultaneous `Device + Link + Config` `Auto` non-starvation under shared lock
+                WORKER_MOD._AUTO_SCHEDULE_STATE = None
+                WORKER_MOD._LINK_RUN_SEQ = 0
+                (status_dir / "auto-schedule.status.json").unlink(missing_ok=True)
+
+                apply_payload, apply_code = WORKER_MOD.handle_auto_schedule_request(
+                    {
+                        "action": "auto_schedule_apply",
+                        "request_id": "wf-r26-10-apply-all",
+                        "selected_categories": ["device", "link", "config"],
+                        "intervals": {"device": 1, "link": 20, "config": 2},
+                        "passwords": {"eth": "EthBackupPw1", "ib": "IbBackupPw1", "nvl": "NvlBackupPw1"},
+                    },
+                    "prod",
+                    now_mono=0.0,
+                    now_epoch=20000.0,
+                    dispatch_async=False,
+                )
+                self.assertEqual("200 OK", apply_code)
+                self.assertTrue(apply_payload["confirmed"])
+
+                real_ufm_runner = lambda _cmd, _cwd, _t, env: self._emit_from_real_collector_run(env, planned=2, run_status="ok")
+                barrier = threading.Barrier(4)
+
+                def _concurrent_tick(t_mono: float, t_epoch: float) -> str | None:
+                    barrier.wait(timeout=5.0)
+                    return WORKER_MOD.tick_auto_scheduler(
+                        "prod",
+                        60,
+                        0,
+                        now_mono=t_mono,
+                        now_epoch=t_epoch,
+                        dispatch_async=False,
+                        ufm_slow_runner=real_ufm_runner,
+                    )
+
+                initial_winners: list[str] = []
+                for idx, step_t in enumerate((0.0, 25.0, 50.0)):
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        step_res = [
+                            f.result(timeout=5.0)
+                            for f in [pool.submit(_concurrent_tick, step_t, 20000.0 + step_t) for _ in range(4)]
+                        ]
+                    dispatched = [w for w in step_res if w is not None]
+                    self.assertEqual(1, len(dispatched), f"tick {idx}: {dispatched}")
+                    cat = dispatched[0]
+                    initial_winners.append(cat)
+                    if cat == "link":
+                        self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+                    rid = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"][cat]["in_flight_run_id"])
+                    WORKER_MOD.complete_auto_category_run(cat, rid, now_mono=step_t + 15.0, now_epoch=20015.0 + step_t)
+
+                self.assertEqual(["link", "device", "config"], initial_winners)
+                self.assertEqual(1, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+
+                # Advance to `t=7300` (> 2h) where all 3 categories are simultaneously due and `link` re-becomes due every round:
+                contend_winners: list[str] = []
+                cur_t = 7300.0
+                for _ in range(4):
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        step_res = [
+                            f.result(timeout=5.0)
+                            for f in [pool.submit(_concurrent_tick, cur_t, 20000.0 + cur_t) for _ in range(4)]
+                        ]
+                    dispatched = [w for w in step_res if w is not None]
+                    self.assertEqual(1, len(dispatched))
+                    cat = dispatched[0]
+                    contend_winners.append(cat)
+                    if cat == "link":
+                        self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
+                    rid = str(WORKER_MOD._AUTO_SCHEDULE_STATE["categories"][cat]["in_flight_run_id"])
+                    cur_t += 1260.0
+                    WORKER_MOD.complete_auto_category_run(cat, rid, now_mono=cur_t, now_epoch=20000.0 + cur_t)
+
+                self.assertEqual(["link", "link", "device", "config"], contend_winners)
+                self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
+
+    def test_r26_10_zero_recollect_multi_consumer_parity_and_duplicate_bmc_mac_input_safety(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wt26-1d-dupmac-", dir=_owned_tmp_base()) as td:
+            base = Path(td).resolve()
+            http_root = base / "http-root"
+            trap_bin = base / "trap-bin"
+            trap_bin.mkdir(parents=True)
+            ssh_trap_marker = base / "unexpected-ssh-call.log"
+            for tool_name in ("ssh", "scp"):
+                _write_exec(
+                    trap_bin / tool_name,
+                    f"#!{sys.executable}\n"
+                    "import pathlib, sys\n"
+                    f"pathlib.Path({str(ssh_trap_marker)!r}).write_text(' '.join(sys.argv), encoding='utf-8')\n"
+                    "sys.exit(99)\n",
+                )
+
+            v2_hdr = [
+                "hostname", "type", "template", "eth0_ip", "netmask", "eth0_gw",
+                "eth0_mac", "eth1_ip", "netmask", "eth1_gw", "eth1_mac", "lo_ip",
+                "vlan_id", "svi_ip", "netmask", "vlan_ports",
+                "bgp_asn", "bgp_ports", "bond_ports", "bond_type", "bond_mac", "peerlink_ports", "vrl",
+                "evpn_vrf", "evpn_l3vni", "evpn_l3vlan", "dhcp_relay",
+                "evpn_l2vni", "evpn_l2vlan", "svi_ip", "netmask", "vlan_ports",
+                "sn",
+            ]
+            mid_na = ["NA"] * (len(v2_hdr) - 8)
+            inv_csv = "\n".join([
+                ",".join(v2_hdr),
+                ",".join(["eth-oob01", "eth", "oob", "10.10.0.11", "24", "10.10.0.1", "aa:bb:cc:10:00:01", *mid_na, "SN-OOB-01"]),
+                ",".join(["spx-leaf01", "eth_spx", "spx", "10.10.0.12", "24", "10.10.0.1", "aa:bb:cc:10:00:02", *mid_na, "SN-SPX-01"]),
+            ]) + "\n"
+            mon_dir, proj_raw = _setup_monitor_project_workspace(
+                http_root, project_name="proj-raw-conflict", inventory_csv=inv_csv,
+            )
+            _, proj_clean = _setup_monitor_project_workspace(
+                http_root, project_name="proj-sanitized-copy", inventory_csv=inv_csv,
+            )
+            for proj in (proj_raw, proj_clean):
+                (proj / "01-global.yaml").write_text(
+                    "schema_version: 2\ncommon:\n  mgmt:\n    timezone: Etc/UTC\n  switch:\n    ber-threshold: 1.5e-12\n",
+                    encoding="utf-8",
+                )
+                (proj / "04-device-aliases.csv").write_text(
+                    "Source,P2P Device Name,Alias,Generator Name\np2p,gpu-node01,R01-GPU01,\n",
+                    encoding="utf-8",
+                )
+
+            info_txt = (
+                f"Switch Type: ETH (SN5600)\nCollect Time: 2026-12-28 10:00:00\n"
+                f"\n{SEP}\n# Execute Command: nv show platform\n{SEP}\nsystem-type  SN5600\nserial-number  SN-R26\n"
+                f"\n{SEP}\n# Execute Command: nv show system health\n{SEP}\nstatus  OK\n"
+            )
+            for proj in (proj_raw, proj_clean):
+                _write_tar_gz(
+                    proj / "99-output-monitor/ethernet/eth-info/20261228-1000-prod.tar.gz",
+                    {"eth-oob01.info": info_txt, "spx-leaf01.info": info_txt},
+                )
+                (proj / "99-output-monitor/ethernet/spx-link/20261228-1000.csv").write_text(
+                    "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+                    "spx-leaf01,swp1,1E-254,0,0,2026-12-28,10:00:00,0,0,0,up,fixture-host-01,eth0\n",
+                    encoding="utf-8",
+                )
+
+            # 1) State 1: Synthetic raw `04-host-interfaces.csv` (`fixture-host-01` & `fixture-host-02` duplicate BMC MAC `02:00:00:00:10:01`)
+            #    MUST remain 100% read-only (zero silent row deletion) while `topology_refresh.py` hard-blocks (`rc != 0`)!
+            raw_conflict_csv = (
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,fixture-host-01,SN197,rf0,02:00:00:00:10:01,192.0.2.197,,2026-12-28T00:00:00Z,\n"
+                "bcm,fixture-host-02,SN1179,rf0,02:00:00:00:10:01,192.0.2.179,,2026-12-28T00:00:00Z,\n"
+            )
+            raw_hi_path = proj_raw / "04-host-interfaces.csv"
+            raw_hi_path.write_text(raw_conflict_csv, encoding="utf-8")
+            raw_before_bytes = raw_hi_path.read_bytes()
+            raw_before_sha = hashlib.sha256(raw_before_bytes).hexdigest()
+
+            no_recollect_env = {
+                **os.environ,
+                "PATH": f"{trap_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "MONITOR_TIMEZONE": "UTC",
+            }
+            refresh_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(http_root / "tools/topology_refresh.py"),
+                    "-p",
+                    str(proj_raw),
+                    "--scope",
+                    "prod",
+                    "--json",
+                ],
+                cwd=http_root,
+                env=no_recollect_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(0, refresh_bad.returncode)
+            combined_bad_out = refresh_bad.stdout + "\n" + refresh_bad.stderr
+            self.assertIn("02:00:00:00:10:01", combined_bad_out)
+            self.assertIn("fixture-host-01", combined_bad_out)
+            self.assertIn("fixture-host-02", combined_bad_out)
+            self.assertEqual(raw_before_bytes, raw_hi_path.read_bytes(), "customer raw 04-host-interfaces.csv must never be modified")
+            self.assertEqual(raw_before_sha, hashlib.sha256(raw_hi_path.read_bytes()).hexdigest())
+            self.assertFalse(ssh_trap_marker.exists())
+
+            # `analyze_lldp.load_host_interfaces_index` preserves both conflicting entries as ambiguous (never guesses one owner):
+            hi_idx, _hi_warns = self.lldp_mod.load_host_interfaces_index(raw_hi_path)
+            owners = {e.hostname for e in hi_idx.by_mac.get("02:00:00:00:10:01", ())}
+            self.assertEqual({"fixture-host-01", "fixture-host-02"}, owners)
+
+            # 2) State 2: Isolated sanitized copy (`proj-sanitized-copy`) resolves unique MACs and refreshes + publishes
+            #    across `generate-monitor-html.py`, `http-doctor.py`, and `tar-for-download.py` with ZERO SSH re-collection!
+            (proj_clean / "04-host-interfaces.csv").write_text(
+                "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                "bcm,fixture-host-01,SN197,rf0,02:00:00:00:10:01,192.0.2.197,,2026-12-28T00:00:00Z,\n"
+                "bcm,fixture-host-02,SN1179,rf0,02:00:00:00:10:02,192.0.2.179,,2026-12-28T00:00:00Z,\n",
+                encoding="utf-8",
+            )
+            precheck_ok = self.topo_mod._validate_host_interfaces_precheck(proj_clean / "04-host-interfaces.csv")
+            self.assertEqual("present", precheck_ok["state"])
+            self.assertEqual(2, precheck_ok["row_count"])
+            # Original project's `04-host-interfaces.csv` STILL untouched:
+            self.assertEqual(raw_before_bytes, raw_hi_path.read_bytes())
+
+            _rebind_monitor_symlinks_to_project(http_root, proj_clean)
+            with mock.patch.multiple(SETUP_MOD, HTTP_BASE=str(http_root), _DRY_RUN=False, _IN_MAIN_CLI=True, _OPERATOR=None):
+                SETUP_MOD._advance_monitor_publication_identity(str(proj_clean))
+
+            gen_ok = subprocess.run(
+                [sys.executable, "-B", str(mon_dir / "generate-monitor-html.py"), "--scope", "prod", "--no-p2p-convert"],
+                cwd=http_root,
+                env=no_recollect_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(0, gen_ok.returncode, gen_ok.stdout + gen_ok.stderr)
+            self.assertFalse(ssh_trap_marker.exists(), "consumers must never trigger SSH re-collection")
+
+            sum_doc = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            html_txt = (mon_dir / "monitor.html").read_text(encoding="utf-8")
+            self.assertEqual("proj-sanitized-copy", sum_doc["project"])
+            self.assertIn(f'<meta name="monitor-bundle-generation" content="{sum_doc["bundle_generation_id"]}">', html_txt)
+
+            doctor_res = HTTP_DOCTOR_MOD._inspect_monitor_bundle_parity(http_root)
+            self.assertEqual(("OK", "synced"), (doctor_res["status"], doctor_res["parity_state"]))
+            tar_notes: dict[str, list[dict[str, str]]] = {"unreadable_paths": [], "skipped_special": []}
+            tar_files = {arc: data for arc, data, _m in TAR_DOWNLOAD_MOD._collect_runtime_tree_files(http_root, tar_notes)}
+            self.assertIn("runtime-tree/monitor/data/summary.json", tar_files)
+            self.assertIn("runtime-tree/monitor/monitor.html", tar_files)
+            self.assertFalse(ssh_trap_marker.exists())
 
 
 if __name__ == "__main__":

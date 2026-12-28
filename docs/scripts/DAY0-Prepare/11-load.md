@@ -15,6 +15,8 @@
   - **P2P 拓扑与配置生成管线**：`ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py`、`ztp/config/nvos/template/P2P/p2p-to-validation.py`、`ztp/config/cumulus/template/90-c2-generate_configs.py`（及 NVOS 软链入口）、`ztp/config/cumulus/d-hostname2mac.py`（及 NVOS 软链入口）、`ztp/config/isc-dhcp-server/c1-generate_dhcp.py`；
   - **守护进程与运维子工具**：`DAY0-Prepare/12-ztp-monitor.py`、`monitor/switch-collection-worker.py`、`ztp/manual-ztp-worker.py`、`tools/topology_refresh.py`（`--refresh-topology` 委派）、`tools/device_lifecycle.py` + `tools/release_publisher.py`（`--replace-device` 委派）、`tools/password-update.py`（`--update-passwords`）、`tools/generation_report.py`、`tools/load_record_store.py`、`tools/dhcp_lease_audit.py`、`tools/etc_hosts.py`（Native `H4` `/etc/hosts` 同步）。
 
+Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 `/etc/dhcp/dhcpd.conf` 可读、`dhcpd` 与 `systemctl` 可用且 `isc-dhcp-server` 正在运行。预检或重载失败时保留原 `current`，排除故障后重新执行并核对服务状态。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

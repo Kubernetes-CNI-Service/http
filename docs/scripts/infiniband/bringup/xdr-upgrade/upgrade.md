@@ -14,6 +14,8 @@
   - **车队调度与设备驱动库**：`tools/fleet_engine.py`、`tools/fleet_ssh.py`、`tools/ibsw_device.py`、`tools/ibsw_upgrade_contract.py`、`tools/ibsw_upgrade_component.py` 以及远端受控执行脚本 `infiniband/bringup/xdr-upgrade/upgrade-component.sh`；
   - **本机实例互斥**：与 [`initial-setup.py`](../xdr-initial-setup/initial-setup.md) 共用 `/tmp/http-ib-bringup.runtime.lock` 非阻塞内核锁（冲突时返回退出码 `75`）。
 
+若输入 YAML 语法有误，`--json` 仅报告错误类型及定位信息，避免回显可能含有凭据的原文。请在受控环境中按提示核对源文件。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

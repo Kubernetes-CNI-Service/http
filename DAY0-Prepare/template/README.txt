@@ -598,7 +598,9 @@ Link Validation 核线作业运行时动态扫描 <project>/ 与 <project>/p2p/ 
 更新或替换该文件与 11-load.py 完全解耦，无需重新执行 load。
 
 
-四、双轨免 load 动态生效边界与现场变更标准操作指南（v3.1.25 Operator SOP）
+四、双轨免 load 动态生效边界与现场变更标准操作指南（v3.1.26 Operator SOP）
+
+Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 /etc/dhcp/dhcpd.conf 可读、dhcpd 与 systemctl 可用且 isc-dhcp-server 正在运行。预检或重载失败时保留原 current，排除故障后重新执行并核对服务状态。
 -------------------------------------------------------------------------
 
 01-global.yaml 全部 16 个配置区块（schema_version、issue-tracker、dhcp-server、http、ztp、bcm、

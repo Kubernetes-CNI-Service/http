@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 import copy, hashlib, json, math, os, re, secrets, tarfile
 
-NORMALIZER_VERSION = "v3.1.25-fact-3"
+NORMALIZER_VERSION = "v3.1.26-fact-1"
 SCHEMA_VERSION = 1
 _SCOPE_RE, _SHA256_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"), re.compile(r"^[0-9a-f]{64}$")
 _CMD_SEC_RE, _SHELL_TAIL_RE = re.compile(r"^# Execute Command:\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\s*2>/dev/null\s*(?:\|\|\s*true)?\s*$")
@@ -32,7 +32,8 @@ _VIRT_PORTS = frozenset({"lo", "eth0", "mgmt", "br_default", "cpu", "host", "pee
 _NON_DYN_FDB = frozenset({"permanent", "static", "self", "local", "evpn", "remote", "extern_learn", "extern-learn", "router"})
 _KNOWN_IF_KEYS = frozenset({"name", "interface", "type", "admin-status", "admin_status", "oper-status", "oper_status", "state", "speed", "mtu", "effective-ber", "effective_ber", "link", "phy", "stats", "counters", "lldp", "lldp_neighbors", "transceiver", "description", "ip"})
 _KNOWN_LINK_KEYS = frozenset({"admin-status", "admin_status", "oper-status", "oper_status", "state", "speed", "mtu", "carrier-transitions", "carrier_transitions", "oper-status-last-change", "oper_status_last_change", "phy", "stats", "counters", "fec"})
-_KNOWN_XCVR_KEYS = frozenset({"module", "present", "status", "diagnostics-status", "diagnostics_status", "vendor", "vendor-name", "part-number", "part_number", "vendor-pn", "vendor_pn", "serial-number", "serial_number", "vendor-sn", "vendor_sn", "cable-type", "cable_type", "temperature", "temperature_c", "high-alarm-threshold", "high-warn-threshold", "high-warning-threshold", "low-warn-threshold", "low-warning-threshold", "low-alarm-threshold", "channels", "channel", "alarm", "warning", "fault", "raw_reason", "voltage", "temp-flags", "vcc-flags"})
+_KNOWN_XCVR_KEYS = frozenset({"module", "present", "status", "diagnostics-status", "diagnostics_status", "vendor", "vendor-name", "part-number", "part_number", "vendor-pn", "vendor_pn", "serial-number", "serial_number", "vendor-sn", "vendor_sn", "fw-version", "fw_version", "active-firmware", "active_firmware", "firmware-version", "firmware_version", "vendor-rev", "vendor_rev", "fw_or_rev", "pn", "fw", "cable-type", "cable_type", "temperature", "temperature_c", "high-alarm-threshold", "high-warn-threshold", "high-warning-threshold", "low-warn-threshold", "low-warning-threshold", "low-alarm-threshold", "channels", "channel", "alarm", "warning", "fault", "raw_reason", "voltage", "temp-flags", "vcc-flags"})
+_XCVR_NA_TOKENS = frozenset({"", "n/a", "na", "none", "-", "null"})
 _SNAP_KEYS = ("schema_version", "normalizer_version", "device", "collection_quality", "config_projection_safe", "bridge_fdb", "interfaces")
 _CACHE_KEYS = ("schema_version", "normalizer_version", "scope", "archive_sha256", "devices", "cache_path", "cache_hit")
 _DOM_TH_KEYS = ("high_alarm", "high_warn", "low_warn", "low_alarm")
@@ -406,11 +407,24 @@ def _parse_xcvr_mod(mod_name: str, rm: Mapping[str, Any]) -> dict[str, Any]:
             chs.extend(_ch(int(mc.group(1)), dn, v[dk], v) for dn, dk in (("rx", "rx-power"), ("tx", "tx-power")) if isinstance(v.get(dk), Mapping))
 
     unm = {str(k): copy.deepcopy(v) for k, v in rm.items() if str(k) not in _KNOWN_XCVR_KEYS and not re.match(r"^channel[-_]\d+$", str(k), re.IGNORECASE)}
-    pres = rm["present"] if isinstance(rm.get("present"), bool) else (str(rm.get("status") or "").strip().casefold() not in {"absent", "removed", "not present", "non present"})
+    diag_fold = str(rm.get("diagnostics-status") or rm.get("diagnostics_status") or "").strip().casefold()
+    pres = rm["present"] if isinstance(rm.get("present"), bool) else (str(rm.get("status") or "").strip().casefold() not in {"absent", "removed", "not present", "non present"} and "non present" not in diag_fold)
+
+    def _pick_xcvr_tok(*keys: str) -> str:
+        for k_cand in keys:
+            if k_cand in rm:
+                sv = _unwrap_nvue_scalar(rm[k_cand])
+                if sv and sv.casefold() not in _XCVR_NA_TOKENS:
+                    return sv
+        return ""
+
+    pn_val = (_pick_xcvr_tok("vendor-pn", "vendor_pn", "part-number", "part_number", "pn") or "-") if pres else "-"
+    # R26-11: FW priority is fw-version -> active-firmware -> firmware-version -> vendor-rev -> "-" (NEVER CMIS revision-compliance!)
+    fw_val = (_pick_xcvr_tok("fw-version", "fw_version", "active-firmware", "active_firmware", "firmware-version", "firmware_version", "vendor-rev", "vendor_rev", "fw_or_rev", "fw") or "-") if pres else "-"
     mal, mwn = any(c["native_flags"]["alarm"] for c in chs) or bool(rm.get("alarm") or rm.get("fault")), any(c["native_flags"]["warning"] for c in chs) or bool(rm.get("warning"))
     return {
         "module": mod_name, "present": bool(pres), "vendor": str(rm.get("vendor") or rm.get("vendor-name") or "").strip(),
-        "part_number": str(rm.get("part_number") or rm.get("part-number") or rm.get("vendor-pn") or rm.get("vendor_pn") or "").strip(),
+        "part_number": pn_val, "fw_or_rev": fw_val, "pn": pn_val, "fw": fw_val,
         "serial_number": str(rm.get("serial_number") or rm.get("serial-number") or rm.get("vendor-sn") or rm.get("vendor_sn") or "").strip(),
         "cable_type": str(rm.get("cable_type") or rm.get("cable-type") or "").strip(), "temperature_c": tc, "temperature_thresholds_c": tth,
         "native_flags": {"alarm": mal, "warning": mwn, "raw_reason": ";".join(c["native_flags"]["raw_reason"] for c in chs if c["native_flags"]["raw_reason"])},
@@ -420,7 +434,7 @@ def _parse_xcvr_mod(mod_name: str, rm: Mapping[str, Any]) -> dict[str, Any]:
 
 def _mod_for_if(ifname: str) -> str:
     low = ifname.strip().lower()
-    m = re.match(r"^(swp\d+)s\d+$", low) or re.match(r"^(sw\d+)p\d+$", low)
+    m = re.match(r"^(swp\d+|sw\d+|acp\d+|fnm\d+)(?:$|[sp]\d+)", low)
     return m.group(1) if m else low
 
 
@@ -523,7 +537,7 @@ def _parse_yaml_cfg_safe(text: str) -> dict[str, Any]:
 def _parse_cli_xcvr_detail(text: str) -> dict[str, dict[str, Any]]:
     mods: dict[str, dict[str, Any]] = {}
     cur_mod, cur_mod_sub, cur_ch, cur_dir = "", "", "", ""
-    mod_sub_indent, dir_indent = -1, -1
+    mod_sub_indent, ch_indent, dir_indent = -1, -1, -1
     for raw_ln in text.splitlines():
         if not raw_ln.strip() or raw_ln.lstrip().startswith(("#", "$", "=")):
             continue
@@ -533,7 +547,7 @@ def _parse_cli_xcvr_detail(text: str) -> dict[str, dict[str, Any]]:
             hm = re.match(r"^(?:Port\s+)?(swp\d+(?:s\d+)?|sw\d+(?:p\d+)?|acp\d+(?:p\d+)?|fnm\d+(?:p\d+)?)\s*:?\s*$", s, re.IGNORECASE)
             cur_mod = _mod_for_if(hm.group(1)) if hm else ""
             cur_mod_sub = cur_ch = cur_dir = ""
-            mod_sub_indent = dir_indent = -1
+            mod_sub_indent = ch_indent = dir_indent = -1
             if cur_mod:
                 mods.setdefault(cur_mod, {})
             continue
@@ -542,12 +556,16 @@ def _parse_cli_xcvr_detail(text: str) -> dict[str, dict[str, Any]]:
         if cur_dir and ind <= dir_indent:
             cur_dir = ""
             dir_indent = -1
+        if cur_ch and ind < ch_indent:
+            cur_ch = cur_dir = ""
+            ch_indent = dir_indent = -1
         if cur_mod_sub and ind <= mod_sub_indent:
             cur_mod_sub = ""
             mod_sub_indent = -1
         cm = re.match(r"^(channel[-_]\d+)\s*:?\s*$", s, re.IGNORECASE)
         if cm:
             cur_ch = cm.group(1).lower().replace("_", "-")
+            ch_indent = ind
             cur_dir = cur_mod_sub = ""
             dir_indent = mod_sub_indent = -1
             mods[cur_mod].setdefault(cur_ch, {})
@@ -972,7 +990,7 @@ def normalize_switch_facts(
             elif not any((x.get("remote_host"), x.get("remote_port"), x.get("chassis_id"), x.get("rid")) == sig for x in nbrs):
                 nbrs.append(copy.deepcopy(en))
         mk = _mod_for_if(ifn)
-        xcvr = _parse_xcvr_mod(mk, im["transceiver"]) if isinstance(im.get("transceiver"), Mapping) else (copy.deepcopy(xmods[mk]) if mk in xmods else {"module": mk, "present": False, "vendor": "", "part_number": "", "serial_number": "", "cable_type": "", "temperature_c": None, "temperature_thresholds_c": dict(empty_th), "native_flags": {"alarm": False, "warning": False, "raw_reason": ""}, "channels": [], "unmapped_raw_fields": {}})
+        xcvr = _parse_xcvr_mod(mk, im["transceiver"]) if isinstance(im.get("transceiver"), Mapping) else (copy.deepcopy(xmods[mk]) if mk in xmods else {"module": mk, "present": False, "vendor": "", "part_number": "-", "fw_or_rev": "-", "pn": "-", "fw": "-", "serial_number": "", "cable_type": "", "temperature_c": None, "temperature_thresholds_c": dict(empty_th), "native_flags": {"alarm": False, "warning": False, "raw_reason": ""}, "channels": [], "unmapped_raw_fields": {}})
         uif = {str(k): copy.deepcopy(v) for k, v in im.items() if str(k) not in _KNOWN_IF_KEYS}
         if ulnk := {str(k): copy.deepcopy(v) for k, v in lnk.items() if str(k) not in _KNOWN_LINK_KEYS}:
             uif["link"] = ulnk

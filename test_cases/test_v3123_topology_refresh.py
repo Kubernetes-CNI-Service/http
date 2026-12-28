@@ -706,7 +706,13 @@ class TopologyRefreshCliAndHotRefreshWorkflowTests(unittest.TestCase):
 
             # Check live worker reload BEFORE vs AFTER refresh in the same worker module (zero restart!)
             proj_key = hashlib.sha256(os.fsencode(project.resolve())).hexdigest()
+            # R26-10: a local wiring edit cannot write back device identities,
+            # subnet configuration, aliases or the inventory of host interfaces.
+            protected = [project / n for n in ("02-devices_config.csv", "02-dhcp-subnet_config.csv",
+                                                "04-device-aliases.csv", "04-host-interfaces.csv")]
+            before = {p: (_sha256(p), p.stat().st_mtime_ns) for p in protected}
             r5 = _run_refresh("-p", project.name, "--json")
+            self.assertEqual(before, {p: (_sha256(p), p.stat().st_mtime_ns) for p in protected})
             self.assertEqual(0, r5.returncode, r5.stdout + r5.stderr)
             j5 = json.loads(r5.stdout)
             self.assertTrue(j5["config_drift_notice"])

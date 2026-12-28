@@ -324,7 +324,7 @@ def _setup_full_9domain_workspace(base: Path, *, project_name: str = "site-v3125
 
     (out_mon / "ethernet/spx-link/20261225-0100.csv").write_text(
         "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
-        "spx-leaf01,swp1s0,1E-254,0,0,2026-12-25,01:00:00,0,0,0,up,gpu-node01,eth0\n",
+        "spx-leaf01,swp1s0,1E-254,0,0,2026-12-25,01:00:00.935,0,0,0,up,gpu-node01,eth0\n",
         encoding="utf-8",
     )
     (out_mon / "infiniband/ib-link/20261225-0100.csv").write_text(
@@ -448,13 +448,39 @@ class GenerateMonitorHtmlBundleAndUnifiedColumnsTests(unittest.TestCase):
                 decoded_bundle = dbs.decode_mdb1_bundle(bin_bytes, expected_content_sha256=emb_sha)
                 self.assertEqual(dom, decoded_bundle["domain"])
 
-            # Verify R25-32 inside SPX bundle: 48 export columns, zero Peer / Peer-Interface!
+            # Verify R25-32 + R26-11 inside SPX, IBL, and NVL bundles:
+            # SPX: 50 export columns (PN & FW after Transceiver Temp; zero Peer / Peer-Interface)
             spx_bundle = dbs.decode_mdb1_bundle((mon_dir / summary_doc["domains"]["spx"]["bundle"]).read_bytes())
             spx_exp_hdrs = spx_bundle["headers"]["export_headers"]
-            self.assertEqual(48, len(spx_exp_hdrs))
+            time_idx = spx_bundle["headers"]["cong_headers"].index("Time")
+            time_value = spx_bundle["ports"]["cong_cols_s"][0][time_idx]
+            self.assertEqual("01:00:00.935", spx_bundle["strings"][time_value])
+            self.assertEqual(50, len(spx_exp_hdrs))
+            self.assertEqual(
+                ["Hostname", "Transceiver Temp", "PN", "FW", "Interface", "Oper-Status", "Signal"],
+                spx_exp_hdrs[:7],
+            )
             self.assertNotIn("Peer", spx_exp_hdrs)
             self.assertNotIn("Peer-Interface", spx_exp_hdrs)
             self.assertIn("PFC-Send", spx_exp_hdrs)
+
+            # IBL: 42 export columns (PN & FW after Transceiver Temp)
+            ibl_bundle = dbs.decode_mdb1_bundle((mon_dir / summary_doc["domains"]["ibl"]["bundle"]).read_bytes())
+            ibl_exp_hdrs = ibl_bundle["headers"]["export_headers"]
+            self.assertEqual(42, len(ibl_exp_hdrs))
+            self.assertEqual(
+                ["Hostname", "Transceiver Temp", "PN", "FW", "Interface", "State", "Signal"],
+                ibl_exp_hdrs[:7],
+            )
+
+            # NVL: 29 export columns (NO Transceiver Temp, NO PN, NO FW!)
+            nvl_bundle_hdr_chk = dbs.decode_mdb1_bundle((mon_dir / summary_doc["domains"]["nvl"]["bundle"]).read_bytes())
+            nvl_exp_hdrs = nvl_bundle_hdr_chk["headers"]["export_headers"]
+            self.assertEqual(29, len(nvl_exp_hdrs))
+            self.assertEqual(["Hostname", "Interface", "State", "Signal"], nvl_exp_hdrs[:4])
+            self.assertNotIn("Transceiver Temp", nvl_exp_hdrs)
+            self.assertNotIn("PN", nvl_exp_hdrs)
+            self.assertNotIn("FW", nvl_exp_hdrs)
 
             # Verify NVLink missing device conservation: 2 planned, 1 measured (Good), 1 due_but_missing UNVERIFIED (0 in Good)!
             nvl_dom = summary_doc["domains"]["nvl"]
@@ -1330,10 +1356,205 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
                 empty_tp, empty_tp, empty_dg, empty_dg, {"available": False, "counts": {}, "devices": []},
                 link_meta={"spx": {"device_rollups": [dup_ldr], "export_headers": [], "problem_counts": {}}},
             )
-            dual_trs = [dict(re.findall(r'([a-z-]+)="([^"]*)"', a)) for a in re.findall(r'<tr class="lst-row[^"]*" ([^>]+)>', dual_html)]
+            dual_trs = [dict(re.findall(r'([a-z-]+)="([^"]*)"', a)) for a in re.findall(r'<tr class="lst-row[^"]*" ([^>]+)>', re.search(r'<tbody id="lst-body">(.*?)</tbody>', dual_html, re.S).group(1))]
             dual_map = {(d["data-env"], d["data-hostname"]): d for d in dual_trs}
             self.assertEqual(("0", "1"), (dual_map[("air", "dup-sw01")]["data-verdict"], dual_map[("air", "dup-sw01")]["data-is-good"]))
             self.assertEqual(("2", "0"), (dual_map[("production", "dup-sw01")]["data-verdict"], dual_map[("production", "dup-sw01")]["data-is-good"]))
+
+    def test_r26_11_and_r26_01_transceiver_pn_fw_end_to_end_907_switch_static_td_budget_and_xlsx_ranges(self) -> None:
+        """Verify R26-11 (PN/FW parsing, breakout mapping, CMIS exclusion, legacy status JSON backfill, cache digest),
+        R26-01 (907-switch static `<td> <= 3,000` while <=200-switch fixtures emit full static `#lst-body`),
+        and Switch Status XLSX multi-range helpers."""
+        from monitor.tools import switch_status_xlsx as sw_xlsx
+
+        # 1) Direct unit tests for `parse_transceiver_pn_and_fw` and `transceiver_module_for_interface`:
+        xcvr_sample = (
+            "swp1:\n"
+            "  status                    : Inserted\n"
+            "  vendor-rev                : A2\n"
+            "  vendor-pn                 : MMS4X00-NM-T\n"
+            "  part-number               : FALLBACK-PN\n"
+            "  revision-compliance       : Rev. 5.1\n"
+            "swp2:\n"
+            "  status                    : Inserted\n"
+            "  vendor-pn                 : N/A\n"
+            "  part-number               : 980-9IAH1-00XM00\n"
+            "  vendor-rev                : B2\n"
+            "  fw-version                : 46.150.55\n"
+            "  revision-compliance       : Rev. 5.1\n"
+            "swp3:\n"
+            "  status                    : Inserted\n"
+            "  revision-compliance       : Rev. 5.1\n"
+            "swp4:\n"
+            "  status                    : Absent\n"
+            "  vendor-pn                 : GHOST-PN\n"
+            "  fw-version                : 1.2.3\n"
+            "fnm1:\n"
+            "  status                    : Inserted\n"
+            "  vendor-pn                 : MMS4X00-NM-T\n"
+            "  vendor-rev                : A2\n"
+            "  fw-version                : 2.129.0\n"
+        )
+        parsed_pf = PAGE_MOD.parse_transceiver_pn_and_fw(xcvr_sample)
+        self.assertEqual(("MMS4X00-NM-T", "A2"), parsed_pf["swp1"])
+        self.assertEqual(("980-9IAH1-00XM00", "46.150.55"), parsed_pf["swp2"])
+        self.assertEqual(("-", "-"), parsed_pf["swp3"])  # NEVER "Rev. 5.1"!
+        self.assertEqual(("-", "-"), parsed_pf["swp4"])  # Absent -> ("-", "-")
+        self.assertEqual(("MMS4X00-NM-T", "2.129.0"), parsed_pf["fnm1"])
+
+        self.assertEqual("swp1", PAGE_MOD.transceiver_module_for_interface("swp1s0"))
+        self.assertEqual("sw1", PAGE_MOD.transceiver_module_for_interface("sw1p2"))
+        self.assertEqual("acp1", PAGE_MOD.transceiver_module_for_interface("acp1"))
+        self.assertEqual("fnm1", PAGE_MOD.transceiver_module_for_interface("fnm1"))
+
+        # 2) End-to-end 907-switch workflow with ETH/IB transceiver PN/FW + legacy status JSON archive backfill:
+        with tempfile.TemporaryDirectory(prefix="r26-1b-907-", dir=_temp_root_dir()) as td:
+            _http_root, mon_dir, proj_dir = _setup_full_9domain_workspace(Path(td), project_name="sharon-907")
+            out_mon = proj_dir / "99-output-monitor"
+
+            # 907 planned switches: 207 ETH (1 SPX + 206 OOB) + 106 IB (2 UFM + 104 IB) + 594 NVLink = 907 total!
+            inv_lines = ["hostname,type,eth0_ip,eth0_mac,template", "spx-leaf01,eth_spx,10.0.0.12,aa:bb:cc:00:00:02,spx-leaf"]
+            for i in range(1, 207):
+                inv_lines.append(f"oob-leaf{i:03d},eth,10.1.{i // 250}.{(i % 250) + 1},,oob-leaf")
+            inv_lines.append("ufm-srv01,server_ufm,10.2.0.1,,")
+            inv_lines.append("ufm-srv02,server_ufm,10.2.0.2,,")
+            inv_lines.append("ib-spine01,ib,10.3.0.1,aa:bb:cc:00:00:21,ib-spine")
+            for i in range(2, 105):
+                inv_lines.append(f"ib-leaf{i:03d},ib,10.3.1.{i},,ib-leaf")
+            for i in range(1, 595):
+                inv_lines.append(f"nvl-r01rack{(i - 1) // 18 + 1:02d}-sw{i:03d},nvl,10.10.{i // 250}.{(i % 250) + 1},,nvl")
+            (proj_dir / "02-devices_config.csv").write_text("\n".join(inv_lines) + "\n", encoding="utf-8")
+
+            sep = "#" * 52
+            spx_info = (
+                f"Switch Type: ETH (SN5610)\nCollect Time: 2026-12-28 02:00:00\n"
+                f"\n{sep}\n# Execute Command: nv show platform\n{sep}\nsystem-type  SN5610\nserial-number  SN-SPX-01\n"
+                f"\n{sep}\n# Execute Command: nv show system health\n{sep}\nstatus  OK\n"
+                f"\n{sep}\n# Execute Command: nv show platform transceiver detail\n{sep}\n{xcvr_sample}"
+            )
+            ib_info_txt = (
+                f"Switch Type: IB (Q3400_RA)\nCollect Time: 2026-12-28 02:00:00\n"
+                f"\n{sep}\n# Execute Command: nv show platform\n{sep}\nsystem-type  Q3400_RA\nserial-number  SN-IB-01\n"
+                f"\n{sep}\n# Execute Command: nv show system health\n{sep}\nstatus  OK\n"
+                f"\n{sep}\n# Execute Command: nv show platform transceiver detail\n{sep}\n"
+                "sw1:\n  status: Inserted\n  vendor-pn: 980-9IAH1-00XM00\n  vendor-rev: A2\n  fw-version: 130.13.0\n"
+                "sw2:\n  status: Absent\n"
+            )
+            _write_tar_gz(
+                out_mon / "infiniband/ufm-info/20261228-0200.tar.gz",
+                {f"ufm-srv{n:02d}.info": f"Hostname: ufm-srv{n:02d}\n{sep}\n# Execute Command: ufmstatus\n{sep}\nufm_health is running\n"
+                 for n in (1, 2)},
+            )
+            _write_tar_gz(out_mon / "ethernet/eth-info/20261228-0200-prod.tar.gz", {"spx-leaf01.info": spx_info})
+            _write_tar_gz(out_mon / "infiniband/ib-info/20261228-0200.tar.gz", {"ib-spine01.info": ib_info_txt})
+            (out_mon / "ethernet/eth-info/20261225-0100-prod.tar.gz").unlink()
+            (out_mon / "infiniband/ib-info/20261225-0100.tar.gz").unlink()
+
+            (out_mon / "ethernet/spx-link/20261225-0100.csv").write_text(
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
+                "spx-leaf01,swp1s0,1E-254,0,0,2026-12-28,02:00:00,0,0,0,up,gpu01,eth0\n"
+                "spx-leaf01,swp2s0,1E-254,0,0,2026-12-28,02:00:00,0,0,0,up,gpu02,eth0\n"
+                "spx-leaf01,swp3s0,1E-254,0,0,2026-12-28,02:00:00,0,0,0,up,gpu03,eth0\n"
+                "spx-leaf01,swp9s0,1E-254,0,0,2026-12-28,02:00:00,0,0,0,down,gpu09,eth0\n",
+                encoding="utf-8",
+            )
+            (out_mon / "infiniband/ib-link/20261225-0100.csv").write_text(
+                "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Down-Count,QP1-Drops-Receive,QP1-Drops-Transmit,State\n"
+                "ib-spine01,sw1p1,1E-254,0,0,0,0,up\n"
+                "ib-spine01,sw2p1,1E-254,0,0,0,0,down\n",
+                encoding="utf-8",
+            )
+
+            staged_page = _load_script_module("r26_1b_907_page", mon_dir / "generate-monitor-html.py")
+            staged_page.main("prod", convert_p2p=False)
+
+            html_907 = (mon_dir / "monitor.html").read_text(encoding="utf-8")
+            # R26-01: Static `<td>` count in 907-switch `monitor.html` MUST be strictly <= 3,000!
+            static_td_count = len(re.findall(r"<td\b", html_907))
+            self.assertLessEqual(static_td_count, 3000, f"expected <= 3000 static <td>s, got {static_td_count}")
+            lst_body_m = re.search(r'<tbody id="lst-body">([\s\S]*?)</tbody>', html_907)
+            self.assertIsNotNone(lst_body_m)
+            self.assertEqual("", lst_body_m.group(1).strip())  # type: ignore[union-attr]
+
+            # Verify SPX, IBL, NVL `thead` sort indices (`0=Hostname, 1=Transceiver Temp, 2=PN, 3=FW, 4=Interface` for SPX/IBL; `0=Hostname, 1=Interface` for NVL):
+            for dom_id in ("spx", "ibl"):
+                th_m = re.search(rf'<table id="{dom_id}-tbl"[\s\S]*?<thead>([\s\S]*?)</thead>', html_907)
+                self.assertIsNotNone(th_m)
+                th_txt = th_m.group(1)  # type: ignore[union-attr]
+                self.assertIn('data-sort-kind="number" aria-sort="none" onclick="srt(this,1)" title="Sort within each device">Transceiver Temp</th>', th_txt)
+                self.assertIn('data-sort-kind="text" aria-sort="none" onclick="srt(this,2)" title="Sort within each device">PN</th>', th_txt)
+                self.assertIn('data-sort-kind="text" aria-sort="none" onclick="srt(this,3)" title="Sort within each device">FW</th>', th_txt)
+                self.assertIn('onclick="srt(this,4)" title="Sort within each device">Interface</th>', th_txt)
+            nvl_th_m = re.search(r'<table id="nvl-tbl"[\s\S]*?<thead>([\s\S]*?)</thead>', html_907)
+            self.assertIsNotNone(nvl_th_m)
+            nvl_th_txt = nvl_th_m.group(1)  # type: ignore[union-attr]
+            self.assertNotIn("Transceiver Temp", nvl_th_txt)
+            self.assertNotIn(">PN<", nvl_th_txt)
+            self.assertNotIn(">FW<", nvl_th_txt)
+            self.assertIn('onclick="srt(this,1)" title="Sort within each device">Interface</th>', nvl_th_txt)
+
+            # Verify MDB1 `switch_status` has all 907 rows, and `spx`/`ibl`/`nvl` intern `pn_s` & `fw_s` accurately:
+            sdoc = json.loads((mon_dir / "data/summary.json").read_text(encoding="utf-8"))
+            sw_b = dbs.decode_mdb1_bundle((mon_dir / sdoc["domains"]["switch_status"]["bundle"]).read_bytes())
+            self.assertEqual(907, sw_b["devices"]["count"])
+            self.assertEqual(907, len(sw_b["table_rows_s"]))
+
+            spx_b = dbs.decode_mdb1_bundle((mon_dir / sdoc["domains"]["spx"]["bundle"]).read_bytes())
+            spx_s = spx_b["strings"]
+            spx_ports = {
+                spx_s[p_i]: (spx_s[pn_i], spx_s[fw_i])
+                for p_i, pn_i, fw_i in zip(spx_b["ports"]["port_s"], spx_b["ports"]["pn_s"], spx_b["ports"]["fw_s"])
+            }
+            self.assertEqual(("MMS4X00-NM-T", "A2"), spx_ports["swp1s0"])
+            self.assertEqual(("980-9IAH1-00XM00", "46.150.55"), spx_ports["swp2s0"])
+            self.assertEqual(("-", "-"), spx_ports["swp3s0"])
+            self.assertEqual(("-", "-"), spx_ports["swp9s0"])
+
+            ibl_b = dbs.decode_mdb1_bundle((mon_dir / sdoc["domains"]["ibl"]["bundle"]).read_bytes())
+            ibl_s = ibl_b["strings"]
+            ibl_ports = {
+                ibl_s[p_i]: (ibl_s[pn_i], ibl_s[fw_i])
+                for p_i, pn_i, fw_i in zip(ibl_b["ports"]["port_s"], ibl_b["ports"]["pn_s"], ibl_b["ports"]["fw_s"])
+            }
+            self.assertEqual(("980-9IAH1-00XM00", "130.13.0"), ibl_ports["sw1p1"])
+            self.assertEqual(("-", "-"), ibl_ports["sw2p1"])
+
+            nvl_b = dbs.decode_mdb1_bundle((mon_dir / sdoc["domains"]["nvl"]["bundle"]).read_bytes())
+            nvl_s = nvl_b["strings"]
+            self.assertEqual([("-", "-")], [(nvl_s[pn_i], nvl_s[fw_i]) for pn_i, fw_i in zip(nvl_b["ports"]["pn_s"], nvl_b["ports"]["fw_s"])])
+
+            # 3) Verify `compute_link_dependency_digest` invalidates on `transceiver_pn_fw` mutation:
+            dig1, _, _ = dbs.compute_link_dependency_digest(
+                domain="spx", scope="prod", snapshot_lineage_sha256="a" * 64,
+                diff_hours=[1], watch_fields=["Effective-Error"], show_transceiver_temp=True,
+                planned_port_map=None, expected_inventory_hosts=["spx-leaf01"],
+                transceiver_temps={}, transceiver_signals={}, unhealthy_ports_by_host={},
+                switch_uptimes={}, ber_threshold="1.5E-12",
+                transceiver_pn_fw={"spx-leaf01": {"swp1": ("MMS4X00-NM-T", "A2")}},
+            )
+            dig2, _, _ = dbs.compute_link_dependency_digest(
+                domain="spx", scope="prod", snapshot_lineage_sha256="a" * 64,
+                diff_hours=[1], watch_fields=["Effective-Error"], show_transceiver_temp=True,
+                planned_port_map=None, expected_inventory_hosts=["spx-leaf01"],
+                transceiver_temps={}, transceiver_signals={}, unhealthy_ports_by_host={},
+                switch_uptimes={}, ber_threshold="1.5E-12",
+                transceiver_pn_fw={"spx-leaf01": {"swp1": ("MMS4X00-NM-T", "B2")}},
+            )
+            self.assertNotEqual(dig1, dig2)
+
+            # 4) Verify `switch_status_xlsx` multi-range filenames and row filtering (`all`, `attention`, `filtered`):
+            self.assertEqual("switch-status-prod-20261228-0200.xlsx", sw_xlsx.build_switch_xlsx_filename("prod", "20261228-0200"))
+            self.assertEqual("switch-status-prod-attention-20261228-0200.xlsx", sw_xlsx.build_switch_xlsx_filename("prod", "20261228-0200", export_range="attention"))
+            self.assertEqual("switch-status-prod-filtered-20261228-0200.xlsx", sw_xlsx.build_switch_xlsx_filename("prod", "20261228-0200", export_range="filtered"))
+            sw_rows_plain = [[sw_b["strings"][c] for c in r] for r in sw_b["table_rows_s"]]
+            attn_xlsx_rows = sw_xlsx.filter_switch_xlsx_rows_by_range(
+                sw_rows_plain, is_good_flags=sw_b["devices"]["is_switch_all_good"], export_range="attention",
+            )
+            all_xlsx_rows = sw_xlsx.filter_switch_xlsx_rows_by_range(
+                sw_rows_plain, is_good_flags=sw_b["devices"]["is_switch_all_good"], export_range="all",
+            )
+            self.assertEqual(907, len(all_xlsx_rows))
+            self.assertEqual(sum(1 for g in sw_b["devices"]["is_switch_all_good"] if not g), len(attn_xlsx_rows))
 
 
 if __name__ == "__main__":

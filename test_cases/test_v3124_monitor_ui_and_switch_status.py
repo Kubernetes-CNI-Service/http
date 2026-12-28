@@ -505,28 +505,28 @@ class V3124CssAndLinkHighlightingCutoffTests(unittest.TestCase):
                 )
             dom = _parse_dom(f"<table><tbody>{tbody}</tbody></table>")
             rows = {r.attrs["data-port"]: r for r in dom.find_all("tr") if r.attrs.get("data-port")}
-            # Column positions in rendered IB row: 0=Hostname, 1=Temp, 2=Interface, 3=State, 4=Signal, 5=Effective-BER, 6=Effective-Error
-            self.assertEqual(set(), rows["sw1p1"].find_all("td")[5].classes())
-            self.assertEqual(set(), rows["sw1p1"].find_all("td")[6].classes())
+            # Column positions in rendered IB row: 0=Hostname, 1=Temp, 2=PN, 3=FW, 4=Interface, 5=State, 6=Signal, 7=Effective-BER, 8=Effective-Error
+            self.assertEqual(set(), rows["sw1p1"].find_all("td")[7].classes())
+            self.assertEqual(set(), rows["sw1p1"].find_all("td")[8].classes())
 
-            self.assertEqual(set(), rows["sw1p2"].find_all("td")[5].classes())
-            self.assertIn("cell-warn", rows["sw1p2"].find_all("td")[6].classes())
+            self.assertEqual(set(), rows["sw1p2"].find_all("td")[7].classes())
+            self.assertIn("cell-warn", rows["sw1p2"].find_all("td")[8].classes())
             self.assertEqual("0", rows["sw1p2"].attrs["data-has-problem"])
 
-            self.assertIn("cell-warn", rows["sw1p3"].find_all("td")[5].classes())
+            self.assertIn("cell-warn", rows["sw1p3"].find_all("td")[7].classes())
             self.assertNotIn("ber", rows["sw1p3"].attrs["data-problems"].split())
 
-            self.assertIn("cell-warn", rows["sw1p4"].find_all("td")[5].classes())
+            self.assertIn("cell-warn", rows["sw1p4"].find_all("td")[7].classes())
             self.assertNotIn("ber", rows["sw1p4"].attrs["data-problems"].split())
 
-            self.assertIn("sig-bad", rows["sw1p5"].find_all("td")[5].classes())
+            self.assertIn("sig-bad", rows["sw1p5"].find_all("td")[7].classes())
             self.assertIn("ber", rows["sw1p5"].attrs["data-problems"].split())
             self.assertEqual(1, meta_default["problem_counts"]["ber"])
 
             # #13: Unused + UP -> state cell highlighted in yellow (.cell-warn); Unused + DOWN -> neither sig-bad nor cell-warn
-            self.assertIn("cell-warn", rows["sw1p6"].find_all("td")[3].classes())
-            self.assertNotIn("cell-warn", rows["sw1p7"].find_all("td")[3].classes())
-            self.assertNotIn("sig-bad", rows["sw1p7"].find_all("td")[3].classes())
+            self.assertIn("cell-warn", rows["sw1p6"].find_all("td")[5].classes())
+            self.assertNotIn("cell-warn", rows["sw1p7"].find_all("td")[5].classes())
+            self.assertNotIn("sig-bad", rows["sw1p7"].find_all("td")[5].classes())
 
             # Custom ber-threshold: 1e-10 in 01-global.yaml shifts 1.5E-12 from red sig-bad to yellow cell-warn!
             gfile.write_text(
@@ -541,7 +541,7 @@ class V3124CssAndLinkHighlightingCutoffTests(unittest.TestCase):
                 )
             dom_c = _parse_dom(f"<table><tbody>{tbody_c}</tbody></table>")
             rows_c = {r.attrs["data-port"]: r for r in dom_c.find_all("tr") if r.attrs.get("data-port")}
-            self.assertIn("cell-warn", rows_c["sw1p5"].find_all("td")[5].classes())
+            self.assertIn("cell-warn", rows_c["sw1p5"].find_all("td")[7].classes())
             self.assertEqual(0, meta_custom["problem_counts"]["ber"])
 
     def test_8day_cutoff_240_max_snaps_adaptive_find_closest_and_zero_delta_display(self) -> None:
@@ -1573,10 +1573,11 @@ console.log(JSON.stringify({{ byFaultId, byLinkId }}));
             show_transceiver_temp=False, domain="nvl", meta_out=nvl_meta,
         )
 
-        # R25-32: SPX removes `Peer` and `Peer-Interface` (15 -> 13 front cols; 50 -> 48 total export cols)
+        # R25-32: SPX removes `Peer` and `Peer-Interface` (R26-11 adds PN and FW for 15 front cols and 50 export cols)
         expected_front_specs = {
             "spx": [
                 ("Hostname", "th-lm-basic"), ("Transceiver Temp", "th-lm-basic"),
+                ("PN", "th-lm-basic"), ("FW", "th-lm-basic"),
                 ("Interface", "th-lm-basic"), ("Oper-Status", "th-lm-basic"),
                 ("Signal", "th-lm-ber"), ("Effective-BER", "th-lm-ber"),
                 ("Effective-Error", "th-lm-ber"), ("Carrier-Transitions", "th-lm-ber"),
@@ -1585,6 +1586,7 @@ console.log(JSON.stringify({{ byFaultId, byLinkId }}));
             ],
             "ibl": [
                 ("Hostname", "th-lm-basic"), ("Transceiver Temp", "th-lm-basic"),
+                ("PN", "th-lm-basic"), ("FW", "th-lm-basic"),
                 ("Interface", "th-lm-basic"), ("State", "th-lm-basic"),
                 ("Signal", "th-lm-ber"), ("Effective-BER", "th-lm-ber"),
                 ("Effective-Error", "th-lm-ber"), ("Carrier-Down-Count", "th-lm-ber"),
@@ -1653,25 +1655,26 @@ console.log(JSON.stringify({{ byFaultId, byLinkId }}));
                 csv_rows = list(csv.reader(io.StringIO(self.page.export_link_csv_text(meta, problems_only=False))))
                 self.assertEqual([lbl for lbl, _ in front_spec], csv_rows[0][:len(front_spec)])
 
-        # Spot-check SPX row cell values at exact R25-32 column indices (48 export cols, Peer & Peer-Interface excluded)!
-        self.assertEqual(48, len(spx_meta["export_headers"]))  # type: ignore[arg-type]
+        # Spot-check SPX row cell values at exact R26-11 column indices (50 export cols, Peer & Peer-Interface excluded)!
+        self.assertEqual(50, len(spx_meta["export_headers"]))  # type: ignore[arg-type]
         self.assertNotIn("Peer", spx_meta["export_headers"])  # type: ignore[arg-type]
         self.assertNotIn("Peer-Interface", spx_meta["export_headers"])  # type: ignore[arg-type]
         spx_dom = _parse_dom(f"<table><tbody>{spx_tb}</tbody></table>")
         swp10_tds = [r for r in spx_dom.find_all("tr") if r.attrs.get("data-port") == "swp10"][0].find_all("td")
         self.assertEqual("spx-sw01", swp10_tds[0].text().strip())
         self.assertEqual("55C", swp10_tds[1].text().strip())
-        self.assertEqual("swp10", swp10_tds[2].text().strip())
-        self.assertEqual("down", swp10_tds[3].text().strip())
-        self.assertEqual("-", swp10_tds[4].text().strip())       # Signal
-        self.assertEqual("2E-12", swp10_tds[5].text().strip())   # Effective-BER
-        self.assertEqual("9", swp10_tds[6].text().strip())       # Effective-Error
-        self.assertEqual("4", swp10_tds[7].text().strip())       # Carrier-Transitions
-        self.assertEqual("2026-12-23", swp10_tds[8].text().strip())
-        self.assertEqual("12:00:00", swp10_tds[9].text().strip())
-        self.assertEqual("2", swp10_tds[10].text().strip())      # ECN-Marked
-        self.assertEqual("3", swp10_tds[11].text().strip())      # PFC-Receive
-        self.assertEqual("20", swp10_tds[12].text().strip())     # PFC-Send
+        self.assertEqual(["-", "-"], [td.text().strip() for td in swp10_tds[2:4]])
+        self.assertEqual("swp10", swp10_tds[4].text().strip())
+        self.assertEqual("down", swp10_tds[5].text().strip())
+        self.assertEqual("-", swp10_tds[6].text().strip())       # Signal
+        self.assertEqual("2E-12", swp10_tds[7].text().strip())   # Effective-BER
+        self.assertEqual("9", swp10_tds[8].text().strip())       # Effective-Error
+        self.assertEqual("4", swp10_tds[9].text().strip())       # Carrier-Transitions
+        self.assertEqual("2026-12-23", swp10_tds[10].text().strip())
+        self.assertEqual("12:00:00", swp10_tds[11].text().strip())
+        self.assertEqual("2", swp10_tds[12].text().strip())      # ECN-Marked
+        self.assertEqual("3", swp10_tds[13].text().strip())      # PFC-Receive
+        self.assertEqual("20", swp10_tds[14].text().strip())     # PFC-Send
 
         # 4) Execute real Link Monitor srt() in Node.js v24 to verify column indices sort exact cells!
         if self.node_bin:

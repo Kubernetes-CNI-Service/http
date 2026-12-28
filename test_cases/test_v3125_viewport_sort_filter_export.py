@@ -576,6 +576,12 @@ class MiniElement {
         return;
       }
     }
+    // v26 filter notices contain sibling span text and an actionable button.
+    if (this.tagName === 'DIV' && s.startsWith('<span>')) {
+      const span = new MiniElement('SPAN');
+      span.textContent = s.slice(6, s.indexOf('</span>'));
+      this.appendChild(span);
+    }
     const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
     let bm;
     while ((bm = btnRe.exec(s)) !== null) {
@@ -721,7 +727,13 @@ function _populateCellsIntoRow(tr, inner) {
     cell._html = cm[3];
     cell._text = _unescapeHtml(cm[3].replace(/<[^>]*>/g, ''));
     if (/<button\b/i.test(cm[3])) {
-      const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
+      // v26 filter notices contain sibling span text and an actionable button.
+    if (this.tagName === 'DIV' && s.startsWith('<span>')) {
+      const span = new MiniElement('SPAN');
+      span.textContent = s.slice(6, s.indexOf('</span>'));
+      this.appendChild(span);
+    }
+    const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
       let bm;
       while ((bm = btnRe.exec(cm[3])) !== null) {
         const b = _elFromAttrs('BUTTON', bm[1]);
@@ -1538,6 +1550,7 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
   document.getElementById('nvl-search').value = 'nvl-good-sw09';
   nvl.applyFilters();
   const planHiddenGood = nvl.getDisplayPlan();
+  const revealActionHtml = document.getElementById('nvl-hidden-good-banner')?.innerHTML || '';
   const revealBannerText = document.getElementById('nvl-hidden-good-banner')?.textContent || '';
   nvl.revealMatchedGood();
   const planAfterReveal = nvl.getDisplayPlan();
@@ -1550,6 +1563,7 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
     customWarnBanner,
     attentionHitsBeforeReveal: planHiddenGood.matchedPorts.length,
     hiddenGoodHits: planHiddenGood.hiddenGoodHitCount,
+    revealAction: revealActionHtml,
     revealBannerText,
     shownAfterReveal: planAfterReveal.matchedPorts.length,
     sessionKeys,
@@ -1563,7 +1577,8 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
         self.assertIn("Hiding", out["customWarnBanner"])
         self.assertEqual(0, out["attentionHitsBeforeReveal"])
         self.assertEqual(1, out["hiddenGoodHits"])
-        self.assertIn("[Reveal Matched Good]", out["revealBannerText"])
+        self.assertIn("Reveal Matched Good", out["revealBannerText"])
+        self.assertIn('onclick="nvl.revealMatchedGood()"', out["revealAction"])
         self.assertEqual(1, out["shownAfterReveal"])
         self.assertTrue(
             any(k == "monitor_view_v25:proj-v25:prod:nvl" for k in out["sessionKeys"]),
@@ -1572,6 +1587,46 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
 
 
 class RefreshCoordinatorAndSecurityPurgeTests(unittest.TestCase):
+    def test_v26_empty_domain_and_revocation_cannot_restore_exports(self) -> None:
+        _b, _bins, _shas, summary, html = _build_full_9domain_artifacts()
+        script = _node_dom_prelude() + "\nconst HTML_TEXT = " + json.dumps(html) + ";\n"
+        script += "mountRenderedHtmlSkeleton(HTML_TEXT);\nlet nextDoc=" + json.dumps(summary) + ";\n"
+        script += """
+let principal = 'operator-a', hits = 0;
+global.fetch = async (url, opts) => {
+  if (String(url).includes('summary.json')) {
+    hits++;
+    return {ok:true,status:200,headers:{get:()=>principal},json:async()=>nextDoc};
+  }
+  return {ok:true,status:200,json:async()=>({process_alive:false})};
+};
+""" + _extract_last_script(html) + """
+(async () => {
+  switchTab('spx');
+  await RefreshCoordinator.pollSummaryNow();
+  const loaded = !!RefreshCoordinator.getBundle('spx');
+  nextDoc = JSON.parse(JSON.stringify(nextDoc));
+  nextDoc.domains.spx = {state:'empty',content_sha256:null,bundle:null};
+  await RefreshCoordinator.pollSummaryNow();
+  switchTab('ibl');
+  switchTab('spx');
+  const empty = !RefreshCoordinator.getBundle('spx');
+  const downloads = [spx, ibl, nvl].every(c =>
+    [c.downloadAttentionCsv, c.downloadFilteredCsv, c.downloadCsv].every(fn => typeof fn === 'function'));
+  principal = 'operator-b';
+  await RefreshCoordinator.pollSummaryNow();
+  const stopAt = hits;
+  await RefreshCoordinator.pollSummaryNow();
+  console.log(JSON.stringify({loaded,empty,downloads,
+    halted:RefreshCoordinator.debugState().authHalted,
+    noFurtherPoll:hits===stopAt, noExport:!SWITCH_XLSX_PAYLOAD?.rows?.length,
+    noData:RefreshCoordinator.debugState().cachedDomains.length===0}));
+})().catch(e=>{console.error(e);process.exit(1);});
+"""
+        result = _run_node_json(script)
+        for key in ("loaded", "empty", "downloads", "halted", "noFurtherPoll", "noExport", "noData"):
+            self.assertTrue(result[key], (key, result))
+
     def test_same_value_zero_download_404_refetch_and_401_403_project_switch_full_purge(self) -> None:
         _bundles, bins, shas, summary_doc, rendered_html = _build_full_9domain_artifacts()
         app_script = _extract_last_script(rendered_html)

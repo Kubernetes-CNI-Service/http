@@ -4234,6 +4234,136 @@ def _deserialize_device_rollup(d: Mapping[str, object]) -> hc.DeviceRollup:
     )
 
 
+_XCVR_MOD_RE = re.compile(r"^(swp\d+|sw\d+|acp\d+|fnm\d+)(?:$|[sp]\d+)")
+_XCVR_EMPTY_TOKENS = frozenset({"", "n/a", "na", "none", "-", "null"})
+
+
+def transceiver_module_for_interface(interface: str) -> str:
+    """把breakout接口名规范化为其共享的物理模块名。"""
+    name = interface.strip().lower()
+    m = _XCVR_MOD_RE.match(name)
+    return m.group(1) if m else name
+
+
+def _clean_xcvr_token(raw: object) -> str:
+    s = str(raw or "").strip()
+    return "" if s.casefold() in _XCVR_EMPTY_TOKENS else s
+
+
+def parse_transceiver_pn_and_fw(text: str) -> dict[str, tuple[str, str]]:
+    """Parse per-module `(pn, fw)` from `nv show platform transceiver detail` (`R26-11`)."""
+    results: dict[str, tuple[str, str]] = {}
+    cur_mod = ""
+    sub_indent = -1
+    fields: dict[str, str] = {}
+
+    def _save() -> None:
+        if not cur_mod:
+            return
+        st_fold = fields.get("status", "").casefold()
+        diag_fold = fields.get("diagnostics-status", "").casefold()
+        present = st_fold not in {"absent", "removed", "not present", "non present"} and "non present" not in diag_fold
+        if not present:
+            results[cur_mod] = ("-", "-")
+            return
+        pn = _clean_xcvr_token(fields.get("vendor-pn") or fields.get("vendor_pn")) or _clean_xcvr_token(fields.get("part-number") or fields.get("part_number")) or "-"
+        # Priority: fw-version -> active-firmware -> firmware-version -> vendor-rev -> "-" (NEVER CMIS revision-compliance!)
+        fw = (
+            _clean_xcvr_token(fields.get("fw-version") or fields.get("fw_version"))
+            or _clean_xcvr_token(fields.get("active-firmware") or fields.get("active_firmware"))
+            or _clean_xcvr_token(fields.get("firmware-version") or fields.get("firmware_version"))
+            or _clean_xcvr_token(fields.get("vendor-rev") or fields.get("vendor_rev"))
+            or "-"
+        )
+        results[cur_mod] = (pn, fw)
+
+    for line in text.splitlines():
+        # Optical lane telemetry can vastly outnumber module fields. Skip nested
+        # sections before splitting values; never use a lane's revision as FW.
+        if sub_indent >= 0 and len(line) > sub_indent and line[sub_indent] == " " and line.startswith(" " * (sub_indent + 1)):
+            continue
+        if not line.strip() or line.lstrip().startswith(("#", "$", "=")):
+            continue
+        if not line.startswith(" "):
+            top = re.match(r"^(?:Port\s+)?([A-Za-z0-9_.-]+)\s*:?\s*$", line.strip(), re.IGNORECASE)
+            _save()
+            cur_mod = transceiver_module_for_interface(top.group(1)) if top else ""
+            sub_indent = -1
+            fields = {}
+            continue
+        if not cur_mod:
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        s = line.strip()
+        if ":" not in s:
+            continue
+        k_raw, v_raw = s.split(":", 1)
+        k, v = k_raw.strip().lower(), v_raw.strip()
+        if not v:
+            if sub_indent < 0 or ind < sub_indent:
+                sub_indent = ind
+            continue
+        if sub_indent >= 0:
+            if ind > sub_indent:
+                continue
+            sub_indent = -1
+        fields[k] = v
+    _save()
+    return results
+
+
+_XCVR_CMD_HDR = "# Execute Command: nv show platform transceiver detail"
+
+
+def extract_tar_pn_fw_cached(
+    tar_path: Path | None, cache: VerifiedSnapshotHtmlCache | None,
+) -> dict[str, dict[str, tuple[str, str]]]:
+    if tar_path is None or not tar_path.is_file():
+        return {}
+    c_file: Path | None = None
+    tar_sha = ""
+    if cache is not None and cache.cache_root is not None:
+        try:
+            tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+            c_file = cache.cache_root / "l1-pnfw" / tar_sha[:2] / f"{tar_sha}.{BUNDLE_MODEL_VERSION}.json"
+            if c_file.is_file():
+                doc = json.loads(c_file.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and doc.get("sha256") == tar_sha and isinstance(doc.get("hosts"), dict):
+                    return {str(h): {str(m): (str(v[0]), str(v[1])) for m, v in mmap.items() if isinstance(v, list) and len(v) == 2} for h, mmap in doc["hosts"].items() if isinstance(mmap, dict)}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    out: dict[str, dict[str, tuple[str, str]]] = {}
+    try:
+        with tarfile.open(tar_path, "r:*") as tf:
+            for member in tf:
+                if not member.isfile() or not member.name.lower().endswith(".info"):
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                txt = fobj.read().decode("utf-8", errors="replace")
+                idx = txt.find(_XCVR_CMD_HDR)
+                if idx < 0:
+                    continue
+                after = txt[idx + len(_XCVR_CMD_HDR):]
+                nxt = after.find("# Execute Command:")
+                sec_body = after[:nxt] if nxt >= 0 else after
+                mod_pf = parse_transceiver_pn_and_fw(sec_body)
+                if mod_pf:
+                    out[Path(member.name).stem] = mod_pf
+    except (OSError, tarfile.TarError, EOFError):
+        return {}
+    if c_file is not None and tar_sha:
+        try:
+            c_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(c_file.parent, 0o700)
+            payload = {"sha256": tar_sha, "hosts": {h: {m: [p, f] for m, (p, f) in mmap.items()} for h, mmap in out.items()}}
+            _atomic_write_same_dir(c_file, json.dumps(payload, separators=(",", ":")).encode("utf-8"), mode=0o600)
+        except OSError:
+            pass
+    return out
+
+
 class VerifiedSnapshotHtmlCache:
     """Private `0700` L1/L2 cache keyed strictly by verified `content_sha256` (never `mtime/size`!)."""
 
@@ -4282,25 +4412,47 @@ class VerifiedSnapshotHtmlCache:
         text = raw_bytes.decode("utf-8", errors="replace").replace("\0", "")
         headers: list[str] = []
         data: dict[tuple, list[str]] = {}
-        first = True
-        for row in csv.reader(io.StringIO(text)):
-            row = [c.strip() for c in row]
-            if not row or all(c == "" for c in row) or row[0].startswith("#"):
+        # Locate columns once per snapshot. Malformed/concatenated records still use
+        # the legacy normalizer, including its invalid BER preservation semantics.
+        status_idx = -1
+        check_counts = False
+        interfaces: dict[str, bool] = {}
+        air_hosts: dict[str, bool] = {}
+        for raw in csv.reader(io.StringIO(text)):
+            if not raw:
                 continue
-            if first:
+            row = [c.strip() for c in raw]
+            if row[0].startswith("#") or (not row[0] and not any(row)):
+                continue
+            if not headers:
                 headers = row
-                first = False
+                keys = [h.casefold() for h in headers]
+                if "oper-status" in keys:
+                    status_idx = keys.index("oper-status")
+                else:
+                    check_counts = "carrier-down-count" in keys or "link-downed" in keys
                 continue
-            for cand in (split_fn(headers, row) if headers else ()):
-                normalized = normalize_fn(headers, cand)
+            if len(row) == len(headers) and len(row) >= 3:
+                iface = row[1]
+                if iface not in interfaces:
+                    interfaces[iface] = bool(_VALID_LINK_IFACE_RE.fullmatch(iface))
+                if not interfaces[iface] or (row[status_idx] and not _STATE_WORD_RE.fullmatch(row[status_idx])):
+                    continue
+                if check_counts and any(not (v.isdigit() or _looks_numeric_cell(v)) for v in row[3:-1]):
+                    continue
+                rows = (row,)
+            else:
+                rows = (normalize_fn(headers, part) for part in split_fn(headers, row))
+            for normalized in rows:
                 if normalized is None:
                     continue
-                row_is_air = is_air_fn(normalized[0] if normalized else "")
-                if scope == "air" and not row_is_air:
-                    continue
-                if scope == "prod" and row_is_air:
-                    continue
-                key = tuple(normalized[:2])
+                hn = normalized[0]
+                if scope != "all":
+                    if hn not in air_hosts:
+                        air_hosts[hn] = is_air_fn(hn)
+                    if (scope == "air") != air_hosts[hn]:
+                        continue
+                key = (hn, normalized[1])
                 prev = data.get(key)
                 if prev is None or sum(bool(v) for v in normalized[2:]) > sum(bool(v) for v in prev[2:]):
                     data[key] = normalized

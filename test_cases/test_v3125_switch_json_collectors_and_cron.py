@@ -1015,6 +1015,131 @@ class ImmutableCountsAndFailClosedInterpreterTests(unittest.TestCase):
                         runner.issue_tracker_sync("eth", container_python=missing_container)
             self.assertEqual([], spawned)
 
+    def test_r26_08_emit_ufm_slow_completion_result_carries_bound_and_attempt_seq(self) -> None:
+        """`R26-08`: `CollectorRun._emit_ufm_slow_completion_result` parses integer `bound_link_seq` & `attempt_seq` from env."""
+        with tempfile.TemporaryDirectory(prefix="v3126-ufm-emit-", dir=_owned_temp_dir()) as td:
+            sidecar_dir = Path(td).resolve() / "sidecar"
+            ev_path = sidecar_dir / "evidence-manifest.json"
+            env_path = sidecar_dir / "identity-envelope.json"
+
+            def _make_dummy_cron(*, planned: int = 2, run_status: str = "ok") -> object:
+                dummy = object.__new__(self.collector.CollectorRun)
+                dummy.area = "infiniband"
+                dummy.ufm_planned = planned
+                dummy.ufm_candidates = ["ufm01", "ufm02"]
+                dummy.ufm_run_status = run_status
+                dummy.ufm_run_reason = ""
+                dummy.postprocess_status = "ok"
+                dummy.publication_status = "ok"
+                dummy.postprocess_errors = []
+                dummy.publication_errors = []
+                dummy.ufm_ib_analysis = "ok"
+                dummy.ufm_run_record_file = "record.json"
+                dummy.context_data = {
+                    "identity": _cycle_identity(sequence=8),
+                    "artifacts": {"evidence": str(ev_path), "envelope": str(env_path)},
+                }
+                dummy.category_target_plan = {"ufm_targets": ["ufm01", "ufm02"]}
+                dummy.log = lambda *_a, **_k: None
+                return dummy
+
+            # 1) Valid integer env vars -> emitted as exact Python `int` (not `str` or `bool`) in stdout & v2 sidecars
+            buf_ok = io.StringIO()
+            dummy_ok = _make_dummy_cron(planned=2, run_status="ok")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"HTTP_UFM_SLOW_BOUND_LINK_SEQ": "8", "HTTP_UFM_SLOW_ATTEMPT_SEQ": "3"},
+                    clear=False,
+                ),
+                contextlib.redirect_stdout(buf_ok),
+            ):
+                rc_ok = dummy_ok._emit_ufm_slow_completion_result(
+                    env_scope="prod", collection_failed=False, ufm_failed=False, ufm_keys_rejected=False,
+                )
+            self.assertEqual(0, rc_ok)
+            line_ok = next(
+                ln[len(self.collector.TASK_RESULT_PREFIX):]
+                for ln in buf_ok.getvalue().splitlines()
+                if ln.startswith(self.collector.TASK_RESULT_PREFIX)
+            )
+            doc_ok = json.loads(line_ok)
+            self.assertIs(int, type(doc_ok["bound_link_seq"]))
+            self.assertIs(int, type(doc_ok["attempt_seq"]))
+            self.assertEqual(8, doc_ok["bound_link_seq"])
+            self.assertEqual(3, doc_ok["attempt_seq"])
+            self.assertEqual((1, "switch_collection", "ufm_slow", "success", 2, 2, 0, "ok"), (
+                doc_ok["schema_version"],
+                doc_ok["task"],
+                doc_ok["category"],
+                doc_ok["state"],
+                doc_ok["planned"],
+                doc_ok["succeeded"],
+                doc_ok["failed_count"],
+                doc_ok["ufm_run_status"],
+            ))
+            ev_doc = json.loads(ev_path.read_text(encoding="utf-8"))
+            self.assertEqual((8, 3), (ev_doc["bound_link_seq"], ev_doc["attempt_seq"]))
+
+            # 2) Absent or invalid env strings -> `None` (never crashes, never emits raw garbage strings)
+            for bad_env in (
+                {},
+                {"HTTP_UFM_SLOW_BOUND_LINK_SEQ": "", "HTTP_UFM_SLOW_ATTEMPT_SEQ": "   "},
+                {"HTTP_UFM_SLOW_BOUND_LINK_SEQ": "abc", "HTTP_UFM_SLOW_ATTEMPT_SEQ": "3.5"},
+                {"HTTP_UFM_SLOW_BOUND_LINK_SEQ": "true", "HTTP_UFM_SLOW_ATTEMPT_SEQ": "1_0"},
+            ):
+                clean_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in {"HTTP_UFM_SLOW_BOUND_LINK_SEQ", "HTTP_UFM_SLOW_ATTEMPT_SEQ"}
+                }
+                clean_env.update(bad_env)
+                buf_bad = io.StringIO()
+                with mock.patch.dict(os.environ, clean_env, clear=True), contextlib.redirect_stdout(buf_bad):
+                    rc_bad = _make_dummy_cron()._emit_ufm_slow_completion_result(
+                        env_scope="prod", collection_failed=False, ufm_failed=False, ufm_keys_rejected=False,
+                    )
+                self.assertEqual(0, rc_bad)
+                doc_bad = json.loads(
+                    next(
+                        ln[len(self.collector.TASK_RESULT_PREFIX):]
+                        for ln in buf_bad.getvalue().splitlines()
+                        if ln.startswith(self.collector.TASK_RESULT_PREFIX)
+                    )
+                )
+                self.assertIsNone(doc_bad["bound_link_seq"], bad_env)
+                self.assertIsNone(doc_bad["attempt_seq"], bad_env)
+
+            # 3) Failed run preserves integer `bound_link_seq` & `attempt_seq` while emitting `state="failed"` & `rc=1`
+            buf_fail = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"HTTP_UFM_SLOW_BOUND_LINK_SEQ": " 11 ", "HTTP_UFM_SLOW_ATTEMPT_SEQ": " 4 "},
+                    clear=False,
+                ),
+                contextlib.redirect_stdout(buf_fail),
+            ):
+                rc_fail = _make_dummy_cron(planned=2, run_status="failed")._emit_ufm_slow_completion_result(
+                    env_scope="prod", collection_failed=False, ufm_failed=True, ufm_keys_rejected=False,
+                )
+            self.assertEqual(1, rc_fail)
+            doc_fail = json.loads(
+                next(
+                    ln[len(self.collector.TASK_RESULT_PREFIX):]
+                    for ln in buf_fail.getvalue().splitlines()
+                    if ln.startswith(self.collector.TASK_RESULT_PREFIX)
+                )
+            )
+            self.assertEqual((11, 4, "failed", 2, 0, 2, "failed"), (
+                doc_fail["bound_link_seq"],
+                doc_fail["attempt_seq"],
+                doc_fail["state"],
+                doc_fail["planned"],
+                doc_fail["succeeded"],
+                doc_fail["failed_count"],
+                doc_fail["ufm_run_status"],
+            ))
+
 
 class HelperNvVerifyR25Tests(unittest.TestCase):
     """Contract 3: `tools/helper-nv-verify.py` (`R25-24` Phase P isolation, 4-gate replaceability, archive hygiene)."""

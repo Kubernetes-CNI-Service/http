@@ -15,15 +15,17 @@
   - **运维人员浏览器（在线 `/monitor/monitor.html` 与离线 `file:///.../monitor.html`）**：在线模式通过 Apache 精确白名单（`^/monitor/data/(summary\.json|[a-z0-9_]+-[0-9a-f]{16}\.bin)$`）与 Basic 双角色鉴权（`nvis` 读写控制、`admin` 只读查看），首屏直解内嵌 `MDB1` 块零重复请求，后续轻量轮询 `monitor/data/summary.json`（未压缩 `<= 8,192 B`、gzip `<= 2,048 B`）按需增量拉取变化域 `.bin` 零整页刷新；离线下载单文件 `monitor.html`（严格 **`<= 8 MiB`［`8,388,608 B`］**）零网络请求完整浏览全部 9 个 Tab；
   - **[`tools/http-doctor.py`](../tools/http-doctor.md) & [`tools/tar-for-download.py`](../tools/tar-for-download.md)**：只读核验 `monitor/monitor.html` 与 `monitor/data/summary.json` 的 `bundle_generation_id` 及引用 `.bin` 分块完整性配对一致。
 
+三网 Link CSV 支持 `Attention`、`Current Filter`、`Problems` 和 `All`。SPX 和 IB 在温度后增加 PN、FW，基础列分别为 50、42 列，NVLink 保持 29 列。Switch Status 从当前快照导出关注、筛选或全部设备的 XLSX。在线缺测、未适用和失权状态不会回退到旧内嵌快照。首屏和切页共用 8,000 个表格单元格上限。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：
   1. **无自指纯数据 `MonitorDomainBundle v1` 与 `MDB1` `deflate-raw` 内容寻址（`R25-12`）**：
      - 9 个监控数据域（`switch_status`、`spx`、`ibl`、`nvl`、`eth_val`、`ib_val`、`topology`、`ztp`、`bringup`）包内剔除原归档哈希与生成时间戳，仅按纯业务数据 UTF-8 字节计算 `content_sha256` 命名 `monitor/data/<dom>-<sha16>.bin`（封装 16 字节 `MDB1` 头与 CRC32）；同值新轮次采集分块哈希逐字节不变，浏览器 `0` 分块下载仅刷新核验时间；
      - 搭配前端 `VirtualTableController`（全页实时 `<td> <= 8,000`）将 4K 集群 6 万+ 端口单文件离线 `monitor.html` 从 `~144 MB` 压降至 **`<= 8 MiB`（`8,388,608 B`）**。
-  2. **四级语义分类、SPX 48 列精简与两网 Link Validation 统一列契约（`R25-32` / `R25-33` / `R25-35`）**：
+  2. **四级语义分类、SPX 50 列导出与两网 Link Validation 统一列契约（`R25-32` / `R25-33` / `R25-35`）**：
      - 统一区分 `PROBLEM`、`ATTENTION`、`UNVERIFIED`（如缺测设备导出 `Record_Type="device_unverified"` 绝不混入 `Good`）与 `GOOD`（含 `GOOD_UNUSED_DOWN`）；
-     - `SPX Link` 展示与 CSV 导出移除冗余对端两列（基础业务列 `50 -> 48`，保留磁盘原 CSV 字节与全部 QoS/PFC 独有指标）；
+     - `SPX Link` 展示与 CSV 导出移除冗余对端两列（增加 PN、FW 后基础业务列为 50 列，保留磁盘原 CSV 字节与全部 QoS/PFC 独有指标）；
      - `Eth/IB Link Validation` 统一固定五类顺序（`Matching / Loose_Matching / Miswired / Down / Undefined`）与 **15 核心列**（ETH `19` 列 = 15 核心 + 4 扩展，IB `17` 列 = 15 核心 + 2 扩展；`Loose_Matching` 行保留实测占位名不伪造预期名，并支持独立 `Loose Match (N)` 筛选芯片）。
   3. **液冷 NVSW 专项指标、光功率 `Signal`、UFM `Unhealthy Port` 双页联动与 `FB10-N6` 代次守卫**：
      - NVSW 表完整呈现 `ASIC LID`、液冷漏液 `Leaking`、`NMX-C` / `NMX-T` 及只读 `BMC` / `FPGA` / `ERoT` 列，支持 22 列（`分类` + 21 列）Switch Status 全文本 `.xlsx` 导出；

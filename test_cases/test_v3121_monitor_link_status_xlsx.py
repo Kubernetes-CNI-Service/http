@@ -502,7 +502,7 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         prev = now - timedelta(hours=6)
 
         # SPX fixture: includes AIR (`swp1`, `swp2`, `swp10` for natural port order), Production flapping + NEW port,
-        # raw `Peer` + `Peer-Interface` input (must be stripped to 48 cols per R25-32!), and unverified planned host `tan-missing-sw99`.
+        # raw `Peer` + `Peer-Interface` input (must be stripped per R25-32 before adding PN/FW!), and unverified planned host `tan-missing-sw99`.
         spx_old = {
             ("air-spx-leaf01", "swp10"): ["air-spx-leaf01", "swp10", "1E-254", "0", "0", "2026-12-02", "06:00:00", "0", "0", "0", "up", "peerA", "eth10"],
             ("air-spx-leaf01", "swp1"): ["air-spx-leaf01", "swp1", "1E-254", "0", "0", "2026-12-02", "06:00:00", "0", "0", "0", "up", "peerA", "eth1"],
@@ -636,17 +636,17 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         spx_meta = link_meta["spx"]
         self.assertEqual([], ibl_meta["export_rows"])
         self.assertEqual([], spx_meta["export_rows"])
-        self.assertEqual(48, len(spx_meta["export_headers"]))
+        self.assertEqual(50, len(spx_meta["export_headers"]))
         self.assertNotIn("Peer", spx_meta["export_headers"])
         self.assertNotIn("Peer-Interface", spx_meta["export_headers"])
-        self.assertEqual(40, len(ibl_meta["export_headers"]))
+        self.assertEqual(42, len(ibl_meta["export_headers"]))
         self.assertEqual(
             [
-                "Hostname", "Transceiver Temp", "Interface", "State",
+                "Hostname", "Transceiver Temp", "PN", "FW", "Interface", "State",
                 "Signal", "Effective-BER", "Effective-Error", "Carrier-Down-Count",
                 "QP1-Drops-Receive", "QP1-Drops-Transmit",
             ],
-            ibl_meta["export_headers"][:10],
+            ibl_meta["export_headers"][:12],
         )
         self.assertIn("Signal", ibl_meta["export_headers"])
         self.assertIn("UFM_Unhealthy", ibl_meta["export_headers"])
@@ -660,8 +660,8 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         bundles = _decode_embedded_mdb1_bundles(html_text, ("spx", "ibl", "nvl"))
         spx_b, ibl_b, nvl_b = bundles["spx"], bundles["ibl"], bundles["nvl"]
 
-        # Verify SPX MDB1 bundle: 48 business cols (no Peer / Peer-Interface per R25-32), AIR first + natural port sort, & is_new
-        self.assertEqual(48, len(spx_b["headers"]["export_headers"]))
+        # Verify SPX MDB1 bundle: 50 business cols (no Peer / Peer-Interface per R25-32), AIR first + natural port sort, & is_new
+        self.assertEqual(50, len(spx_b["headers"]["export_headers"]))
         self.assertNotIn("Peer", spx_b["headers"]["export_headers"])
         self.assertNotIn("Peer-Interface", spx_b["headers"]["export_headers"])
         spx_str = spx_b["strings"]
@@ -736,23 +736,23 @@ console.log(JSON.stringify({{
         self.assertEqual(5, len(all_rows))   # 1 header + 4 port rows (AIR first, then ib-leaf02, ib-leaf10)
         self.assertEqual(3, len(prob_rows))  # 1 header + 2 problem rows
         for r in all_rows + prob_rows:
-            self.assertEqual(40, len(r), "strictly 1 column = 1 header")
+            self.assertEqual(42, len(r), "strictly 1 column = 1 header")
         self.assertEqual(
             [("air-ib-leaf01", "sw1p1"), ("ib-leaf02", "sw1p1"), ("ib-leaf02", "sw1p2"), ("ib-leaf10", "sw1p1")],
-            [(r[0], r[2]) for r in all_rows[1:]],
+            [(r[0], r[4]) for r in all_rows[1:]],
         )
         self.assertEqual(
             [("ib-leaf02", "sw1p1"), ("ib-leaf02", "sw1p2")],
-            [(r[0], r[2]) for r in prob_rows[1:]],
+            [(r[0], r[4]) for r in prob_rows[1:]],
         )
 
-        # SPX All CSV (48 business cols, no Peer/Peer-Interface, AIR first + natural port sort):
+        # SPX All CSV (50 business cols, no Peer/Peer-Interface, AIR first + natural port sort):
         spx_all_rows = list(csv.reader(io.StringIO(exp_out["spxAll"].lstrip("\ufeff"))))
         self.assertEqual(6, len(spx_all_rows))  # 1 header + 5 port rows
-        self.assertEqual(48, len(spx_all_rows[0]))
+        self.assertEqual(50, len(spx_all_rows[0]))
         self.assertNotIn("Peer", spx_all_rows[0])
         self.assertNotIn("Peer-Interface", spx_all_rows[0])
-        self.assertEqual(spx_dev_port_order, [(r[0], r[2]) for r in spx_all_rows[1:]])
+        self.assertEqual(spx_dev_port_order, [(r[0], r[4]) for r in spx_all_rows[1:]])
 
         # Record_Type (`port_attention` / `device_unverified`) Attention CSV verification across SPX, IBL, and NVL:
         spx_attn_rows = list(csv.DictReader(io.StringIO(exp_out["spxAttn"].lstrip("\ufeff"))))
@@ -760,7 +760,7 @@ console.log(JSON.stringify({{
             ["Record_Type", "Severity", "Port_Plan", "Attention_Reasons", "Optical_Evidence"],
             list(spx_attn_rows[0].keys())[:5],
         )
-        self.assertEqual(5 + 48, len(spx_attn_rows[0]))
+        self.assertEqual(5 + 50, len(spx_attn_rows[0]))
         self.assertNotIn("Peer", spx_attn_rows[0])
         self.assertNotIn("Peer-Interface", spx_attn_rows[0])
         self.assertEqual(
@@ -1627,7 +1627,7 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
             self.assertEqual({"down": 1, "ber": 1, "signal": 0, "flap": 1, "temp": 0}, link_meta["spx"]["problem_counts"])
             self.assertIn('class="r-new"', html_r2)  # swp2 is NEW relative to 01:00
             r2_bundles = _decode_embedded_mdb1_bundles(html_r2, ("spx", "ibl", "nvl"))
-            self.assertEqual(48, len(r2_bundles["spx"]["headers"]["export_headers"]))
+            self.assertEqual(50, len(r2_bundles["spx"]["headers"]["export_headers"]))
             self.assertNotIn("Peer", r2_bundles["spx"]["headers"]["export_headers"])
             self.assertNotIn("Peer-Interface", r2_bundles["spx"]["headers"]["export_headers"])
             self.assertEqual([0, 1], r2_bundles["spx"]["ports"]["is_new"])

@@ -884,31 +884,134 @@ class V3125NormalizerAndProjectionLayerTests(unittest.TestCase):
         self.assertEqual("", s_miss.device["os_version"])
         self.assertEqual("missing_system_version_command", s_miss.collection_quality["missing_fields"]["os_version"])
 
-        # 3) Verify cache version upgrade (`v3.1.25-fact-2` -> `v3.1.25-fact-3`) triggers automatic offline rebuild:
-        with tempfile.TemporaryDirectory(dir=_owned_tmp_base(), prefix="v3125-fver-upg-") as tmp:
+        # 3) Verify cache version upgrade (`v3.1.25-fact-3` -> `v3.1.26-fact-1`) triggers automatic offline rebuild:
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base(), prefix="v3126-fver-upg-") as tmp:
             proj = Path(tmp) / "proj"
             arch = _write_tar_gz(proj / "20261227-0200-prod.tar.gz", {"eth-spx-leaf004.info": eth_info.encode("utf-8")})
             asha = hashlib.sha256(arch.read_bytes()).hexdigest()
-            stale_v2 = nvue_json_normalizer.fact_cache_path(proj, "prod", asha, normalizer_version="v3.1.25-fact-2")
-            stale_v2.parent.mkdir(parents=True, exist_ok=True)
-            stale_v2.write_text(
+            stale_v3 = nvue_json_normalizer.fact_cache_path(proj, "prod", asha, normalizer_version="v3.1.25-fact-3")
+            stale_v3.parent.mkdir(parents=True, exist_ok=True)
+            stale_v3.write_text(
                 json.dumps({
                     "schema_version": 1,
-                    "normalizer_version": "v3.1.25-fact-2",
+                    "normalizer_version": "v3.1.25-fact-3",
                     "scope": "prod",
                     "archive_sha256": asha,
-                    "devices": {"eth-spx-leaf004": {"schema_version": 1, "normalizer_version": "v3.1.25-fact-2", "device": {"canonical_id": "eth-spx-leaf004", "os_version": ""}, "collection_quality": {}, "config_projection_safe": {}, "bridge_fdb": [], "interfaces": {}}},
+                    "devices": {"eth-spx-leaf004": {"schema_version": 1, "normalizer_version": "v3.1.25-fact-3", "device": {"canonical_id": "eth-spx-leaf004", "os_version": ""}, "collection_quality": {}, "config_projection_safe": {}, "bridge_fdb": [], "interfaces": {}}},
                 }) + "\n",
                 encoding="utf-8",
             )
-            os.chmod(stale_v2, 0o600)
+            os.chmod(stale_v3, 0o600)
 
             rebuilt = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", arch)
-            self.assertFalse(rebuilt.cache_hit, "stale v3.1.25-fact-2 cache must NOT hit after normalizer version upgrade!")
-            self.assertEqual("v3.1.25-fact-3", rebuilt.normalizer_version)
+            self.assertFalse(rebuilt.cache_hit, "stale v3.1.25-fact-3 cache must NOT hit after normalizer version upgrade!")
+            self.assertEqual("v3.1.26-fact-1", rebuilt.normalizer_version)
             self.assertEqual("5.18.1", rebuilt.devices["eth-spx-leaf004"].device["os_version"])
-            hit_v3 = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", arch)
-            self.assertTrue(hit_v3.cache_hit)
+            hit_v26 = nvue_json_normalizer.load_or_build_fact_cache(proj, "prod", arch)
+            self.assertTrue(hit_v26.cache_hit)
+
+    def test_r26_11_transceiver_pn_and_fw_unified_priority_breakout_and_cmis_exclusion(self) -> None:
+        self.assertEqual("v3.1.26-fact-1", nvue_json_normalizer.NORMALIZER_VERSION)
+
+        cli_info = (
+            "====================================================\n"
+            "Device:       spx-xcvr-sw01\n"
+            "Switch Type:  ETH (SN5610)\n"
+            "Collect Time: 2026-12-28 01:00:00\n"
+            "====================================================\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show platform transceiver detail\n"
+            "####################################################\n"
+            "swp1:\n"
+            "  status              : Inserted\n"
+            "  vendor-pn           : MMS4X00-NM-T\n"
+            "  part-number         : LEGACY-PN-IGNORED\n"
+            "  vendor-rev          : A2\n"
+            "  revision-compliance : Rev. 5.1\n"
+            "swp2:\n"
+            "  status              : Inserted\n"
+            "  vendor-pn           : N/A\n"
+            "  part-number         : 980-9IAH1-00XM00\n"
+            "  vendor-rev          : A2\n"
+            "  fw-version          : 46.150.55\n"
+            "  revision-compliance : Rev. 5.1\n"
+            "swp3:\n"
+            "  status              : Inserted\n"
+            "  vendor-pn           : na\n"
+            "  part-number         : -\n"
+            "  fw-version          : NONE\n"
+            "  active-firmware     : 70.10.11016\n"
+            "swp4:\n"
+            "  status              : Inserted\n"
+            "  vendor-pn           : MMA4Z00-NS400\n"
+            "  fw-version          : -\n"
+            "  active-firmware     : N/A\n"
+            "  firmware-version    : 130.13.0\n"
+            "swp5:\n"
+            "  status              : Inserted\n"
+            "  revision-compliance : Rev. 5.1\n"
+            "swp6:\n"
+            "  status              : Absent\n"
+            "  vendor-pn           : STALE-PN\n"
+            "  fw-version          : 99.99.99\n"
+            "fnm1:\n"
+            "  status              : Inserted\n"
+            "  vendor-pn           : MMS4X00-NM-T\n"
+            "  vendor-rev          : A2\n"
+            "  fw-version          : 2.129.0\n\n"
+            "####################################################\n"
+            "# Execute Command: nv show interface\n"
+            "####################################################\n"
+            "Interface  Admin Status  Oper Status  Speed  MTU   Type  Remote Host  Remote Port  Summary\n"
+            "---------  ------------  -----------  -----  ----  ----  -----------  -----------  -------\n"
+            "swp1s0     up            up           400G   9216  swp   -            -            \n"
+            "swp1s1     up            up           400G   9216  swp   -            -            \n"
+            "swp2s0     up            up           400G   9216  swp   -            -            \n"
+            "swp3       up            up           400G   9216  swp   -            -            \n"
+            "swp4       up            up           400G   9216  swp   -            -            \n"
+            "swp5       up            up           400G   9216  swp   -            -            \n"
+            "swp6       up            down         400G   9216  swp   -            -            \n"
+            "fnm1       up            up           800G   4096  ib    -            -            \n"
+            "swp9       up            down         400G   9216  swp   -            -            \n"
+        )
+        snap = nvue_json_normalizer.normalize_switch_facts(cli_info)
+
+        # Breakout ports swp1s0 & swp1s1 inherit swp1: vendor-pn > part-number, vendor-rev fallback (never Rev. 5.1!)
+        for bp in ("swp1s0", "swp1s1"):
+            xc = snap.interfaces[bp]["transceiver"]
+            self.assertEqual("MMS4X00-NM-T", xc["part_number"])
+            self.assertEqual("A2", xc["fw_or_rev"])
+
+        # swp2s0: vendor-pn="N/A" falls back to part-number; fw-version + vendor-rev both present -> fw-version wins!
+        xc2 = snap.interfaces["swp2s0"]["transceiver"]
+        self.assertEqual("980-9IAH1-00XM00", xc2["part_number"])
+        self.assertEqual("46.150.55", xc2["fw_or_rev"])
+
+        # swp3: NA/- PN -> "-"; fw-version="NONE" falls back to active-firmware
+        xc3 = snap.interfaces["swp3"]["transceiver"]
+        self.assertEqual("-", xc3["part_number"])
+        self.assertEqual("70.10.11016", xc3["fw_or_rev"])
+
+        # swp4: fw-version="-" & active-firmware="N/A" fall back to firmware-version
+        xc4 = snap.interfaces["swp4"]["transceiver"]
+        self.assertEqual("MMA4Z00-NS400", xc4["part_number"])
+        self.assertEqual("130.13.0", xc4["fw_or_rev"])
+
+        # swp5: ONLY revision-compliance="Rev. 5.1" present -> FW MUST be "-", NEVER "Rev. 5.1"!
+        xc5 = snap.interfaces["swp5"]["transceiver"]
+        self.assertEqual("-", xc5["part_number"])
+        self.assertEqual("-", xc5["fw_or_rev"])
+
+        # swp6 (status: Absent) & swp9 (module missing completely) -> both PN and FW are "-"
+        for absent_if in ("swp6", "swp9"):
+            xca = snap.interfaces[absent_if]["transceiver"]
+            self.assertEqual("-", xca["part_number"])
+            self.assertEqual("-", xca["fw_or_rev"])
+
+        # fnm1: fw-version="2.129.0" beats vendor-rev="A2"
+        xc_fnm = snap.interfaces["fnm1"]["transceiver"]
+        self.assertEqual("MMS4X00-NM-T", xc_fnm["part_number"])
+        self.assertEqual("2.129.0", xc_fnm["fw_or_rev"])
 
 
 class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):

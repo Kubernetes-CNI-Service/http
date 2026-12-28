@@ -2096,6 +2096,9 @@ def _verify_step1_postconditions(
     *,
     target_csv_sha256: str,
     etc_dhcp_dir: Path | None = None,
+    etc_dhcp_root: Path | None = None,
+    dhcp_syntax_checker: Callable[[Path], Any] | None = None,
+    dhcp_service_reloader: Callable[..., Any] | None = None,
 ) -> None:
     """Independently verify on disk that Step 1 mappings, `.id` digests, DHCP hosts, and `current-release.json` match."""
     from tools import device_identity
@@ -2188,9 +2191,34 @@ def _verify_step1_postconditions(
         raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——generation-report.json 严禁写入 generations/{cur_rid}/ 内部")
 
     pub_dhcp_enabled = str(cur_rel.get("dhcp_status") or "enabled").strip().casefold() != "disabled"
+    auth_sys_dhcp = _release_publisher._resolve_authoritative_system_dhcp(
+        project_dir,
+        dhcp_enabled=pub_dhcp_enabled,
+        etc_dhcp_dir=etc_dhcp_dir,
+        dhcp_syntax_checker=dhcp_syntax_checker,
+        dhcp_service_reloader=dhcp_service_reloader,
+        etc_dhcp_root=etc_dhcp_root,
+    )
+    target_sys_etc = _release_publisher._resolve_target_etc_dhcp_dir(
+        etc_dhcp_dir=etc_dhcp_dir,
+        authoritative_system_dhcp=auth_sys_dhcp,
+        etc_dhcp_root=etc_dhcp_root,
+    )
     dhcp_check_paths = [project_dir / f"99-output-dhcp/dhcpd_{plan.dhcp_family}.hosts"]
-    if etc_dhcp_dir is not None:
-        dhcp_check_paths.append(etc_dhcp_dir / f"dhcpd_{plan.dhcp_family}.hosts")
+    if pub_dhcp_enabled and target_sys_etc is not None:
+        if auth_sys_dhcp:
+            sys_conf = target_sys_etc / "dhcpd.conf"
+            if sys_conf.is_symlink() or not sys_conf.is_file():
+                raise DeviceLifecycleError(
+                    f"{plan.hostname}: Step 1 复核失败——系统 DHCP 配置文件缺失：{sys_conf}（标准路径 /etc/dhcp/dhcpd.conf）"
+                )
+            if (project_dir / f"99-output-dhcp/dhcpd_{plan.dhcp_family}.hosts").is_file():
+                sys_hosts = target_sys_etc / f"dhcpd_{plan.dhcp_family}.hosts"
+                if sys_hosts.is_symlink() or not sys_hosts.is_file():
+                    raise DeviceLifecycleError(
+                        f"{plan.hostname}: Step 1 复核失败——系统 DHCP hosts 文件缺失：{sys_hosts}"
+                    )
+        dhcp_check_paths.append(target_sys_etc / f"dhcpd_{plan.dhcp_family}.hosts")
     for dhcp_hosts in dhcp_check_paths:
         if pub_dhcp_enabled and dhcp_hosts.is_file():
             dtxt = dhcp_hosts.read_text(encoding="utf-8")
@@ -4359,6 +4387,7 @@ def run_replace_device(
     jump_runner: Callable[..., tuple[bool, str]] | None = None,
     leases_path: str | Path | None = None,
     etc_dhcp_dir: str | Path | None = None,
+    etc_dhcp_root: str | Path | None = None,
     dhcp_syntax_checker: Callable[[Path], Any] | None = None,
     dhcp_service_reloader: Callable[..., Any] | None = None,
     pre_cutover_hook: Callable[[dict[str, Any]], None] | None = None,
@@ -4394,12 +4423,14 @@ def run_replace_device(
             )
 
         resolved_etc_dhcp_dir = Path(etc_dhcp_dir) if etc_dhcp_dir is not None else None
+        resolved_etc_dhcp_root = Path(etc_dhcp_root) if etc_dhcp_root is not None else None
         incomplete_pre = _release_publisher.read_incomplete_replace_journal(project_dir)
         if incomplete_pre is not None:
             _release_publisher.verify_incomplete_cutover_csv_guard(
                 project_dir,
                 incomplete_pre[1],
                 etc_dhcp_dir=resolved_etc_dhcp_dir,
+                etc_dhcp_root=resolved_etc_dhcp_root,
                 dhcp_syntax_checker=dhcp_syntax_checker,
                 dhcp_service_reloader=dhcp_service_reloader,
             )
@@ -4555,6 +4586,7 @@ def run_replace_device(
                     project_dir,
                     inc_doc,
                     etc_dhcp_dir=resolved_etc_dhcp_dir,
+                    etc_dhcp_root=resolved_etc_dhcp_root,
                     dhcp_syntax_checker=dhcp_syntax_checker,
                     dhcp_service_reloader=dhcp_service_reloader,
                 ):
@@ -4562,6 +4594,7 @@ def run_replace_device(
                         project_dir,
                         inc_doc,
                         etc_dhcp_dir=resolved_etc_dhcp_dir,
+                        etc_dhcp_root=resolved_etc_dhcp_root,
                         dhcp_syntax_checker=dhcp_syntax_checker,
                         dhcp_service_reloader=dhcp_service_reloader,
                     )
@@ -4581,6 +4614,7 @@ def run_replace_device(
                     inc_doc,
                     eff_iso=eff_iso,
                     etc_dhcp_dir=resolved_etc_dhcp_dir,
+                    etc_dhcp_root=resolved_etc_dhcp_root,
                     dhcp_syntax_checker=dhcp_syntax_checker,
                     dhcp_service_reloader=dhcp_service_reloader,
                 )
@@ -4696,6 +4730,9 @@ def run_replace_device(
                                     p,
                                     target_csv_sha256=target_csv_sha256,
                                     etc_dhcp_dir=resolved_etc_dhcp_dir,
+                                    etc_dhcp_root=resolved_etc_dhcp_root,
+                                    dhcp_syntax_checker=dhcp_syntax_checker,
+                                    dhcp_service_reloader=dhcp_service_reloader,
                                 )
                                 continue
                             except DeviceLifecycleError:
@@ -4712,6 +4749,9 @@ def run_replace_device(
                                     p,
                                     target_csv_sha256=target_csv_sha256,
                                     etc_dhcp_dir=resolved_etc_dhcp_dir,
+                                    etc_dhcp_root=resolved_etc_dhcp_root,
+                                    dhcp_syntax_checker=dhcp_syntax_checker,
+                                    dhcp_service_reloader=dhcp_service_reloader,
                                 )
                                 continue
                             except DeviceLifecycleError:
@@ -4734,6 +4774,7 @@ def run_replace_device(
                                     refresh_dhcp_manifest_fn=_refresh_dhcp_manifest,
                                     nvos_bootfile_url=nvos_boot_url,
                                     etc_dhcp_dir=resolved_etc_dhcp_dir,
+                                    etc_dhcp_root=resolved_etc_dhcp_root,
                                     dhcp_syntax_checker=dhcp_syntax_checker,
                                     dhcp_service_reloader=dhcp_service_reloader,
                                     pre_cutover_hook=pre_cutover_hook,
@@ -4777,6 +4818,9 @@ def run_replace_device(
                             p,
                             target_csv_sha256=target_csv_sha256,
                             etc_dhcp_dir=resolved_etc_dhcp_dir,
+                            etc_dhcp_root=resolved_etc_dhcp_root,
+                            dhcp_syntax_checker=dhcp_syntax_checker,
+                            dhcp_service_reloader=dhcp_service_reloader,
                         )
                         if p.hostname in active_journals:
                             jpath, jdoc = active_journals[p.hostname]

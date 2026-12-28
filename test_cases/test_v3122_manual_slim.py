@@ -305,7 +305,11 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
 
         plain = html.unescape(self.manual_text)
         required_v3123_topics = (
-            "v3.1.25",
+            "v3.1.26",
+            "Current Filter",
+            "Transceiver Temp",
+            "PN",
+            "FW",
             "/home/<operator>/http",
             "host-tools/deploy.sh",
             "--require-manifest",

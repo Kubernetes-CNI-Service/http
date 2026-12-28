@@ -17,6 +17,8 @@
   - **SSH 指纹与跳板机清理**：备份并精确过滤本机操作员 `~/.ssh/known_hosts`、`<project>/99-output-ztp/ztp-known-hosts` 及可达 `type=eth_jump` 跳板机上的 `known_hosts`；
   - **监控与开局台账重置**：调用 `monitor/issue-tracker/switch-status.py` 重置目标交换机缓存并写入 `device-replacements.json` `effective_at` 截止线，调用 `tools/bringup_state.py` 单点更新 `<project>/99-output-bringup/device-state.json`。
 
+Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 `/etc/dhcp/dhcpd.conf` 可读、`dhcpd` 与 `systemctl` 可用且 `isc-dhcp-server` 正在运行。预检或重载失败时保留原 `current`，排除故障后重新执行并核对服务状态。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

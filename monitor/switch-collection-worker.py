@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
@@ -6123,7 +6123,10 @@ def _complete_ufm_slow_attempt_locked(
     eff_has_ufm = False if eff_proj == "unbound" else has_ufm_targets(eff_scope, project_name=eff_proj)
 
     if ufm_slow.get("status") == "running" and eff_outcome == "success":
-        ufm_slow["published_seq"] = int(ufm_slow.get("bound_link_seq") or 0)
+        ufm_slow["published_seq"] = max(
+            int(ufm_slow.get("published_seq") or 0),
+            int(ufm_slow.get("bound_link_seq") or 0),
+        )
         ufm_slow.pop("last_error", None)
     elif eff_outcome == "not_applicable":
         ufm_slow.pop("last_error", None)
@@ -6176,10 +6179,30 @@ def _execute_single_ufm_slow_attempt(
     *,
     timeout: int,
     lock_wait: int,
-    bound_link_seq: int,
-    attempt_seq: int,
+    bound_link_seq: int | None = None,
+    attempt_seq: int | None = None,
     runner_override: Callable[..., object] | None = None,
-) -> tuple[bool, str | None]:
+) -> tuple[str, str | None]:
+    def _is_strict_int(val: object) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool)
+
+    state_bseq: int | None = None
+    state_aseq: int | None = None
+    if not _is_strict_int(bound_link_seq) or not _is_strict_int(attempt_seq):
+        with _AUTO_SCHEDULE_LOCK:
+            if isinstance(_AUTO_SCHEDULE_STATE, Mapping):
+                ufm_state = (((_AUTO_SCHEDULE_STATE.get("categories") or {}).get("link") or {}).get("ufm_slow"))  # type: ignore[union-attr]
+                if isinstance(ufm_state, Mapping):
+                    rb = ufm_state.get("bound_link_seq")
+                    ra = ufm_state.get("attempt_seq")
+                    if _is_strict_int(rb):
+                        state_bseq = int(rb)
+                    if _is_strict_int(ra):
+                        state_aseq = int(ra)
+
+    exp_bound_seq = int(bound_link_seq) if _is_strict_int(bound_link_seq) else state_bseq
+    exp_attempt_seq = int(attempt_seq) if _is_strict_int(attempt_seq) else state_aseq
+
     cron_py = HTTP_ROOT / "monitor/collector-cron.py"
     ib_mon = HTTP_ROOT / "infiniband/monitor"
     cwd = ib_mon if ib_mon.is_dir() else HTTP_ROOT
@@ -6200,8 +6223,14 @@ def _execute_single_ufm_slow_attempt(
         else dict(os.environ)
     )
     slow_env["HTTP_COLLECTION_CATEGORY"] = "ufm_slow"
-    slow_env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"] = str(int(bound_link_seq))
-    slow_env["HTTP_UFM_SLOW_ATTEMPT_SEQ"] = str(int(attempt_seq))
+    if exp_bound_seq is not None:
+        slow_env["HTTP_UFM_SLOW_BOUND_LINK_SEQ"] = str(exp_bound_seq)
+    else:
+        slow_env.pop("HTTP_UFM_SLOW_BOUND_LINK_SEQ", None)
+    if exp_attempt_seq is not None:
+        slow_env["HTTP_UFM_SLOW_ATTEMPT_SEQ"] = str(exp_attempt_seq)
+    else:
+        slow_env.pop("HTTP_UFM_SLOW_ATTEMPT_SEQ", None)
     slow_env.pop("HTTP_TOPOLOGY_REFRESH_DEFER_HTML", None)
     op_ctx = _native_project_operator()
     if op_ctx is not None:
@@ -6226,7 +6255,7 @@ def _execute_single_ufm_slow_attempt(
     if isinstance(raw_res, tuple) and len(raw_res) == 2:
         res_obj, cancelled = raw_res
         if cancelled:
-            return False, "ufm_slow cancelled"
+            return "failed", "ufm_slow cancelled"
     else:
         res_obj = raw_res
 
@@ -6295,19 +6324,30 @@ def _execute_single_ufm_slow_attempt(
 
     if not isinstance(task_doc, Mapping):
         return "failed", "ufm_slow [HTTP_ZTP_TASK_RESULT] payload must be a JSON object"
+    raw_schema = task_doc.get("schema_version")
+    if not _is_strict_int(raw_schema) or raw_schema != 1:
+        return "failed", f"ufm_slow unexpected schema_version={raw_schema!r}"
     if task_doc.get("task") != "switch_collection":
         return "failed", f"ufm_slow unexpected task={task_doc.get('task')!r}"
-    if task_doc.get("category") not in (None, "", "ufm_slow"):
+    if task_doc.get("category") != "ufm_slow":
         return "failed", f"ufm_slow unexpected category={task_doc.get('category')!r}"
-    if task_doc.get("bound_link_seq") is not None:
-        raw_bseq = task_doc.get("bound_link_seq")
-        if not isinstance(raw_bseq, int) or isinstance(raw_bseq, bool) or raw_bseq != int(bound_link_seq):
-            return "failed", f"ufm_slow bound_link_seq mismatch ({raw_bseq!r} != {bound_link_seq})"
+
+    raw_bseq = task_doc.get("bound_link_seq")
+    if not _is_strict_int(raw_bseq) or int(raw_bseq) < 0:
+        return "failed", f"ufm_slow missing or non-integer bound_link_seq={raw_bseq!r}"
+    raw_aseq = task_doc.get("attempt_seq")
+    if not _is_strict_int(raw_aseq) or int(raw_aseq) < 0:
+        return "failed", f"ufm_slow missing or non-integer attempt_seq={raw_aseq!r}"
+    if exp_bound_seq is not None and int(raw_bseq) != exp_bound_seq:
+        return "failed", f"ufm_slow bound_link_seq mismatch ({raw_bseq!r} != {exp_bound_seq})"
+    if exp_attempt_seq is not None and int(raw_aseq) != exp_attempt_seq:
+        return "failed", f"ufm_slow attempt_seq mismatch ({raw_aseq!r} != {exp_attempt_seq})"
 
     if (
         task_doc.get("state") == "failed"
         or task_doc.get("ufm_run_status") == "failed"
         or task_doc.get("publication_status") == "failed"
+        or task_doc.get("postprocess_status") == "failed"
     ):
         return "failed", str(
             task_doc.get("publication_error") or task_doc.get("error") or "ufm_slow task reported failed"
@@ -6315,29 +6355,52 @@ def _execute_single_ufm_slow_attempt(
 
     raw_planned = task_doc.get("planned")
     raw_succeeded = task_doc.get("succeeded")
-    planned = raw_planned if isinstance(raw_planned, int) and not isinstance(raw_planned, bool) else -1
-    succeeded_cnt = raw_succeeded if isinstance(raw_succeeded, int) and not isinstance(raw_succeeded, bool) else -1
+    raw_failed_count = task_doc.get("failed_count")
+    if (
+        not _is_strict_int(raw_planned)
+        or not _is_strict_int(raw_succeeded)
+        or not _is_strict_int(raw_failed_count)
+    ):
+        return (
+            "failed",
+            f"ufm_slow non-integer task counts (planned={raw_planned!r}, "
+            f"succeeded={raw_succeeded!r}, failed_count={raw_failed_count!r})",
+        )
+    planned = int(raw_planned)
+    succeeded_cnt = int(raw_succeeded)
+    failed_cnt = int(raw_failed_count)
+    raw_failed_devs = task_doc.get("failed_devices")
+    has_failed_devs = (
+        isinstance(raw_failed_devs, Sequence)
+        and not isinstance(raw_failed_devs, (str, bytes))
+        and len(raw_failed_devs) > 0
+    )
 
     if (
-        task_doc.get("ufm_run_status") == "not_applicable"
-        or task_doc.get("state") == "not_applicable"
-        or planned == 0
+        planned == 0
+        and succeeded_cnt == 0
+        and failed_cnt == 0
+        and not has_failed_devs
+        and task_doc.get("ufm_run_status") == "not_applicable"
+        and task_doc.get("state") in {"success", "not_applicable"}
     ):
         return "not_applicable", None
 
     if (
         task_doc.get("state") == "success"
         and planned >= 1
-        and succeeded_cnt >= 1
-        and task_doc.get("ufm_run_status") not in {"failed", "error", "not_applicable"}
-        and task_doc.get("publication_status") != "failed"
+        and succeeded_cnt == planned
+        and failed_cnt == 0
+        and not has_failed_devs
+        and task_doc.get("ufm_run_status") == "ok"
     ):
         return "success", None
 
     return (
         "failed",
         f"ufm_slow incomplete task receipt (state={task_doc.get('state')!r}, "
-        f"planned={raw_planned!r}, succeeded={raw_succeeded!r}, ufm_run_status={task_doc.get('ufm_run_status')!r})",
+        f"planned={raw_planned!r}, succeeded={raw_succeeded!r}, failed_count={raw_failed_count!r}, "
+        f"ufm_run_status={task_doc.get('ufm_run_status')!r})",
     )
 
 

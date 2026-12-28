@@ -684,6 +684,17 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
             {"hostname": "eth-leaf-01", "type": "eth", "eth0_ip": "192.0.2.11", "eth0_mac": "02:00:00:00:01:11", "sn": "MT2401ETH001"},
             {"hostname": "ib-leaf-01", "type": "ib", "eth0_ip": "192.0.2.21", "eth0_mac": "02:00:00:00:02:21", "sn": "MT2401IB0001"},
         ])
+        # R26-10: replacing one device must not rewrite the wiring plan or
+        # change the identity of a switch outside the replacement selection.
+        unchanged_inputs = [self.proj / name for name in ("p2p.xlsx", "01-global.yaml", "02-dhcp-subnet_config.csv")]
+        input_snapshot = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in unchanged_inputs}
+
+        def peer_rows():
+            with (self.proj / "02-devices_config.csv").open(newline="", encoding="utf-8-sig") as fh:
+                return [r for r in csv.reader(fh) if r and r[0] == "ib-leaf-01"]
+
+        other_before = peer_rows()
+        self.assertEqual(1, len(other_before))
         old_gen_dir = self.proj / "99-output-ztp/generations" / old_rid
         old_eth_child = self.proj / "99-output-eth/20261219_100000"
         old_gen_snap = _snapshot_tree_bytes(old_gen_dir)
@@ -728,6 +739,9 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
         # 2) Prior sealed generation and prior child release directory are byte-for-byte untouched
         self.assertEqual(old_gen_snap, _snapshot_tree_bytes(old_gen_dir))
         self.assertEqual(old_eth_snap, _snapshot_tree_bytes(old_eth_child))
+
+        self.assertEqual(other_before, peer_rows())
+        self.assertEqual(input_snapshot, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in unchanged_inputs})
 
         # 3) All 5 downstream readers validate the live published generation
         inv_sel = project_contract.open_release_inventory(self.proj)
@@ -1559,6 +1573,265 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
             self.assertFalse(txn_5b["steps"]["dhcp_reload_executed"])
             self.assertFalse(txn_5b["steps"]["dhcp_active_confirmed"])
             self.assertTrue(txn_5b["steps"]["dhcp_installed_and_reloaded"])
+
+    def test_r26_03_unmocked_authoritative_system_dhcp_missing_conf_binary_inactive_and_recovery(self) -> None:
+        """`R26-03` unmocked authoritative system DHCP gate: missing `/etc/dhcp/dhcpd.conf`, missing `dhcpd`, `inactive` unit & recovery."""
+        rid_0 = self._seed_sealed_release(
+            [{"hostname": "eth-leaf-01", "type": "eth", "template": "oob-leaf", "eth0_ip": "192.0.2.11", "eth0_mac": "02:00:00:00:00:11", "sn": "MT2401ETH011"}],
+            dhcp_status="enabled",
+            child_stamp="20261228_010000",
+        )
+        clean_leases = self.base / "r26-03-clean.leases"
+        clean_leases.write_text("", encoding="utf-8")
+
+        rp_target = LIFECYCLE_MOD._release_publisher
+        fake_rp_sys = SimpleNamespace(**{k: getattr(sys, k) for k in dir(sys)})
+        fake_rp_sys.platform = "linux"
+
+        real_lstat = os.lstat
+        container_markers = {"/.dockerenv", "/run/.containerenv", "/run/systemd/container"}
+
+        def _non_container_lstat(p):
+            if os.fspath(p) in container_markers:
+                raise FileNotFoundError(os.fspath(p))
+            return real_lstat(p)
+
+        fake_rp_os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os)})
+        fake_rp_os.geteuid = lambda: 0
+        fake_rp_os.lstat = _non_container_lstat
+
+        orig_is_file = Path.is_file
+
+        def _missing_default_etc_dhcp_conf(self_p: Path) -> bool:
+            if os.fspath(self_p) == "/etc/dhcp/dhcpd.conf":
+                return False
+            return orig_is_file(self_p)
+
+        # (a1) Default `/etc/dhcp/dhcpd.conf` missing on non-container Linux `euid == 0`:
+        #      MUST NOT degrade to `system_action_required=False` and MUST NOT advance `99-output-ztp/current`!
+        cur_before = os.readlink(self.proj / "99-output-ztp/current")
+        self.assertEqual(f"generations/{rid_0}", cur_before)
+        out_missing_default, err_missing_default = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HTTP_ZTP_DEPLOYMENT_LOCK": str(self.base / ".r26-03.lock")}, clear=False),
+            mock.patch.object(LIFECYCLE_MOD, "HTTP_ROOT", self.http_root),
+            mock.patch.object(rp_target, "HTTP_ROOT", self.http_root),
+            mock.patch.object(rp_target, "sys", fake_rp_sys),
+            mock.patch.object(rp_target, "os", fake_rp_os),
+            mock.patch.object(Path, "is_file", _missing_default_etc_dhcp_conf),
+            redirect_stdout(out_missing_default),
+            redirect_stderr(err_missing_default),
+        ):
+            os.environ.pop("HTTP_ZTP_ETC_DHCP_ROOT", None)
+            rc_missing_default = LIFECYCLE_MOD.run_replace_device(
+                devices="eth-leaf-01",
+                project=self.proj,
+                auto_yes=True,
+                as_json=True,
+                new_mac="02:00:00:00:09:99",
+                new_sn="MT2401ETH999",
+                operator_known_hosts=self.operator_kh,
+                leases_path=clean_leases,
+                now="2026-12-28T02:00:00Z",
+            )
+        self.assertNotEqual(0, rc_missing_default)
+        self.assertIn("/etc/dhcp/dhcpd.conf", err_missing_default.getvalue())
+        self.assertNotIn("deployment lock", err_missing_default.getvalue().casefold())
+        self.assertEqual(cur_before, os.readlink(self.proj / "99-output-ztp/current"))
+        j_path = self.proj / "99-output-ztp/.replace-journal.json"
+        if j_path.is_file():
+            j_doc_0 = json.loads(j_path.read_text(encoding="utf-8"))
+            self.assertNotEqual("completed", j_doc_0.get("status"))
+            self.assertFalse((j_doc_0.get("steps") or {}).get("dhcp_installed_and_reloaded", False))
+
+        # Prepare isolated `etc_dhcp_root` and subprocess stubs for `dhcpd` + `systemctl`
+        custom_etc_dhcp = self.base / "r26-03-etc-dhcp"
+        custom_etc_dhcp.mkdir(parents=True, mode=0o755)
+        stub_bin = self.base / "r26-03-bin"
+        stub_bin.mkdir(parents=True, mode=0o755)
+        systemctl_plan_file = self.base / "r26-03-systemctl-plan.json"
+        systemctl_log_file = self.base / "r26-03-systemctl-calls.jsonl"
+        dhcpd_log_file = self.base / "r26-03-dhcpd-calls.jsonl"
+
+        systemctl_stub = stub_bin / "systemctl"
+        systemctl_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"log_p = pathlib.Path({str(systemctl_log_file)!r})\n"
+            f"plan_p = pathlib.Path({str(systemctl_plan_file)!r})\n"
+            "with log_p.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "plan = json.loads(plan_p.read_text(encoding='utf-8')) if plan_p.is_file() else []\n"
+            "rc = int(plan.pop(0)) if plan else 1\n"
+            "plan_p.write_text(json.dumps(plan), encoding='utf-8')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        systemctl_stub.chmod(0o755)
+
+        def set_plan(rcs: list[int]) -> None:
+            systemctl_plan_file.write_text(json.dumps(list(rcs)), encoding="utf-8")
+            systemctl_log_file.write_text("", encoding="utf-8")
+            dhcpd_log_file.write_text("", encoding="utf-8")
+
+        def read_systemctl_calls() -> list[list[str]]:
+            if not systemctl_log_file.is_file():
+                return []
+            return [json.loads(ln) for ln in systemctl_log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HTTP_ZTP_DEPLOYMENT_LOCK": str(self.base / ".r26-03.lock"),
+                    "HTTP_ZTP_ETC_DHCP_ROOT": str(custom_etc_dhcp),
+                    "PATH": str(stub_bin),
+                },
+                clear=False,
+            ),
+            mock.patch.object(LIFECYCLE_MOD, "HTTP_ROOT", self.http_root),
+            mock.patch.object(rp_target, "HTTP_ROOT", self.http_root),
+            mock.patch.object(rp_target, "sys", fake_rp_sys),
+            mock.patch.object(rp_target, "os", fake_rp_os),
+        ):
+            # (a2) Missing `<etc_dhcp_root>/dhcpd.conf` fails closed without advancing `current`
+            set_plan([0, 0, 0])
+            out_a2, err_a2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_a2), redirect_stderr(err_a2):
+                rc_a2 = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:09:99",
+                    new_sn="MT2401ETH999",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    etc_dhcp_root=custom_etc_dhcp,
+                    now="2026-12-28T02:01:00Z",
+                )
+            self.assertNotEqual(0, rc_a2)
+            self.assertIn("/etc/dhcp/dhcpd.conf", err_a2.getvalue())
+            self.assertEqual(f"generations/{rid_0}", os.readlink(self.proj / "99-output-ztp/current"))
+
+            # Populate `<etc_dhcp_root>/dhcpd.conf` + `.hosts`, but keep `dhcpd` binary absent from `PATH`
+            for dname in ("dhcpd.conf", "dhcpd_eth.hosts", "dhcpd_ib.hosts", "dhcpd_nvl.hosts"):
+                shutil.copy2(self.proj / "99-output-dhcp" / dname, custom_etc_dhcp / dname)
+
+            # (b1) Missing `dhcpd` binary fails closed without advancing `current`
+            set_plan([0, 0, 0])
+            out_b1, err_b1 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_b1), redirect_stderr(err_b1):
+                rc_b1 = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:09:99",
+                    new_sn="MT2401ETH999",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    now="2026-12-28T02:02:00Z",
+                )
+            self.assertNotEqual(0, rc_b1)
+            self.assertIn("dhcpd", err_b1.getvalue().casefold())
+            self.assertEqual(f"generations/{rid_0}", os.readlink(self.proj / "99-output-ztp/current"))
+            self.assertEqual([], read_systemctl_calls())
+
+            # Restore executable `dhcpd` binary, but set `isc-dhcp-server` to `inactive` (`rc=3, is-failed=1`)
+            dhcpd_stub = stub_bin / "dhcpd"
+            dhcpd_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"with open({str(dhcpd_log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            dhcpd_stub.chmod(0o755)
+
+            # (b2) Inactive `isc-dhcp-server` fails closed without advancing `current`
+            set_plan([3, 1])
+            out_b2, err_b2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_b2), redirect_stderr(err_b2):
+                rc_b2 = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:09:99",
+                    new_sn="MT2401ETH999",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    now="2026-12-28T02:03:00Z",
+                )
+            self.assertNotEqual(0, rc_b2)
+            self.assertIn("inactive", err_b2.getvalue().casefold())
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["is-failed", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+            )
+            self.assertEqual(f"generations/{rid_0}", os.readlink(self.proj / "99-output-ztp/current"))
+
+            # (c) Restore `isc-dhcp-server` to `active` (`[0, 0, 0]`) and retry: `current` advances & 5 readers converge!
+            set_plan([0, 0, 0])
+            out_ok, err_ok = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_ok), redirect_stderr(err_ok):
+                rc_ok = LIFECYCLE_MOD.run_replace_device(
+                    devices="eth-leaf-01",
+                    project=self.proj,
+                    auto_yes=True,
+                    as_json=True,
+                    new_mac="02:00:00:00:09:99",
+                    new_sn="MT2401ETH999",
+                    operator_known_hosts=self.operator_kh,
+                    leases_path=clean_leases,
+                    now="2026-12-28T02:04:00Z",
+                )
+            self.assertEqual(0, rc_ok, out_ok.getvalue() + err_ok.getvalue())
+            res_ok = json.loads(out_ok.getvalue())
+            new_rid = res_ok["release_id"]
+            self.assertNotEqual(rid_0, new_rid)
+            self.assertEqual(f"generations/{new_rid}", os.readlink(self.proj / "99-output-ztp/current"))
+            self.assertEqual(
+                [
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                    ["reload-or-restart", "isc-dhcp-server"],
+                    ["is-active", "--quiet", "isc-dhcp-server"],
+                ],
+                read_systemctl_calls(),
+            )
+            for dname in ("dhcpd.conf", "dhcpd_eth.hosts", "dhcpd_ib.hosts", "dhcpd_nvl.hosts"):
+                self.assertEqual(
+                    (self.proj / "99-output-ztp/generations" / new_rid / "dhcp" / dname).read_bytes(),
+                    (custom_etc_dhcp / dname).read_bytes(),
+                )
+            self.assertIn("02:00:00:00:09:99", (custom_etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+            self.assertNotIn("02:00:00:00:00:11", (custom_etc_dhcp / "dhcpd_eth.hosts").read_text(encoding="utf-8"))
+
+            # Verify all 5 downstream readers converge on `new_rid`
+            self.assertEqual(new_rid, project_contract.open_release_inventory(self.proj).release_id)
+            dhcp_sel = project_contract.open_selected_dhcp_release(self.proj)
+            self.assertEqual("pinned", dhcp_sel.mode)
+            self.assertEqual(new_rid, dhcp_sel.parent["release_id"])
+            self.assertEqual(new_rid, ZTP_MONITOR_MOD.load_release_identity(self.proj)["release_id"])
+            man_bind = MANUAL_ZTP_MOD.validate_parent_release_binding(
+                self.proj,
+                {
+                    "hostname": "eth-leaf-01",
+                    "type": "eth",
+                    "mac_plain": "020000000999",
+                    "sn": "MT2401ETH999",
+                    "identity_macs": {"eth0": "020000000999", "eth1": ""},
+                    "csv_identity_macs": {"eth0": "02:00:00:00:09:99", "eth1": ""},
+                },
+            )
+            self.assertEqual(new_rid, man_bind["parent_release_id"])
+            self.assertEqual(new_rid, generation_report.inspect_generation_report(self.proj, published_dir=self.pub_dir)["release_id"])
 
 
 class LoadDiffFourDeviationsRegressionTests(unittest.TestCase):
@@ -2856,6 +3129,76 @@ class YamlCollectMidflightIdentityRecheckTests(unittest.TestCase):
         self.assertEqual(1, len(late_batches))
         self.assertTrue((late_batches[0] / "eth/leaf02.yaml").is_file())
         self.assertFalse((late_batches[0] / "eth/leaf01.yaml").exists())
+
+
+class UpgradeYamlSecretSanitizationTests(unittest.TestCase):
+    """`R26-07a` (`AG-02-YAML-SECRET-SANITIZE`): `upgrade.py --json` never echoes malformed YAML secret lines."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=_safe_owned_temp_root(), prefix="r26-07a-yaml-")
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name).resolve()
+        os.chmod(self.base, 0o700)
+        try:
+            os.chown(self.base, -1, os.getgid())
+        except OSError:
+            pass
+        exec_trace.reset_trace_for_testing()
+        self.addCleanup(exec_trace.reset_trace_for_testing)
+
+    def test_r26_07a_upgrade_json_yaml_syntax_error_sanitizes_secrets_in_stdout_stderr_and_trace(self) -> None:
+        import secrets
+        marker = "SYNTHETIC_" + secrets.token_hex(12)
+        cases = (
+            (
+                "broken_colon_snippet",
+                marker,
+                f'schema_version: 2\ncommon:\n  password: {json.dumps(marker)}: broken_colon\n',
+            ),
+            (
+                "undefined_alias_token",
+                "CANARY_ALIAS_SECRET_882716",
+                "schema_version: 2\ncommon:\n  password: *CANARY_ALIAS_SECRET_882716\n",
+            ),
+            (
+                "unknown_tag_token",
+                "CANARY_TAG_SECRET_771625",
+                'schema_version: 2\ncommon:\n  password: !CANARY_TAG_SECRET_771625 "CANARY_TAG_SECRET_771625"\n',
+            ),
+        )
+        upgrade_script = ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py"
+        for label, canary, bad_yaml in cases:
+            with self.subTest(case=label):
+                proj = self.base / f"proj-{label}"
+                shutil.copytree(ROOT / "DAY0-Prepare/template", proj)
+                os.chmod(proj, 0o700)
+                (proj / "01-global.yaml").write_text(bad_yaml, encoding="utf-8")
+
+                env = dict(os.environ, HTTP_TRACE="light", PYTHONDONTWRITEBYTECODE="1")
+                upg = subprocess.run(
+                    [sys.executable, "-B", str(upgrade_script), "--project-dir", str(proj), "--plan", "--os", "--json"],
+                    cwd=str(ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    preexec_fn=lambda: os.umask(0o077),
+                    timeout=30,
+                )
+                self.assertNotEqual(0, upg.returncode)
+                self.assertNotIn(canary, upg.stdout or "")
+                self.assertNotIn(canary, upg.stderr or "")
+
+                parsed = json.loads(upg.stdout)
+                self.assertIsInstance(parsed, dict)
+                self.assertIs(False, parsed.get("ok"))
+                self.assertIn("01-global.yaml", str(parsed.get("error") or ""))
+                self.assertRegex(str(parsed.get("error") or ""), r"line \d+, column \d+")
+
+                tdir = proj / "99-output-trace"
+                if tdir.is_dir():
+                    for tfp in tdir.rglob("*"):
+                        if tfp.is_file():
+                            self.assertNotIn(canary, tfp.read_text(encoding="utf-8", errors="replace"))
 
 
 if __name__ == "__main__":

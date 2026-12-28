@@ -3990,6 +3990,8 @@
     {
       "id": "v3125_lifecycle_diff_and_hotfix_direct",
       "paths": [
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "tools/exec_trace.py",
         "tools/release_publisher.py",
         "tools/device_lifecycle.py",
         "DAY0-Prepare/11-load.py",
@@ -7546,6 +7548,8 @@
     {
       "id": "v3125_lifecycle_diff_and_hotfix_workflow",
       "members": [
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "tools/exec_trace.py",
         "tools/release_publisher.py",
         "tools/device_lifecycle.py",
         "DAY0-Prepare/11-load.py",
