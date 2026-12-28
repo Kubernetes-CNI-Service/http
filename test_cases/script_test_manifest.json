@@ -3992,6 +3992,7 @@
       "paths": [
         "infiniband/bringup/xdr-upgrade/upgrade.py",
         "tools/exec_trace.py",
+        "monitor/issue-tracker/switch-status.py",
         "tools/release_publisher.py",
         "tools/device_lifecycle.py",
         "DAY0-Prepare/11-load.py",
@@ -7550,6 +7551,7 @@
       "members": [
         "infiniband/bringup/xdr-upgrade/upgrade.py",
         "tools/exec_trace.py",
+        "monitor/issue-tracker/switch-status.py",
         "tools/release_publisher.py",
         "tools/device_lifecycle.py",
         "DAY0-Prepare/11-load.py",

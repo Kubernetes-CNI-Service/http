@@ -1585,6 +1585,18 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
         clean_leases.write_text("", encoding="utf-8")
 
         rp_target = LIFECYCLE_MOD._release_publisher
+        # All three downstream readers must be loadable on the first call,
+        # independently of module caches populated by other lifecycle tests.
+        for rel in ("DAY0-Prepare/12-ztp-monitor.py", "ztp/manual-ztp.py",
+                    "monitor/issue-tracker/switch-status.py"):
+            (self.http_root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, self.http_root / rel)
+        for owner, name in ((rp_target, "_ZTP_MONITOR_MOD_CACHE"),
+                            (rp_target, "_MANUAL_ZTP_MOD_CACHE"),
+                            (LIFECYCLE_MOD, "_SWITCH_STATUS_MOD_CACHE")):
+            self.addCleanup(setattr, owner, name, getattr(owner, name))
+            setattr(owner, name, None)
+        self.addCleanup(sys.path.__setitem__, slice(None), sys.path[:])
         fake_rp_sys = SimpleNamespace(**{k: getattr(sys, k) for k in dir(sys)})
         fake_rp_sys.platform = "linux"
 
