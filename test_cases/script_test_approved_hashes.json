@@ -24,7 +24,7 @@
       "root-entrypoint-workflow": "NOT COVERED (requires Linux EUID 0 private namespace)"
     },
     "schema_version": 1,
-    "snapshot_sha256": "3b853e1256afc64483a8debda2901dec89013f32ccea069a869f49351a55af56"
+    "snapshot_sha256": "c9eb3e2d275e14d822c19876d3c087a642c2f1e3d67218e1725b6e4eee600899"
   },
   "impact_manifest_sha256": "dc6e569f055e6e64c26e5631a3984d6c4fbbee4f2e23c960275dd2bb15d7af77",
   "schema_version": 1,
@@ -691,7 +691,7 @@
     },
     "tools/project_loader.py": {
       "canonical": "tools/project_loader.py",
-      "sha256": "5596876fb6d9b1a9022fc688ed70d65d975163fde94f717ee12788072d5fc573"
+      "sha256": "a8f5658080ff656ed1123d1e9bdc55c78201d79f54819705c1eeda955503ee3e"
     },
     "tools/project_pointer.py": {
       "canonical": "tools/project_pointer.py",
@@ -1744,7 +1744,7 @@
     "test_cases.test_v3122_legacy_retire": "c6388670f64d19203e2ab5c38ac7fc175a3f94978ed85de7563011edf45c8732",
     "test_cases.test_v3122_manual_slim": "b153613ad7137a20f2caaa514a433ead67b47fb088063458530a7d60fda93e0c",
     "test_cases.test_v3122_miswire_attribution": "dfe84fdda8bbb7b0dd7514285830764b58b3b874c5fb22645894d160e8857fc6",
-    "test_cases.test_v3122_mk_project_loader": "7e387703d584da02303f18cae0e422148206a11f1a2a2dde4d1af7ecbce347d7",
+    "test_cases.test_v3122_mk_project_loader": "77ad9fe723aa30a956f8568ea318410c962e1279f34ce2a15760fd54b42541b1",
     "test_cases.test_v3122_monitor_5in1": "352d285bc7828e5bb4039c13b50725a1026e89363a4b6fd64be1f668bbdb0a08",
     "test_cases.test_v3122_nmx_setup": "bf370af83abaa4b896cd62334a175578a00b9b0339ae436bf7c02c9751983423",
     "test_cases.test_v3122_nvsw_bringup_relay": "2de1d6f304d3ca5d08b0b30fba09798c447f2f8f6ba856f7bc341f4330519c0b",
@@ -1783,7 +1783,7 @@
     "test_cases.test_v3125_auto_scheduler_and_ram_auth": "40a735f95b810ae6ae6870b7c5dee6e4839db2b3c5290aa9a310e8400f0eaabb",
     "test_cases.test_v3125_deflate_bundle_and_incremental_ui": "4e364b1237b273c2b531d22ccf125616f2dc832466bef3da64848303bf8dfc29",
     "test_cases.test_v3125_joint_multifreq_workflow": "d280755a7306416f943600a973ef3233ad576336bab47d315b47e77cb9924bcb",
-    "test_cases.test_v3125_json_collectors_and_normalizer": "a03b885947998d8b724f85afdc6ec43c862bdd29a648d0d114dfc058d2473430",
+    "test_cases.test_v3125_json_collectors_and_normalizer": "a86ca6a74ba997132ad7d3513eaed8c7434959a3749befc59322720d3a5bfb2f",
     "test_cases.test_v3125_lifecycle_diff_and_hotfix": "735e4d3c04d2785c6c29f6a55b239cab3a0e6ff45683f52b8a2c314ad924b0e5",
     "test_cases.test_v3125_mk25a_health_and_summary": "5527726c28b679f4393b583818c2691b2299b98df2a678b4f5270e71ddea815d",
     "test_cases.test_v3125_switch_json_collectors_and_cron": "521522a906204013113b241e43fdb0cc28eee9cc91fc95a54293f4e3dd837203",
