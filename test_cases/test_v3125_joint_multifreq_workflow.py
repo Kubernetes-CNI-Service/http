@@ -2178,12 +2178,13 @@ class R26MultiAutoZeroRecollectAndDuplicateMacWorkflowTests(unittest.TestCase):
                 )
 
             # 1) State 1: Synthetic raw `04-host-interfaces.csv` (`fixture-host-01` & `fixture-host-02` duplicate BMC MAC `02:00:00:00:10:01`)
-            #    MUST remain 100% read-only (zero silent row deletion) while `topology_refresh.py` hard-blocks (`rc != 0`)!
+            #    R26-20: preserve raw bytes, warn and exclude both owners without blocking the project.
             raw_conflict_csv = (
                 "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
                 "bcm,fixture-host-01,SN197,rf0,02:00:00:00:10:01,192.0.2.197,,2026-12-28T00:00:00Z,\n"
                 "bcm,fixture-host-02,SN1179,rf0,02:00:00:00:10:01,192.0.2.179,,2026-12-28T00:00:00Z,\n"
             )
+            raw_conflict_csv += "bcm,fixture-host-03,SN180,rf0,02:00:00:00:10:03,192.0.2.180,,2026-12-28T00:00:00Z,\n"
             raw_hi_path = proj_raw / "04-host-interfaces.csv"
             raw_hi_path.write_text(raw_conflict_csv, encoding="utf-8")
             raw_before_bytes = raw_hi_path.read_bytes()
@@ -2194,7 +2195,7 @@ class R26MultiAutoZeroRecollectAndDuplicateMacWorkflowTests(unittest.TestCase):
                 "PATH": f"{trap_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "MONITOR_TIMEZONE": "UTC",
             }
-            refresh_bad = subprocess.run(
+            refresh_conflict = subprocess.run(
                 [
                     sys.executable,
                     "-B",
@@ -2212,8 +2213,13 @@ class R26MultiAutoZeroRecollectAndDuplicateMacWorkflowTests(unittest.TestCase):
                 timeout=30,
                 check=False,
             )
-            self.assertNotEqual(0, refresh_bad.returncode)
-            combined_bad_out = refresh_bad.stdout + "\n" + refresh_bad.stderr
+            self.assertEqual(0, refresh_conflict.returncode, refresh_conflict.stderr)
+            report = json.loads(refresh_conflict.stdout)
+            self.assertTrue(report["ok"])
+            self.assertEqual(1, len(report["duplicate_mac_warnings"]))
+            self.assertIn("[duplicate_host_mac]", report["duplicate_mac_warnings"][0])
+            self.assertTrue(Path(report["topology_artifacts"]["active_topology_snapshot"]).is_file())
+            combined_bad_out = refresh_conflict.stdout + "\n" + refresh_conflict.stderr
             self.assertIn("02:00:00:00:10:01", combined_bad_out)
             self.assertIn("fixture-host-01", combined_bad_out)
             self.assertIn("fixture-host-02", combined_bad_out)
@@ -2221,10 +2227,16 @@ class R26MultiAutoZeroRecollectAndDuplicateMacWorkflowTests(unittest.TestCase):
             self.assertEqual(raw_before_sha, hashlib.sha256(raw_hi_path.read_bytes()).hexdigest())
             self.assertFalse(ssh_trap_marker.exists())
 
-            # `analyze_lldp.load_host_interfaces_index` preserves both conflicting entries as ambiguous (never guesses one owner):
+            # `analyze_lldp.load_host_interfaces_index` excludes both conflicting entries, preserving independent evidence.
             hi_idx, _hi_warns = self.lldp_mod.load_host_interfaces_index(raw_hi_path)
             owners = {e.hostname for e in hi_idx.by_mac.get("02:00:00:00:10:01", ())}
-            self.assertEqual({"fixture-host-01", "fixture-host-02"}, owners)
+            self.assertEqual(set(), owners)
+            self.assertEqual({"02:00:00:00:10:01"}, hi_idx.excluded_macs)
+            self.assertEqual({"fixture-host-01", "fixture-host-02"}, {h for h, _ in hi_idx.excluded_interfaces})
+            self.assertNotIn("192.0.2.197", hi_idx.by_ip)
+            self.assertNotIn("192.0.2.179", hi_idx.by_ip)
+            self.assertEqual(["fixture-host-03"], [e.hostname for e in hi_idx.by_mac["02:00:00:00:10:03"]])
+            self.assertTrue(any("[duplicate_host_mac]" in warning for warning in _hi_warns))
 
             # 2) State 2: Isolated sanitized copy (`proj-sanitized-copy`) resolves unique MACs and refreshes + publishes
             #    across `generate-monitor-html.py`, `http-doctor.py`, and `tar-for-download.py` with ZERO SSH re-collection!

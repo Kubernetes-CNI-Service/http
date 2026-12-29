@@ -129,6 +129,32 @@ with tarfile.open(second) as f:
 """)
         self.assertEqual([], list(self.cwd.glob("trace-bundle-*")))
 
+    def test_analyzer_help_and_explicit_alias_error_before_project_output(self):
+        # A bad explicit alias file is actionable even on a fresh clone without setup.
+        invalid = self.cwd / "aliases.json"
+        invalid.write_text("[]", encoding="utf-8")
+        self.active.unlink()
+        self.invoke("""
+from pathlib import Path
+import contextlib, io, runpy, sys
+root, source = map(Path, sys.argv[1:3])
+eth = runpy.run_path(str(source / 'tools/lldp-analyze-tool/analyze_lldp.py'))
+eth['main'].__globals__['WORKSPACE'] = root
+stderr = io.StringIO()
+with contextlib.redirect_stderr(stderr):
+    assert eth['main'](['--dot', 'plan.dot', '--device-aliases', 'aliases.json']) == 2
+assert 'alias' in stderr.getvalue().lower(), stderr.getvalue()
+assert not (root / 'tools/99-output-p2p').exists()
+""")
+        help_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools/ibdiagnet-analyze-tool/analyze.py"), "--help"],
+            cwd=self.cwd, capture_output=True, text=True, timeout=30, check=True,
+        )
+        text = " ".join(help_run.stdout.split())
+        self.assertIn("write the analysis workbook", text)
+        self.assertIn("tools/project-files/99-output-p2p", text)
+        self.assertIn("batch mode", text)
+
     def test_eth_and_ib_share_project_after_switch_and_honor_bound_inputs(self):
         # The three real analyzer entry points resolve paths only. No hardware or SSH.
         self.invoke("""

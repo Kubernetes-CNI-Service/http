@@ -5396,6 +5396,61 @@ def switch_row_facts(
     return facts
 
 
+# Shared Switch Status metadata for the bundle, initial table and column picker.
+SWITCH_CONFIG_COLUMNS = frozenset({"ntp_sync", "interfaces", "bgp", "bond", "asic_lid"})
+
+
+def _col(k, lbl, fixed=False, default=True):
+    return {"key": k, "label": lbl, "fixed": fixed, "default": fixed or default,
+            "config_check": k in SWITCH_CONFIG_COLUMNS}
+
+
+_COL_HEAD7 = (_col("hostname", "Hostname", True), _col("serial", "SN", True), _col("model", "Model", True), _col("sw_version", "SW Version", True), _col("bios_version", "BIOS Version"), _col("ssd_version", "SSD Version"), _col("cpld_version", "CPLD Version"))
+_COL_USE = (_col("cpu_use", "CPU Use"), _col("disk_use", "Disk Use"), _col("mem_use", "Mem Use"))
+_COL_NET_BASE = (_col("ntp_sync", "NTP Sync"), _col("interfaces", "Interfaces (A/P/T)", True))
+_COL_TAIL = (_col("upgrade", "Upgrade Check"), _col("health", "Health", True), _col("uptime", "Uptime"), _col("collect", "Collection", True))
+SWITCH_FAMILY_COLUMNS: dict[str, tuple[dict[str, object], ...]] = {
+    "eth": (*_COL_HEAD7, _col("asic_version", "ASIC Version"), _col("asic_temp", "ASIC Temp"), _col("psu_temp", "PSU Temp"), _col("psu", "PSU"), _col("fan", "FAN"), *_COL_USE, *_COL_NET_BASE, _col("bgp", "BGP"), _col("bond", "HA"), *_COL_TAIL),
+    "ib": (*_COL_HEAD7, _col("asic_version", "ASIC Version"), _col("asic_temp", "ASIC Temp"), _col("psu_temp", "PSU Temp"), _col("psu", "PSU"), _col("fan", "FAN"), *_COL_USE, _col("asic_lid", "ASIC LID"), *_COL_NET_BASE, _col("bond", "HA"), *_COL_TAIL),
+    "nvl": (*_COL_HEAD7, _col("bmc_version", "BMC Version"), _col("fpga_version", "FPGA Version"), _col("erot_version", "ERoT Version"), _col("asic_version", "ASIC Version"), _col("asic_temp", "ASIC Temp"), _col("psu_temp", "PSU Temp", False, False), _col("psu", "PSU", False, False), _col("fan", "FAN", False, False), _col("leaking", "Leaking"), *_COL_USE, _col("asic_lid", "ASIC LID"), *_COL_NET_BASE, _col("bond", "HA"), *_COL_TAIL),
+}
+_SW_COL_TH_CLASS: dict[str, str] = {
+    "hostname": "th-sw-id", "serial": "th-sw-id", "model": "th-sw-id",
+    "sw_version": "th-sw-ver", "bios_version": "th-sw-ver", "ssd_version": "th-sw-ver", "cpld_version": "th-sw-ver",
+    "bmc_version": "th-sw-ver", "fpga_version": "th-sw-ver", "erot_version": "th-sw-ver", "asic_version": "th-sw-ver",
+    "asic_temp": "th-sw-env", "psu_temp": "th-sw-env", "psu": "th-sw-env", "fan": "th-sw-env", "leaking": "th-sw-env",
+    "cpu_use": "th-sw-res", "disk_use": "th-sw-res", "mem_use": "th-sw-res",
+    "asic_lid": "th-sw-net", "ntp_sync": "th-sw-net", "interfaces": "th-sw-net", "bgp": "th-sw-net", "bond": "th-sw-net",
+    "upgrade": "th-sw-hlth", "health": "th-sw-hlth",
+    "uptime": "th-sw-ops", "collect": "th-sw-ops",
+}
+
+
+def render_family_headers(family: str) -> str:
+    specs = SWITCH_FAMILY_COLUMNS.get(family, SWITCH_FAMILY_COLUMNS["eth"])
+    return "".join(
+        f'<th data-col="{html_mod.escape(str(c["key"]))}" class="{" ".join(x for x in (_SW_COL_TH_CLASS.get(str(c["key"]), ""), "sw-col-hidden" if (not c["fixed"] and not c["default"]) else "") if x)}">{html_mod.escape(str(c["label"]))}</th>'
+        for c in specs
+    )
+
+
+def render_switch_column_picker(family: str, group_id: str) -> str:
+    specs = SWITCH_FAMILY_COLUMNS.get(family, SWITCH_FAMILY_COLUMNS["eth"])
+    fam_esc, grp_esc = html_mod.escape(family), html_mod.escape(group_id)
+    opts = [
+        f'<label class="{"sw-col-opt sw-col-fixed" if c["fixed"] else "sw-col-opt"}">'
+        f'<input type="checkbox" data-col="{html_mod.escape(str(c["key"]))}"'
+        f'{" checked" if (c["fixed"] or c["default"]) else ""}{" disabled" if c["fixed"] else ""} onchange="toggleSwitchColumn(this)">'
+        f'<span>{html_mod.escape(str(c["label"]))}</span></label>'
+        for c in specs
+    ]
+    return (
+        f'<details class="sw-col-picker" data-family="{fam_esc}" data-group="{grp_esc}"><summary class="sw-col-picker-btn">Columns v</summary>'
+        f'<div class="sw-col-picker-menu"><div class="sw-col-picker-hdr"><span>Columns ({fam_esc.upper()})</span>'
+        f'<button type="button" class="sw-col-reset" onclick="resetSwitchColumns(this)">Reset</button></div>{"".join(opts)}</div></details>'
+    )
+
+
 def switch_column_alerts(cells: Mapping[str, str], facts: Mapping, family: str) -> dict[str, int]:
     """Return alerts keyed by applicable Switch Status columns, independent of Link Monitor."""
     warn, bad = hc.SEVERITY_WARNING, hc.SEVERITY_PROBLEM

@@ -1157,12 +1157,28 @@ class HelperNvVerifyR25Tests(unittest.TestCase):
             "statistics", "subprocess", "sys", "tarfile", "tempfile", "threading",
             "time", "zipfile", "yaml",
         }
+        # R26-22: only the two read-only path resolvers may come from the shared tools library.
+        pointer = HELPER_NV_VERIFY_PY.with_name("project_pointer.py")
+        shared = ast.parse(pointer.read_text(encoding="utf-8"))
+        for node in ast.walk(shared):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name, {"hashlib", "json", "os", "re", "stat"})
+            elif isinstance(node, ast.ImportFrom):
+                self.assertIn(node.module, {"__future__", "pathlib"})
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                self.assertNotIn(node.func.attr, {"write_bytes", "write_text", "mkdir", "unlink", "touch", "rename"})
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     self.assertIn(alias.name.split(".", 1)[0], stdlib_names)
             elif isinstance(node, ast.ImportFrom) and node.module:
-                self.assertIn(node.module.split(".", 1)[0], stdlib_names)
+                if node.module == "tools.project_pointer":
+                    self.assertEqual(0, node.level)
+                    for alias in node.names:
+                        self.assertIn(alias.name, {"tools_project_directory", "tools_output_directory"})
+                else:
+                    self.assertIn(node.module.split(".", 1)[0], stdlib_names)
 
         with tempfile.TemporaryDirectory(prefix="v3125-nvhelp-", dir=_owned_temp_dir()) as scratch:
             res = subprocess.run(

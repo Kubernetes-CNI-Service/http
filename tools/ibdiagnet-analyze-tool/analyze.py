@@ -395,7 +395,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "-o", "--output", metavar="FILE",
-        help="report file (directory in batch mode); default: the CVT project or tools/project-files/99-output-p2p",
+        help="write the analysis workbook to FILE (directory in batch mode). Default directory: the CVT project or tools/project-files/99-output-p2p",
     )
     parser.add_argument(
         "--port-profiles", metavar="CSV",

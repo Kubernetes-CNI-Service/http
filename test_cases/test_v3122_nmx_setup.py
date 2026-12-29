@@ -871,6 +871,7 @@ class HelperInfoCollectNvswAndReq23Tests(unittest.TestCase):
                 "tools/helper-info-collect.sh",
                 "tools/hostname_ranges.py",
                 "tools/device_identity.py",
+                "tools/project_pointer.py",
             ):
                 dst = repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -881,7 +882,7 @@ class HelperInfoCollectNvswAndReq23Tests(unittest.TestCase):
             entry_link = nvl_mon / "helper-info-collect.py"
             entry_link.symlink_to("../../tools/helper-info-collect.py")
 
-            # 1) --help in isolated 4-file tree has zero side effects and exposes --device-type & --devices-file
+            # 1) --help in isolated helper tree has zero side effects and exposes --device-type & --devices-file
             before = sorted(str(p) for p in base.rglob("*"))
             h_res = subprocess.run(
                 [sys.executable, "-I", "-B", os.fspath(entry_link), "--help"],
@@ -903,7 +904,10 @@ class HelperInfoCollectNvswAndReq23Tests(unittest.TestCase):
                 self.assertEqual(2, b_res.returncode, (bad, b_res.stderr))
 
             # 3) End-to-end NVSW run with --devices-file + --device-type + --devices on acp* ports!
-            (repo / "DAY0-Prepare/activate-project").mkdir(parents=True)
+            project = repo / "DAY0-Prepare/demo"
+            project.mkdir(parents=True)
+            (project.parent / "activate-project").symlink_to("demo")
+            (repo / "tools/project-files").symlink_to("../DAY0-Prepare/activate-project")
             inv_csv = base / "custom_devices.csv"
             inv_csv.write_text(
                 "hostname,type,eth0_ip,eth0_mac\n"
@@ -956,6 +960,8 @@ class HelperInfoCollectNvswAndReq23Tests(unittest.TestCase):
                 cwd=nvl_mon, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
             )
             self.assertEqual(0, run_res.returncode, run_res.stderr + run_res.stdout)
+            self.assertTrue(any((project / "99-output-info").iterdir()))
+            self.assertFalse((nvl_mon / "99-output-info").exists())
             recorded_nv = nv_calls.read_text(encoding="utf-8").splitlines()
             self.assertIn("show interface acp1 link phy-detail", recorded_nv)
             self.assertIn("show interface acp1 link counters", recorded_nv)

@@ -4708,6 +4708,25 @@ def main(argv: Iterable[str] | None = None) -> int:
                 activity_context["activity"]["sidecar_path"]
             )
 
+        if activity_context is not None:
+            alias_authority: Path | None = Path(
+                activity_context["activity"]["sources"]["device_aliases"]["path"]
+            )
+        elif "device_aliases" in explicit:
+            alias_authority = args.device_aliases.expanduser().absolute()
+        else:
+            alias_authority = None
+
+        # Pre-validate explicit alias authority early (before resolving default outputs or reading inputs).
+        if alias_authority is not None and args.activity_evidence_output is None:
+            if alias_authority.suffix.casefold() != ".csv" and not alias_authority.is_file():
+                raise ValueError(f"LLDP alias authority file not found: {alias_authority}")
+            load_alias_snapshot(
+                alias_authority,
+                allow_missing_csv=True,
+                from_worker_context=(activity_context is not None),
+            )
+
         explicit_project_dir: Path | None = None
         if "project_dir" in explicit and args.project_dir is not None:
             explicit_project_dir = args.project_dir.expanduser().resolve()
@@ -4765,36 +4784,13 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
         effective_project_dir = project_dir or dot_project_dir
 
-        if activity_context is not None:
-            alias_authority: Path | None = Path(
-                activity_context["activity"]["sources"]["device_aliases"]["path"]
-            )
-            alias_explicit = True
-        elif "device_aliases" in explicit:
-            alias_authority = args.device_aliases.expanduser().absolute()
-            alias_explicit = True
-        elif managed:
-            alias_authority = WORKSPACE / "ethernet" / "monitor" / "04-device-aliases.csv"
-            alias_explicit = False
-        elif effective_project_dir is not None and os.path.lexists(effective_project_dir / "04-device-aliases.csv"):
-            alias_authority = effective_project_dir / "04-device-aliases.csv"
-            alias_explicit = False
-        elif (TOOL_DIR / "04-lldp-device-aliases.json").is_file():
-            alias_authority = (TOOL_DIR / "04-lldp-device-aliases.json").resolve()
-            alias_explicit = False
-        else:
-            alias_authority = None
-            alias_explicit = False
-
-        # Pre-validate explicit alias authority early (before archive/dot body reads).
-        if alias_explicit and alias_authority is not None and args.activity_evidence_output is None:
-            if alias_authority.suffix.casefold() != ".csv" and not alias_authority.is_file():
-                raise ValueError(f"LLDP alias authority file not found: {alias_authority}")
-            load_alias_snapshot(
-                alias_authority,
-                allow_missing_csv=True,
-                from_worker_context=(activity_context is not None),
-            )
+        if alias_authority is None:
+            if managed:
+                alias_authority = WORKSPACE / "ethernet" / "monitor" / "04-device-aliases.csv"
+            elif effective_project_dir is not None and os.path.lexists(effective_project_dir / "04-device-aliases.csv"):
+                alias_authority = effective_project_dir / "04-device-aliases.csv"
+            elif (TOOL_DIR / "04-lldp-device-aliases.json").is_file():
+                alias_authority = (TOOL_DIR / "04-lldp-device-aliases.json").resolve()
 
         if activity_context is not None:
             inventory = Path(activity_context["activity"]["sources"]["inventory"]["path"])

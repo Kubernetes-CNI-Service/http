@@ -1950,10 +1950,11 @@ class CodexR22IbZEndpointCoreAndMissingLocationTests(unittest.TestCase):
             layout_by_rack = {str(r[3]): (r[2] or "") for r in wb_cvt["DC Floor Layout"].iter_rows(min_row=2, values_only=True)}
         finally:
             wb_cvt.close()
-        # Shared bare racks `16` (Core + SU1) and `104` (SU1 + SU2) MUST have empty ScalableUnit in DC Floor Layout!
-        self.assertEqual("", layout_by_rack["16"])
-        self.assertEqual("", layout_by_rack["104"])
-        self.assertEqual("SU5", layout_by_rack["18"])
+        # R26-25: Basicdata identifies distinct racks by hall, row and rack number.
+        self.assertEqual({
+            "102F-05-16": "SU1", "102F-08-16": "Core", "202F-08-18": "SU5",
+            "101F-01-104": "SU1", "101F-02-104": "SU2",
+        }, layout_by_rack)
 
         plan = topo_mod.parse_plan(out_cvt, ROOT / "tools/ibdiagnet-analyze-tool/config/port_profiles.csv")
         run_id = "20261223-0910-prod-0123456789abcdef"
@@ -1990,16 +1991,15 @@ class CodexR22IbZEndpointCoreAndMissingLocationTests(unittest.TestCase):
         self.assertEqual("SU2", by_a["ib-leaf-b104"]["a_endpoint"]["su_number"])
         self.assertEqual("Core", by_a["ib-leaf-b104"]["z_endpoint"]["su_number"])
 
-        # 2) Omitted location_payload: MUST NOT emit bogus "SU1" on ew-spine006 or bare rack 16/104!
+        # 2) Without the JSON, the CVT still identifies each rack. A leaf must never overwrite Core.
         no_loc = topo_mod.build_cvt_payload_from_iblinkinfo(
             plan, iblink_log, collected_epoch=1798000000.0, location_payload=None
         )
         by_a_noloc = {c["a_endpoint"]["node"]: c for c in no_loc}
-        self.assertIsNone(by_a_noloc["ew-leaf068"]["z_endpoint"]["su_number"])
-        self.assertIsNone(by_a_noloc["ew-leaf003"]["a_endpoint"]["su_number"])
-        self.assertIsNone(by_a_noloc["ew-leaf003"]["z_endpoint"]["su_number"])
-        self.assertIsNone(by_a_noloc["ib-leaf-a104"]["a_endpoint"]["su_number"])
-        self.assertIsNone(by_a_noloc["ib-leaf-b104"]["a_endpoint"]["su_number"])
+        for hostname, su in (("ew-leaf003", "SU1"), ("ew-leaf068", "SU5"),
+                             ("ib-leaf-a104", "SU1"), ("ib-leaf-b104", "SU2")):
+            self.assertEqual(su, by_a_noloc[hostname]["a_endpoint"]["su_number"])
+            self.assertEqual("Core", by_a_noloc[hostname]["z_endpoint"]["su_number"])
 
         # 3) Missing `<stem>-location.json` on BasicData-backed project:
         # `post-collect.py` keeps local connectivity XLSX (`HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY=1`), marks `location_verified=False`,

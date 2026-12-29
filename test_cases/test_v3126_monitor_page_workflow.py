@@ -282,6 +282,17 @@ const result = {attention:names(r => r.cells[0].classList.contains('hn-problem')
                                 zip(dev['hostname_s'], dev['is_switch_all_good']) if not good), alerts)
 
     def test_network_checks_are_separate_from_resources_and_cached_offline_columns(self):
+        # Current access state belongs in Collection, separate from the binary Health badge.
+        cached = ui.PAGE_MOD.parse_info_file('ib-spine01', 'Switch Type: IB (QM9700)', family='IB')
+        cached.update(health='OK', availability_state='Offline',
+                      last_success_display='2026-12-01 01:00:00', collection_error='SSH timeout')
+        offline = ui.PAGE_MOD.render_sw_list_row(cached, 'ib')
+        self.assertIn('data-hn-status="unverified"', offline)
+        self.assertIn('>NOT OK<', offline)
+        collection = offline.split('<td class="collect-cell">', 1)[1].split('</td>', 1)[0]
+        self.assertIn('>Offline<', collection)
+        self.assertIn('Last OK 2026-12-01 01:00:00', collection)
+        self.assertIn('SSH timeout', collection)
         cases = [('lid', 'Online', {'lids': [['ASIC0', 0]]}),
                  ('hot', 'Online', {'asic_temp': [['85C', 't-warn', 'core']]}),
                  ('resource', 'Online', {'memory': ['99%', 'use-crit']}),
