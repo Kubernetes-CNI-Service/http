@@ -187,7 +187,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "-o", "--output", metavar="FILE",
-        help="output workbook; archive input defaults beside the archive",
+        help="output workbook (default: the CVT project or tools/project-files/99-output-p2p)",
     )
     parser.add_argument(
         "--port-profiles", metavar="CSV", default=str(DEFAULT_PROFILE_CATALOG),
@@ -688,6 +688,15 @@ def _warn_if_unpacked_xdr_missing_aports(actual_input: Path, ibdir: Path, plan: 
         )
 
 
+def default_validation_directory(workbook: Path) -> Path:
+    """Keep an explicitly project-bound CVT with its own sidecars, even for offline validation."""
+    from tools.project_pointer import p2p_input_project, tools_output_directory
+    try:
+        return tools_output_directory(_REPO_ROOT, "99-output-p2p", project=p2p_input_project(workbook))
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"ERROR: {exc}; specify --output for standalone analysis") from None
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     eff_allow_sim = bool(
@@ -697,7 +706,8 @@ def main(argv: list[str] | None = None) -> None:
     actual_input = Path(args.iblinkinfo or args.ibdiagnet).expanduser().resolve()
     actual_format = "iblinkinfo" if args.iblinkinfo else "ibdiagnet"
     p2p_path = Path(args.p2p)
-    output = Path(args.output).expanduser().resolve() if args.output else default_report_path(actual_input)
+    output = (Path(args.output).expanduser().resolve() if args.output else
+              default_validation_directory(p2p_path) / default_report_path(actual_input).name)
     payload_output = Path(args.payload_json).expanduser().resolve() if args.payload_json else None
     profile_catalog = Path(args.port_profiles) if args.port_profiles else None
     if not p2p_path.is_file():

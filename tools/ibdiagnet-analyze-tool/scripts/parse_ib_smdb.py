@@ -36,6 +36,7 @@ from lib.inventory import (
 )
 from lib.parsers.smdb import extract_section
 from lib.reporting import (
+    report_output,
     count_line,
     section as _section,
     text_line,
@@ -74,8 +75,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="OpenSM logs folder (snapshot X) — must contain opensm-smdb.dump.",
     )
     p.add_argument(
-        "-o", "--output", required=True, metavar="FILE",
-        help="Output Excel (.xlsx) file path.",
+        "-o", "--output", metavar="FILE",
+        help="Excel output (default: tools/project-files/99-output-ib-analysis/)",
     )
     p.add_argument(
         "--compare-logs", metavar="FOLDER",
@@ -715,6 +716,7 @@ def _write_compare_workbook(
 
 def main() -> int:
     args = parse_args()
+    args.output = report_output(args.output, __file__)
     smdb_x = _resolve_smdb(Path(args.opensm_logs), "-l/--opensm-logs")
 
     out = Path(args.output)

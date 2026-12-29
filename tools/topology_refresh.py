@@ -339,6 +339,7 @@ def _validate_host_interfaces_precheck(
                     return mapped_short.strip().rstrip(".").casefold()
         return h_cf
 
+    mac_rows: list[tuple[str, str, str, str, int]] = []
     if active_lines:
         hdr_lineno, hdr_line = active_lines[0]
         hdr_cells = [str(f or "").strip().casefold() for f in next(csv.reader([hdr_line]), [])]
@@ -360,7 +361,6 @@ def _validate_host_interfaces_precheck(
         mac_idx = hdr_cells.index("mac") if "mac" in fields else -1
         guid_idx = hdr_cells.index("guid") if has_guid_col else -1
 
-        mac_owner: dict[str, tuple[str, str, int]] = {}
         guid_owner: dict[str, tuple[str, str, int]] = {}
 
         for lineno, data_line in active_lines[1:]:
@@ -416,13 +416,7 @@ def _validate_host_interfaces_precheck(
                     raise TopologyRefreshError(
                         f"{host_csv.name} 第 {lineno} 行非法全零/广播/组播 MAC 地址 {mac_raw!r}"
                     )
-                if norm_mac in mac_owner and mac_owner[norm_mac][0] != dev_key:
-                    _, prev_host, prev_line = mac_owner[norm_mac]
-                    raise TopologyRefreshError(
-                        f"{host_csv.name} 第 {lineno} 行跨设备重复 MAC {norm_mac}"
-                        f"（设备 {host_raw} 与第 {prev_line} 行设备 {prev_host} 冲突）"
-                    )
-                mac_owner.setdefault(norm_mac, (dev_key, host_raw, lineno))
+                mac_rows.append((src_cf, norm_mac, host_raw, iface_raw, lineno))
 
             if guid_raw and guid_raw.casefold() not in _EMPTY_GUID_WORDS:
                 if _GUID_COLON4_RE.fullmatch(guid_raw) or _GUID_COLON8_RE.fullmatch(guid_raw):
@@ -448,6 +442,21 @@ def _validate_host_interfaces_precheck(
 
             row_cnt += 1
 
+    # Apply the same filter as ETH validation before checking remaining owners.
+    # A MAC exclusion never hides an invalid source, malformed row or GUID conflict.
+    excluded = device_identity.duplicate_host_mac_warnings(mac_rows)
+    mac_owner: dict[str, tuple[str, str, int]] = {}
+    for src, mac, host, _, line in mac_rows:
+        if (src, mac) in excluded:
+            continue
+        dev_key = _resolve_host_dev_key(host)
+        owner, prev_host, prev_line = mac_owner.setdefault(mac, (dev_key, host, line))
+        if owner != dev_key:
+            raise TopologyRefreshError(
+                f"{host_csv.name} 第 {line} 行跨设备重复 MAC {mac}"
+                f"（设备 {host} 与第 {prev_line} 行设备 {prev_host} 冲突）"
+            )
+
     host_info = {
         "path": str(host_csv.resolve()),
         "state": "present",
@@ -455,6 +464,7 @@ def _validate_host_interfaces_precheck(
         "row_count": row_cnt,
         "has_guid_column": has_guid_col,
         "column_count": col_cnt,
+        "duplicate_mac_warnings": list(excluded.values()),
         "allow_sim_sources": eff_sim,
     }
     return host_info
@@ -2238,6 +2248,9 @@ def run_topology_refresh(
                 ctx,
                 allow_sim_sources=eff_allow_sim,
             )
+            duplicate_warnings = host_ifaces_info.get("duplicate_mac_warnings", [])
+            for warning in duplicate_warnings:
+                print(f"[WARN] {project_contract.HOST_INTERFACES_FILENAME} {warning}", file=sys.stderr)
             rel_doc, rel_stat = _read_current_release_readonly(ctx.project_dir)
             effective_scope, target_envs = _resolve_effective_scope(scope, ctx, rel_doc)
 
@@ -2381,6 +2394,7 @@ def run_topology_refresh(
             "validation_reports": validation_reports,
             "monitor_html": str(html_path) if html_path is not None else None,
             "issue_tracker_sync_invoked": False,
+            "duplicate_mac_warnings": duplicate_warnings,
             "config_drift_notice": drift_notice,
             "config_drift_details": drift_details,
         }

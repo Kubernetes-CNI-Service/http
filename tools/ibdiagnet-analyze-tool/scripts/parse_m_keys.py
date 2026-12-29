@@ -45,7 +45,7 @@ from lib.inventory import (
     split_hca_desc,
 )
 from lib.parsers.smdb import extract_section
-from lib.reporting import count_line, section as _section
+from lib.reporting import count_line, report_output, section as _section
 
 
 NODE_TYPE_LABEL = {
@@ -79,8 +79,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="OpenSM logs folder (snapshot X) — must contain opensm-smdb.dump.",
     )
     p.add_argument(
-        "-o", "--output", required=True, metavar="FILE",
-        help="Output Excel (.xlsx) file path.",
+        "-o", "--output", metavar="FILE",
+        help="Excel output (default: tools/project-files/99-output-ib-analysis/)",
     )
     p.add_argument(
         "--compare-config", metavar="FOLDER",
@@ -348,6 +348,7 @@ def _trim_diff_columns(diff: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> None:
     args = parse_args()
+    args.output = report_output(args.output, __file__)
     output = Path(args.output)
 
     cfg_x = Path(args.opensm_config)

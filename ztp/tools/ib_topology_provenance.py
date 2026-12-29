@@ -46,7 +46,7 @@ def _cvt_role_set_ok(roles) -> bool:
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 REQUIRED_IB_REPORT_SHEETS = frozenset({"Summary", "Missing_Links", "Miswired_Links"})
 BASE_IB_REPORT_SHEETS = frozenset({"Summary", "Miswired_Links"})
-IB_VALIDATION_RULES_VERSION = "ib-validation-rules-v3.1.25-r25-35"
+IB_VALIDATION_RULES_VERSION = "ib-validation-rules-v3.1.26-host-port"
 WORKBOOK_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"

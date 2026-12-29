@@ -43,6 +43,8 @@ class Mk24aCoreContractTests(unittest.TestCase):
 
     def test_ber_threshold_normalization_and_template_presence(self) -> None:
         self.assertEqual(1.5e-12, project_contract.normalize_ber_threshold({}))
+        self.assertEqual(1.5e-12, project_contract.normalize_ber_threshold(
+            {"common": {"switch": {"ber-threshold": "1.5E-12"}}}))
         self.assertEqual(1.5e-12, project_contract.normalize_ber_threshold({"common": {"switch": {}}}))
         self.assertAlmostEqual(
             2.5e-10,

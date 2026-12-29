@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
+<meta name="monitor-viewer" content="26.1">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{TOPOLOGY_TITLE}} - Network Topology</title>
@@ -659,7 +660,7 @@ document.getElementById('hideZone').onclick=()=>{
   applyZoneVisibility();
 };
 document.getElementById('save').onclick=ev=>{if(savePositions()){ev.target.classList.remove('dirty');ev.target.textContent='Saved [OK]';setTimeout(()=>{ev.target.textContent='Save layout';},1400);}};
-document.getElementById('reset').onclick=()=>{localStorage.removeItem(savedKey);hiddenZones.clear();initialPositions();fitView();draw();clearSelection();const save=document.getElementById('save');save.classList.remove('dirty');save.textContent='Save layout';};
+document.getElementById('reset').onclick=()=>{localStorage.removeItem(savedKey);hiddenZones.clear();initialPositions();fitView();draw();clearSelection();renderAnomalyOverlay();const save=document.getElementById('save');save.classList.remove('dirty');save.textContent='Save layout';};
 document.getElementById('zoomIn').onclick=()=>zoomAtCenter(1.25);
 document.getElementById('zoomOut').onclick=()=>zoomAtCenter(.8);
 document.getElementById('fitAll').onclick=()=>fitVisibleView();
@@ -709,7 +710,16 @@ function renderAnomalyOverlay(){
   }
 }
 function applyMonitorTopologyAnomalies(payload={}){
-  const norm=arr=>new Set(Array.isArray(arr)?arr.map(x=>String(x||'').trim()).filter(Boolean):[]);
+  // The inventory can use FQDNs while the DOT uses short names. Match only unambiguous devices in this graph.
+  const names = new Map();
+  for (const {id} of graph.nodes) {
+    const key = id.toLowerCase().split('.')[0];
+    names.set(key, names.has(key) ? null : id);
+  }
+  const norm = arr => new Set((Array.isArray(arr) ? arr : []).map(value => {
+    const name = String(value || '').trim();
+    return nodeMap.has(name) ? name : names.get(name.toLowerCase().split('.')[0]);
+  }).filter(Boolean));
   _anomalyOverlay.anomalySet=norm(payload.anomalyNodes);
   _anomalyOverlay.unverifiedSet=norm(payload.unverifiedNodes);
   renderAnomalyOverlay();

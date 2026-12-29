@@ -133,6 +133,7 @@ SCRIPTS = {
     "infiniband": HTTP_ROOT / "infiniband/monitor/cron.sh",
     "nvlink": HTTP_ROOT / "nvlink/monitor/cron.sh",
 }
+DEFAULT_COLLECTION_TIMEOUT = 4200  # 60 min fabric scan plus preparation, transfer and reporting
 COLLECTOR_TERM_GRACE_SECONDS = 5.0
 COLLECTOR_KILL_GRACE_SECONDS = 2.0
 COLLECTOR_EXIT_POLL_SECONDS = 0.05
@@ -6654,7 +6655,7 @@ def _dispatch_category_execution(
 def handle_auto_schedule_request(
     message: Mapping[str, object],
     worker_scope: str,
-    timeout: int = 3600,
+    timeout: int = DEFAULT_COLLECTION_TIMEOUT,
     lock_wait: int = 600,
     *,
     now_mono: float | None = None,
@@ -7234,8 +7235,8 @@ def parser() -> argparse.ArgumentParser:
         help="请求队列轮询间隔秒数。取值格式：正整数秒。默认值：2。约束：后台常驻服务参数。",
     )
     result.add_argument(
-        "--timeout", type=int, default=3600,
-        help="单轮采集最大超时秒数。取值格式：正整数秒。默认值：3600。约束：超时终止当前采集子进程。",
+        "--timeout", type=int, default=DEFAULT_COLLECTION_TIMEOUT,
+        help=f"单轮采集最大超时秒数。取值格式：正整数秒。默认值：{DEFAULT_COLLECTION_TIMEOUT}。约束：超时终止当前采集子进程。",
     )
     result.add_argument(
         "--lock-wait", type=int, default=600,

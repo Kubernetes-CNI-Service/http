@@ -343,6 +343,7 @@
     </span>
     <span id="manual-ztp-state" class="ztp-monitor-state" aria-live="polite">Manual ZTP: Checking...</span>
     {{AUTO_REFRESH_ZTP}}
+    <button hidden type="button" id="ztp-show-good-btn" class="good-dev-btn" onclick="toggleZtpGood()">Show Good</button>
     <input id="ztp-search" type="text" placeholder="Device / IP / MAC / Issue..." oninput="filterZtpStatus(); writeZtpHash()">
   </div>
   <div id="ztp-status-tags" aria-live="polite"></div>

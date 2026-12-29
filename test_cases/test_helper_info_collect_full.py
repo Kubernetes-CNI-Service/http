@@ -37,7 +37,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "tools" / "helper-info-collect.py"
 ITEMS = ROOT / "tools" / "helper-info-collect.sh"
-LIBRARIES = ("tools/hostname_ranges.py", "tools/device_identity.py")
+LIBRARIES = ("tools/hostname_ranges.py", "tools/device_identity.py", "tools/project_pointer.py")
 ENTRIES = ("ethernet/monitor", "infiniband/monitor", "nvlink/monitor")
 NVOS_VERSION = ROOT / "test_cases" / "fixtures" / "nvos-25.02.8008-system-version.txt"
 
@@ -220,7 +220,9 @@ class Tree:
         for entry in ENTRIES:
             (self.repo / entry).mkdir(parents=True)
             (self.repo / entry / "helper-info-collect.py").symlink_to("../../tools/helper-info-collect.py")
-        (self.repo / "DAY0-Prepare/activate-project").mkdir(parents=True)
+        (self.repo / "DAY0-Prepare/site-a").mkdir(parents=True)
+        (self.repo / "DAY0-Prepare/activate-project").symlink_to("site-a")
+        (self.repo / "tools/project-files").symlink_to("../DAY0-Prepare/activate-project")
         self.home.mkdir()
         for name in STUB_NAMES:
             write(self.state / "bin" / name, STUB, 0o755)
@@ -738,7 +740,7 @@ class SelectionTests(unittest.TestCase):
         result = self.tree.run("--full", "--all", "--quiet")
         self.assertNotEqual(2, result.returncode)
         added = snapshot() - before
-        allowed = ("repo/ethernet/monitor/99-output-info", "repo/DAY0-Prepare/activate-project/99-output-info")
+        allowed = ("repo/DAY0-Prepare/site-a/99-output-info",)
         self.assertEqual([], sorted(p for p in added if not p.startswith(allowed)))
 
     def test_13_help_is_safe(self):
@@ -956,14 +958,14 @@ class EthJumpUserTests(unittest.TestCase):
 
 
 class PortabilityTests(unittest.TestCase):
-    """指导 WP-20 第 12 步与测试 15：只用标准库和 tools.hostname_ranges（及其 tools.device_identity）。"""
+    """指导 WP-20 第 12 步与测试 15：只用标准库及只读的设备选择、身份和项目指针模块。"""
 
     ALLOWED = {"__future__", "argparse", "concurrent.futures", "csv", "dataclasses", "datetime", "errno",
                "getpass", "os", "pathlib", "re", "secrets", "stat", "subprocess", "sys", "tempfile", "time",
                "types", "typing",
                # new in HIC-FULL: meta.json, hashes, quoting the item bodies, the collector's host name
                "json", "hashlib", "shlex", "socket",
-               "tools.hostname_ranges", "tools.device_identity"}
+               "tools.hostname_ranges", "tools.device_identity", "tools.project_pointer"}
 
     def test_15_imports_are_on_the_allow_list(self):
         for relative in ("tools/helper-info-collect.py", *LIBRARIES):
@@ -982,7 +984,7 @@ class PortabilityTests(unittest.TestCase):
     def test_15_help_runs_in_a_tree_of_four_files(self):
         base = Path(tempfile.mkdtemp(prefix="hic-help-")).resolve()
         try:
-            for relative in ("tools/helper-info-collect.py", "tools/helper-info-collect.sh", *LIBRARIES):
+            for relative in ("tools/helper-info-collect.py", "tools/helper-info-collect.sh", "tools/hostname_ranges.py", "tools/device_identity.py"):
                 write(base / relative, (ROOT / relative).read_text(encoding="utf-8"))
             before = sorted(str(p) for p in base.rglob("*"))
             result = subprocess.run([sys.executable, "-I", "-B", str(base / "tools/helper-info-collect.py"), "--help"],
@@ -1073,7 +1075,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     def test_current_project_created_then_reused(self):
         for _ in range(2):
             self.assertEqual("dispatch", self.before_dispatch())
-            self.assertEqual(self.destination.resolve(), self.alias.resolve(strict=True))
+            self.assertEqual(self.destination.resolve(), (self.tree.repo / "tools/project-files/99-output-info").resolve(strict=True))
+            self.assertFalse(os.path.lexists(self.alias))
         self.assertEqual(2, len(list(self.destination.glob("full-*"))))
 
     def test_full_refuses_inventory_hostname_that_is_not_an_output_leaf(self):
@@ -1087,13 +1090,37 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual([], list(self.other.iterdir()))
 
     def test_stale_link_and_shadow_directory_are_refused_before_dispatch(self):
-        self.alias.symlink_to(self.other)
+        link = self.tree.repo / "tools/project-files"
+        link.unlink()
+        link.symlink_to(self.other)
         self.assertEqual("refused", self.before_dispatch())
         self.assertEqual([], list(self.other.iterdir()))
-        self.alias.unlink()
-        self.alias.mkdir()
+        link.unlink()
+        link.mkdir()
         self.assertEqual("refused", self.before_dispatch())
-        self.assertEqual([], list(self.alias.iterdir()))
+        self.assertEqual([], list(link.iterdir()))
+        self.assertFalse(self.destination.exists())
+
+    def test_direct_normal_and_full_ignore_obsolete_tools_output_and_use_project_inventory(self):
+        project = self.tree.repo / "DAY0-Prepare/site-a"
+        shutil.copyfile(self.entry / "eth.csv", project / "02-devices_config.csv")
+        old = self.tree.repo / "tools/99-output-info"
+        old.mkdir()
+        for selection, prefix in ((("--commands", "echo public"), "info-"), (("--full",), "full-")):
+            result = self.tree.run(*selection, "--device-type", "eth", "--quiet", entry="tools")
+            self.assertTrue(list(self.destination.glob(prefix + "*.csv")), result.stderr)
+            self.assertTrue(list(self.destination.glob(prefix + "*.log")))
+            self.assertTrue(list(self.destination.glob(prefix + "*/*.out")))
+            self.assertEqual([], list(old.iterdir()))
+        self.assertTrue(list(self.destination.glob("full-*/meta.json")))
+
+    def test_normal_rejects_escaping_filename_before_login(self):
+        write(self.entry / "eth.csv", "hostname,type,eth0_ip,eth0_mac\n../escape,eth,192.0.2.2,\n")
+        result = self.tree.run("--commands", "echo public")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("filename", result.stderr)
+        self.assertFalse(self.destination.exists())
+        self.assertEqual([], self.tree.calls())
 
     def test_redirect_from_active_project_is_refused_before_dispatch(self):
         self.destination.symlink_to(self.other)
@@ -1103,25 +1130,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
 
     def local_full_resolver(self, effective_uid):
-        # Exercise just the real output resolvers against the owned test tree.
-        functions = [node for node in ast.parse(HELPER.read_bytes()).body
-                     if isinstance(node, ast.FunctionDef)
-                     and node.name in {"full_output_root", "output_root"}]
-        self.assertEqual({"full_output_root", "output_root"}, {node.name for node in functions})
-        scope = {
-            "__builtins__": {"FileNotFoundError": FileNotFoundError, "SystemExit": SystemExit},
-            "__file__": str(self.tree.repo / "tools/helper-info-collect.py"),
-            "Path": Path, "OUTPUT_LINK": "99-output-info",
-            "OUTPUT_TARGET": Path("DAY0-Prepare/activate-project/99-output-info"),
-            "os": SimpleNamespace(geteuid=lambda: effective_uid, path=os.path),
-        }
-        exec(compile(ast.Module(body=functions, type_ignores=[]), str(HELPER), "exec"), scope)
-        return scope["full_output_root"]
+        # Load the actual resolver and change only the reported effective uid.
+        with mock.patch.object(sys, "path", sys.path.copy()):
+            ns = runpy.run_path(str(self.tree.repo / "tools/helper-info-collect.py"))
+        resolver = ns["output_root"]
+        resolver.__globals__["os"] = SimpleNamespace(geteuid=lambda: effective_uid)
+        return lambda entry: resolver(ns["info_destination"]())
 
     def test_full_creation_uses_project_resolved_before_pointer_switch(self):
         day0 = self.tree.repo / "DAY0-Prepare"
         active = day0 / "activate-project"
-        active.rmdir()  # the empty directory made by this synthetic fixture
+        active.unlink()
         first, second = day0 / "selected-first", day0 / "selected-second"
         first.mkdir()
         second.mkdir()
@@ -1133,7 +1152,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
         def resolve_and_switch(path, *args, **kwargs):
             resolved = resolve(path, *args, **kwargs)
-            if path == active and not switched:
+            if path == self.tree.repo / "tools/project-files" and not switched:
                 self.assertEqual(first, resolved)
                 next_pointer.replace(active)  # same atomic pointer switch as setup
                 switched.append(True)
@@ -1147,7 +1166,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual(first / "99-output-info", actual)
         self.assertTrue(actual.is_dir())
         self.assertFalse((second / "99-output-info").exists())
-        self.assertEqual("../../DAY0-Prepare/activate-project/99-output-info", os.readlink(self.alias))
+        self.assertFalse(os.path.lexists(self.alias))
 
     def test_full_refuses_nonowner_before_creating_link_or_directory(self):
         wrong_uid = self.destination.parent.stat().st_uid + 1

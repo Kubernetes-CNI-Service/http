@@ -24,7 +24,7 @@
      - **交换机与 UFM 三级身份铁律**：① CSV 填了 `eth0_mac` 则强核验实机管理口 MAC（失配记 `[ETH0-MAC-MISMATCH][ERROR]` 跳过该台）；② 填了 `sn` 则强核验实机硬件序列号（失配或未读出有效序列号记 `[SN-MISMATCH][ERROR]` 跳过该台；双填须 `MAC + SN` 同时匹配）；③ 纯监控免抄码模式（`eth0_mac` 与 `sn` 均留空）核验实机短主机名与 CSV 短名一致（失配记 `[HOSTNAME-MISMATCH][ERROR]` 跳过该台）；
      - **DHCP 租约过渡地址静态 `SN` 继承（`FB13-M5`）**：在 `prepare_ssh_host_resilient` 韧性连接准备阶段，当设备命中 `dhcp-lease-transition` 动态过渡地址时，若 CSV 为该设备配置了静态 `sn`，**继续严格核验实机硬件 `SN` 与静态 `sn` 一致**，绝不在动态 MAC 匹配后漏检静态 `SN`（失败时禁止写入密钥、禁止进入采集列表，其余健康设备继续运行）；
      - **UFM 严格权威头部身份提取与 `nohup` 前 VIP 持有人核验（`FB13-M2`）**：`_extract_ufm_remote_identities()` **仅采信明确的本机身份头部与受控命令回显块**（`Device:`、`Short Host:`、`(vip_)short_hostname=`、`(vip_)serial=` 以及 `# Execute Command: hostname [-s]` / `dmidecode -s system-serial-number`），**严禁把集群状态或日志正文里出现的对端主机名收入身份集合**，且当头部自身出现身份冲突时直接拒绝；在 UFM HA 路径向 VIP 部署并启动后台 `nohup ufm-info.sh` 之前，先在 VIP 上核定当前真实持有人与候选节点唯一匹配，彻底杜绝 HA 故障切换窗口把 `ufm02` 快照错打进 `ufm01.info` 归档包。
-  2. **六路交换机异步触发 + `15s/10s` 快速取回 + UFM 全量观测归档（`OBS-1`）**：远端后台异步启动采集后，首等 `15s` 即按 `10s` 间隔轮询取回已完结设备（UFM `ibdiagnet` 保持 `300s/30s/1020s` 独立窗口并支持连续失败退避与 `iblinkinfo` 回退）；活动主 UFM 同时只读拉取 6 类 UFM REST JSON、两路 Telemetry CSV（`9001`/`9002`）及 4 份核心日志有界脱敏尾部（`<= 256 KiB`/文件）归入 `ufm-info/*.tar.gz` 的 `ufm-obs/`。
+  2. **六路交换机异步触发 + `15s/10s` 快速取回 + UFM 全量观测归档（`OBS-1`）**：远端后台异步启动采集后，首等 `15s` 即按 `10s` 间隔轮询取回已完结设备（UFM `ibdiagnet` 按上轮结果独立调整超时并支持连续失败退避与 `iblinkinfo` 回退）；活动主 UFM 同时只读拉取 6 类 UFM REST JSON、两路 Telemetry CSV（`9001`/`9002`）及 4 份核心日志有界脱敏尾部（`<= 256 KiB`/文件）归入 `ufm-info/*.tar.gz` 的 `ufm-obs/`。
   3. **局部快速重采（`--devices`）与在线工单关单硬隔离**：指定 `--devices` 时仅连接目标子集并在归档 `collection.json` 标记 `subset: true`，前端大盘平滑合并展示，同时**硬性禁止局部轮次触发 `issue-tracker-sync.py`**，防止子集归档把未采设备在线工单误判关单。
 - **运行环境**：Ubuntu Native 管理服务器或 Ubuntu 24.04 通用 Docker 容器内部（若以 `root` 启动会自动经 `operator_identity.py` + `runuser` 切换至代码树属主 `<operator>` 执行）。
 
@@ -43,6 +43,10 @@
    - 交换机侧并发部署探针脚本、异步启动并按 `15s` 首等 + `10s` 轮询取回结果，打包为 `.tar.gz` 与链路 CSV；
    - UFM 侧（`infiniband` 通道）执行双机 `ufm-info.sh`、VIP 持有人前置权威头部核验、HA 状态采集、主节点 `ufm-obs/`（REST + Telemetry + 日志尾部）及 `ibdiagnet` 采集，归档前二次校验头部身份严防串包。
 4. **阶段 4 — 持 `.report-writer.lock` 后处理、页面刷新与条件同步**：调用 `post-collect.py`、`switch-status.py` 与 `generate-monitor-html.py`，执行 `8` 天超龄归档清理；仅在全量合格生产轮次且达到 `publish_every_cycles` 步长时触发 `issue-tracker-sync.py`，最后输出 `[HTTP_ZTP_TASK_RESULT]` 结构化回执。
+
+默认 IB 轮次并行启动 UFM 与交换机，交换机内部仍按 sw-info、sw-link 顺序。ibdiagnet 初始上限 900 秒，成功后取实际耗时的 1.5 倍并向上取整到分钟，限制在 900 至 3600 秒。退出码 124 或 137 加 300 秒，其他异常与 iblinkinfo 保持上次上限。首查默认 300 秒，有记录后取上次成功耗时的 80% 向上取整，限制为 60 至 300 秒。随后每 30 秒轮询，管理端等待上限比执行上限长 120 秒。Worker 默认 4200 秒。
+
+普通 UFM 快照经身份核验且归档成功后，管理端按别名映射到规划名，在同项目 `04-host-interfaces.csv` 中用 `source=ufm` 登记物理端口。排除虚拟接口、IPoIB、HA VIP 和内部 idrac。仅从本机 `ipmitool lan print 1` 的 MAC Address 行登记 mgmt。已有相同值跳过，不一致保留原值并告警。不会额外登录或补采。生成页面和查看历史归档不写接口表。
 
 ## 5. 命令行参数、输入源与输出产物契约
 

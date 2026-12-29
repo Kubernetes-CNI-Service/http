@@ -2479,7 +2479,10 @@ def export_trace_bundle(
     if output_file is not None:
         out_path = Path(output_file).expanduser().resolve(strict=False)
     else:
-        out_path = (Path.cwd() / f"trace-bundle-{bundle_proj_label}-{_utc_compact_ts()}.tar.gz").resolve(strict=False)
+        # Export outside the scanned pools, even if the trace source is customized.
+        directory = proj_path / "99-output-trace" if proj_path is not None else tdir
+        _ensure_private_dir(directory)
+        out_path = directory / f"trace-bundle-{bundle_proj_label}-{_utc_compact_ts()}.tar.gz"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     anonymizer = _TraceAnonymizer(proj_path) if anonymize else None
@@ -2633,6 +2636,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = subparsers.add_parser(
         "export",
         help="打包导出 0600 脱敏追踪归档包（内含 trace-manifest.json，绝不包含 cre.json 或私钥）。",
+        description="默认导出到所选项目的 99-output-trace/。独立追踪使用追踪目录，-o 可指定文件。",
     )
     cli_args.add_output_file_arg(p_export)
     p_export.add_argument(
@@ -2654,6 +2658,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             pl = importlib.import_module("project_loader")
             resolved_proj = pl.resolve_project_dir(cli_project=args.project, http_root=REPO_ROOT)
 
+        elif os.path.lexists(SCRIPT_DIR / "project-files"):
+            # Do not silently fall back to a standalone trace when the setup link is broken.
+            pl = importlib.import_module("project_loader")
+            resolved_proj = pl.resolve_project_dir(caller_file=__file__, http_root=REPO_ROOT)
         pol = resolve_trace_policy(project_dir=resolved_proj, http_root=REPO_ROOT)
         tdir = Path(pol["trace_dir"])  # type: ignore[arg-type]
 

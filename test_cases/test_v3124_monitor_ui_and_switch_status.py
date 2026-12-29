@@ -6,7 +6,7 @@ Covers all 11 v3.1.24 items:
    never raise false PSU / PSU-Temp health or Issue Tracker problems.
 2. `#11, #29`: Light-blue Switch Status subcategory headers (`tr.lst-cat td` + nested `lst-nv-loc`
    hierarchy shading, `.lst-cat-miss` distinct, duplicate `.sw-col-picker` CSS removed) and
-   light-yellow `.hn-problem` (`#fef08a` / `#713f12`).
+   four Hostname colors aligned with Link Monitor in 3.1.26.
 3. `#20`: NVLink `HA` column (`bond`) in HTML + XLSX renders `nmx-c/nmx-t`, `nmx-c`, `nmx-t`, or `-`.
 4. `#12, #13, #14`: Link Monitor `.cell-warn` highlighting for `Effective-Error != 0`, `Unused` port
    `up`, and `common.switch.ber-threshold` (`>= threshold` red `sig-bad` + `ber` problem;
@@ -21,7 +21,7 @@ Covers all 11 v3.1.24 items:
 8. `#38 + q5`: Cache-busting `?_ts=` on Auto-Refresh `HEAD` check and `Checked HH:MM:SS` indicator.
 9. `#39`: `failedDeviceSummary` range compression (`sw[01-09]`) + 4-entry cap (`+N more`) + tooltip,
    and CSS `max-height` overflow protection on top control bar.
-10. `#41`: Link Monitor `Show Good (N)` / `Hide Good (N)` (default hidden) & `Collapse Devices` /
+10. `#41`: Link Monitor `Show Good (N/Total)` / `Hide Good (N/Total)` (default hidden) & `Collapse Devices` /
     `Expand Devices` buttons across SPX, IB, and NVLink.
 11. `#42`: Switch Status blue `Collapse All` / `Expand All` button (`toggleGroupLeafCategories`)
     before `Columns v`, collapsing leaf `tr.lst-cat` rows right above `tr.lst-row`.
@@ -241,6 +241,15 @@ class V3124Sn2201MPsuAndNvlHaTests(unittest.TestCase):
                 self.assertEqual("0", tr.attrs.get("data-problem"))
                 tds = tr.find_all("td")
                 self.assertNotIn("hn-problem", tds[0].classes())
+                self.assertEqual("good", tr.attrs["data-hn-status"])
+                self.assertIn('data-hn-status="good"', self.page.render_sw_list_row(
+                    dict(sw, version=""), "eth", targets={"eth": {"sw": "9.99.1"}}))
+                self.assertIn('data-hn-status="warning"', self.page.render_sw_list_row(
+                    dict(sw, version="5.18.1"), "eth", targets={"eth": {"sw": "9.99.1"}}))
+                self.assertIn('data-hn-status="good"', self.page.render_sw_list_row(
+                    dict(sw, ntp_sync=False), "eth"))
+                self.assertIn('data-hn-status="unverified"', self.page.render_sw_list_row(
+                    dict(sw, availability_state="Offline"), "eth"))
 
                 eth_col_keys = [c["key"] for c in self.page.SWITCH_FAMILY_COLUMNS["eth"]]
                 psu_temp_idx = eth_col_keys.index("psu_temp")
@@ -294,6 +303,15 @@ class V3124Sn2201MPsuAndNvlHaTests(unittest.TestCase):
         )
         bad_sw = self.page.parse_info_file("oob-leaf03.example.invalid", bad_fan_raw, family="ETH")
         self.assertEqual("notok", self.page.switch_status_bucket(bad_sw))
+        self.assertIn('data-hn-status="problem"', self.page.render_sw_list_row(bad_sw, "eth"))
+        # A health fault outranks a version difference, but offline outranks both.
+        bad_sw["version"] = "1.0"
+        for avail, status in (("Online", "problem"), ("Offline", "unverified")):
+            html = self.page.render_sw_list_row(dict(bad_sw, availability_state=avail), "eth",
+                                                targets={"eth": {"sw": "2.0"}})
+            self.assertIn(f'data-hn-status="{status}"', html)
+            self.assertIn('data-upgrade="1"', html)
+            self.assertIn('>NOT OK</span>', html)
         bad_issues = self.sw_status.device_issues(bad_sw, ufm=False)
         self.assertTrue(any(i["kind"] == "fan" for i in bad_issues))
         self.assertFalse(any(i["kind"] == "psu" for i in bad_issues))
@@ -445,9 +463,11 @@ class V3124CssAndLinkHighlightingCutoffTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.page = _load_module("v3124_page_css_link", PAGE_SCRIPT)
 
-    def test_css_light_blue_subcategories_yellow_hn_problem_dedup_col_picker_and_topbar_cap(self) -> None:
+    def test_css_light_blue_subcategories_hostname_colors_dedup_col_picker_and_topbar_cap(self) -> None:
         css = (TEMPLATES_DIR / "monitor_styles.css").read_text(encoding="utf-8")
 
+        # A wrapped OK timestamp in the preceding group displaces the next group's controls.
+        self.assertRegex(css, r"\.lst-tbl\s+\.collect-ok\s*\{[^}]*white-space:\s*nowrap")
         # #11: Deduplicated .sw-col-picker block + light-blue tr.lst-cat td + lst-nv-loc hierarchy + distinct lst-cat-miss
         self.assertEqual(1, css.count(".sw-col-picker {"))
         cat_rule = re.search(r"\.lst-tbl\s+tr\.lst-cat\s+td\s*\{([^}]*)\}", css)
@@ -460,12 +480,19 @@ class V3124CssAndLinkHighlightingCutoffTests(unittest.TestCase):
         self.assertIsNotNone(miss_rule)
         self.assertIn("#3d0e0e", miss_rule.group(1).lower())
 
-        # #29: .hn-problem is light yellow (#fef08a / #713f12), NOT dark #4a4f55
-        hn_rule = re.search(r"\.lst-tbl\s+tr\.lst-row\s+td\.hn-problem\s*\{([^}]*)\}", css)
-        self.assertIsNotNone(hn_rule)
-        self.assertIn("#fef08a !important", hn_rule.group(1).lower())
-        self.assertIn("#713f12", hn_rule.group(1).lower())
-        self.assertNotIn("#4a4f55", hn_rule.group(1).lower())
+        # Five global buttons have an explicit selected state, independent of hostname colors.
+        self.assertIn('.switch-check[aria-pressed="true"]', css)
+        for key in ('access', 'health', 'upgrade', 'config', 'good'):
+            self.assertIn(f'.switch-check[data-check="{key}"]', css)
+        # Hostname colors retain the existing device priority.
+        for status, bg, fg in (("problem", "#fee2e2", "#991b1b"), ("warning", "#fef9c3", "#713f12"),
+                               ("unverified", "#fff7ed", "#9a3412"), ("good", "#e8f5e9", "#1b5e20")):
+            selector = f'.lst-tbl tr.lst-row[data-hn-status="{status}"] td.lst-hn'
+            rule = re.search(re.escape(selector) + r"[^{]*\{([^}]*)\}", css)
+            self.assertIsNotNone(rule, status)
+            self.assertIn(f"background: {bg} !important", rule.group(1))
+            self.assertIn(f"color: {fg}", rule.group(1))
+            self.assertNotIn("#4a4f55", rule.group(1))
 
         # #12/#13/#14: .cell-warn exists
         warn_rule = re.search(r"\.cell-warn\s*\{([^}]*)\}", css)
@@ -652,7 +679,7 @@ class V3124JsInteractiveBehaviorsNodeTests(unittest.TestCase):
             col_pos = toolbar.index(f'id="{pfx}-collapse-dev-btn"')
             self.assertLess(good_pos, down_pos, f"{pfx}: Show Good must be first problem button")
             self.assertLess(down_pos, col_pos, f"{pfx}: Collapse Devices must be last problem button")
-            self.assertIn("Show Good (0)", toolbar)
+            self.assertIn("Show Good (0/0)", toolbar)
             self.assertIn("Collapse Devices", toolbar)
 
         # #42: Blue Collapse All button right before Columns v in every lst-btns row
@@ -1131,9 +1158,9 @@ let _initialPageHeadSig = null;
 
         # Verify #41
         self.assertTrue(res["goodDefaultHidden"])
-        self.assertEqual(["Show Good (1)", False], res["goodDefaultBtn"])
+        self.assertEqual(["Show Good (1/2)", False], res["goodDefaultBtn"])
         self.assertTrue(res["goodShown"])
-        self.assertEqual(["Hide Good (1)", True], res["goodShownBtn"])
+        self.assertEqual(["Hide Good (1/2)", True], res["goodShownBtn"])
         self.assertTrue(res["goodHiddenAgain"])
         self.assertEqual("Collapse Devices", res["collapseInitialBtn"])
         self.assertEqual("Expand Devices", res["afterCollapseBtn"])
@@ -1662,7 +1689,8 @@ console.log(JSON.stringify({{ byFaultId, byLinkId }}));
         spx_dom = _parse_dom(f"<table><tbody>{spx_tb}</tbody></table>")
         swp10_tds = [r for r in spx_dom.find_all("tr") if r.attrs.get("data-port") == "swp10"][0].find_all("td")
         self.assertEqual("spx-sw01", swp10_tds[0].text().strip())
-        self.assertEqual("55C", swp10_tds[1].text().strip())
+        self.assertEqual("55°C", swp10_tds[1].text().strip())
+        self.assertEqual("High alarm threshold: 70°C", swp10_tds[1].attrs["title"])
         self.assertEqual(["-", "-"], [td.text().strip() for td in swp10_tds[2:4]])
         self.assertEqual("swp10", swp10_tds[4].text().strip())
         self.assertEqual("down", swp10_tds[5].text().strip())

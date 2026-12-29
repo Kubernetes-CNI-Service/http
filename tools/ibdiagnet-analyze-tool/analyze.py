@@ -25,6 +25,7 @@ from ib_topology_provenance import ProvenanceError, read_report_provenance  # no
 from lib.snapshot import archive_stem, default_report_path, is_supported_archive  # noqa: E402
 from scripts.validate_ib_topology import (  # noqa: E402
     DEFAULT_PROFILE_CATALOG,
+    default_validation_directory,
     main as validate_main,
 )
 
@@ -116,6 +117,31 @@ def ib_info_directories(output_directory: Path) -> list[Path]:
     return result
 
 
+def _ib_info_sources(output_directory: Path) -> dict[str, Path]:
+    sources: list[Path] = []
+    for ib_info in ib_info_directories(output_directory):
+        sources.extend(
+            path for path in ib_info.rglob("*")
+            if path.is_file()
+            and not path.name.startswith("._")
+            and (
+                ("ibdiagnet" in path.name.casefold() and is_supported_archive(path))
+                or is_iblinkinfo_file(path)
+            )
+        )
+
+    by_name: dict[str, Path] = {}
+    for source in sorted(set(path.resolve() for path in sources)):
+        previous = by_name.get(source.name)
+        if previous is not None and previous != source:
+            raise ValueError(
+                f"multiple ib-info inputs have the same filename {source.name!r}: "
+                f"{previous} and {source}"
+            )
+        by_name[source.name] = source
+    return by_name
+
+
 def link_ib_info_inputs(output_directory: Path) -> list[Path]:
     """Link discovered ibdiagnet/iblinkinfo inputs into the output directory."""
     output_directory = Path(output_directory).resolve(strict=True)
@@ -136,28 +162,7 @@ def link_ib_info_inputs(output_directory: Path) -> list[Path]:
     try:
         parent = os.fstat(parent_fd)
         require_visible_parent()
-        sources: list[Path] = []
-        for ib_info in ib_info_directories(output_directory):
-            sources.extend(
-                path for path in ib_info.rglob("*")
-                if path.is_file()
-                and not path.name.startswith("._")
-                and (
-                    ("ibdiagnet" in path.name.casefold() and is_supported_archive(path))
-                    or is_iblinkinfo_file(path)
-                )
-            )
-
-        by_name: dict[str, Path] = {}
-        for source in sorted(set(path.resolve() for path in sources)):
-            previous = by_name.get(source.name)
-            if previous is not None and previous != source:
-                raise ValueError(
-                    f"multiple ib-info inputs have the same filename {source.name!r}: "
-                    f"{previous} and {source}"
-                )
-            by_name[source.name] = source
-
+        by_name = _ib_info_sources(output_directory)
         for name, source in by_name.items():
             require_visible_parent()
             destination = output_directory / name
@@ -263,10 +268,19 @@ def discover_batch_inputs(directory: Path) -> tuple[Path, list[Path]]:
         directory.parent / "99-output-monitor" / "infiniband" / "ufm-ibdiagnet"
     )
 
-    if ufm_latest is None:
+    extra_inputs: list[Path] = []
+    from tools.project_pointer import p2p_input_project
+    if ufm_latest is None and p2p_input_project(directory / "cvt.xlsx") is not None:
         linked_inputs = link_ib_info_inputs(directory)
         if linked_inputs:
             print(f"ib-info inputs linked into batch directory: {len(linked_inputs)}")
+    elif ufm_latest is None:
+        for name, source in _ib_info_sources(directory).items():
+            existing = directory / name
+            if existing.exists() and existing.resolve() != source:
+                raise ValueError(f"conflicting ib-info input: {existing}")
+            if not existing.exists():
+                extra_inputs.append(source)
 
     workbooks = sorted(
         path for path in directory.iterdir()
@@ -294,7 +308,7 @@ def discover_batch_inputs(directory: Path) -> tuple[Path, list[Path]]:
 
     snapshots = sorted(
         (
-            path for path in directory.iterdir()
+            path for path in [*directory.iterdir(), *extra_inputs]
             if (
                 (
                     "ibdiagnet" in path.name.casefold()
@@ -323,6 +337,15 @@ def discover_batch_inputs(directory: Path) -> tuple[Path, list[Path]]:
 def _resolve_managed_output_directory(invoked: Path) -> Path | None:
     monitor_dir = invoked.parent
     setup_link = monitor_dir / "99-output-p2p"
+    if os.path.lexists(HTTP_ROOT / "tools/project-files"):
+        from tools.project_pointer import tools_output_directory
+        try:
+            selected = tools_output_directory(HTTP_ROOT, "99-output-p2p")
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"ERROR: {exc}") from None
+        if os.path.lexists(setup_link) and setup_link.resolve() != selected:
+            raise SystemExit("ERROR: IB monitor output differs from tools/project-files/99-output-p2p")
+        return selected if selected.is_dir() else None
     if setup_link.is_dir():
         return setup_link.resolve()
     try:
@@ -340,7 +363,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=(
             "Analyze an ibdiagnet snapshot or iblinkinfo log against a CVT workbook, "
             "or batch-analyze all supported inputs in a directory. With no arguments "
-            "via infiniband/monitor/analyze-tool, use the active project's 99-output-p2p."
+            "from tools/ or via infiniband/monitor/analyze-tool, use the active project's 99-output-p2p."
         ),
         allow_abbrev=False,
     )
@@ -372,7 +395,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "-o", "--output", metavar="FILE",
-        help="write the analysis workbook to this file",
+        help="report file (directory in batch mode); default: the CVT project or tools/project-files/99-output-p2p",
     )
     parser.add_argument(
         "--port-profiles", metavar="CSV",
@@ -416,12 +439,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             invoked.name == "analyze-tool"
             and invoked.parent.name == "monitor"
         )
-        if not is_managed:
+        direct_tools = (
+            Path.cwd() == HTTP_ROOT / "tools"
+            and invoked == Path(__file__).resolve()
+            and (HTTP_ROOT / "tools/project-files").is_symlink()
+        )
+        if not is_managed and not direct_tools:
             parser.error(
                 "no arguments supplied; run infiniband/monitor/analyze-tool for the active "
                 "project, or pass explicit inputs / --ibdiagnet / --p2p"
             )
-        batch_directory = _resolve_managed_output_directory(invoked)
+        if direct_tools:
+            from tools.project_pointer import tools_output_directory
+            try:
+                batch_directory = tools_output_directory(HTTP_ROOT, "99-output-p2p")
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
+        else:
+            batch_directory = _resolve_managed_output_directory(invoked)
         if batch_directory is None:
             parser.error(
                 "no active project 99-output-p2p directory was found; run DAY0-Prepare/01-a-setup.py "
@@ -537,10 +572,13 @@ def run_batch(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(f"ERROR: {exc}") from exc
 
-    output_dir = Path(args.output).expanduser().resolve() if args.output else (
-        batch_root.resolve() if getattr(args, "managed_entry", False) else None
-    )
-    if output_dir is not None and output_dir.suffix.casefold() == ".xlsx":
+    if args.output:
+        output_dir = Path(args.output).expanduser().resolve()
+    elif args.managed_entry:
+        output_dir = batch_root
+    else:
+        output_dir = default_validation_directory(workbook)
+    if output_dir.suffix.casefold() == ".xlsx":
         raise SystemExit("ERROR: --output must be a directory in batch mode")
 
     eff_aliases, eff_location, eff_host_interfaces = _discover_project_p2p_sidecars(
@@ -575,12 +613,7 @@ def run_batch(args: argparse.Namespace) -> None:
             report_filename = f"{ufm_match.group('stem')}-{ufm_kind}-topology-validation.xlsx"
         else:
             report_filename = default_report_path(snapshot).name
-        if output_dir is not None:
-            output = output_dir / report_filename
-        elif snapshot.parent.resolve() != batch_root.resolve() or ufm_match is not None:
-            output = batch_root.resolve() / report_filename
-        else:
-            output = default_report_path(snapshot)
+        output = output_dir / report_filename
         payload_target = (
             payload_dir / f"{archive_stem(snapshot)}-ib-cvt.json"
             if payload_dir is not None

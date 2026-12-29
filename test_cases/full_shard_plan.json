@@ -365,7 +365,9 @@
         "test_cases.test_v3123_owner_drift_closure",
         "test_cases.test_v3124_infra_ubuntu2604_cgi",
         "test_cases.test_v3124_parallel_worker_and_collector",
-        "test_cases.test_v3125_viewport_sort_filter_export"
+        "test_cases.test_v3125_viewport_sort_filter_export",
+        "test_cases.test_v3126_monitor_page_workflow",
+        "test_cases.test_v3126_tools_project_output"
       ]
     },
     {

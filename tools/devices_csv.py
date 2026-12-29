@@ -951,9 +951,8 @@ def _build_cli_parser():
         "--file",
         "--devices-file",
         dest="devices_file",
-        required=True,
         metavar="CSV",
-        help="指定要读取的 02-devices_config.csv 文件路径。取值格式：可读 CSV 路径。必填参数。约束：按 UTF-8-SIG 解析。",
+        help="指定要读取的 02-devices_config.csv 文件路径。未传时先查当前目录，再查 tools/project-files。按 UTF-8-SIG 解析。",
     )
     parser.add_argument(
         "--columns",
@@ -992,7 +991,17 @@ def _build_cli_parser():
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
-    path = Path(args.devices_file)
+    path = Path(args.devices_file).expanduser() if args.devices_file else Path("02-devices_config.csv")
+    if not args.devices_file and not path.is_file():
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from tools import project_pointer
+        try:
+            path = project_pointer.tools_project_directory(root) / path.name
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     if not path.is_file():
         print(f"ERROR: CSV file not found: {path}", file=sys.stderr)
         return 1

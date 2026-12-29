@@ -36,7 +36,7 @@ from lib.inventory import (
 )
 from lib.parsers.db_csv import extract_section
 from lib.parsers.net_dump import parse_guid_lid_map
-from lib.reporting import count_line, section as _section
+from lib.reporting import count_line, report_output, section as _section
 
 
 MASK_COLS = ["OOOSLMask", "AdaptiveTimeoutSLMask"]
@@ -55,8 +55,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to ibdiagnet2 dump folder.",
     )
     p.add_argument(
-        "-o", "--output", required=True, metavar="FILE",
-        help="Output Excel (.xlsx) file path.",
+        "-o", "--output", metavar="FILE",
+        help="Excel output (default: tools/project-files/99-output-ib-analysis/)",
     )
     return p.parse_args(argv)
 
@@ -145,6 +145,7 @@ def print_summary(df: pd.DataFrame) -> None:
 
 def main() -> None:
     args = parse_args()
+    args.output = report_output(args.output, __file__)
 
     ibdir = Path(args.ibdiagnet)
     if not ibdir.is_dir():

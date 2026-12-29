@@ -40,6 +40,7 @@ from lib.inventory import (
 from lib.parsers.partitions_conf import parse_partitions_conf
 from lib.parsers.smdb import extract_section
 from lib.reporting import (
+    report_output,
     CNT_W as _CNT_W,
     LINE_W as _LINE_W,
     count_line,
@@ -69,8 +70,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="OpenSM config folder (snapshot X) — must contain partitions.conf.")
     p.add_argument("-l", "--opensm-logs", required=True, metavar="FOLDER",
                    help="OpenSM logs folder (snapshot X) — must contain opensm-smdb.dump.")
-    p.add_argument("-o", "--output", required=True, metavar="FILE",
-                   help="Output Excel (.xlsx) path.")
+    p.add_argument("-o", "--output", metavar="FILE",
+                   help="Excel output (default: tools/project-files/99-output-ib-analysis/)")
     p.add_argument("--compare-config", metavar="FOLDER",
                    help="OpenSM config folder (snapshot Y) — enables compare mode.")
     p.add_argument("--compare-logs", metavar="FOLDER",
@@ -519,6 +520,7 @@ def _partitions_long(df: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> int:
     args = parse_args()
+    args.output = report_output(args.output, __file__)
 
     partitions_path = _resolve_required_file(
         Path(args.opensm_config), "partitions.conf", "-c/--opensm-config",

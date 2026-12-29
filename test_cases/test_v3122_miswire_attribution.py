@@ -16,8 +16,8 @@ Covers:
    - `BMC->rf0`, `ipmi->rf0`, `mgmt->eth0`, `02-port-mapping.log`, cross-port host alias sharing
    - Strict FDB filtering (`permanent`/`self`/`local`/`vxlan*`/`peerlink*`/`br_default`/`eth0`/`lo` excluded)
    - 2-hop `CSV bond0.ip <-> switch all-VRF ARP <-> local FDB` random OS `bond0` MAC resolution
-   - LACP MLAG/EVPN-MH (no peer `extern_learn` borrow when unaggregated), LACP `localbond` split-bond detection,
-     single-member static bond (`Matching`/`Miswired`) vs multi-member static bond group-only -> `Undefined_Links`
+   - Local swp/bond FDB for static, LACP and LACP bypass, no Partner MAC requirement or peer `extern_learn` borrow,
+     and no per-wire confirmation from a shared multi-member MAC.
    - 5-input `compute_eth_validation_provenance` digest in `.xlsx` custom properties & `--payload-json`
 4. REQ18 Topology Miswire Auto-Attribution (`tools/topology_miswire_attribution.py` -> ETH & IB):
    - `Swap`, `Spare-Shift`, `Splitter-Flip`, and one-sided/partial cautious verification hints
@@ -108,7 +108,8 @@ def _make_info_file(
             "Interface", "Admin Status", "Oper Status", "Speed", "MTU",
             "Type", "Remote Host", "Remote Port", "Summary",
         )
-        widths = (16, 14, 14, 10, 8, 10, 24, 18, 12)
+        host_width = max([24] + [len(host) + 2 for _, _, host, _ in interfaces])
+        widths = (16, 14, 14, 10, 8, 10, host_width, 18, 12)
         make_vals = lambda p, op, rh, rp: (p, "up", op, "100G", "9216", "swp", rh, rp, "-")
 
     fmt_row = lambda cols: "".join(str(c).ljust(w) for c, w in zip(cols, widths))
@@ -649,22 +650,302 @@ class HostLinkValidationTests(unittest.TestCase):
         self.assertNotEqual(prov1, doc2["provenance"]["provenance_sha256"])
         self.assertEqual("present", doc2["provenance"]["inputs"]["host_interfaces"]["state"])
 
+    def test_same_source_duplicate_macs_never_enter_eth_lookup_or_loose_report(self) -> None:
+        analyzer = _load_module("eth_duplicate_registry", ETH_ANALYZER)
+        host_csv = self.project / "04-host-interfaces.csv"
+        raw = (
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            "bcm,gpu-01,,rf0,02:00:00:11:22:01,192.0.2.11,,,\n"
+            "bcm,gpu-02,,rf0,02:00:00:11:22:01,192.0.2.12,,,\n"
+            "bcm,gpu-01,,eth0,02:00:00:11:22:03,,,,\n"
+            "ufm,gpu-01,,mlx5_0,,,,,0x4813890300111111\n"
+            "ufm,gpu-02,,mlx5_0,,,,,0x4813890300222222\n"
+        )
+        host_csv.write_text(raw, encoding="utf-8")
+        registry, warnings = analyzer.load_host_interfaces_index(host_csv)
+        self.assertEqual([("gpu-01", "eth0")], [(r.hostname, r.interface) for r in registry.entries])
+        self.assertEqual({"02:00:00:11:22:03"}, set(registry.by_mac))
+        self.assertFalse(registry.by_ip)
+        self.assertEqual(1, len(warnings))
+        self.assertIn("gpu-02:rf0", warnings[0])
+        self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), registry.sha256)
+        dot = self.out_p2p / "duplicate-lldpq.dot"
+        dot.write_text(
+            '"leaf01":"swp1" -- "gpu-01":"BMC"\n'
+            '"leaf01":"swp2" -- "gpu-02":"BMC"\n'
+            '"leaf01":"swp3" -- "gpu-01":"eth0"\n',
+            encoding="utf-8",
+        )
+        archive = self.workdir / "20261229-0100-prod.tar.gz"
+        _write_tar_gz(archive, {"leaf01.info": _make_info_file(
+            [(f"swp{i}", "up", "", "") for i in range(1, 4)],
+            extra_sections=[
+                ("bridge fdb show", "02:00:00:11:22:01 dev swp1 master br_default\n"
+                                    "02:00:00:11:22:02 dev swp2 master br_default\n"
+                                    "02:00:00:11:22:03 dev swp3 master br_default\n"),
+                ("ip -j neigh show", '[{"dst":"192.0.2.12","lladdr":"02:00:00:11:22:02","state":["REACHABLE"]}]'),
+            ],
+        )})
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ETH_ANALYZER), "--archive", str(archive), "--dot", str(dot),
+             "--project-dir", str(self.project), "--output-dir", str(self.out_p2p)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        for token in ("[WARN]", "source=bcm", "gpu-01:rf0", "gpu-02:rf0"):
+            self.assertIn(token, proc.stderr)
+        report = self.out_p2p / "20261229-0100-prod-ethernet-topology-validation.xlsx"
+        loose = _read_xlsx_sheet(report, "Loose_Matching_Links")
+        pending = _read_xlsx_sheet(report, "Undefined_Links")
+        self.assertEqual(["swp3"], [r[loose[0].index("Interface A")] for r in loose[1:]])
+        self.assertEqual({"swp1", "swp2"}, {r[pending[0].index("Interface")] for r in pending[1:]})
+        for row in pending[1:]:
+            self.assertIn("duplicate", row[pending[0].index("Detail")].lower())
+        self.assertEqual(raw, host_csv.read_text(encoding="utf-8"))
+        host_csv.write_text(raw + "manual,gpu-03,,eth0,02:00:00:11:22:01,,,,\n", encoding="utf-8")
+        registry, _ = analyzer.load_host_interfaces_index(host_csv)
+        self.assertEqual(["gpu-03"], [r.hostname for r in registry.by_mac["02:00:00:11:22:01"]])
+
+    def test_dynamic_nvl_eth0_and_bf3_bmc_need_independent_local_evidence(self) -> None:
+        a = _load_module("eth_nvl_and_bf3", ETH_ANALYZER)
+        host_csv = self.project / "04-host-interfaces.csv"
+        raw = (
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp\n"
+            "bcm,nvlsw-01,,eth0,02:00:00:11:11:01,192.0.2.90,,\n"
+            "bcm,gpu-01,,enP22s22f0np0,02:00:00:22:00:f0,,bond0,\n"
+            "bcm,gpu-01,,enP22s22f1np1,02:00:00:22:00:f1,,bond0,\n"
+        )
+        host_csv.write_text(raw, encoding="utf-8")
+        registry, warnings = a.load_host_interfaces_index(host_csv)
+        self.assertFalse(warnings)
+        nv_mac, derived = "02:00:00:11:11:01", "02:00:00:22:01:15"
+        dyn = "192-0-2-1.s6-nico-site-1.local"
+        l2 = a.SwitchL2State(
+            port_to_bond={"swp1": "bond1"}, bond_to_slaves={"bond1": ["swp1"]},
+            fdb_by_ifname={"bond1": [a.FdbRecord(nv_mac, "bond1")]},
+            arp_ip_to_macs={"192.0.2.1": {nv_mac}},
+        )
+
+        def check(peer, port, remote="", remote_port=""):
+            return a.analyze_link(
+                a.ExpectedLink(a.Endpoint("leaf01", "swp1"), a.Endpoint(peer, port), 1),
+                {"leaf01": {"swp1": a.InterfaceState("swp1", "up", "up", "1G", "swp", remote, remote_port)}},
+                {"leaf01"}, inventory_patterns={"NVL-SW": ["nvlsw-*"], "GB300-GPU": ["gpu-*"]},
+                inventory_order=["NVL-SW", "GB300-GPU"], host_index=registry, switch_l2_states={"leaf01": l2},
+            )
+
+        self.assertEqual("CONFIRMED_HOST_MAC", check("nvlsw-01", "eth0", dyn, "eth0").status)
+        self.assertEqual("CONFIRMED_HOST_MAC", check("nvlsw-01", "eth0", "other", "eth0").status)
+        for device, remote, port in (("nvlsw-02", dyn, "eth0"),
+                                     ("nvlsw-01", dyn, "eth1"), ("nvlsw-01", dyn.replace("-1.", "-2.", 1), "eth0")):
+            self.assertEqual("SW_LLDP_PRESENT", check(device, "eth0", remote, port).status)
+        l2.bond_to_slaves["bond1"].append("swp2")
+        self.assertEqual("SW_LLDP_PRESENT", check("nvlsw-01", "eth0", dyn, "eth0").status)
+        l2.bond_to_slaves["bond1"].pop()
+        l2.fdb_by_ifname["bond1"] = [a.FdbRecord(nv_mac, "bond1", extern_learn=True)]
+        self.assertEqual("SW_LLDP_PRESENT", check("nvlsw-01", "eth0", dyn, "eth0").status)
+
+        l2 = a.SwitchL2State(fdb_by_ifname={"swp1": [a.FdbRecord(derived, "swp1")]})
+        result = check("gpu-01", "BF3-BMC")
+        self.assertEqual("CONFIRMED_HOST_MAC", result.status)
+        for token in (derived, "0x25", "0x24"):
+            self.assertIn(token, result.detail)
+        self.assertNotIn(derived, registry.by_mac)
+        self.assertEqual("NO_LLDP", check("gpu-01", "LOM").status)
+        self.assertEqual("NO_LLDP", check("gpu-02", "BF3-BMC").status)
+        l2.fdb_by_ifname["swp1"].append(a.FdbRecord("02:00:00:22:01:16", "swp1"))
+        self.assertEqual("NO_LLDP", check("gpu-01", "BF3-BMC").status)
+        l2.fdb_by_ifname["swp1"].pop()
+        self.assertEqual(raw, host_csv.read_text(encoding="utf-8"))
+        for changed in (raw.replace("22:00:f1", "22:00:f2"), raw.rsplit("bcm,", 1)[0],
+                        raw + "bcm,gpu-01,,BF3-BMC,02:00:00:22:01:20,,,\n",
+                        raw + "bcm,gpu-02,,eth0,02:00:00:22:00:f0,,,\n"):
+            host_csv.write_text(changed, encoding="utf-8")
+            registry, _ = a.load_host_interfaces_index(host_csv)
+            self.assertEqual("NO_LLDP", check("gpu-01", "BF3-BMC").status)
+
+    def test_archive_to_loose_rows_preserves_nvl_neighbor_and_bf3_derivation(self) -> None:
+        with (self.rules / "01-inventory.log").open("a", encoding="utf-8") as inventory:
+            inventory.write("\n[NVL-SW]\nnvlsw-*\n")
+        dot = self.out_p2p / "identity-lldpq.dot"
+        dot.write_text('"leaf01":"swp1" -- "nvlsw-01":"eth0"\n'
+                       '"leaf01":"swp2" -- "gpu-01":"BF3-BMC"\n'
+                       '"leaf01":"swp3" -- "gpu-02":"BF3-BMC"\n'
+                       '"leaf01":"swp4" -- "host-04":"eth0"\n'
+                       '"leaf01":"swp5" -- "host-05":"eth0"\n', encoding="utf-8")
+        host_csv = self.project / "04-host-interfaces.csv"
+        host_csv.write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp\n"
+            "bcm,nvlsw-01,,eth0,02:00:00:11:11:01,192.0.2.90,,\n"
+            "bcm,gpu-01,,enP22s22f0np0,02:00:00:22:00:68,,bond0,\n"
+            "bcm,gpu-01,,enP22s22f1np1,02:00:00:22:00:69,,bond0,\n"
+            "bcm,host-04,,eth0,02:00:00:11:11:04,,,\n"
+            "bcm,host-05,,eth0,02:00:00:11:11:05,,,\n", encoding="utf-8")
+        original = host_csv.read_bytes()
+        from tools.project_contract import compute_eth_validation_provenance
+        prov = compute_eth_validation_provenance(project_dir=self.project, archive_sha256="a" * 64, dot=dot)
+        self.assertEqual("v3.1.26-host-port", prov["inputs"]["p2p_rules"]["validation_rules_version"])
+        archive = self.workdir / "20261229-0215-prod.tar.gz"
+        remote = "10-0-0-1.s1-nico-site-2.local"
+        info = _make_info_file(
+            [("swp1", "up", remote, "eth0"), ("swp2", "up", "", ""), ("swp3", "up", "", ""),
+             ("swp4", "up", "host-04", "02:00:00:11:11:04"), ("swp5", "up", "test-002", "02:00:00:11:11:05")],
+            extra_sections=[
+                ("ip -d link show", "10: swp1: <UP> mtu 9216 master bond1 state UP\n"
+                 "11: bond1: <MASTER,UP> mtu 9216 master br_default state UP\n    bond mode balance-xor\n"),
+                ("bridge fdb show", "02:00:00:11:11:01 dev bond1 master br_default\n"
+                 "02:00:00:22:00:8d dev swp2 master br_default\n"
+                 "02:00:00:22:00:8f dev swp3 master br_default\n"),
+                ("ip -j neigh show", '[{"dst":"10.0.0.1","lladdr":"02:00:00:11:11:01","state":["REACHABLE"]}]'),
+            ],
+        )
+        _write_tar_gz(archive, {"leaf01.info": info})
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ETH_ANALYZER), "--archive", str(archive), "--dot", str(dot),
+             "--project-dir", str(self.project), "--output-dir", str(self.out_p2p)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        report = self.out_p2p / "20261229-0215-prod-ethernet-topology-validation.xlsx"
+        rows = _read_xlsx_sheet(report, "Loose_Matching_Links")
+        by_port = {r[rows[0].index("Interface A")]: r for r in rows[1:]}
+        self.assertEqual({"swp1", "swp2", "swp4"}, set(by_port))
+        self.assertIn("02:00:00:11:11:04", by_port["swp4"])
+        self.assertIn("test-002", str(_read_xlsx_sheet(report, "Miswired_Links")))
+        self.assertIn(remote, by_port["swp1"])
+        self.assertIn("0x25", by_port["swp2"][rows[0].index("Detail")])
+        self.assertEqual(original, host_csv.read_bytes())
+
+    def test_exact_named_port_precedes_mac_and_test_peers_are_strict_only(self) -> None:
+        a = _load_module("eth_host_port_policy", ETH_ANALYZER)
+        csv_path = self.project / "04-host-interfaces.csv"
+        mac, other = "02:00:00:00:01:01", "02:00:00:00:01:02"
+        csv_path.write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp\n"
+            f"bcm,gpu-01,,eth0,{mac},,,\nbcm,gpu-02,,eth0,{other},,,\n", encoding="utf-8")
+        aliases = {"gpu-01": frozenset({"node-a"}), "gpu-02": frozenset({"node-b"})}
+        registry, _ = a.load_host_interfaces_index(csv_path, aliases=aliases)
+        def check(name, port, learned=mac, target="gpu-01"):
+            return a.analyze_link(
+                a.ExpectedLink(a.Endpoint("leaf01", "swp1"), a.Endpoint(target, "eth0"), 1),
+                {"leaf01": {"swp1": a.InterfaceState("swp1", "up", "up", "1G", "swp", name, port)}},
+                {"leaf01"}, aliases, host_index=registry,
+                inventory_patterns={"server": ["gpu-*"]}, inventory_order=["server"],
+                switch_l2_states={"leaf01": a.SwitchL2State(
+                    fdb_by_ifname={"swp1": [a.FdbRecord(learned, "swp1")] if learned else []})},
+            ).status
+        for peer in ("gpu-01", "node-a"):
+            self.assertEqual("CONFIRMED_SW_SIDE", check(peer, "eth0", other))
+            self.assertEqual("SW_LLDP_PRESENT", check(peer, "eth8"))
+            self.assertEqual("CONFIRMED_HOST_MAC", check(peer, mac, ""))
+            self.assertEqual("CONFIRMED_HOST_MAC", check(peer, ""))
+            self.assertEqual("WRONG_HOST_MAC", check(peer, other))
+            self.assertEqual("NO_LLDP", check(peer, "", ""))
+        for peer in ("local", "scott", "scout", "localhost", "localhost.localdomain", "ubuntu",
+                     "192-0-2-1-node", "192.0.2.2-node", "unknown-image", ""):
+            for port in ("", mac):
+                self.assertEqual("CONFIRMED_HOST_MAC", check(peer, port), (peer, port))
+            self.assertEqual("CONFIRMED_HOST_MAC", check(peer, "eth0"), peer)
+        for peer in ("node-b", "gpu-02", "gpu-22", "test-001", "test-002", "test-003", "test003",
+                     "test-001.site"):
+            for port in ("", mac, "eth0"):
+                self.assertEqual("SW_LLDP_PRESENT", check(peer, port), (peer, port))
+        self.assertEqual("CONFIRMED_SW_SIDE", check("test-001", "eth0", target="test-001"))
+        self.assertEqual("SW_LLDP_PRESENT", check("test-001", mac, target="test-001"))
+
+    def test_ufm_mgmt_and_8303_require_separate_local_evidence(self):
+        a = _load_module("ufm_mgmt_8303", ETH_ANALYZER)
+        path = self.project / "04-host-interfaces.csv"
+        rows = "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+        for phase in ("legacy", "bmc"):
+            for n in (1, 2):
+                interface, suffix = ("eno8303", "01") if phase == "legacy" else ("mgmt", "fe")
+                rows += f"ufm,ufm-0{n},,{interface},02:00:00:00:0{n}:{suffix},,,2026-12-22T09:19:00Z,\n"
+            path.write_text(rows)
+            idx, warnings = a.load_host_interfaces_index(path)
+            self.assertFalse(warnings)
+            for n, bond in ((1, "bond7"), (2, "bond15")):
+                for port, where, suffix in (("8303", bond, "01"), ("mgmt", "swp1", "fe")):
+                    state = a.SwitchL2State(port_to_bond={"swp1": bond}, bond_to_slaves={bond: ["swp1"]})
+                    state.fdb_by_ifname[where] = [a.FdbRecord(f"02:00:00:00:0{n}:{suffix}", where)]
+                    result = a._evaluate_sw_other_without_lldp(
+                        a.Endpoint("leaf01", "swp1"), a.Endpoint(f"ufm-0{n}", port), snapshot_key="leaf01",
+                        aliases=None, peer_role="ufm", port_mapping_rules={"ufm": {"8303": "eno8303"}},
+                        host_index=idx, switch_l2_states={"leaf01": state}, arp_mac_map={})
+                    expected = "NO_LLDP" if phase == "legacy" and port == "mgmt" else "CONFIRMED_HOST_MAC"
+                    self.assertEqual(expected, result[0], (phase, n, port, result))
+
+    def test_host_mac_uses_local_fdb_independently_of_lacp_negotiation(self) -> None:
+        analyzer = _load_module("eth_fdb_no_partner", ETH_ANALYZER)
+        host_csv = self.project / "04-host-interfaces.csv"
+        host_csv.write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp\n"
+            "bcm,gpu-01,,rf0,02:00:00:00:01:01,,,2026-12-22T09:19:00Z\n"
+            "bcm,gpu-02,,rf0,02:00:00:00:02:01,,,2026-12-22T09:19:00Z\n",
+            encoding="utf-8",
+        )
+        registry, warnings = analyzer.load_host_interfaces_index(host_csv)
+        self.assertFalse(warnings)
+        expected, other = "02:00:00:00:01:01", "02:00:00:00:02:01"
+        for mode, partner, learned_on, learned, remote, status in (
+            ("802.3ad", "", "bond9", expected, False, "CONFIRMED_HOST_MAC"),
+            ("802.3ad", "", "swp1", expected, False, "CONFIRMED_HOST_MAC"),
+            ("balance-xor", "", "swp1", expected, False, "CONFIRMED_HOST_MAC"),
+            ("balance-xor", "", "bond9", expected, False, "CONFIRMED_HOST_MAC"),
+            ("802.3ad", other, "bond9", expected, False, "CONFIRMED_HOST_MAC"),
+            ("802.3ad", expected, "bond9", other, False, "WRONG_HOST_MAC"),
+            ("802.3ad", expected, "bond9", expected, True, "NO_LLDP"),
+            ("802.3ad", expected, "bond9", "", False, "NO_LLDP"),
+            ("802.3ad", "", "bond8", expected, False, "NO_LLDP"),
+        ):
+            with self.subTest(mode=mode, partner=partner, interface=learned_on, mac=learned, remote=remote):
+                state = analyzer.SwitchL2State(
+                    port_to_bond={"swp1": "bond9"}, bond_to_slaves={"bond9": ["swp1"]},
+                    bond_modes={"bond9": mode},
+                )
+                if partner:
+                    member = analyzer.BondSlaveDetail("swp1", mii_status="up", partner_mac=partner)
+                    state.bonding_proc["bond9"] = analyzer.BondProcInfo("bond9", slaves={"swp1": member})
+                if learned:
+                    state.fdb_by_ifname[learned_on] = [
+                        analyzer.FdbRecord(learned, learned_on, extern_learn=remote)
+                    ]
+                result = analyzer._evaluate_sw_other_without_lldp(
+                    analyzer.Endpoint("leaf01", "swp1"), analyzer.Endpoint("gpu-01", "BMC"),
+                    snapshot_key="leaf01", aliases=None, peer_role="GB300-GPU", port_mapping_rules={},
+                    host_index=registry, switch_l2_states={"leaf01": state}, arp_mac_map={},
+                )
+                self.assertEqual(status, result[0], result)
+                if status == "CONFIRMED_HOST_MAC":
+                    self.assertEqual(("gpu-01", "rf0", "per_port"), result[2:])
+                if learned_on == "bond9" and learned == expected and not remote:
+                    state.bond_to_slaves["bond9"].append("swp2")
+                    group_result = analyzer._evaluate_sw_other_without_lldp(
+                        analyzer.Endpoint("leaf01", "swp1"), analyzer.Endpoint("gpu-01", "BMC"),
+                        snapshot_key="leaf01", aliases=None, peer_role="GB300-GPU", port_mapping_rules={},
+                        host_index=registry, switch_l2_states={"leaf01": state}, arp_mac_map={},
+                    )
+                    self.assertEqual("CONFIRMED_HOST_MAC", group_result[0], group_result)
+                    self.assertEqual(("gpu-01", "rf0", "group_only"), group_result[2:])
+
     def test_three_bond_modes_arp_random_bond0_mac_and_evidence_separation(self) -> None:
-        """Verify LACP MLAG (no peer extern_learn borrow), LACP localbond split-bond, and Static single vs multi-member bond."""
+        """Verify Local FDB across static, LACP and bypass ports including split and shared bonds."""
         dot = self.out_p2p / "bonds-lldpq.dot"
         dot.write_text(
             # 1) leaf01:swp1 -> LACP MLAG bond1 (up, aggregated, ARP random bond0 MAC -> Matching!)
             '"leaf01":"swp1" -- "gpu-01":"BF-P1"\n'
             # 2) leaf01:swp2 -> LACP MLAG bond2 (up, unaggregated 00:00:..:00, only peer extern_learn MAC -> MUST stay Undefined!)
             '"leaf01":"swp2" -- "gpu-02":"BF-P1"\n'
-            # 3) leaf01:swp3 & swp4 -> LACP localbond bond10 (swp3 right partner -> Matching; swp4 rogue partner -> Miswired!)
+            # 3) leaf01:swp3 & swp4 -> LACP localbond bond10 (swp3 local expected MAC, swp4 local rogue MAC)
             '"leaf01":"swp3" -- "gpu-03":"BF-P1"\n'
             '"leaf01":"swp4" -- "gpu-03":"BF-P2"\n'
             # 4) leaf01:swp5 -> single-member static bond15 (local FDB MAC -> Matching!)
             '"leaf01":"swp5" -- "psu-05":"eth0"\n'
-            # 5) leaf01:swp6 & swp7 -> multi-member static bond20 without LLDP seeing ONLY expected gpu-06 MAC -> MUST stay Undefined!
+            # 5) leaf01:swp6 & swp7 -> bond20 learns the exact P1 MAC, not P2. Sharing host bond0 must not confirm P2.
             '"leaf01":"swp6" -- "gpu-06":"BF-P1"\n'
-            '"leaf01":"swp7" -- "gpu-06":"BF-P2"\n',
+            '"leaf01":"swp7" -- "gpu-06":"BF-P2"\n'
+            # The switch reports a single bypass member, churned, without any Partner MAC.
+            '"leaf01":"swp8" -- "gpu-08":"BMC"\n',
             encoding="utf-8",
         )
         (self.project / "04-host-interfaces.csv").write_text(
@@ -681,6 +962,7 @@ class HostLinkValidationTests(unittest.TestCase):
             "bcm,gpu-99,SN99,enP22s22f0np0,02:00:00:11:99:01,,,2026-12-19T00:00:00Z\n"
             # psu-05 for single-member static bond15
             "bcm,psu-05,SN5,eth0,02:00:00:11:05:01,198.51.100.55,,2026-12-19T00:00:00Z\n"
+            "bcm,gpu-08,SN8,rf0,02:00:00:11:08:01,,,2026-12-19T00:00:00Z\n"
             # gpu-06 for multi-member static bond20
             "bcm,gpu-06,SN6,enP22s22f0np0,02:00:00:11:06:01,,bond0,2026-12-19T00:00:00Z\n"
             "bcm,gpu-06,SN6,enP22s22f1np1,02:00:00:11:06:02,,bond0,2026-12-19T00:00:00Z\n",
@@ -695,6 +977,7 @@ class HostLinkValidationTests(unittest.TestCase):
             "14: swp5: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9216 master bond15 state UP\n"
             "15: swp6: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9216 master bond20 state UP\n"
             "16: swp7: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9216 master bond20 state UP\n"
+            "17: swp8: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master bond9 state UP\n"
             "30: bond1: <BROADCAST,MULTICAST,MASTER,UP,LOWER_UP> mtu 9216 master br_default state UP\n"
             "    bond mode 802.3ad miimon 100\n"
             "31: bond2: <BROADCAST,MULTICAST,MASTER,UP,LOWER_UP> mtu 9216 master br_default state UP\n"
@@ -707,6 +990,11 @@ class HostLinkValidationTests(unittest.TestCase):
             "    bond mode balance-xor miimon 100\n"
         )
         bonding_proc = (
+            "==> /proc/net/bonding/bond9 <==\n"
+            "Bonding Mode: IEEE 802.3ad Dynamic link aggregation\n"
+            "Slave Interface: swp8\n"
+            "MII Status: up\n"
+            "Partner Churn State: churned\n"
             "==> /proc/net/bonding/bond1 <==\n"
             "Bonding Mode: IEEE 802.3ad Dynamic link aggregation\n"
             "802.3ad info\n"
@@ -755,6 +1043,9 @@ class HostLinkValidationTests(unittest.TestCase):
             "MII Status: up\n"
         )
         fdb_json = json.dumps([
+            {"mac": "02:00:00:11:08:01", "ifname": "bond9", "master": "br_default"},
+            {"mac": "02:00:00:11:03:01", "ifname": "swp3", "master": "br_default"},
+            {"mac": "02:00:00:11:99:01", "ifname": "swp4", "master": "br_default"},
             {"mac": "02:00:00:99:01:aa", "ifname": "bond1", "vlan": 100, "master": "br_default", "flags": []},
             {"mac": "02:00:00:11:02:01", "ifname": "bond2", "vlan": 100, "master": "br_default", "flags": ["extern_learn"]},
             {"mac": "02:00:00:11:03:01", "ifname": "bond10", "vlan": 100, "master": "br_default", "flags": []},
@@ -770,7 +1061,7 @@ class HostLinkValidationTests(unittest.TestCase):
             archive,
             {
                 "leaf01.info": _make_info_file(
-                    [(f"swp{i}", "up", "", "") for i in range(1, 8)],
+                    [(f"swp{i}", "up", "", "") for i in range(1, 9)],
                     extra_sections=[
                         ("ip -d link show", ip_link),
                         ("head -n -0 /proc/net/bonding/*", bonding_proc),
@@ -810,19 +1101,22 @@ class HostLinkValidationTests(unittest.TestCase):
         mis_ports = {r[mis_if_idx]: r for r in miswired[1:]}
         undef_ports = {r[undef_if_idx]: r for r in undefined[1:]}
 
-        # swp1 (LACP MLAG + ARP bond0), swp3 (LACP localbond good slave), swp5 (single-member static bond) -> Loose_Matching_Links!
+        # ARP + local FDB, physical member, static bond and LACP bypass all qualify.
         self.assertEqual(set(), set(match_ports))
-        self.assertEqual({"swp1", "swp3", "swp5"}, set(loose_ports))
-        for p_loose in ("swp1", "swp3", "swp5"):
+        self.assertEqual({"swp1", "swp3", "swp5", "swp6", "swp8"}, set(loose_ports))
+        for p_loose in ("swp1", "swp3", "swp5", "swp6", "swp8"):
             self.assertEqual("CONFIRMED_HOST_MAC", loose_ports[p_loose][loose_st_idx])
-        # swp4 (LACP localbond split-bond rogue partner gpu-99) -> Miswired!
+        self.assertIn("bond9", loose_ports["swp8"][loose_matching[0].index("Detail")])
+        self.assertIn("gpu-08:rf0", loose_ports["swp8"][loose_matching[0].index("Detail")])
+        # An incorrect MAC on swp4 overrides shared MACs on its bond.
         self.assertEqual({"swp4"}, set(mis_ports))
         self.assertEqual("WRONG_HOST_MAC", mis_ports["swp4"][mis_st_idx])
-        # swp2 (unaggregated MLAG extern_learn) + swp6/swp7 (multi-member static bond20 group-only) -> Undefined!
-        self.assertEqual({"swp2", "swp6", "swp7"}, set(undef_ports))
-        for p_static in ("swp6", "swp7"):
-            self.assertIn("Static bond bond20 learned target host MAC", undef_ports[p_static][undef_det_idx])
-            self.assertIn("lacks per-port LLDP/LACP evidence", undef_ports[p_static][undef_det_idx])
+        # The group learned P1's MAC. It cannot identify P2, even if both belong to host bond0.
+        self.assertIn("bond20", loose_ports["swp6"][loose_matching[0].index("Detail")])
+        self.assertIn("gpu-06:enP22s22f0np0", loose_ports["swp6"][loose_matching[0].index("Detail")])
+        self.assertEqual({"swp2", "swp7"}, set(undef_ports))
+        self.assertIn("bond20", undef_ports["swp7"][undef_det_idx])
+        self.assertIn("lacks the expected interface MAC", undef_ports["swp7"][undef_det_idx])
 
 
 class MiswireAttributionWorkflowTests(unittest.TestCase):

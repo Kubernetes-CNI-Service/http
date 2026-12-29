@@ -318,16 +318,16 @@ class SwitchStatusV2Tests(unittest.TestCase):
                     self.assertIn("collect-fail" if attempted else "collect-pending", rendered)
                     self.assertIn("PUBLIC collection evidence", rendered)
         for raw, css, label, bucket in (("ok", "h-ok", "OK", "ok"),
-                                        ("warning", "h-warn", "WARNING", "notok"),
-                                        ("error", "h-err", "ERROR", "notok"),
-                                        ("unknown", "h-unk", "UNKNOWN", "notok"),
-                                        ("", "h-unk", "N/A", "notok"),
-                                        ("missing", "h-miss", "MISSING", "offline")):
+                                        ("warning", "h-warn", "NOT OK", "notok"),
+                                        ("error", "h-err", "NOT OK", "notok"),
+                                        ("unknown", "h-unk", "NOT OK", "notok"),
+                                        ("", "h-unk", "NOT OK", "notok"),
+                                        ("missing", "h-miss", "NOT OK", "offline")):
             with self.subTest(kind="UFM", raw=raw):
                 device = ufm_server(self.page, "public-ufm.example.test", raw)
                 row = row_for(parse_html(self.page.render_sw_list_row(device)),
                               "public-ufm.example.test")
-                self.assertEqual((css, label), badge_of(row)[:2], "UFM keeps its own label")
+                self.assertEqual((css, label), badge_of(row)[:2], "UFM retains source status and uses the binary Health label")
                 self.assertEqual(bucket, row.attrs.get("data-bucket"))
 
     def test_collected_unknown_and_uncollected_share_a_label_not_a_bucket(self):
@@ -444,18 +444,18 @@ class SwitchStatusV2Tests(unittest.TestCase):
         self.assertEqual("ok", segments[0].attrs.get("data-bucket"))
         self.assertEqual(3, len(pies["ib-leaf"].find_all("circle", cls="pie-seg")))
         buttons = buttons_of(document, "production-ib")
-        self.assertEqual(["all", "sw", "bios", "ssd", "cpld", "upgrade", "check"],
+        self.assertEqual(["all", "sw", "bios", "ssd", "cpld", "upgrade", "device", "config"],
                          [button.attrs.get("data-button") for button in buttons])
         by_name = {button.attrs["data-button"]: button for button in buttons}
         self.assertEqual(106, button_number(by_name["all"]))
-        self.assertEqual(7, button_number(by_name["check"]))
-        self.assertEqual((5, 2), (button_number(by_name["check"], "grp-nodata"),
-                                  button_number(by_name["check"], "grp-notok")))
+        self.assertEqual(7, button_number(by_name["device"]))
+        self.assertEqual((5, 2), (button_number(by_name["device"], "grp-nodata"),
+                                  button_number(by_name["device"], "grp-notok")))
         # Red + yellow of each pie == that subclass's share of the group's check count.
-        self.assertEqual(button_number(by_name["check"]),
+        self.assertEqual(button_number(by_name["device"]),
                          sum(sum(pie_counts(figure)[1:]) for figure in pies.values()))
         self.assertIn("grp-warn", by_name["all"].classes())
-        self.assertIn("grp-warn", by_name["check"].classes())
+        self.assertIn("grp-warn", by_name["device"].classes())
         header = [node for node in document.find_all("tr", cls="lst-grp")
                   if node.attrs.get("data-group") == "production-ib"]
         self.assertEqual(1, len(header))
@@ -471,18 +471,23 @@ class SwitchStatusV2Tests(unittest.TestCase):
         devices = [make_switch(self.page, "public-leaf%02d.example.test" % n, "IB") for n in (1, 2)]
         document = parse_html(page_html(self.page, ib=devices))
         buttons = {button.attrs["data-button"]: button for button in buttons_of(document, "production-ib")}
-        self.assertEqual(["all", "sw", "bios", "ssd", "cpld", "upgrade", "check"], list(buttons))
+        self.assertEqual(["all", "sw", "bios", "ssd", "cpld", "upgrade", "device", "config"], list(buttons))
         for name in ("sw", "bios", "ssd", "cpld", "upgrade"):
             self.assertIn("disabled", buttons[name].attrs, name)
             self.assertIn("grp-off", buttons[name].classes(), name)
-        for name in ("all", "check"):
+        for name in ("all", "device", "config"):
             self.assertNotIn("disabled", buttons[name].attrs, name)
             self.assertIn("grp-ok", buttons[name].classes(), name)
-        self.assertEqual((2, 0, 0, 0), (button_number(buttons["all"]), button_number(buttons["check"]),
-                                        button_number(buttons["check"], "grp-nodata"),
-                                        button_number(buttons["check"], "grp-notok")))
-        self.assertIn("NO DATA", buttons["check"].text())
-        self.assertIn("NOT OK", buttons["check"].text())
+        self.assertEqual((2, 0, 0, 0), (button_number(buttons["all"]), button_number(buttons["device"]),
+                                        button_number(buttons["device"], "grp-nodata"),
+                                        button_number(buttons["device"], "grp-notok")))
+        self.assertIn("Device Check", buttons["device"].text())
+        self.assertNotIn("OTHER", buttons["device"].text())
+        self.assertIn("Config Check", buttons["config"].text())
+        self.assertIn("Upgrade Check", buttons["upgrade"].text())
+        self.assertEqual(0, button_number(buttons["config"]))
+        self.assertIn("NO DATA", buttons["device"].text())
+        self.assertIn("NOT OK", buttons["device"].text())
 
     def test_empty_groups_hidden_and_uncounted_devices_stay_in_the_list(self):
         # Guide :2200/:2202: devices outside the current CSV and rows the CSV cannot
@@ -532,7 +537,7 @@ class SwitchStatusV2Tests(unittest.TestCase):
         self.assertEqual(list(keys), json.loads(declared.group(1)))
         for name, constant in (("SWITCH_VIEWS", ["pie", "list"]),
                                ("SWITCH_GROUP_BUTTONS",
-                                ["all", "sw", "bios", "ssd", "cpld", "upgrade", "check"]),
+                                ["all", "sw", "bios", "ssd", "cpld", "upgrade", "device", "config"]),
                                ("SWITCH_BUCKETS", ["ok", "notok", "offline"])):
             found = re.search(r"const " + name + r" = (\[[^\]]*\]);", html)
             self.assertIsNotNone(found, name)
@@ -869,9 +874,10 @@ class SwitchStatusV4VersionTests(unittest.TestCase):
                 self.assertEqual(diff, row.attrs.get("data-diff"))
                 self.assertEqual(upgrade, row.attrs.get("data-upgrade"))
                 self.assertEqual("ok", row.attrs.get("data-bucket"), "versions never change health")
-                self.assertEqual(upgrade, row.attrs.get("data-problem"),
-                                 "only a known difference or a health check makes a problem")
-                self.assertEqual(upgrade == "1", "hn-problem" in row.find("td").classes())
+                # Unknown is a device-column warning, not a confirmed upgrade.
+                attention = any(style == "upg-warn" for _, style in tags)
+                self.assertEqual(str(int(attention)), row.attrs.get("data-problem"))
+                self.assertEqual(attention, "hn-problem" in row.find("td").classes())
                 if "mismatch" in label or "count" in label:
                     self.assertIn("Model/Package Mismatch", row.text())
         # A known difference is shown inverted with the target on hover, no arrow.
@@ -930,11 +936,12 @@ class SwitchStatusV4VersionTests(unittest.TestCase):
                                         version_targets=targets))
         buttons = {b.attrs["data-button"]: b for b in buttons_of(document, "production-ib")}
         counts = {name: button_number(button) for name, button in buttons.items()}
-        self.assertEqual({"all": 7, "sw": 2, "bios": 1, "ssd": 0, "cpld": 1, "upgrade": 3, "check": 2},
+        self.assertEqual({"all": 7, "sw": 2, "bios": 1, "ssd": 0, "cpld": 1, "upgrade": 3, "device": 2, "config": 0},
                          counts)
-        self.assertEqual((1, 1), (button_number(buttons["check"], "grp-nodata"),
-                                  button_number(buttons["check"], "grp-notok")))
-        for name in ("all", "sw", "bios", "cpld", "upgrade", "check"):
+        self.assertEqual((1, 1), (button_number(buttons["device"], "grp-nodata"),
+                                  button_number(buttons["device"], "grp-notok")))
+        self.assertIn("grp-ok", buttons["config"].classes())
+        for name in ("all", "sw", "bios", "cpld", "upgrade", "device"):
             self.assertIn("grp-warn", buttons[name].classes(), name)
         self.assertIn("grp-ok", buttons["ssd"].classes())
         for name in buttons:
@@ -942,29 +949,35 @@ class SwitchStatusV4VersionTests(unittest.TestCase):
         problems = {row.attrs["data-hn"]: row.attrs.get("data-problem") for row in rows_of(document)
                     if row.attrs.get("data-group") == "production-ib"}
         self.assertEqual({"public-leaf01.example.test": "1", "public-leaf02.example.test": "1",
-                          "public-leaf03.example.test": "1", "public-leaf04.example.test": "0",
+                          "public-leaf03.example.test": "1", "public-leaf04.example.test": "1",
                           "public-leaf05.example.test": "1", "public-leaf06.example.test": "1",
                           "public-leaf07.example.test": "0"}, problems)
         for host, problem in problems.items():
             row = row_for(document, host)
             self.assertEqual(problem == "1", "hn-problem" in row.find("td").classes(), host)
-        # The orange bar follows the same data-problem attribute (guide :2279).
-        self.assertIn('tr.lst-row[data-problem="1"] td:first-child',
-                      page_html(self.page, ib=devices, version_targets=targets))
+        # Hostname color and the default attention set are independent.
+        for index, expected in enumerate(("warning", "warning", "warning", "good",
+                                          "unverified", "problem", "good"), 1):
+            row = row_for(document, "public-leaf%02d.example.test" % index)
+            self.assertEqual(expected, row.attrs["data-hn-status"])
+        html = page_html(self.page, ib=devices, version_targets=targets)
+        for status in ("warning", "unverified", "problem", "good"):
+            self.assertIn(f'tr.lst-row[data-hn-status="{status}"] td.lst-hn', html)
         # Ethernet has only a SW target: BIOS/SSD/CPLD stay grey and disabled.
         eth_buttons = {b.attrs["data-button"]: b for b in buttons_of(document, "production-eth")}
         for name in ("bios", "ssd", "cpld"):
             self.assertIn("disabled", eth_buttons[name].attrs, name)
-        for name in ("sw", "upgrade", "check"):
+        for name in ("sw", "upgrade", "device", "config"):
             self.assertNotIn("disabled", eth_buttons[name].attrs, name)
         # No target at all: every comparison and the upgrade button are grey; check stays.
         bare = parse_html(page_html(self.page, ib=devices, version_targets={}))
         bare_buttons = {b.attrs["data-button"]: b for b in buttons_of(bare, "production-ib")}
         for name in ("sw", "bios", "ssd", "cpld", "upgrade"):
             self.assertIn("disabled", bare_buttons[name].attrs, name)
-        self.assertNotIn("disabled", bare_buttons["check"].attrs)
+        self.assertNotIn("disabled", bare_buttons["device"].attrs)
+        self.assertNotIn("disabled", bare_buttons["config"].attrs)
         heads = [node.text() for node in document.find_all("th")]
-        self.assertEqual("Upgrade Needed", heads[heads.index("Health") - 1])
+        self.assertEqual("Upgrade Check", heads[heads.index("Health") - 1])
 
     def test_same_hostname_in_two_environments_counts_in_each_group_once(self):
         targets = self.targets()

@@ -11,7 +11,16 @@
 - **下游依赖与隔离边界**：
   - 仅导入 `tools/` 下纯标准库实现的 `tools/hostname_ranges.py`（复用统一的 `--devices` 主机名通配与范围选择器语法，如 `eth-leaf-[01-04]`）；
   - 读取同目录下的 `tools/helper-info-collect.sh`（解析 `#@group`、`#@item`、`#@family`、`#@type`、`#@pick`、`#@compare`、`#@meta`、`#@timeout` 注解块）；
-  - 输出写入独立的 `<入口目录>/99-output-info/`（首次使用时若 `DAY0-Prepare/activate-project` 已激活则自动创建指向 `<project>/99-output-info` 的便捷软链），**所写文件不被仓库任何其他生产脚本读取**，对正式部署、监控与升级台账零耦合。
+  - 普通采集、`--commands` 和 `--full` 默认写入 `tools/project-files/99-output-info/`，其中 `project-files` 指向活动项目。不会使用旧的 `tools/99-output-info`。清单优先取 `--devices-file` 显式路径，其次取当前入口目录适用的家族清单或 `02-devices_config.csv`，最后读 `tools/project-files/02-devices_config.csv`。显式文件不存在会报错。
+
+从仓库根目录进入 tools 后可以直接执行以下命令。将设备选择器替换为现场名称。
+
+```bash
+cd tools
+python3 helper-info-collect.py --list
+python3 helper-info-collect.py --devices 'leaf01' --commands 'bridge fdb show'
+python3 helper-info-collect.py --devices 'leaf01' --full
+```
 
 ## 2. 核心职责、运行环境与适用场景
 
@@ -63,7 +72,7 @@
 
 ### 5.2 输入源与输出产物
 - **输入源**：`tools/helper-info-collect.sh` 与目标设备清单 CSV。
-- **输出产物**：`<入口目录>/99-output-info/[full/]<info|full>-<YYYYMMDD-HHMMSS>-<label>/`（含 `<hostname>.out`、可选 `meta.json`）及同级 `<stem>.csv`、`<stem>.log`。
+- **输出产物**：`tools/project-files/99-output-info/[full/]<info|full>-<YYYYMMDD-HHMMSS>-<label>/`（含 `<hostname>.out`、可选 `meta.json`）及同级 `<stem>.csv`、`<stem>.log`。
 - **标准退出码**：`0`（`--help`/`--list` 完成，或所有设备采集条目均未出现 `FAILED`/`CUT`）、`1`（清单缺失、无匹配设备，或部分设备/条目连接失败、非零退出、超时截断）、`2`（CLI 用法错误或 `full-*` 只读安全检查未通过）。
 
 ## 6. 安全边界、幂等性与排障要点

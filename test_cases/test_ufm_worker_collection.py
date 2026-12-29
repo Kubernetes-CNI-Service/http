@@ -48,6 +48,10 @@ class UfmTargetPlanProvenanceTest(unittest.TestCase):
         return WORKER._collection_target_plan_matches_sources(
             {"target_plan": target_plan, "air_dynamic_rows": [], "prod_runtime_rows": []}, inventory, slot)
 
+    def test_worker_default_allows_one_hour_scan_and_explicit_timeout_wins(self):
+        self.assertEqual(4200, WORKER.parser().parse_args([]).timeout)
+        self.assertEqual(1500, WORKER.parser().parse_args(["--timeout", "1500"]).timeout)
+
     def test_the_infiniband_plan_carries_exactly_the_inventory_ufms(self):
         self.assertTrue(self.matches(plan(ib=["leaf-ib|192.0.2.11"], ufm=["ufm01|198.51.100.30"])))
 

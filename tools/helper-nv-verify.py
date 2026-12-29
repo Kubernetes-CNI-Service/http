@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Python 3.9+ 管理服务器运行，默认仅向交换机执行只读 nv 命令（请先 --dry-run 核对设备与命令计划）。
-默认从当前目录 device_config.csv 取交换机，分开测旧文本和候选 JSON 命令集。
+默认从当前目录的 02-devices_config.csv 或 device_config.csv 取交换机，缺省时读取活动项目清单。
   python3 tools/helper-nv-verify.py --jobs 8 --rounds 2
   python3 tools/helper-nv-verify.py --csv 02-devices_config.csv --mode candidate
 --probe-batch 默认仅附加纯 NV 批量探针（nv show ...）；仅在显式同时指定 --allow-non-nv-probes 时
@@ -1927,6 +1927,29 @@ def run_csv(rows,skipped,args):
 
 
 
+def verification_project():
+    root = Path(__file__).resolve().parent.parent
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        from tools.project_pointer import tools_project_directory
+        return tools_project_directory(root)
+    except (ImportError, OSError, ValueError) as exc:
+        raise SystemExit(f"ERROR: {exc}；独立运行请指定设备来源和 --out") from None
+
+
+def verification_output(args):
+    if args.out is not None:
+        return args.out.expanduser()
+    project = args.inventory_project or verification_project()
+    from tools.project_pointer import tools_output_directory
+    try:
+        return tools_output_directory(Path(__file__).resolve().parent.parent, "99-output-nv-verify",
+                                      project=project)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"ERROR: {exc}") from None
+
+
 def main():
     ap=argparse.ArgumentParser(prog="helper-nv-verify.py",description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter,allow_abbrev=False)
     for k in TARGETS:
@@ -1935,7 +1958,7 @@ def main():
     ap.add_argument("--all",action="store_true",help="额外执行 sw-link 全口双格式对照，耗时较长")
     ap.add_argument("--skip-config",action="store_true",help="跳过敏感配置并标记非全量")
     ap.add_argument("--dry-run",action="store_true",help="预览命令，逐口部分只显示一个示例")
-    ap.add_argument("--csv",type=Path,help="当前目录 device_config.csv 或显式指定路径")
+    ap.add_argument("--csv","--devices-file",type=Path,help="指定设备清单，优先于本地和活动项目的清单")
     ap.add_argument("--mode",choices=("compare","legacy","candidate","verify"),help="CSV 默认 compare。verify 走双格式核对")
     ap.add_argument("--cumulus-user",default="cumulus",help="CSV 中 ETH/SPX 免密用户名")
     ap.add_argument("--nvos-user",default="admin",help="CSV 中 IB/NVL 免密用户名")
@@ -1949,7 +1972,7 @@ def main():
     ap.add_argument("--allow-non-nv-probes",action="store_true",help="配合 --probe-batch 显式允许附加只读非 NV 诊断探针（ip / ethtool / perfquery），保留原始 stderr 与退出码")
     ap.add_argument("--timeout",type=int,default=90,help="单条远端 SSH 命令超时秒数，默认 90")
     ap.add_argument("--delay",type=float,default=0.15,help="同设备相邻命令间隔秒数（0..60），默认 0.15")
-    ap.add_argument("--out",type=Path,default=Path("nv-full-evidence"),help="验证结果与归档输出目录，默认 ./nv-full-evidence")
+    ap.add_argument("--out",type=Path,help="验证结果与归档输出目录，默认 tools/project-files/99-output-nv-verify。独立使用时请显式指定 --out")
     ap.add_argument("--replay",type=Path,help="离线复核解压后的采集目录，全程不联网")
     ap.add_argument("--http-root",type=Path,help="可选，导入受信任的本地 HTTP 仓库消费函数")
     ap.add_argument("--ber-threshold",help="默认 1.5e-12。旧版回放只支持消费模块内置规则。")
@@ -1957,6 +1980,7 @@ def main():
     if not 1<=args.jobs<=32:
         ap.error("--jobs 需要 1..32")
     args.csv_index={}
+    args.inventory_project = None
     try:
         threshold=Decimal("1.5e-12" if args.ber_threshold is None else args.ber_threshold)
         if not threshold.is_finite() or not 0<threshold<1:
@@ -1986,11 +2010,20 @@ def main():
     if args.targets_from and not targets:
         ap.error("TARGETS 为空")
     if not (args.replay or targets):
-        path=args.csv or Path("device_config.csv")
-        if args.dry_run and args.all and not (path.exists() or args.csv or args.mode):
+        path = args.csv.expanduser() if args.csv else Path("02-devices_config.csv")
+        if not args.csv and not path.is_file() and Path("device_config.csv").is_file():
+            path = Path("device_config.csv")
+        # Preserve the inventory-free command preview for standalone copies only.
+        root = Path(__file__).resolve().parent.parent
+        if (args.dry_run and args.all and not (path.exists() or args.csv or args.mode)
+                and not os.path.lexists(root / "tools/project-files")
+                and not os.path.lexists(root / "DAY0-Prepare/activate-project")):
             for k in TARGETS:
                 preview(k,args)
             return 0
+        if not args.csv and not path.is_file():
+            args.inventory_project = verification_project()
+            path = args.inventory_project / "02-devices_config.csv"
         try:
             args.input_sha256=digest(path.read_bytes())
             rows,skipped=inventory(path,args.cumulus_user,args.nvos_user)
@@ -2016,6 +2049,7 @@ def main():
                         for lbl,pcmd,_pfmt in probes:
                             print(typ,phase,"ProbeBatch",f"[{lbl}] {pcmd}")
                 return 0
+            args.out = verification_output(args)
             return run_csv(rows,skipped,args)
         args.csv_index={d["id"]:d for d in rows}
         targets={d["id"]:d["target"] for d in rows}
@@ -2042,6 +2076,7 @@ def main():
                 ap.error(k+" 需要真实的 user@IP 或 SSH 别名，不能使用示例地址")
         if not args.skip_config:
             print("注意：将采集 nv config show，压缩包与原始配置请按敏感资料保管。",flush=True)
+    args.out = verification_output(args)
     os.umask(0o077)
     consumer=load_consumer(args.http_root) if args.http_root else None
     if consumer and "ber_threshold" not in inspect.signature(consumer[0]["build_link_content"]).parameters:

@@ -155,8 +155,13 @@ def first_unit(value: str) -> str:
     return match.group(1) if match else clean(value)
 
 
+def location_label(value: str) -> str:
+    """Excel may store an integral location as 102.0. Keep text labels such as 05."""
+    return re.sub(r"^(\d+)\.0+$", r"\1", clean(value))
+
+
 def data_hall(value: str) -> str:
-    floor = clean(value)
+    floor = location_label(value)
     if not floor:
         return ""
     return floor if floor.casefold().endswith("f") else f"{floor}F"
@@ -1010,12 +1015,12 @@ def _extract_basicdata_device_metadata(
     expected_p2p_sha256: Optional[str] = None,
     aliases: Optional[DeviceAliasSnapshot] = None,
 ) -> dict[str, dict[str, str]]:
-    """Extract per-device `{rack, ru, floor, su_pod}` from `BasicData` and/or `<stem>-location.json`."""
+    """Extract per-device `{rack, ru, floor, row, su_pod}` from `BasicData` and/or `<stem>-location.json`."""
     raw_su_obs: dict[str, list[str]] = defaultdict(list)
     meta_by_key: dict[str, dict[str, str]] = {}
 
     def _ensure(k: str) -> dict[str, str]:
-        return meta_by_key.setdefault(k, {"rack": "", "ru": "", "floor": "", "su_pod": ""})
+        return meta_by_key.setdefault(k, {"rack": "", "ru": "", "floor": "", "row": "", "su_pod": ""})
 
     def _keys_for_device(raw_dev: str) -> list[str]:
         out: list[str] = []
@@ -1046,6 +1051,7 @@ def _extract_basicdata_device_metadata(
                 active_rack_col: Optional[int] = None
                 active_ru_col: Optional[int] = None
                 active_floor_col: Optional[int] = None
+                active_row_col: Optional[int] = None
 
                 for row_el in root.findall(".//m:sheetData/m:row", NS):
                     vals: dict[int, str] = {}
@@ -1073,6 +1079,7 @@ def _extract_basicdata_device_metadata(
                     rack_col: Optional[int] = None
                     ru_col: Optional[int] = None
                     floor_col: Optional[int] = None
+                    row_col: Optional[int] = None
                     for c_idx, c_val in sorted(vals.items()):
                         if c_idx in formulas or c_val.startswith("="):
                             continue
@@ -1085,14 +1092,16 @@ def _extract_basicdata_device_metadata(
                             rack_col = c_idx
                         elif norm_words in {"u", "ru", "unit", "rack unit"} and ru_col is None:
                             ru_col = c_idx
-                        elif norm_words in {"floor", "datahall", "data hall"} and floor_col is None:
+                        elif norm_words in {"row", "rack row"} and row_col is None:
+                            row_col = c_idx
+                        elif norm_words in {"floor", "hall", "room", "datahall", "data hall"} and floor_col is None:
                             floor_col = c_idx
                         elif norm_words not in {"port name", "cable name", "model name", "rack name", "floor name"} and (
                             "name" in norm_words or compact in {"device", "devices", "switch", "switches", "host", "node"}
                         ):
                             dev_cols.append(c_idx)
 
-                    if dev_cols and (loc_cols or rack_col is not None or ru_col is not None or floor_col is not None):
+                    if dev_cols and (loc_cols or rack_col is not None or ru_col is not None or floor_col is not None or row_col is not None):
                         active_name_cols = dev_cols
                         if loc_cols:
                             active_loc_col, active_loc_hdr = loc_cols[0]
@@ -1101,6 +1110,7 @@ def _extract_basicdata_device_metadata(
                         active_rack_col = rack_col
                         active_ru_col = ru_col
                         active_floor_col = floor_col
+                        active_row_col = row_col
                         continue
 
                     if not active_name_cols:
@@ -1114,6 +1124,9 @@ def _extract_basicdata_device_metadata(
                     u_val = first_unit(vals.get(active_ru_col, "")) if (active_ru_col is not None and active_ru_col not in formulas) else ""
                     f_val = vals.get(active_floor_col, "") if (active_floor_col is not None and active_floor_col not in formulas) else ""
 
+                    row_val = ""
+                    if active_row_col is not None and active_row_col not in formulas and active_row_col not in struck_cols:
+                        row_val = vals.get(active_row_col, "")
                     for nc in active_name_cols:
                         if nc in formulas or nc in struck_cols or loc_struck:
                             continue
@@ -1126,6 +1139,8 @@ def _extract_basicdata_device_metadata(
                                 entry["rack"] = r_val
                             if u_val and not entry["ru"]:
                                 entry["ru"] = u_val
+                            if row_val and not entry["row"]:
+                                entry["row"] = row_val
                             if f_val and not entry["floor"]:
                                 entry["floor"] = f_val
                             if su_val:
@@ -1195,8 +1210,9 @@ def _extract_basicdata_device_metadata(
                             continue
                         for dk in _keys_for_device(str(dev_k)):
                             ent = _ensure(dk)
-                            if info_obj.get("rack") and not ent["rack"]:
-                                ent["rack"] = clean(info_obj["rack"])
+                            for field in ("floor", "row", "rack"):
+                                if info_obj.get(field) and not ent[field]:
+                                    ent[field] = clean(info_obj[field])
                             if (info_obj.get("ru") or info_obj.get("unit")) and not ent["ru"]:
                                 ent["ru"] = first_unit(str(info_obj.get("ru") or info_obj.get("unit")))
                             if (info_obj.get("su_pod") or info_obj.get("su")) and not ent["su_pod"]:
@@ -1250,6 +1266,7 @@ def build_nodes_and_layout(
             if not info["unit"] and unit:
                 info["unit"] = first_unit(unit)
 
+    halls_by_rack: dict[str, set[str]] = defaultdict(set)
     for info in devices.values():
         bd = _lookup_meta(info["name"])
         if bd:
@@ -1261,6 +1278,12 @@ def build_nodes_and_layout(
                 info["floor"] = bd["floor"]
             if not info["su_pod"] and bd.get("su_pod"):
                 info["su_pod"] = bd["su_pod"]
+
+        info["row"] = location_label(bd.get("row", ""))
+        info["floor"] = data_hall(info["floor"])
+        info["rack"] = location_label(info["rack"])
+        if info["rack"]:
+            halls_by_rack[info["rack"].casefold()].add(info["floor"].casefold())
 
     node_rows: list[list[str]] = []
     racks: dict[str, dict[str, object]] = {}
@@ -1278,6 +1301,10 @@ def build_nodes_and_layout(
         profile = server_profile(device_type)
         rack = info["rack"]
         if rack:
+            # The CVT reader joins Nodes and DC Floor Layout by Rack alone.
+            # Keep the visible rack number last, and retain legacy unscoped names.
+            if info["row"] or len(halls_by_rack[rack.casefold()]) > 1:
+                rack = "-".join(part for part in (info["floor"], info["row"], rack) if part)
             rack_key = rack.casefold()
             rack_info = racks.setdefault(rack_key, {
                 "name": rack,
@@ -1323,7 +1350,7 @@ def build_nodes_and_layout(
     layout_rows = [
         [
             fabric_id,
-            data_hall(str(racks[key]["floor"])),
+            str(racks[key]["floor"]),
             _resolve_rack_su(racks[key]["su_set"], bool(racks[key].get("has_unassigned"))),  # type: ignore[arg-type]
             str(racks[key]["name"]),
             str(racks[key]["type"]),

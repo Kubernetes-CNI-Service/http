@@ -1982,6 +1982,9 @@ def ensure_latest_diagram(directory: Path, dot_pattern: str, html_pattern: str, 
     dot_path = preferred_dot if preferred_dot is not None and preferred_dot.is_file() else max(dot_files, key=lambda item: (item.stat().st_mtime_ns, item.name))
     html_path = dot_path.with_suffix(".html")
     generated = not html_path.is_file() or dot_path.stat().st_mtime_ns > html_path.stat().st_mtime_ns
+    if not generated:
+        with html_path.open("rb") as cached:
+            generated = b'name="monitor-viewer" content="26.1"' not in cached.read(512)
     if generated:
         convert_dot_to_html(dot_path, output=html_path)
     modified = datetime.fromtimestamp(html_path.stat().st_mtime, DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -2064,7 +2067,7 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
         load_report_fn=lambda p: load_topology_report(p, network=network),
         report_envs_fn=topology_report_environments, row_env_fn=topology_row_environment,
         row_sort_key_fn=air_first_row_key, ufm_collection_fn=ufm_report_collection,
-        cache=_ACTIVE_L1_CACHE,
+        archive_time_fn=parse_archive_time_utc, display_tz=DISPLAY_TZ, cache=_ACTIVE_L1_CACHE,
     )
 
 
@@ -3411,7 +3414,7 @@ SWITCH_VIEWS: tuple[str, ...] = ("pie", "list")
 SWITCH_HASH_KEYS: tuple[str, ...] = ("view", "q", "pie", "btn")
 SWITCH_BUCKETS: tuple[str, ...] = ("ok", "notok", "offline")
 SWITCH_GROUP_BUTTONS: tuple[str, ...] = (
-    "all", "sw", "bios", "ssd", "cpld", "upgrade", "check",
+    "all", "sw", "bios", "ssd", "cpld", "upgrade", "device", "config",
 )
 SWITCH_BUCKET_LABELS = {"ok": "OK", "notok": "NOT OK", "offline": "Offline"}
 SWITCH_FAMILIES: tuple[tuple[str, str, str], ...] = (
@@ -3431,11 +3434,18 @@ _ETH_CATEGORIES: list[tuple[str, str]] = [
 SWITCH_LIST_COLUMN_COUNT = 23
 SWITCH_TABLE_MAX_COLSPAN = 27
 COMMON_FIXED_SWITCH_COLUMNS: tuple[str, ...] = ("hostname", "serial", "model", "sw_version", "interfaces", "health", "collect")
-_col = lambda k, lbl, fixed=False, default=True: {"key": k, "label": lbl, "fixed": fixed, "default": True if fixed else default}
+SWITCH_CONFIG_COLUMNS = frozenset({"ntp_sync", "interfaces", "bgp", "bond", "asic_lid"})
+
+
+def _col(k, lbl, fixed=False, default=True):
+    return {"key": k, "label": lbl, "fixed": fixed, "default": fixed or default,
+            "config_check": k in SWITCH_CONFIG_COLUMNS}
+
+
 _COL_HEAD7 = (_col("hostname", "Hostname", True), _col("serial", "SN", True), _col("model", "Model", True), _col("sw_version", "SW Version", True), _col("bios_version", "BIOS Version"), _col("ssd_version", "SSD Version"), _col("cpld_version", "CPLD Version"))
 _COL_USE = (_col("cpu_use", "CPU Use"), _col("disk_use", "Disk Use"), _col("mem_use", "Mem Use"))
 _COL_NET_BASE = (_col("ntp_sync", "NTP Sync"), _col("interfaces", "Interfaces (A/P/T)", True))
-_COL_TAIL = (_col("upgrade", "Upgrade Needed"), _col("health", "Health", True), _col("uptime", "Uptime"), _col("collect", "Collection", True))
+_COL_TAIL = (_col("upgrade", "Upgrade Check"), _col("health", "Health", True), _col("uptime", "Uptime"), _col("collect", "Collection", True))
 SWITCH_FAMILY_COLUMNS: dict[str, tuple[dict[str, object], ...]] = {
     "eth": (*_COL_HEAD7, _col("asic_version", "ASIC Version"), _col("asic_temp", "ASIC Temp"), _col("psu_temp", "PSU Temp"), _col("psu", "PSU"), _col("fan", "FAN"), *_COL_USE, *_COL_NET_BASE, _col("bgp", "BGP"), _col("bond", "HA"), *_COL_TAIL),
     "ib": (*_COL_HEAD7, _col("asic_version", "ASIC Version"), _col("asic_temp", "ASIC Temp"), _col("psu_temp", "PSU Temp"), _col("psu", "PSU"), _col("fan", "FAN"), *_COL_USE, _col("asic_lid", "ASIC LID"), *_COL_NET_BASE, _col("bond", "HA"), *_COL_TAIL),
@@ -3681,16 +3691,14 @@ def switch_status_groups(
 
 
 def render_switch_group_buttons(group_id: str, devices: list[dict],
-                                comparisons: Optional[list[dict]] = None) -> str:
-    """本组按钮：全部、SW/BIOS/SSD/CPLD 不一致、需升级、需检查；数字是本组总数。
-
-    组件差异按设备并集计，一台设备最多算一次需升级；没有目标的组件按钮灰色不可点，
-    全无目标时比较与需升级全灰，需检查照常（指导 8.16）。
-    """
+                                comparisons: Optional[list[dict]] = None, *, family="eth", targets=None, plans=None) -> str:
+    """每组按设备去重，所有适用列参与检查，版本差异另计升级数。"""
     comparisons = comparisons or [{"diff": [], "targets": {}} for _ in devices]
     buckets = [switch_status_bucket(sw) for sw in devices]
     nodata, notok = buckets.count("offline"), buckets.count("notok")
-    check = nodata + notok
+    device = nodata + notok
+    alerts = [_switch_alerts(sw, family, targets, plans) for sw in devices]
+    config = sum(_switch_config_check(bucket, flags) for bucket, flags in zip(buckets, alerts))
     upgrade = sum(bool(item["diff"]) for item in comparisons)
     enabled = {name: any(name in item["targets"] for item in comparisons)
                for name, _ in SWITCH_COMPONENTS}
@@ -3706,7 +3714,7 @@ def render_switch_group_buttons(group_id: str, devices: list[dict],
 
     parts = [button(
         "all", f'All <span class="grp-num">{len(devices)}</span>',
-        warn=bool(upgrade or check), enabled=True,
+        warn=bool(upgrade or device or any(alerts)), enabled=True,
     )]
     for name, label in SWITCH_COMPONENTS:
         count = sum(name in item["diff"] for item in comparisons)
@@ -3715,15 +3723,19 @@ def render_switch_group_buttons(group_id: str, devices: list[dict],
             warn=bool(count), enabled=enabled[name],
         ))
     parts.append(button(
-        "upgrade", f'Upgrade Needed <span class="grp-num">{upgrade}</span>',
+        "upgrade", f'Upgrade Check <span class="grp-num">{upgrade}</span>',
         warn=bool(upgrade), enabled=any(enabled.values()),
     ))
     parts.append(button(
-        "check",
-        f'Check Needed <span class="grp-num">{check}</span> (NO DATA '
+        "device",
+        f'Device Check <span class="grp-num">{device}</span> (NO DATA '
         f'<span class="grp-nodata">{nodata}</span>, NOT OK '
         f'<span class="grp-notok">{notok}</span>)',
-        warn=bool(check), enabled=True,
+        warn=bool(device), enabled=True,
+    ))
+    parts.append(button(
+        "config", f'Config Check <span class="grp-num">{config}</span>',
+        warn=bool(config), enabled=True,
     ))
     return "".join(parts)
 
@@ -3864,7 +3876,7 @@ def render_switch_status(
                     f'onclick="toggleListSwitchType(this)" onkeydown="handleListSwitchTypeKey(event, this)">'
                     f'<td colspan="{SWITCH_TABLE_MAX_COLSPAN}">{escape(title)}</td></tr>'
                     f'<tr class="lst-btns" data-group="{group_id}"><td colspan="{SWITCH_TABLE_MAX_COLSPAN}">'
-                    f'{render_switch_group_buttons(group["id"], group["devices"], [compare_switch_versions(sw, group["family"], targets) for sw in group["devices"]])}'
+                    f'{render_switch_group_buttons(group["id"], group["devices"], [compare_switch_versions(sw, group["family"], targets) for sw in group["devices"]], family=group["family"], targets=targets, plans=plans)}'
                     f'<button type="button" class="sw-cat-collapse-btn" data-group="{group_id}" onclick="toggleGroupLeafCategories(this)">Collapse All</button>'
                     f'{col_picker}</td></tr>'
                     f'<tr class="lst-repeat-head" data-group="{group_id}" data-family="{group["family"]}">{fam_hdrs}</tr>'
@@ -4020,6 +4032,11 @@ def temperature_sensor_title(sensor: dict) -> str:
     return " | ".join(fields)
 
 
+def _temperature_html(text: str) -> str:
+    """Show Celsius in the ASCII HTML shell without changing bundle or export values."""
+    return re.sub(r"(^|[\s/])([+-]?\d+(?:\.\d+)?)C\b", r"\1\2&#176;C", escape(text))
+
+
 def render_temperature_values(details: list[dict], values: list[float]) -> str:
     """Render each ASIC/PSU sensor with its own device-provided thresholds."""
     sensors = details or [
@@ -4031,8 +4048,8 @@ def render_temperature_values(details: list[dict], values: list[float]) -> str:
         return "-"
     return "/".join(
         f'<span class="{temperature_status_class(sensor)}" '
-        f'title="{escape(temperature_sensor_title(sensor))}">'
-        f'{float(sensor["current"]):.0f}C</span>'
+        f'title="{_temperature_html(temperature_sensor_title(sensor))}">'
+        f'{float(sensor["current"]):.0f}&#176;C</span>'
         for sensor in sensors
     )
 
@@ -4232,7 +4249,7 @@ def compare_switch_versions(sw: dict, family: str, targets: Optional[dict]) -> d
 
 
 def render_upgrade_cell(comparison: dict) -> str:
-    """Render Upgrade Needed cell: orange component tags / Unknown / green NA / -."""
+    """Render Upgrade Check cell: orange component tags / Unknown / green NA / -."""
     if not comparison.get("available"):
         return "-"
     if comparison.get("missing"):
@@ -4764,7 +4781,7 @@ def render_cpld_cell(sw: dict, comparison: Optional[dict] = None) -> str:
             f' | Target {escape(target)} | {match_label}</div>'
         )
     details = "".join(rows)
-    short_class = "cpld-short"
+    short_class = "cpld-short" + {"same": " ver-ok", "unknown": " ver-unknown"}.get(state, "")
     short_title = ""
     if state == "diff":
         short_class += " ver-diff"
@@ -4847,6 +4864,17 @@ def render_leakage_cell(sw: dict) -> str:
     return '<td class="lst-num"><span class="na">Uncollected</span></td>'
 
 
+def _switch_config_check(bucket: str, alerts: dict) -> bool:
+    # Ignore cached configuration on devices without a current reading.
+    return bucket != "offline" and not SWITCH_CONFIG_COLUMNS.isdisjoint(alerts)
+
+
+def _switch_alerts(sw, family, targets, plans):
+    row = format_switch_xlsx_row(sw, category_label="", family=family, plans=plans, planned_ports_fn=planned_ports_for)
+    facts = switch_row_facts(sw, family, targets, plans)
+    return domain_bundle_store.switch_column_alerts(dict(zip(DEFAULT_XLSX_HEADERS, row)), facts, family)
+
+
 def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = None,
                        plans: Optional[dict] = None,
                        rollup_map: Optional[Mapping[tuple[str, str], health_classifier.DeviceRollup]] = None) -> str:
@@ -4879,26 +4907,22 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         sw, family or _SWITCH_FAMILY_OF_TYPE.get(str(sw.get("sw_type") or ""), ""), targets,
     )
     upgrade = bool(comparison["diff"])
-    problem = upgrade or bucket != "ok"
-    avail_fold = avail.strip().casefold()
-    sw_env_key = switch_environment(sw)
+    alerts = _switch_alerts(sw, eff_col_family, targets, plans)
+    problem = bool(alerts)
+    sw_verdict = max(alerts.values(), default=0)
+    sw_is_good = int(not problem)
     hn_fold = str(sw.get("hostname") or "").strip().casefold()
-    dr = (rollup_map.get((sw_env_key, hn_fold)) or rollup_map.get(("", hn_fold))) if rollup_map is not None else None
-    if dr is not None:
-        sw_verdict = int(dr.verdict)
-        sw_disp = str(dr.disposition)
-        sw_is_good = int(bool(dr.is_switch_all_good))
-    else:
-        is_miss = avail_fold in {"missing", "never collected"} or (avail_fold != "offline" and str(sw.get("health") or "").casefold() == "missing")
-        sw_verdict = 3 if is_miss else (2 if bucket != "ok" else (1 if upgrade else 0))
-        sw_disp = "due_but_missing" if is_miss else "ok"
-        sw_is_good = int(sw_verdict == 0)
+    dr = (rollup_map.get((switch_environment(sw), hn_fold)) or rollup_map.get(("", hn_fold))) if rollup_map is not None else None
+    sw_disp = dr.disposition if dr else ("due_but_missing" if sw_verdict == 3 else "ok")
     row_attrs += (
         f' data-bucket="{bucket}" data-verdict="{sw_verdict}" data-disposition="{escape(sw_disp)}"'
         f' data-is-good="{sw_is_good}" data-diff="{" ".join(comparison["diff"])}"'
         f' data-upgrade="{int(upgrade)}" data-problem="{int(problem)}"'
+        f' data-config-check="{int(_switch_config_check(bucket, alerts))}"'
     )
     hn_class = " hn-problem" if problem else ""
+    alert_labels = ", ".join(c["label"] for c in SWITCH_FAMILY_COLUMNS[eff_col_family] if c["key"] in alerts)
+    hn_title = f' title="{escape(alert_labels, quote=True)}"' if alert_labels else ""
     upgrade_cell = f'<td class="lst-num upg-cell">{render_upgrade_cell(comparison)}</td>'
     serial    = escape(_ascii_ui(sw.get("serial") or "-"))
     model     = escape(_ascii_ui(sw["model"] or sw["system_type"] or "-"))
@@ -4907,11 +4931,23 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     ssd_ver   = escape(_ascii_ui(sw.get("ssd_version") or "-"))
     differing = set(comparison["diff"])
     own_targets = comparison.get("targets", {})
-    if "sw" in differing:
+    if comparison["states"].get("sw") == "same":
+        version = f'<span class="ver-ok">{version}</span>'
+    elif comparison["states"].get("sw") == "unknown" and version != "-":
+        version = f'<span class="ver-unknown">{version}</span>'
+    elif "sw" in differing:
         version = f'<span class="ver-diff" title="Target: {escape(_ascii_ui(own_targets["sw"]))}">{version}</span>'
-    if "bios" in differing:
+    if comparison["states"].get("bios") == "same":
+        bios_ver = f'<span class="ver-ok">{bios_ver}</span>'
+    elif comparison["states"].get("bios") == "unknown" and bios_ver != "-":
+        bios_ver = f'<span class="ver-unknown">{bios_ver}</span>'
+    elif "bios" in differing:
         bios_ver = f'<span class="ver-diff" title="Target: {escape(_ascii_ui(own_targets["bios"]))}">{bios_ver}</span>'
-    if "ssd" in differing:
+    if comparison["states"].get("ssd") == "same":
+        ssd_ver = f'<span class="ver-ok">{ssd_ver}</span>'
+    elif comparison["states"].get("ssd") == "unknown" and ssd_ver != "-":
+        ssd_ver = f'<span class="ver-unknown">{ssd_ver}</span>'
+    elif "ssd" in differing:
         ssd_ver = f'<span class="ver-diff" title="Target: {escape(_ascii_ui(own_targets["ssd"]))}">{ssd_ver}</span>'
     asic_ver  = escape(_ascii_ui(sw.get("asic_version") or "-"))
     cpld_cell = render_cpld_cell(sw, comparison)
@@ -4955,23 +4991,25 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
 
     h = "ok" if (sn2201_m and bucket == "ok" and sw["health"].lower() == "not ok") else sw["health"].lower()
     leak_fault = str(sw.get("leakage_status") or "").casefold() == "leak"
-    if avail == "Offline":
-        h_cls = "h-miss h-offline"
-        h_lbl = "Offline"
-    elif leak_fault and h != "missing":
-        h_cls = "h-err"
-        h_lbl = "NOT OK"
+    # The default list keeps all column alerts independently of the three group filters.
+    unavailable = h == "missing" or avail in ("MISSING", "Never Collected", "Offline")
+    health_ok = not unavailable and bucket == "ok" and "health" not in alerts
+    h_lbl = "OK" if health_ok else "NOT OK"
+    if unavailable:
+        h_cls = "h-miss h-offline" if avail == "Offline" else "h-miss"
+        hn_status = "unverified"
+    elif not health_ok:
+        h_cls = {"ok": "h-err", "not ok": "h-err", "error": "h-err", "warning": "h-warn"}.get(h, "h-unk")
+        hn_status = "problem"
     else:
-        h_cls = {"ok": "h-ok", "not ok": "h-err", "error": "h-err", "warning": "h-warn", "missing": "h-miss"}.get(h, "h-unk")
-        if sw["sw_type"] == "UFM":
-            h_lbl = "MISSING" if h == "missing" else (h.upper() if h else "N/A")
-        else:
-            h_lbl = "OK" if h == "ok" else "NOT OK"
+        h_cls = "h-ok"
+        hn_status = "warning" if upgrade else "good"
+    row_attrs += f' data-hn-status="{hn_status}"'
     health_title = ""
     if avail == "Offline":
         last_disp = _ascii_ui(sw.get("last_success_display") or sw.get("collect_time") or "-")
         health_title = f' title="Not collected in current round; last OK: {escape(last_disp)} (cached)"'
-    elif bucket == "notok" and sw["sw_type"] != "UFM":
+    elif not health_ok and not unavailable:
         raw_health = _ascii_ui(sw.get("health_raw") or sw.get("health") or "(empty)")
         sys_reason = _ascii_ui(sw.get("system_health_reason") or "").strip()
         tip_segs = [f"Raw status: {raw_health}" + (f" (Reason: {sys_reason})" if sys_reason else "")]
@@ -4998,11 +5036,11 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         miss_span = max(1, default_vis_count - 6)
         return (
             f'<tr class="lst-row lst-row-miss" {row_attrs}>'
-            f'<td class="lst-hn{hn_class}">{hostname}</td>'
+            f'<td class="lst-hn{hn_class}"{hn_title}>{hostname}</td>'
             f'<td class="lst-num">{serial}</td>'
             f'<td class="lst-miss-summary" colspan="{miss_span}" style="color:#9b2335;font-style:italic">{missing_summary}</td>'
             f'{upgrade_cell}'
-            f'<td><span class="h-badge {h_cls}">{h_lbl}</span></td>'
+            f'<td title="No current health reading (not collected)"><span class="h-badge {h_cls}">{h_lbl}</span></td>'
             f'<td class="lst-num">{uptime}</td>'
             f'<td class="collect-cell">{collection_html}</td>'
             f'</tr>\n'
@@ -5119,7 +5157,7 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     fpga_ver = escape(_ascii_ui(sw.get("fpga_version") or "-"))
     nvl_opt_cls = " sw-col-hidden" if eff_col_family == "nvl" else ""
     cells_by_key = {
-        "hostname": f'<td class="lst-hn{hn_class}">{hostname}</td>',
+        "hostname": f'<td class="lst-hn{hn_class}"{hn_title}>{hostname}</td>',
         "serial": f'<td class="lst-num">{serial}</td>',
         "model": f'<td class="lst-model">{model}</td>',
         "sw_version": f'<td class="lst-num">{version}</td>',
@@ -5133,8 +5171,8 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         "asic_lid": render_asic_lid_cell(sw),
         "asic_temp": f'<td class="lst-num">{asic_temp}</td>',
         "psu_temp": f'<td class="lst-num{nvl_opt_cls}">{psu_temp}</td>',
-        "psu": f'<td class="lst-num{nvl_opt_cls}">{psu_html}</td>',
-        "fan": f'<td class="lst-num{nvl_opt_cls}">{fan_html}</td>',
+        "psu": f'<td class="lst-num{nvl_opt_cls}" data-health-input>{psu_html}</td>',
+        "fan": f'<td class="lst-num{nvl_opt_cls}" data-health-input>{fan_html}</td>',
         "leaking": render_leakage_cell(sw),
         "cpu_use": f'<td class="lst-num">{cpu_html}</td>',
         "disk_use": f'<td class="lst-num">{disk_html}</td>',
@@ -5440,14 +5478,22 @@ def project_status_document_devices(
     )
 
 
+def switch_row_facts(sw, family, targets, plans):
+    placement = switch_status_placement(sw, family)
+    return domain_bundle_store.switch_row_facts(
+        sw, family, plans, category=placement["cat"] if placement else "", bucket=switch_status_bucket(sw),
+        comparison=compare_switch_versions(sw, family, targets), planned=planned_ports_for(sw, family, plans),
+        short_key=short_key, natural_key=_nat_key, ascii_fn=_ascii_ui, thresholds=USE_PERCENT_THRESHOLDS,
+        percent_fn=use_percent_display, sensor_class=temperature_status_class, sensor_title=temperature_sensor_title)
+
+
 def build_switch_xlsx_payload(
-    eth_devices: dict,
-    ib_devices,
-    nv_devices,
+    eth_devices: dict, ib_devices, nv_devices,
     *,
     scope: str = "all",
     gen_time_slug: str = "",
     plans: Optional[dict] = None,
+    row_facts: Optional[list] = None, version_targets: Optional[dict] = None,
 ) -> dict[str, object]:
     """Build structured 22-column Switch Status XLSX payload reusing the 5-state device lists."""
     eth_map = eth_devices or {}
@@ -5468,11 +5514,15 @@ def build_switch_xlsx_payload(
             for cat_key, cat_label in switch_status_categories(fam, group["devices"]):
                 full_cat = f"{env_label} / {fam_label} / {cat_label}"
                 for sw in sorted(by_cat.get(cat_key, []), key=lambda s: air_first_hostname_key(s["hostname"])):
+                    if row_facts is not None:
+                        row_facts.append(switch_row_facts(sw, fam, version_targets, plans))
                     rows.append(format_switch_xlsx_row(sw, category_label=full_cat, family=fam, plans=plans, planned_ports_fn=planned_ports_for))
         if uncounted[env]:
             uncounted_cat = f"{env_label} / {_SWITCH_UNCOUNTED_LABEL}"
             for sw in sorted(uncounted[env], key=lambda s: air_first_hostname_key(s["hostname"])):
                 eff_fam = _SWITCH_FAMILY_OF_TYPE.get(str(sw.get("sw_type") or ""), "")
+                if row_facts is not None:
+                    row_facts.append(switch_row_facts(sw, eff_fam, version_targets, plans))
                 rows.append(format_switch_xlsx_row(sw, category_label=uncounted_cat, family=eff_fam, plans=plans, planned_ports_fn=planned_ports_for))
     return {"filename": build_switch_xlsx_filename(scope, gen_time_slug), "headers": list(DEFAULT_XLSX_HEADERS), "rows": rows}
 
@@ -5757,12 +5807,12 @@ def parse_uptime_days(raw_uptime: object) -> Optional[float]:
 def evaluate_port_flapping(
     key: tuple, cur_raw: object, *, flap_idx: int, multiplier: int, latest_ts: Optional[datetime],
     in_24h: list[tuple[datetime, object, dict]], prior_valid: list[tuple[datetime, object, dict]],
-    uptime_days: Optional[float] = None,
+    uptime_days: Optional[float] = None, domain: str = "",
 ) -> tuple[bool, str]:
     return domain_bundle_store.evaluate_port_flapping_impl(
         key, cur_raw, flap_idx=flap_idx, multiplier=multiplier, latest_ts=latest_ts,
         in_24h=in_24h, prior_valid=prior_valid, uptime_days=uptime_days,
-        flapping_window=FLAPPING_WINDOW, min_events=FLAPPING_MIN_EVENTS,
+        domain=domain, flapping_window=FLAPPING_WINDOW, min_events=FLAPPING_MIN_EVENTS,
         burst_events=FLAPPING_BURST_EVENTS, fallback_burst_events=FLAPPING_FALLBACK_BURST_EVENTS,
         severe_total_events=FLAPPING_SEVERE_TOTAL_EVENTS, uptime_min_events=FLAPPING_UPTIME_MIN_EVENTS,
         uptime_daily_rate=FLAPPING_UPTIME_DAILY_RATE,
@@ -6046,7 +6096,7 @@ def build_link_content(
     prev_snap_ts = prior_valid[0][0] if prior_valid else None
     prev_snap_data = prior_valid[0][2] if prior_valid else None
     in_24h = [(ts, p, d) for ts, p, d in prior_valid if latest_ts is not None and ts >= latest_ts - FLAPPING_WINDOW]
-    flap_base_ts = in_24h[-1][0] if in_24h else (prior_valid[0][0] if prior_valid else None)
+    flap_base_ts = in_24h[-1][0] if in_24h else (prior_valid[0][0] if prior_valid and eff_domain != "ibl" else None)
     flap_span_text = _format_flap_span(latest_ts - flap_base_ts) if (latest_ts is not None and flap_base_ts is not None) else ""
 
     plan_exact: dict[str, set[str]] = {}
@@ -6409,7 +6459,7 @@ def build_link_content(
             ):
                 is_flap, flap_reason = evaluate_port_flapping(
                     key, cur_flap_str,
-                    flap_idx=flap_idx, multiplier=flap_multiplier,
+                    flap_idx=flap_idx, multiplier=flap_multiplier, domain=eff_domain,
                     latest_ts=latest_ts, in_24h=in_24h, prior_valid=prior_valid,
                     uptime_days=_lookup_uptime_days(dev),
                 )
@@ -6450,7 +6500,7 @@ def build_link_content(
         front_plain: list[str] = []
         if emit_tbody_html:
             unused_tag_cls = "unused-port-tag cell-warn" if tones["oper"] == "warn" else "unused-port-tag"
-            unused_badge_html = f' <span class="{unused_tag_cls}" title="Port is absent from P2P topology table">Unused</span>' if is_unused else ""
+            unused_badge_html = f' <span class="{unused_tag_cls}" title="Port is absent from P2P topology table">(Unused)</span>' if is_unused else ""
             port_badge_tail = (unh_badge_html if (unh_badge_html and state_idx is None) else "") + unused_badge_html
             for ckind, r_idx, _, _ in front_cols:
                 if ckind == "host":
@@ -6463,11 +6513,12 @@ def build_link_content(
                     else:
                         module_temp, high_threshold = reading
                         temp_sort = _sort_attributes("number", module_temp)
+                        temp_html = _temperature_html(temp_plain)
                         if high_threshold is None:
-                            front_td_parts.append(f'<td class="c-temp temp-no-threshold" {temp_sort} title="High alarm threshold unavailable">{temp_plain}</td>')
+                            front_td_parts.append(f'<td class="c-temp temp-no-threshold" {temp_sort} title="High alarm threshold unavailable">{temp_html}</td>')
                         else:
                             t_cls = "temp-alarm" if tones["temp"] == "bad" else "temp-ok"
-                            front_td_parts.append(f'<td class="c-temp {t_cls}" {temp_sort} title="High alarm threshold: {high_threshold:.0f}C">{temp_plain}</td>')
+                            front_td_parts.append(f'<td class="c-temp {t_cls}" {temp_sort} title="High alarm threshold: {high_threshold:.0f}&#176;C">{temp_html}</td>')
                 elif ckind in {"pn", "fw"}:
                     cell_pf = pn_val if ckind == "pn" else fw_val
                     front_plain.append(cell_pf)
@@ -6497,8 +6548,8 @@ def build_link_content(
                         alert_cls = ' class="sig-bad"' if tones["oper"] == "bad" else (' class="cell-warn"' if tones["oper"] == "warn" else "")
                     elif i == ber_idx:
                         alert_cls = ' class="sig-bad"' if tones["ber"] == "bad" else (' class="cell-warn"' if tones["ber"] == "warn" else "")
-                    elif i == flap_idx and tones["flap"] == "bad":
-                        alert_cls = ' class="sig-bad"'
+                    elif i == flap_idx:
+                        alert_cls = ' class="sig-bad"' if tones["flap"] == "bad" else ""
                         tip_attr = f' title="{escape(flap_reason, quote=True)}"' if flap_reason else ""
                     elif i == eff_err_idx and tones["err"] == "warn":
                         alert_cls = ' class="cell-warn"'
@@ -6661,6 +6712,7 @@ def build_link_content(
             "oper": _ascii_ui(raw_state_val) if alive else "-",
             "is_unused": is_unused,
             "signal": sig_plain,
+            "signal_tip": sig_tip,
             "optical_evidence": p_cls.optical_evidence,
             "ber": _ascii_ui(str(cur_ber_raw or "-")) if alive else "-",
             "ber_state": p_cls.ber_state,
@@ -6678,6 +6730,7 @@ def build_link_content(
             "reason_bits": rb,
             "tone_bits": p_cls.tone_bits,
             "is_new": is_new_port,
+            "is_changed": row_changed and not is_new_port,
         })
 
         if emit_tbody_html:
@@ -6913,12 +6966,12 @@ def _default_empty_link_meta(domain: str) -> dict[str, object]:
 
 
 def _render_link_problem_buttons(domain: str, meta: dict[str, object]) -> str:
-    cats = LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])
     counts = meta.get("problem_counts") if isinstance(meta.get("problem_counts"), dict) else {}
-    union_cnt, unused_cnt, good_cnt = int(meta.get("problem_union_count", 0)), int(meta.get("unused_count", 0)), int(meta.get("good_device_count", 0))
+    union_cnt, unused_cnt = int(meta.get("problem_union_count", 0)), int(meta.get("unused_count", 0))
+    good_cnt, total_cnt = int(meta.get("good_device_count", 0)), len(meta.get("device_rollups") or ())
     buttons = [
-        f'<button id="{domain}-good-dev-btn" type="button" class="good-dev-btn" data-good-count="{good_cnt}" aria-pressed="false" title="Show or hide healthy 0-problem device summary rows (hidden by default)" onclick="{domain}.toggleGoodDevices()">Show Good ({good_cnt})</button>',
-        *(f'<button id="{domain}-prob-{k}" type="button" class="down-btn prob-btn active" data-prob="{k}" aria-pressed="true" onclick="{domain}.toggleProblem(\'{k}\')">{escape(lbl)} ({int(counts.get(k, 0))})</button>' for k, lbl in cats),
+        f'<button id="{domain}-good-dev-btn" type="button" class="good-dev-btn" data-good-count="{good_cnt}" data-total-count="{total_cnt}" aria-pressed="false" title="All links healthy / total devices (including unverified devices)" onclick="{domain}.toggleGoodDevices()">Show Good ({good_cnt}/{total_cnt})</button>',
+        *(f'<button id="{domain}-prob-{k}" type="button" class="down-btn prob-btn active" data-prob="{k}" aria-pressed="true" onclick="{domain}.toggleProblem(\'{k}\')">{escape(lbl)} ({int(counts.get(k, 0))})</button>' for k, lbl in LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])),
     ]
     if domain in {"spx", "ibl"}:
         buttons.append(f'<button id="{domain}-unused-btn" type="button" class="unused-btn" aria-pressed="false" title="Toggle switch ports absent from P2P topology table (hidden by default)" onclick="{domain}.toggleUnused()">Unused ({unused_cnt})</button>')
@@ -8064,7 +8117,11 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     eth_count = sum(len(eth_devices.get(env, [])) for env in selected_environments(scope))
     bringup_progress = load_sanitized_bringup_progress(scope=scope)
 
-    xlsx_for_bundle = build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=scope, plans=planned_ports)
+    row_facts: list[dict] = []
+    xlsx_for_bundle = build_switch_xlsx_payload(
+        eth_devices or {}, ib_devices or [], nv_devices or [], scope=scope, plans=planned_ports,
+        row_facts=row_facts, version_targets=version_targets,
+    )
     rollup_map: dict[tuple[str, str], health_classifier.DeviceRollup] = {}
     sw_rollups = _build_switch_device_rollups(
         eth_devices or {}, ib_devices or [], nv_devices or [],
@@ -8088,7 +8145,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     pub_outcome, cache_hits, pub_timings = domain_bundle_store.assemble_and_publish_monitor_snapshot(
         monitor_dir=eff_mon_dir, project_dir=eff_proj_dir, project_name=eff_proj_name, scope=scope,
         templates_dir=TEMPLATES_DIR, base_shell_html=html, config_warnings=config_warnings,
-        ztp_status=ztp_status, bringup_progress=bringup_progress, xlsx_payload=xlsx_for_bundle,
+        ztp_status=ztp_status, bringup_progress=bringup_progress, xlsx_payload={**xlsx_for_bundle, "row_facts": row_facts},
         switch_device_rollups=sw_rollups, link_meta_bundle=link_meta_bundle,
         spx_obs_at=(spx_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if spx_latest_ts else None),
         ibl_obs_at=(ibl_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if ibl_latest_ts else None),

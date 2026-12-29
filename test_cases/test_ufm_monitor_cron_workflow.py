@@ -468,7 +468,7 @@ class UfmCronCase(unittest.TestCase):
         shutil.copy(ROOT / "infiniband/monitor/post-collect.py", monitor / "post-collect.py")
         for module in (
             "log_rotation.py", "collection_archive.py", "cli_args.py", "devices_csv.py",
-            "device_identity.py", "hostname_ranges.py", "project_contract.py", "project_pointer.py",
+            "device_identity.py", "hostname_ranges.py", "project_contract.py", "project_pointer.py", "fs_atomic.py",
         ):
             shutil.copy(ROOT / "tools" / module, self.mkdir("tools") / module)
         self.analyzed = self.root / "analyzed.jsonl"
@@ -711,6 +711,40 @@ class UfmCronCase(unittest.TestCase):
 
 
 class UfmCronWorkflowTest(UfmCronCase):
+    def test_ufm_collection_registers_both_nodes_once_preserving_guid_and_conflicts(self):
+        import csv
+        registry = self.project / "04-host-interfaces.csv"
+        start = ("source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                 "ufm,gpu-01,,HCA-4,,,,2026-12-01T00:00:00Z,0x1234567812345678\n"
+                 "manual,gpu-02,,eno1,02:00:00:00:12:12,,,2026-12-01T00:00:00Z,\n"
+                 "ufm,ufm-01,,eno8303,02:00:00:00:99:01,,,2026-12-01T00:00:00Z,\n")
+        registry.write_text(start)
+        (self.project / "04-device-aliases.csv").write_text(
+            "Source,P2P Device Name,Alias,Generator Name\n"
+            "ufm,ufm-01,ufm01.example.test,\nufm,ufm-02,ufm02.example.test,\n")
+        self.write_exec(self.ufm_bin / "ipmitool", """#!/bin/sh
+if [ "$*" = "lan print 1" ]; then
+    echo "MAC Address : ${FAKE_MAC%:*}:fe"
+fi
+""")
+        self.state["vip"] = {VIP: "198.51.101.132"}
+        run = self.run_cron()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertRegex(run.stdout, r"(?i)warn.*ufm-01.*eno8303.*99:01.*01:01")
+        first = registry.read_text()
+        self.assertTrue(first.startswith(start))
+        rows = list(csv.DictReader(first.splitlines()))
+        self.assertEqual(len(rows), 6)
+        self.assertEqual({(r["source"], r["hostname"], r["interface"], r["mac"]) for r in rows[3:]}, {
+            ("ufm", "ufm-01", "mgmt", "02:00:00:00:01:fe"),
+            ("ufm", "ufm-02", "mgmt", "02:00:00:00:02:fe"),
+            ("ufm", "ufm-02", "eno8303", "02:00:00:00:02:01"),
+        })
+        self.write_exec(self.ufm_bin / "ipmitool", "#!/bin/sh\nexit 1\n")
+        again = self.run_cron()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(first, registry.read_text(), "second round or missing BMC must not rewrite rows")
+
     def test_cron_runs_ufm_info_on_every_ufm_and_archives_the_snapshots(self):
         result = self.run_cron()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -855,8 +889,10 @@ class UfmCronWorkflowTest(UfmCronCase):
         ha = members["ufm02.example.test.ha"]
         self.assertIn("Server Type:  UFM-HA", ha)
         self.assertIn("Sanity tests completed successfully!", ha)
+        self.assertNotIn("ipmitool lan print", ha)
         for name in UFMS:
             self.assertNotIn("ufm_ha_cluster", members[f"{name}.info"], "no HA command runs per node")
+            self.assertIn("MAC Address             : 02:00:00:00:aa:01", members[f"{name}.info"])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         self.assertTrue(any(call["tool"] == "scp" and call["ip"] == VIP and call["dst"].endswith("/root/monitor/ha/")
                             for call in calls),
@@ -1132,6 +1168,23 @@ class UfmCronFabricModeAndRetentionTest(UfmCronCase):
         done = self.ibdiag_output / record["done"]["name"]
         self.assertIn("result=failed", done.read_text(), "the UFM's failed .done is kept as evidence")
         self.assertEqual(self.ibdiag_archives(), [])
+
+    def test_ibdiagnet_partial_timeout_updates_next_real_run_only(self):
+        self.state["vip"] = {VIP: UFMS["ufm02.example.test"][0]}
+        result = self.run_cron("--category", "ufm_slow", FAKE_IBDIAGNET_RC="124")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual((0, 0), self.counts())
+        state = dict(line.split("=", 1) for line in self.state_file().read_text().splitlines())
+        self.assertEqual(("900", "124", "1200"), (state["last_timeout"], state["last_rc"], state["next_timeout"]))
+        self.assertEqual("ok", self.run_record()["outcome"])
+        again = self.run_cron("--category", "ufm_slow")
+        self.assertEqual(0, again.returncode, again.stdout + again.stderr)
+        receipts = [dict(line.split("=", 1) for line in p.read_text().splitlines() if "=" in line)
+                    for p in self.ibdiag_output.glob("*_ibdiagnet2.done")]
+        self.assertEqual([("0", "1200"), ("124", "900")],
+                         sorted((d["rc"], d["timeout_sec"]) for d in receipts))
+        self.assertEqual(2, len(self.ibdiag_archives()))
+        self.assertIn("next_timeout=900\n", self.state_file().read_text())
 
     def test_a_timed_out_run_with_fresh_output_is_recorded_ok_with_its_notice(self):
         # I-065 8.2 items 1-4: rc 124 with this run's net_dump stays ok; the exact reason goes done ->

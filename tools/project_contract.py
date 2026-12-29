@@ -3094,6 +3094,7 @@ def compute_eth_validation_provenance(
     loc_state, loc_sha = _optional_input_state_and_sha256(location, location_sha256, field="location")
 
     rules_payload = {
+        "validation_rules_version": "v3.1.26-host-port",
         "inventory": {"state": inv_state, "sha256": inv_sha},
         "port_mapping": {"state": pm_state, "sha256": pm_sha},
         "splitter": {"state": sp_state, "sha256": sp_sha},

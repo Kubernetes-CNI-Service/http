@@ -402,6 +402,8 @@
         "test_cases.test_v3125_json_collectors_and_normalizer",
         "test_cases.test_v3125_auto_scheduler_and_ram_auth",
         "test_cases.test_v3125_deflate_bundle_and_incremental_ui",
+        "test_cases.test_v3126_tools_project_output",
+        "test_cases.test_v3126_monitor_page_workflow",
         "test_cases.test_v3125_viewport_sort_filter_export",
         "test_cases.test_v3125_joint_multifreq_workflow"
       ]
@@ -1049,6 +1051,33 @@
     "ztp/tools/ztp_event_timeline.py": "ztp/tools/ztp_event_timeline.py"
   },
   "test_rules": [
+    {
+      "id": "v3126_tools_project_output_direct",
+      "paths": [
+        "tools/project_pointer.py",
+        "tools/helper-info-collect.py",
+        "tools/helper-nv-verify.py",
+        "tools/exec_trace.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "tools/devices_csv.py",
+        "tools/helper-extract-snmac.py",
+        "tools/ufm_rest_snapshot.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/ibdiagnet-analyze-tool/lib/reporting.py",
+        "tools/ibdiagnet-analyze-tool/scripts/check_hca_ooo_sl_mask.py",
+        "tools/ibdiagnet-analyze-tool/scripts/check_ib_link_errors.py",
+        "tools/ibdiagnet-analyze-tool/scripts/parse_ib_partition_config.py",
+        "tools/ibdiagnet-analyze-tool/scripts/parse_ib_smdb.py",
+        "tools/ibdiagnet-analyze-tool/scripts/parse_m_keys.py",
+        "tools/ibdiagnet-analyze-tool/scripts/show_ib_inventory.py"
+      ],
+      "tests": [
+        "test_cases.test_v3126_tools_project_output",
+        "test_cases.test_helper_info_collect_full"
+      ]
+    },
     {
       "id": "deps_table_direct",
       "paths": [
@@ -4036,6 +4065,7 @@
         "monitor/tools/auto_schedule_contract.py"
       ],
       "tests": [
+        "test_cases.test_v3126_monitor_page_workflow",
         "test_cases.test_v3125_viewport_sort_filter_export"
       ]
     },
@@ -4071,6 +4101,33 @@
     }
   ],
   "workflows": [
+    {
+      "id": "v3126_tools_output_project_switch",
+      "members": [
+        "tools/project_pointer.py",
+        "tools/helper-info-collect.py",
+        "tools/helper-nv-verify.py",
+        "tools/exec_trace.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "tools/devices_csv.py",
+        "tools/helper-extract-snmac.py",
+        "tools/ufm_rest_snapshot.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/ibdiagnet-analyze-tool/lib/reporting.py",
+        "tools/ibdiagnet-analyze-tool/scripts/check_hca_ooo_sl_mask.py",
+        "tools/ibdiagnet-analyze-tool/scripts/check_ib_link_errors.py",
+        "tools/ibdiagnet-analyze-tool/scripts/parse_ib_partition_config.py",
+        "tools/ibdiagnet-analyze-tool/scripts/parse_ib_smdb.py",
+        "tools/ibdiagnet-analyze-tool/scripts/parse_m_keys.py",
+        "tools/ibdiagnet-analyze-tool/scripts/show_ib_inventory.py"
+      ],
+      "tests": [
+        "test_cases.test_v3126_tools_project_output",
+        "test_cases.test_helper_info_collect_full"
+      ]
+    },
     {
       "id": "deps_table_to_cron_image_and_code_copies",
       "members": [
@@ -7595,6 +7652,7 @@
         "monitor/tools/auto_schedule_contract.py"
       ],
       "tests": [
+        "test_cases.test_v3126_monitor_page_workflow",
         "test_cases.test_v3125_viewport_sort_filter_export"
       ]
     },
@@ -8469,6 +8527,7 @@
         "test_cases.test_continuous_interval_handoff_workflow",
         "test_cases.test_v3124_monitor_ui_and_switch_status",
         "test_cases.test_v3125_deflate_bundle_and_incremental_ui",
+        "test_cases.test_v3126_monitor_page_workflow",
         "test_cases.test_v3125_viewport_sort_filter_export",
         "test_cases.test_v3125_joint_multifreq_workflow"
       ]

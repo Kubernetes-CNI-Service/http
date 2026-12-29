@@ -3,7 +3,7 @@
 
 Capabilities:
 1. CLI (`tools/cli_args.py`, `allow_abbrev=False`, no `-v/--verbose`, `--help` zero side effect):
-   - `normalize-dir --input-dir <raw_obs_dir> --output-dir <norm_obs_dir> [--json]`
+   - `normalize-dir --input-dir <raw_obs_dir> [--output-dir <norm_obs_dir>] [--json]`
    - `summarize --file <unhealthy_ports.json> [--json]`
 2. Strict HTTP & JSON integrity gates:
    - Rejects duplicate JSON keys, `NaN`/`Infinity`, oversize payloads (`>256 MiB` JSON,
@@ -958,7 +958,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="原始 UFM 可观测性暂存目录路径。 取值格式：已存在的目录路径 DIR。 约束：必传非空路径。",
     )
-    cli_args.add_output_dir_arg(p_norm, required=True)
+    cli_args.add_output_dir_arg(p_norm, help_extra="默认写入 tools/project-files/99-output-info/ufm-obs-<时间>/。")
     cli_args.add_json_arg(p_norm)
 
     p_sum = sub.add_parser(
@@ -986,6 +986,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         pass
     try:
         if args.subcommand == "normalize-dir":
+            if not args.output_dir:
+                from project_pointer import tools_output_directory
+                root = tools_output_directory(REPO_ROOT, "99-output-info")
+                if not Path(args.input_dir).is_dir():
+                    raise FileNotFoundError(f"raw UFM obs directory does not exist: {args.input_dir}")
+                root.mkdir(mode=0o700, exist_ok=True)
+                args.output_dir = root / datetime.now().strftime("ufm-obs-%Y%m%d-%H%M%S-%f")
             manifest = normalize_obs_dir(args.input_dir, args.output_dir)
             if args.json:
                 sys.stdout.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")

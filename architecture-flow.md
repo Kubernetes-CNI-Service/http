@@ -346,6 +346,7 @@ flowchart TB
 1. **三网与 UFM 统一快速采集（产出 `99-output-monitor/`）**
    - [`monitor/collector-cron.py`](docs/scripts/monitor/collector-cron.md)（以及以太网兼容转发壳 [`ethernet/monitor/cron.sh`](docs/scripts/ethernet/monitor/cron.md)）：统一调度 ETH / SPX / AIR、IB、NVLink 交换机与 UFM 节点并发采集（支持 `--scope`、`--device-type`、`--devices` 单台/局部重采）。
    - **`COL-ID-GUARD` 三级身份守卫**：采集包落盘合入前严格比对实机 `eth0` MAC、硬件 `SN` 与主机名，一旦发现张冠李戴立即打标隔离并输出 `[ETH0-MAC-MISMATCH]`、`[SN-MISMATCH]` 或 `[HOSTNAME-MISMATCH]`，严禁脏快照污染正常设备状态；后台 `nohup` 采集前二次复核 UFM VIP 角色。
+   - **IB 采集与接口表**　[采集器](docs/scripts/monitor/collector-cron.md) 并行启动 UFM 和交换机，ibdiagnet 依据上轮结果调整 15 至 60 分钟上限。UFM 节点身份核验和归档成功后才增量登记接口到活动项目。ETH 核线按来源排除重复 MAC，IB 保留独立 GUID 校验。页面只读报告，Down 中明确缺测的行单独显示 NO DATA。
    - **UFM 全量观测快照（`ufm_rest_snapshot.py`）**：同步归档 UFM 6 类 REST API 资源、主备 Telemetry CSV 快照及关键运行日志至 `99-output-monitor/infiniband/{ufm-info,ufm-ibdiagnet}/`。
 2. **分网后处理、LLDP / ibdiagnet 拓扑核线与状态聚合**
    - 采集完成后自动触发 `{ethernet,infiniband,nvlink}/monitor/post-collect.py`，调用 `tools/lldp-analyze-tool`（结合 `99-output-p2p/`、`04-device-aliases.csv` 与 `04-host-interfaces.csv`）及 `tools/ibdiagnet-analyze-tool`（结合 `*-cvt.xlsx`）产出 22 列（`分类` + 21 列）全文本拓扑核线 `.xlsx` / `.json` 报告与 `Fix_Group` / `Suggested_Action` 修复建议。

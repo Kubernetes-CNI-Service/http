@@ -198,6 +198,20 @@ def _stage_collector_sandbox(base: Path) -> tuple[Path, Path]:
         "target = next((a for a in args if '@' in a and not a.startswith('-')), '')\n"
         "host = target.split('@', 1)[1] if '@' in target else ''\n"
         "cmd = args[-1] if args else ''\n"
+        "gate = os.environ.get('FAKE_IB_LAUNCH_GATE')\n"
+        "if gate and 'nohup bash monitor/' in cmd:\n"
+        "    import pathlib, time\n"
+        "    root = pathlib.Path(gate)\n"
+        "    job = cmd.split('nohup bash monitor/', 1)[1].split()[0]\n"
+        "    (root / job.replace('/', '-')).touch()\n"
+        "    if job in ('ufm-info.sh', 'sw-info.sh'):\n"
+        "        peer = 'sw-info.sh' if job == 'ufm-info.sh' else 'ufm-ibdiagnet.sh'\n"
+        "        deadline = time.monotonic() + 8\n"
+        "        while not (root / peer).exists():\n"
+        "            if time.monotonic() >= deadline:\n"
+        "                (root / 'serial-launch').touch(); sys.exit(1)\n"
+        "            time.sleep(0.02)\n"
+        "        (root / (job + '.overlap')).touch()\n"
         "p = os.environ.get('FAKE_SSH_CALLS')\n"
         "if p:\n    open(p, 'a', encoding='utf-8').write(json.dumps({'host': host, 'cmd': cmd, 'argv': args}) + '\\n')\n"
         "fail_hosts = set(filter(None, os.environ.get('FAKE_SSH_DOWN', '').split(',')))\n"
@@ -309,6 +323,78 @@ class CollectorCliAndRetrieveTimingTests(unittest.TestCase):
         self.assertEqual(1020, mod.DEFAULT_UFM_IBDIAG_WAIT)
         self.assertEqual(8, mod.RETAIN_DAYS)
 
+    def test_ufm_snapshot_physical_ports_vip_and_exact_bmc(self):
+        mod = _load_module("v26_ufm_facts", COLLECTOR_PY)
+        text = """Device: ufm01
+Serial: ABC123
+Collect Time: 2026-12-22 09:19:00
+# Execute Command: ip -br link
+##################
+lo UNKNOWN 00:00:00:00:00:00
+eno8303 UP 02:00:00:00:00:01
+eno8403 DOWN 02:00:00:00:00:02
+eno12399np0 DOWN 02:00:00:00:00:03
+eno12409np1 DOWN 02:00:00:00:00:04
+idrac UP 02:00:00:00:00:05
+ib0 UP 02:02:02:02:02:02:02:02:02:02:02:02:02:02:02:02:02:02:02:01
+bond0 UP 02:00:00:00:00:07
+docker0 UP 02:00:00:00:00:08
+eno8303.17@eno8303 UP 02:00:00:00:00:01
+# Execute Command: ip -br addr
+##################
+eno8303 UP 192.0.2.41/24 192.0.2.40/24 fe80::1/64
+# Execute Command: ipmitool lan print 1 | grep -E ...
+##################
+Default Gateway MAC     : 02:00:00:00:00:09
+"""
+        def facts(snapshot):
+            return {r["interface"]: r for r in mod.ufm_interface_facts(snapshot, "192.0.2.40")}
+        ports = facts(text)
+        self.assertEqual(set(ports), {"eno8303", "eno8403", "eno12399np0", "eno12409np1"})
+        self.assertEqual(ports["eno8303"]["ip"], "192.0.2.41")
+        self.assertEqual(ports["eno8403"]["mac"], "02:00:00:00:00:02")
+        self.assertEqual(ports["eno8303"]["sn"], "ABC123")
+        self.assertIn("2026-12-22T09:19:00", ports["eno8303"]["timestamp"])
+        ports = facts(text + "MAC Address             : 02:00:00:00:00:10\n")
+        self.assertEqual(ports["mgmt"]["mac"], "02:00:00:00:00:10")
+        self.assertEqual(len(ports), 5)
+
+    def test_ufm_adaptive_timeout_state_and_polling(self):
+        mod = _load_module("v26_ib_cron_timing", COLLECTOR_PY)
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / ".ibdiagnet-state"
+            state.write_text("failures=0\nsince_probe=0\n", encoding="utf-8")
+            def plan():
+                runner = mod.CollectorRun(mod.ParsedCollectorArgs(network_override="infiniband"))
+                runner.ufm_ibdiag_state_path = str(state)
+                runner.configure_ibdiag_timing()
+                return runner
+
+            def record(rc, duration, outcome="ok", kind="ibdiagnet"):
+                run = plan()
+                run.ufm_ibdiag_rc = rc
+                run.ufm_ibdiag_duration = duration
+                run.ufm_ibdiag_outcome = outcome
+                run.ufm_ibdiag_kind = kind
+                run.ufm_ibdiag_record()
+                nxt = plan()
+                return (nxt.ufm_ibdiag_timeout, nxt.ufm_ibdiag_first_wait, nxt.ufm_ibdiag_wait)
+
+            first = plan()
+            self.assertEqual((900, 300, 30, 1020), (first.ufm_ibdiag_timeout, first.ufm_ibdiag_first_wait,
+                                                     first.ufm_ibdiag_poll, first.ufm_ibdiag_wait))
+            self.assertEqual((900, 102, 1020), record(0, 127))
+            self.assertEqual((1200, 102, 1320), record(124, 900))
+            self.assertEqual((1200, 102, 1320), record(None, None, "failed"))  # SSH
+            self.assertEqual((1200, 102, 1320), record(0, 8, kind="iblinkinfo"))
+            self.assertEqual((1560, 300, 1680), record(0, 1020))
+            self.assertEqual((1860, 300, 1980), record(137, 1590, "failed"))
+            self.assertEqual((1860, 300, 1980), record(1, 9))
+            state.write_text("failures=0\nsince_probe=0\nnext_timeout=3540\n", encoding="utf-8")
+            self.assertEqual((3600, 300, 3720), record(124, 3540, "failed"))
+            self.assertEqual((3600, 300, 3720), record(0, 2840))
+            self.assertEqual((900, 60, 1020), record(0, 15))
+
     def test_six_way_collection_15_10_polling_ufm_ibdiag_300_30_and_p10_subset_sync_guard(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3122-coll-run-") as td:
             base = Path(td).resolve()
@@ -399,9 +485,13 @@ class CollectorCliAndRetrieveTimingTests(unittest.TestCase):
             sleep_log.unlink(missing_ok=True)
             r_ib_sub = subprocess.run(
                 ["/bin/bash", str(root / "infiniband/monitor/cron.sh"), "--devices", "ib-sw01,ufm01"],
-                cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
+                cwd=root, env={**env, "FAKE_IB_LAUNCH_GATE": str(base)},
+                capture_output=True, text=True, timeout=60, check=False,
             )
             self.assertEqual(0, r_ib_sub.returncode, r_ib_sub.stdout + r_ib_sub.stderr)
+            self.assertFalse((base / "serial-launch").exists(), r_ib_sub.stdout)
+            for marker in ("sw-info.sh.overlap", "ufm-info.sh.overlap", "ufm-ibdiagnet.sh", "sw-link.sh"):
+                self.assertTrue((base / marker).exists(), (marker, r_ib_sub.stdout))
             self.assertFalse(sync_log.exists(), "P10: --devices subset must NEVER trigger issue-tracker-sync.py")
             # Verify UFM ibdiagnet used 300s initial wait while IB switches used 15s!
             sleeps = sleep_log.read_text(encoding="utf-8").splitlines()

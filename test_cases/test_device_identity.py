@@ -104,6 +104,22 @@ class ShortNameTests(unittest.TestCase):
 
 
 class MacTests(unittest.TestCase):
+    def test_host_mac_exclusions_are_source_scoped_and_keep_all_physical_lines(self):
+        conflicts = DI.duplicate_host_mac_warnings([
+            ("BCM", "02-AA-00-00-00-01", "gpu01", "rf0", 2),
+            ("manual", "02:aa:00:00:00:01", "gpu03", "eth0", 3),
+            ("bcm", "02:aa:00:00:00:01", "gpu02", "rf0", 5),
+            ("bcm", "02aa.0000.0001", "gpu04", "eth0", 6),
+            ("ufm", "", "gpu01", "mlx5_0", 7),
+            ("ufm", "", "gpu02", "mlx5_0", 8),
+        ])
+        self.assertEqual({("bcm", "02:aa:00:00:00:01")}, set(conflicts))
+        msg = conflicts[("bcm", "02:aa:00:00:00:01")]
+        for token in ("source=bcm", "02:aa:00:00:00:01", "gpu01:rf0", "gpu02:rf0",
+                      "gpu04:eth0", "line 2", "line 5", "line 6"):
+            self.assertIn(token, msg)
+        self.assertNotIn("gpu03", msg)
+
     def test_fixture_spellings(self):
         rows = fixture_rows()
         kinds = {expected if expected in ("MISSING", "INVALID") else "VALUE" for _, expected in rows}

@@ -331,9 +331,9 @@ class MonitorC4ParserContracts(unittest.TestCase):
                                   collection_error="PUBLIC collection evidence")
                     check_badge(device, "h-miss", "NOT OK")
 
-        for raw, css, label in (("ok", "h-ok", "OK"), ("warning", "h-warn", "WARNING"),
-                                ("error", "h-err", "ERROR"), ("unknown", "h-unk", "UNKNOWN"),
-                                ("", "h-unk", "N/A"), ("missing", "h-miss", "MISSING")):
+        for raw, css, label in (("ok", "h-ok", "OK"), ("warning", "h-warn", "NOT OK"),
+                                ("error", "h-err", "NOT OK"), ("unknown", "h-unk", "NOT OK"),
+                                ("", "h-unk", "NOT OK"), ("missing", "h-miss", "NOT OK")):
             with self.subTest(kind="UFM", raw=raw):
                 device = self.page.make_missing_switch("public-ufm.example.test", "UFM")
                 device.update(device_kind="ufm", health=raw)

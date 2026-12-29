@@ -638,7 +638,8 @@ def parse_args(argv=None):
             if tok in {"-v", "--verbose"}:
                 parser.exit(2, f"{parser.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     parser.add_argument("input", type=Path, help="normalized LLDP JSON payload")
-    parser.add_argument("output", type=Path, help="output XLSX workbook")
+    parser.add_argument("output", nargs="?", type=Path,
+                        help="output workbook (default: tools/project-files/99-output-p2p/<input>-report.xlsx)")
     return parser.parse_args(argv)
 
 
@@ -646,6 +647,10 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         payload = json.loads(args.input.read_text(encoding="utf-8"))
+        if args.output is None:
+            from tools.project_pointer import tools_output_directory
+            args.output = tools_output_directory(REPO_ROOT, "99-output-p2p") / f"{args.input.stem}-report.xlsx"
+            payload["metadata"]["output"] = str(args.output)
         build(payload, args.output)
         return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:

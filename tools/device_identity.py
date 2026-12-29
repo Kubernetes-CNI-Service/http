@@ -208,6 +208,25 @@ def normalize_mac(value: str) -> str:
     return ":".join(digits[index:index + 2] for index in range(0, 12, 2))
 
 
+def duplicate_host_mac_warnings(
+    rows: Iterable[tuple[str, str, str, str, int]],
+) -> dict[tuple[str, str], str]:
+    """Group validated host MAC observations by source. Never elect a first owner."""
+    locations: dict[tuple[str, str], list[str]] = {}
+    for source, mac, host, interface, line in rows:
+        normalized = normalize_mac(mac)
+        if normalized:
+            key = (source.strip().casefold(), normalized)
+            locations.setdefault(key, []).append(f"{host}:{interface} (line {line})")
+    return {
+        (source, mac): (
+            f"[duplicate_host_mac] source={source} MAC={mac} excluded from Loose Matching: "
+            + ", ".join(owners)
+        )
+        for (source, mac), owners in locations.items() if len(owners) > 1
+    }
+
+
 def eth1_follows_eth0(eth0: str, eth1: str) -> Optional[bool]:
     """True when eth1 is eth0 + 1 (carries included), False when it is not, None when either is missing."""
     first, second = normalize_mac(eth0), normalize_mac(eth1)

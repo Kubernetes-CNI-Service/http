@@ -1271,6 +1271,10 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
             )
             base_dig, base_av, _ = dbs.compute_link_dependency_digest(**base_kw)  # type: ignore[arg-type]
             self.assertFalse(base_av)
+            # A warm section can contain rendered cells as well as raw port data.
+            with mock.patch.object(dbs, "LINK_RENDER_VERSION", dbs.LINK_RENDER_VERSION + 1):
+                updated_html, _, _ = dbs.compute_link_dependency_digest(**base_kw)  # type: ignore[arg-type]
+            self.assertNotEqual(base_dig, updated_html)
             for mut_name, mut_override in (
                 ("empty_plan_avail_true", {"planned_port_map": {}}),
                 ("active_plan", {"planned_port_map": {"ib-spine01": {"sw1p1"}}}),
@@ -1313,8 +1317,8 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
             _write_tar_gz(out_mon / "infiniband/ib-info/20261227-0900.tar.gz", {"ib-leaf01.info": ok_info.replace("ETH", "IB")})
             (out_mon / "ethernet/spx-link/20261225-0100.csv").unlink()
             (out_mon / "infiniband/ib-link/20261225-0100.csv").unlink()
-            # Production `mgmt-leaf001` has a DOWN SPX link port -> Problem (verdict=2, is_good=0);
-            # `ib-leaf01` has 0 link ports -> Unverified (verdict=3, is_good=0);
+            # Production `mgmt-leaf001` has a DOWN SPX link port. Device columns remain OK.
+            # `ib-leaf01` has no link ports but a complete device sample.
             # `nvlsw-r01rack01-sw01` is MISSING -> Unverified (verdict=3, is_good=0);
             # `air-leaf01` & `oob-good01` are ordinary non-link Good switches -> Good (verdict=0, is_good=1)!
             (out_mon / "ethernet/spx-link/20261227-0900.csv").write_text(
@@ -1333,14 +1337,15 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
                 by_env_host[(at.get("data-env", ""), at.get("data-hostname", ""))] = at
 
             self.assertEqual(("0", "1"), (by_env_host[("air", "air-leaf01")]["data-verdict"], by_env_host[("air", "air-leaf01")]["data-is-good"]))
-            self.assertEqual(("2", "0"), (by_env_host[("production", "mgmt-leaf001")]["data-verdict"], by_env_host[("production", "mgmt-leaf001")]["data-is-good"]))
+            self.assertEqual(("0", "1"), (by_env_host[("production", "mgmt-leaf001")]["data-verdict"], by_env_host[("production", "mgmt-leaf001")]["data-is-good"]))
             self.assertEqual(("0", "1"), (by_env_host[("production", "oob-good01")]["data-verdict"], by_env_host[("production", "oob-good01")]["data-is-good"]))
-            self.assertEqual(("3", "0"), (by_env_host[("production", "ib-leaf01")]["data-verdict"], by_env_host[("production", "ib-leaf01")]["data-is-good"]))
+            self.assertEqual(("0", "1"), (by_env_host[("production", "ib-leaf01")]["data-verdict"], by_env_host[("production", "ib-leaf01")]["data-is-good"]))
             self.assertEqual(("3", "0"), (by_env_host[("production", "nvlsw-r01rack01-sw01")]["data-verdict"], by_env_host[("production", "nvlsw-r01rack01-sw01")]["data-is-good"]))
 
             # Also verify dual-environment same-hostname (`dup-sw01` in both `air` and `production`) keeps independent DeviceRollup verdicts:
             sw_air = dict(staged_page.parse_info_file("dup-sw01", ok_info, family="ETH"), sw_type="ETH", csv_type="air", environment="air", template="oob-leaf")
             sw_prod = dict(staged_page.parse_info_file("dup-sw01", ok_info, family="ETH"), sw_type="ETH", csv_type="eth_spx", environment="production", template="spx-leaf")
+            sw_prod["ntp_sync"] = False  # Only the production device has a column warning.
             dup_ldr = hc.rollup_device_health(
                 hostname="dup-sw01", disposition="ok", dev_qual_bits=0, link_applicable=True,
                 online=True, raw_health="OK", measured_ports=4, problem_ports=1, warning_ports=0, good_up_ports=3,
@@ -1359,7 +1364,7 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
             dual_trs = [dict(re.findall(r'([a-z-]+)="([^"]*)"', a)) for a in re.findall(r'<tr class="lst-row[^"]*" ([^>]+)>', re.search(r'<tbody id="lst-body">(.*?)</tbody>', dual_html, re.S).group(1))]
             dual_map = {(d["data-env"], d["data-hostname"]): d for d in dual_trs}
             self.assertEqual(("0", "1"), (dual_map[("air", "dup-sw01")]["data-verdict"], dual_map[("air", "dup-sw01")]["data-is-good"]))
-            self.assertEqual(("2", "0"), (dual_map[("production", "dup-sw01")]["data-verdict"], dual_map[("production", "dup-sw01")]["data-is-good"]))
+            self.assertEqual(("1", "0"), (dual_map[("production", "dup-sw01")]["data-verdict"], dual_map[("production", "dup-sw01")]["data-is-good"]))
 
     def test_r26_11_and_r26_01_transceiver_pn_fw_end_to_end_907_switch_static_td_budget_and_xlsx_ranges(self) -> None:
         """Verify R26-11 (PN/FW parsing, breakout mapping, CMIS exclusion, legacy status JSON backfill, cache digest),

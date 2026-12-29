@@ -1389,7 +1389,8 @@ class WT3D2TopologyStitchingAndLocationSortTests(unittest.TestCase):
             self.assertEqual(len(unsorted_rows), loaded_new["counts"]["Down"])
             val_new = self.page.load_topology_validation(Path(tmp_new), "ethernet", scope="all")
             panel_new = self.page.render_topology_panel(val_new, "etop", "Ethernet")
-            self.assertIn("Loose Match (1)", panel_new)
+            self.assertIn("Loose Match 1", panel_new)
+            self.assertNotIn("toggleTopologyChip", panel_new)
             dom_new = _TableHTMLParser()
             dom_new.feed(panel_new)
             prod_loose = [s for s in dom_new.sections if s["environment"] == "production" and s["category"] == "loose_matching"][0]

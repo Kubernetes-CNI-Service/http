@@ -2259,7 +2259,16 @@ function scheduleManualZtpPoll(delay) {
 const _initializedPanels = new Set();
 
 // -- Tab switching --
+// Virtual rows are unmounted on tab changes. Remember the viewport before hiding its panel.
+const panelScroll = new Map();
+function panelScroller(tab) {
+  return document.querySelector('#panel-' + tab + ' .link-wrap, #panel-' + tab + ' .topo-table-wrap, #panel-' + tab + ' #list-view');
+}
+
 function switchTab(name, persist = true) {
+  const prior = activeTabName();
+  const old = panelScroller(prior);
+  if (prior !== name && old) panelScroll.set(prior, [old.scrollTop, old.scrollLeft]);
   document.querySelectorAll('.tab').forEach((b, i) =>
     b.classList.toggle('active', TAB_NAMES[i] === name));
   document.querySelectorAll('.panel').forEach(p =>
@@ -2273,6 +2282,12 @@ function switchTab(name, persist = true) {
   ensurePanelReady(name);
   if (typeof _remountActivePanelTable === 'function') {
     _remountActivePanelTable(name);
+    const wrap = panelScroller(name);
+    if (prior !== name && wrap && panelScroll.has(name)) {
+      const [top, left] = panelScroll.get(name);
+      wrap.scrollTop = top;
+      wrap.scrollLeft = left;
+    }
   }
   if (typeof RefreshCoordinator !== 'undefined' && typeof RefreshCoordinator.ensureActiveTabHydrated === 'function') {
     RefreshCoordinator.ensureActiveTabHydrated().then(ok => {
@@ -2285,6 +2300,7 @@ function switchTab(name, persist = true) {
     storageSet(ACTIVE_TAB_KEY, name);
     window.history.replaceState(
       null, '', window.location.pathname + window.location.search + '#' + name
+        + (name === 'eth' ? switchHashSuffix() : name === 'ztp' ? ztpHashSuffix() : '')
     );
   }
   scheduleAutoRefresh();
@@ -2294,6 +2310,11 @@ function switchTab(name, persist = true) {
 const ZTP_HASH_KEYS = __TPL_ZTP_HASH_KEYS__;
 const ZTP_FILTER_STATUSES = __TPL_ZTP_FILTER_STATUSES__;
 let ztpStatusTags = [];
+let ztpShowGood = false;
+function toggleZtpGood() {
+  ztpShowGood = !ztpShowGood;
+  filterZtpStatus();
+}
 
 function ztpStatusButton(tag) {
   const [scope, status] = String(tag).split('|');
@@ -2305,8 +2326,16 @@ function filterZtpStatus() {
   const q = (document.getElementById('ztp-search')?.value || '').trim().toLowerCase();
   const searchHit = row => !q || (row.dataset.search || '').includes(q);
   let visible = 0;
-  document.querySelectorAll('#panel-ztp .ztp-row').forEach(row => {
-    const show = searchHit(row) && (!ztpStatusTags.length || ztpStatusTags.some(tag => {
+  const rows = Array.from(document.querySelectorAll('#panel-ztp .ztp-row'));
+  const good = rows.filter(row => row.dataset.overall === 'success' && searchHit(row)).length;
+  const toggle = document.getElementById('ztp-show-good-btn');
+  if (toggle) {
+    toggle.hidden = !good || !!ztpStatusTags.length;
+    toggle.setAttribute('aria-pressed', String(ztpShowGood));
+    toggle.textContent = `${ztpShowGood ? 'Hide' : 'Show'} Good (${good})`;
+  }
+  rows.forEach(row => {
+    const show = searchHit(row) && (!ztpStatusTags.length ? (ztpShowGood || row.dataset.overall !== 'success') : ztpStatusTags.some(tag => {
       const [scope, status] = tag.split('|');
       return (row.dataset.environment === scope || row.dataset.group === scope)
         && row.dataset.overall === status;
@@ -2617,28 +2646,6 @@ function resetTopologyFilters(prefix) {
   filterTopology(prefix);
 }
 
-function toggleTopologyChip(prefix, categorySlug, button) {
-  if (typeof _toggleTopologyChipV25 === 'function' && _toggleTopologyChipV25(prefix, categorySlug, button)) {
-    return;
-  }
-  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
-  if (!panel) return;
-  const next = button?.getAttribute('aria-pressed') !== 'true';
-  if (button) {
-    button.setAttribute('aria-pressed', next ? 'true' : 'false');
-    button.classList.toggle('showing', next);
-  }
-  panel.querySelectorAll(`tr.lst-cat[data-category="${categorySlug}"]`).forEach(catTr => {
-    catTr.classList.toggle('collapsed', !next);
-    catTr.setAttribute('aria-expanded', next ? 'true' : 'false');
-  });
-  panel.querySelectorAll(`tr.topo-row[data-category="${categorySlug}"]`).forEach(row => {
-    row.classList.toggle('cat-hidden', !next);
-  });
-  filterTopology(prefix);
-}
-if (typeof window !== 'undefined') window.toggleTopologyChip = toggleTopologyChip;
-
 function toggleTopologyCategory(catRow) {
   if (!catRow) return;
   const panel = catRow.closest('.panel');
@@ -2659,6 +2666,8 @@ function toggleTopologyCategory(catRow) {
 if (typeof window !== 'undefined') window.toggleTopologyCategory = toggleTopologyCategory;
 
 function filterTopology(prefix) {
+  const wrap = document.getElementById('panel-' + prefix.split('-')[0])?.querySelector?.('.topo-table-wrap');
+  if (wrap) wrap.scrollTop = 0;
   if (typeof _filterTopologyWithBundleV25 === 'function' && _filterTopologyWithBundleV25(prefix)) {
     return;
   }
@@ -2822,13 +2831,25 @@ const SWITCH_RECLASS_META = __SWITCH_RECLASS_META__;
 const SWITCH_COLS_KEY_PREFIX = 'network-monitor:switch-cols:';
 const SWITCH_MANUAL_RECLASS_KEY = 'network-monitor:manual-reclass:'
   + (typeof MANUAL_ZTP_INTENTS_KEY === 'string' ? MANUAL_ZTP_INTENTS_KEY.slice(27) : '');
-let switchState = {view: 'pie', q: '', pie: '', btn: {}, showGood: false};
+const SWITCH_CHECKS = [
+  ['access', 'Access Check', 'NO DATA or Offline in the current collection'],
+  ['health', 'Health Check', 'Online switches with Health other than OK'],
+  ['upgrade', 'Upgrade Check', 'At least one component needs an upgrade'],
+  ['config', 'Config Check', 'NTP, Interfaces, BGP, HA or ASIC LID alerts'],
+  ['good', 'All Good', 'Online with no alerts in any device column'],
+];
+let switchState = {view: 'pie', q: '', pie: '', btn: {}};
 
 let _switchShadowBody = null;
 let _switchShadowUnsupported = false;
 let _switchMasterByIdx = new Map();
 let _switchScrollBound = false;
 let _switchSyncingScroll = false;
+
+// Only format temperature cells and their sensor titles. Keep the underlying sort and export values.
+function displayTemperature(text) {
+  return String(text ?? '').replace(/(^|[\s/])([+-]?\d+(?:\.\d+)?)C\b/g, '$1$2\u00b0C');
+}
 
 function _swEsc(val) {
   return String(val ?? '')
@@ -2965,6 +2986,7 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
   const seenHostOcc = new Map();
 
   rawRows.forEach((vals, rowOrder) => {
+    const facts = bObj.row_facts?.[rowOrder] || {};
     const catFull = cellAt(vals, 'Category', 'Production / Ethernet / OOB / Border');
     const hn = cellAt(vals, 'Hostname', '-').trim();
     const hKey = hn.toLowerCase();
@@ -2996,37 +3018,43 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
       }
       group = `${env}-${family}`;
       catLabel = parts.slice(2).join(' / ').trim() || 'Default';
-      cat = _resolveSwCatSlug(family, group, catLabel, pieCatMap);
+      cat = facts.category || _resolveSwCatSlug(family, group, catLabel, pieCatMap);
     }
 
     const collTxt = cellAt(vals, 'Collection', '-');
     const healthTxt = cellAt(vals, 'Health', '-');
-    const avail = collTxt.startsWith('Offline')
-      ? 'Offline'
-      : ((collTxt.includes('(MISSING:') || rec?.disposition === 'due_but_missing') ? 'MISSING' : 'Online');
-    const bucket = rec?.bucket || (avail !== 'Online' ? 'offline' : (healthTxt.toUpperCase() === 'OK' ? 'ok' : 'notok'));
-    const verdict = rec ? rec.verdict : (avail === 'MISSING' ? 3 : (bucket !== 'ok' ? 2 : 0));
+    const avail = collTxt.startsWith('Offline') || facts.availability === 'Offline' ? 'Offline'
+      : (collTxt.includes('(MISSING:') || ['MISSING', 'Never Collected'].includes(facts.availability)
+        || rec?.disposition === 'due_but_missing') ? 'MISSING' : 'Online';
+    // Pie segments use the three collection/health keys. Attention uses the independent rollup.
+    const bucket = facts.bucket || (SWITCH_BUCKETS.includes(rec?.bucket) ? rec.bucket : null) || (avail !== 'Online' ? 'offline' : (healthTxt.toUpperCase() === 'OK' ? 'ok' : 'notok'));
+    const verdict = facts.alerts ? Math.max(0, ...Object.values(facts.alerts))
+      : rec ? rec.verdict : (avail === 'MISSING' ? 3 : (bucket !== 'ok' ? 2 : 0));
     const disposition = rec?.disposition || (avail === 'MISSING' ? 'due_but_missing' : 'ok');
-    const isGood = rec ? rec.isGood : (verdict === 0 ? 1 : 0);
-    const isUpgrade = rec?.priorityRule === 'VERSION_DIFF';
-    const problem = isUpgrade || bucket !== 'ok';
+    const isGood = facts.alerts || !rec ? Number(verdict === 0) : rec.isGood;
+    const isUpgrade = facts.comparison ? facts.comparison.diff.length > 0 : rec?.priorityRule === 'VERSION_DIFF';
+    const problem = !isGood;
+    const configCheck = avail === 'Online' && bucket !== 'offline' &&
+      SWITCH_FAMILY_COLUMNS[family].some(c => c.config_check && facts.alerts?.[c.key]);
 
     if (!envMap.has(env)) {
       envMap.set(env, { env, envLabel, groups: new Map(), uncounted: [] });
     }
     const envEntry = envMap.get(env);
     const item = {
-      vals, rowOrder, hn, avail, bucket, verdict, disposition, isGood, isUpgrade, problem,
+      vals, facts, rowOrder, hn, avail, bucket, verdict, disposition, isGood, isUpgrade, problem, configCheck,
       env, family, famLabel, group, cat, catLabel, isUncounted,
     };
     if (isUncounted) {
       envEntry.uncounted.push(item);
     } else {
       if (!envEntry.groups.has(group)) {
-        envEntry.groups.set(group, { group, env, envLabel, family, famLabel, cats: new Map(), count: 0, notokCnt: 0, offlineCnt: 0, upgCnt: 0 });
+        envEntry.groups.set(group, { group, env, envLabel, family, famLabel, cats: new Map(), count: 0, hasAlerts: false, configCnt: 0, notokCnt: 0, offlineCnt: 0, upgCnt: 0 });
       }
       const gEntry = envEntry.groups.get(group);
       gEntry.count += 1;
+      if (problem) gEntry.hasAlerts = true;
+      if (configCheck) gEntry.configCnt++;
       if (bucket === 'notok') gEntry.notokCnt += 1;
       if (bucket === 'offline') gEntry.offlineCnt += 1;
       if (isUpgrade) gEntry.upgCnt += 1;
@@ -3050,26 +3078,95 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
       attrs += ` data-reclass-eligible="1" data-orig-env="${_swEsc(em.env || item.env)}" data-orig-family="${_swEsc(em.family || 'eth')}"`;
     }
     attrs += ` data-bucket="${_swEsc(item.bucket)}" data-verdict="${item.verdict}" data-disposition="${_swEsc(item.disposition)}"`;
-    attrs += ` data-is-good="${item.isGood}" data-diff="${item.isUpgrade ? 'sw' : ''}" data-upgrade="${item.isUpgrade ? 1 : 0}" data-problem="${item.problem ? 1 : 0}" data-order="${item.rowOrder}"`;
+    attrs += ` data-is-good="${item.isGood}" data-diff="${_swEsc(item.facts.comparison?.diff.join(' ') ?? (item.isUpgrade ? 'sw' : ''))}" data-upgrade="${item.isUpgrade ? 1 : 0}" data-problem="${item.problem ? 1 : 0}" data-config-check="${item.configCheck ? 1 : 0}" data-order="${item.rowOrder}"`;
 
     const hnCls = item.problem ? ' hn-problem' : '';
+    const labels = specs.filter(c => item.facts.alerts?.[c.key]).map(c => c.label).join(', ');
+    const hnTitle = labels ? ` title="${_swEsc(labels)}"` : '';
     const snTxt = _swEsc(cellAt(item.vals, 'SN', '-'));
     const upTxt = _swEsc(cellAt(item.vals, 'Uptime', '-'));
     const healthRaw = cellAt(item.vals, 'Health', '-');
-    const hBadgeCls = item.avail === 'Offline' ? 'h-miss h-offline' : (item.avail === 'MISSING' ? 'h-miss' : (healthRaw.toUpperCase() === 'OK' ? 'h-ok' : 'h-err'));
+    // Hostname summarizes health and upgrades independently of the active list filter.
+    const healthOK = item.avail === 'Online' && healthRaw.trim().toUpperCase() === 'OK'
+      && item.bucket !== 'notok' && !item.facts.alerts?.health;
+    const hnStatus = item.avail !== 'Online' ? 'unverified'
+      : !healthOK ? 'problem' : item.isUpgrade ? 'warning' : 'good';
+    attrs += ` data-hn-status="${hnStatus}"`;
+    const hBadgeCls = item.avail === 'Offline' ? 'h-miss h-offline'
+      : item.avail === 'MISSING' ? 'h-miss' : healthOK ? 'h-ok' : 'h-err';
     const collRaw = cellAt(item.vals, 'Collection', '-');
     const cCls = collRaw.startsWith('OK') ? 'collect-ok' : (collRaw.startsWith('Not Started') ? 'collect-pending' : 'collect-fail');
-    const upgHtml = item.isUpgrade ? '<span class="upg-tag upg-warn">SW</span>' : '<span class="upg-tag upg-ok">OK</span>';
+    const f = item.facts;
+    const comp = f.comparison;
+    const diffs = comp?.diff || (item.isUpgrade ? ['sw'] : []);
+    const text = key => cellAt(item.vals, key);
+    const span = (cls, val, tip = '') => `<span class="${_swEsc(cls)}" title="${_swEsc(tip)}">${_swEsc(String(val))}</span>`;
+    const tags = diffs.map(k => k.toUpperCase()).concat((comp?.unknown || []).map(k => k.toUpperCase() + ' Unknown'));
+    if (comp?.missing && Object.keys(comp.targets || {}).length) tags.push('Unknown');
+    const upgHtml = tags.length ? tags.map(t => span('upg-tag upg-warn', t)).join(' ')
+      : (Object.values(comp?.states || {}).includes('same') ? span('upg-tag upg-ok', 'NA') : '-');
+    const healthTip = item.avail !== 'Online' ? 'No current health reading: ' + collRaw
+      : [f.health || healthRaw, f.reason].filter(Boolean).join(' | ');
+    const badge = span('h-badge ' + hBadgeCls, healthOK ? 'OK' : 'NOT OK', healthTip);
+    const version = (key, value) => {
+      if (!value || value === '-') return '-';
+      if (diffs.includes(key)) return span('ver-diff', value, 'Target: ' + (comp?.targets?.[key] || '-'));
+      if (comp?.states?.[key] === 'same') return span('ver-ok', value);
+      if (comp?.states?.[key] === 'unknown') return span('ver-unknown', value);
+      return _swEsc(value);
+    };
+    const slots = (key, values, fallback) => {
+      if (!values?.length) return `<td class="lst-num">${_swEsc(fallback || '-')}</td>`;
+      const full = values.map(v => v.name + ': ' + v.actual);
+      const diverged = key === 'erot' && f.erot_diverged;
+      const label = diverged ? `Diverged (${values.length})` : fallback || values.map(v => v.actual).join(' / ');
+      const detail = full.map(v => `<div class="cpld-slot">${_swEsc(v)}</div>`).join('');
+      return `<td class="lst-num" data-cpld-full="${_swEsc(full.join('\n'))}"><button type="button" class="cpld-toggle ${key}-toggle" onclick="toggleCpldDetail(this)">${diverged ? span("i-warn", label) : version(key, label)} &#9662;</button>` +
+        `<div ${diverged ? "" : "hidden"} class="cpld-detail ${key}-detail">${detail}<button type="button" class="cpld-copy" onclick="copyCpld(this)">Copy</button></div></td>`;
+    };
+    const sensors = (items, col) => items?.length
+      ? items.map(([temp, cls, title]) => span(cls, displayTemperature(temp), displayTemperature(title))).join(' ')
+      : _swEsc(displayTemperature(text(col)));
+    const usage = (pair, col, path = '') => pair ? span(pair[1], pair[0], path) : _swEsc(text(col));
+    const ratio = (col, tip = '') => {
+      const value = text(col);
+      if (col === 'HA') {
+        if (value === '-' || value === 'N/A' || value === 'Not Ready') return span('na', value);
+        const bonds = Array.from(value.matchAll(/(EVPN|MLAG)\s+(\d+)\/(\d+)/gi));
+        if (bonds.length) return bonds.map(([label, , up, total]) =>
+          span(up === total ? 'i-ok' : 'i-warn', label, tip)).join('<br>');
+        return span(f.ha_ok === false ? 'i-warn' : 'i-ok', value, tip);
+      }
+      const m = value.match(/^(\d+)\/(\d+|-)(?:\/(\d+))?(.*)$/);
+      const down = value.match(/\(\d+ down\)/i);
+      const less = m && m[2] !== '-' && +m[1] !== +m[2];
+      const warn = down || (less && col !== 'Interfaces');
+      const cls = warn ? 'i-warn' : less ? 'i-mid' : 'i-ok';
+      if (!m && !warn) return _swEsc(value);
+      const main = (col === 'Interfaces' && m)
+        ? span('if-a ' + cls, m[1], tip) + span('if-pt', '/' + m[2] + (m[3] ? '/' + m[3] : ''), tip)
+        : span(cls, down ? value.slice(0, down.index).trim() : value, tip);
+      return main + (down ? ' ' + span('i-down', down[0], tip) + span('component-failures', value.slice(down.index + down[0].length), tip) : '');
+    };
+    const lids = (f.lids || []).map(([name, lid]) => span(lid != null && Number(lid) === 0 ? 'i-down' : 'i-ok', lid ?? '-', name));
+    const lidHtml = lids.length
+      ? `<button type="button" class="cpld-toggle asic-lid-toggle" onclick="toggleCpldDetail(this)">${lids.join(' / ')} &#9662;</button>` +
+        `<div class="cpld-detail asic-lid-detail" hidden>${f.lids.map(([name, lid]) => _swEsc(name + ': ' + (lid ?? '-'))).join('<br>')}</div>`
+      : '-';
+    const leak = {ok: ['leak-no', 'NO'], leak: ['h-badge h-err leak-yes', 'YES'], na: ['na', 'N/A']}[f.leak] || ['na', 'Uncollected'];
+    const haTip = [f.ha_tip, ...(f.ha_members || []).map(([name, up]) => name + (up ? ': up' : ': down'))].filter(Boolean).join('\n');
+    const ifTip = [f.plan, ...(f.ufm_interfaces || []), ...(f.down || [])].filter(Boolean).join('\n');
+
 
     if (item.avail === 'MISSING') {
       const defVis = specs.filter(c => c.fixed || c.default !== false).length;
       const missSpan = Math.max(1, defVis - 6);
       return `<tr class="lst-row lst-row-miss" ${attrs}>` +
-        `<td class="lst-hn${hnCls}">${_swEsc(item.hn)}</td>` +
+        `<td class="lst-hn${hnCls}"${hnTitle}>${_swEsc(item.hn)}</td>` +
         `<td class="lst-num">${snTxt}</td>` +
         `<td class="lst-miss-summary" colspan="${missSpan}" style="color:#9b2335;font-style:italic">No data collected (MISSING)</td>` +
         `<td class="lst-num upg-cell">${upgHtml}</td>` +
-        `<td><span class="h-badge ${hBadgeCls}">${_swEsc(healthRaw)}</span></td>` +
+        `<td>${badge}</td>` +
         `<td class="lst-num">${upTxt}</td>` +
         `<td class="collect-cell"><span class="collect-result ${cCls}">${_swEsc(collRaw)}</span></td>` +
         `</tr>`;
@@ -3077,32 +3174,32 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
 
     const rowCls = item.avail === 'Offline' ? 'lst-row lst-row-offline' : 'lst-row';
     const byKey = {
-      hostname: `<td class="lst-hn${hnCls}">${_swEsc(item.hn)}</td>`,
+      hostname: `<td class="lst-hn${hnCls}"${hnTitle}>${_swEsc(item.hn)}</td>`,
       serial: `<td class="lst-num">${snTxt}</td>`,
       model: `<td class="lst-model">${_swEsc(cellAt(item.vals, 'Model', '-'))}</td>`,
-      sw_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'SW Version', '-'))}</td>`,
-      bios_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'BIOS Version', '-'))}</td>`,
-      ssd_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'SSD Version', '-'))}</td>`,
-      cpld_version: '<td class="lst-num">-</td>',
-      bmc_version: '<td class="lst-num">-</td>',
-      fpga_version: '<td class="lst-num">-</td>',
-      erot_version: '<td class="lst-num">-</td>',
+      sw_version: `<td class="lst-num">${version('sw', text('SW Version'))}</td>`,
+      bios_version: `<td class="lst-num">${version('bios', text('BIOS Version'))}</td>`,
+      ssd_version: `<td class="lst-num">${version('ssd', text('SSD Version'))}</td>`,
+      cpld_version: slots('cpld', f.cpld),
+      bmc_version: `<td class="lst-num">${_swEsc(f.bmc || '-')}</td>`,
+      fpga_version: `<td class="lst-num">${_swEsc(f.fpga || '-')}</td>`,
+      erot_version: slots('erot', f.erot_slots, f.erot),
       asic_version: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'ASIC Version', '-'))}</td>`,
-      asic_lid: '<td class="lst-num">-</td>',
-      asic_temp: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'ASIC Temp', '-'))}</td>`,
-      psu_temp: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${_swEsc(cellAt(item.vals, 'PSU Temp', '-'))}</td>`,
-      psu: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${_swEsc(cellAt(item.vals, 'PSU', '-'))}</td>`,
-      fan: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${_swEsc(cellAt(item.vals, 'FAN', '-'))}</td>`,
-      leaking: '<td class="lst-num">-</td>',
-      cpu_use: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'CPU Use', '-'))}</td>`,
-      disk_use: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'Disk Use', '-'))}</td>`,
-      mem_use: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'Mem Use', '-'))}</td>`,
-      ntp_sync: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'NTP Sync', '-'))}</td>`,
-      interfaces: `<td class="lst-num if-cell">${_swEsc(cellAt(item.vals, 'Interfaces', '-'))}</td>`,
-      bgp: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'BGP', '-'))}</td>`,
-      bond: `<td class="lst-num">${_swEsc(cellAt(item.vals, 'HA', '-'))}</td>`,
+      asic_lid: `<td class="lst-num">${lidHtml}</td>`,
+      asic_temp: `<td class="lst-num">${sensors(f.asic_temp, 'ASIC Temp')}</td>`,
+      psu_temp: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}">${sensors(text('PSU Temp') === '-' ? null : f.psu_temp, 'PSU Temp')}</td>`,
+      psu: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}" data-health-input>${ratio('PSU')}</td>`,
+      fan: `<td class="lst-num${item.family === 'nvl' ? ' sw-col-hidden' : ''}" data-health-input>${ratio('FAN')}</td>`,
+      leaking: `<td class="lst-num">${span(...leak, (f.leak_sensors || []).map(s => s.join(': ')).join(' | '))}</td>`,
+      cpu_use: `<td class="lst-num">${usage(f.cpu, 'CPU Use')}</td>`,
+      disk_use: `<td class="lst-num">${f.disk?.map(([path, u]) => usage(u, 'Disk Use', path)).join(' ') || _swEsc(text('Disk Use'))}</td>`,
+      mem_use: `<td class="lst-num">${usage(f.memory, 'Mem Use')}</td>`,
+      ntp_sync: `<td class="lst-num">${span(/^no$/i.test(text('NTP Sync')) ? 'i-warn' : /^yes$/i.test(text('NTP Sync')) ? 'i-ok' : 'na', text('NTP Sync'))}</td>`,
+      interfaces: `<td class="lst-num if-cell">${ratio('Interfaces', ifTip)}</td>`,
+      bgp: `<td class="lst-num">${ratio('BGP')}</td>`,
+      bond: `<td class="lst-num">${ratio('HA', haTip)}</td>`,
       upgrade: `<td class="lst-num upg-cell">${upgHtml}</td>`,
-      health: `<td class="lst-num"><span class="h-badge ${hBadgeCls}">${_swEsc(healthRaw)}</span></td>`,
+      health: `<td class="lst-num">${badge}</td>`,
       uptime: `<td class="lst-num">${upTxt}</td>`,
       collect: `<td class="collect-cell"><span class="collect-result ${cCls}">${_swEsc(collRaw)}</span></td>`,
     };
@@ -3120,13 +3217,24 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
       `<tr class="lst-env" data-environment="${_swEsc(envEntry.env)}" role="button" tabindex="0" aria-expanded="true" onclick="toggleListEnvironment(this)" onkeydown="handleListEnvironmentKey(event, this)"><td colspan="27">${_swEsc(envEntry.envLabel)} (${envTotal})</td></tr>`
     );
     envEntry.groups.forEach(g => {
-      const checkCnt = g.notokCnt + g.offlineCnt;
-      const warnAll = (g.upgCnt + checkCnt) > 0 ? 'grp-warn' : 'grp-ok';
-      const warnChk = checkCnt > 0 ? 'grp-warn' : 'grp-ok';
+      const deviceCnt = g.offlineCnt + g.notokCnt;
+      const warnAll = g.hasAlerts || g.upgCnt ? 'grp-warn' : 'grp-ok';
+      const comparisons = Array.from(g.cats.values()).flatMap(c => c.items.map(i => i.facts.comparison));
+      const button = (key, label, n, {enabled = true, suffix = '', cls} = {}) => {
+        const state = cls || (!enabled ? 'grp-off' : n ? 'grp-warn' : 'grp-ok');
+        return `<button type="button" class="grp-btn ${state}" data-group="${_swEsc(g.group)}" data-button="${key}" onclick="selectGroupButton(this)"${enabled ? '' : ' disabled'}>${label} <span class="grp-num">${n}</span>${suffix}</button>`;
+      };
+      const components = ['sw', 'bios', 'ssd', 'cpld'];
+      const hasTarget = k => comparisons.some(c => c?.targets?.[k]);
+      const diffButtons = components.map(k => button(k, k.toUpperCase() + ' Diff',
+        comparisons.filter(c => c?.diff.includes(k)).length, {enabled: hasTarget(k)})).join('');
       const btnsHtml =
-        `<button type="button" class="grp-btn ${warnAll}" data-group="${_swEsc(g.group)}" data-button="all" onclick="selectGroupButton(this)">All <span class="grp-num">${g.count}</span></button>` +
-        `<button type="button" class="grp-btn ${g.upgCnt > 0 ? 'grp-warn' : 'grp-ok'}" data-group="${_swEsc(g.group)}" data-button="upgrade" onclick="selectGroupButton(this)">Upgrade Needed <span class="grp-num">${g.upgCnt}</span></button>` +
-        `<button type="button" class="grp-btn ${warnChk}" data-group="${_swEsc(g.group)}" data-button="check" onclick="selectGroupButton(this)">Check Needed <span class="grp-num">${checkCnt}</span> (NO DATA <span class="grp-nodata">${g.offlineCnt}</span>, NOT OK <span class="grp-notok">${g.notokCnt}</span>)</button>` +
+        button('all', 'All', g.count, {cls: warnAll}) + diffButtons +
+        button('upgrade', 'Upgrade Check', g.upgCnt, {enabled: g.upgCnt > 0 || components.some(hasTarget)}) +
+        button('device', 'Device Check', deviceCnt, {
+          suffix: ` (NO DATA <span class="grp-nodata">${g.offlineCnt}</span>, NOT OK <span class="grp-notok">${g.notokCnt}</span>)`
+        }) +
+        button('config', 'Config Check', g.configCnt) +
         `<button type="button" class="sw-cat-collapse-btn" data-group="${_swEsc(g.group)}" onclick="toggleGroupLeafCategories(this)">Collapse All</button>` +
         _renderSwColPickerHtml(g.family, g.group);
       htmlParts.push(
@@ -3345,10 +3453,8 @@ function _syncSwitchViewportToDom(forcedTab) {
       usedTds += visItems[endIdx].tdCost;
       endIdx++;
     }
-    while (startIdx > 0 && usedTds + visItems[startIdx - 1].tdCost <= rowBudget) {
-      startIdx--;
-      usedTds += visItems[startIdx].tdCost;
-    }
+    // Keep the leading spacer stable. Backfilling variable-height rows above
+    // the anchor would move the group buttons away from the pointer on filter.
   }
 
   const htmlParts = [];
@@ -3398,8 +3504,11 @@ function parseSwitchHash(hash) {
     } else if (key === 'btn') {
       value.split(',').forEach(item => {
         const [group, button] = item.split(':');
-        if (switchGroupExists(group) && SWITCH_GROUP_BUTTONS.includes(button) && button !== 'all')
-          state.btn[group] = button;
+        if (group === 'global') {
+          if (!SWITCH_CHECKS.some(([key]) => key === button)) return;
+        } else if (!switchGroupExists(group) || !SWITCH_GROUP_BUTTONS.includes(button)) return;
+        const selected = state.btn[group] || (state.btn[group] = []);
+        if (!selected.includes(button)) selected.push(button);
       });
     }
   });
@@ -3411,9 +3520,8 @@ function switchHashSuffix() {
   if (switchState.view && switchState.view !== 'pie') params.set('view', switchState.view);
   if (switchState.q) params.set('q', switchState.q);
   if (switchState.pie) params.set('pie', switchState.pie);
-  const buttons = Object.entries(switchState.btn)
-    .filter(([, button]) => button && button !== 'all')
-    .map(([group, button]) => group + ':' + button);
+  const buttons = Object.entries(switchState.btn).flatMap(([group, selected]) =>
+    selected.map(key => group + ':' + key));
   if (buttons.length) params.set('btn', buttons.join(','));
   const text = params.toString();
   return text ? '?' + text : '';
@@ -3439,21 +3547,18 @@ function setView(view, persist = true) {
     storageSet(SWITCH_VIEW_KEY, chosen);
     writeSwitchHash();
   }
-  applySwitchFilters();
+  applySwitchFilters(chosen === 'list' && !!switchState.btn.global);
 }
 
 function switchRowMatchesButton(row, button) {
-  if (!button) {
-    if (!switchState.showGood && row.dataset.isGood !== undefined) {
-      return row.dataset.isGood !== '1';
-    }
-    return true;
-  }
+  if (!button) return row.dataset.isGood !== '1';
+  if (button === 'access') return row.dataset.bucket === 'offline';
+  if (button === 'health') return row.dataset.bucket === 'notok';
+  if (button === 'good') return row.dataset.isGood === '1';
   if (button === 'all') return true;
-  if (button === 'check') {
-    return row.dataset.isGood !== undefined ? row.dataset.isGood !== '1' : row.dataset.bucket !== 'ok';
-  }
-  if (button === 'upgrade') return row.dataset.upgrade === '1';
+  if (button === 'device') return row.dataset.bucket === 'offline' || row.dataset.bucket === 'notok';
+  if (button === 'config') return row.dataset.configCheck === '1';
+  if (button === 'upgrade') return row.dataset.bucket !== 'offline' && row.dataset.upgrade === '1';
   return (row.dataset.diff || '').split(' ').includes(button);
 }
 
@@ -3525,19 +3630,39 @@ function toggleGroupLeafCategories(button) {
   _syncSwitchViewportToDom();
 }
 
-function toggleSwitchShowGood() {
-  switchState.showGood = !switchState.showGood;
-  applySwitchFilters();
+function toggleSwitchCheck(button) {
+  const key = button.dataset.check;
+  const current = switchState.btn.global || [];
+  const next = current.includes(key) ? current.filter(k => k !== key) : [...current, key];
+  if (next.length) switchState.btn.global = next;
+  else delete switchState.btn.global;
+  switchState.pie = '';
+  applySwitchFilters(true);
   writeSwitchHash();
 }
 
-function _renderSwitchGoodBar(allRows, matchedRows) {
+// Reveal matched groups on an explicit filter change, not on background redraws.
+function expandSwitchMatches() {
+  const body = _getSwitchMasterBody();
+  for (const row of Array.from(body?.children || [])) {
+    if (row.classList.contains('hidden')) continue;
+    if (row.classList.contains('collapsed')) {
+      row.classList.remove('collapsed');
+      row.setAttribute('aria-expanded', 'true');
+      saveCollapseElement(row);
+    }
+    row.classList.remove('cat-hidden', 'lst-switch-hidden', 'sec-hidden', 'lst-env-hidden');
+  }
+  const listView = document.getElementById('list-view');
+  if (listView) listView.scrollTop = 0;
+}
+
+function _renderSwitchChecks(allRows, matchedRows) {
   if (typeof RefreshCoordinator === 'undefined' || typeof document.createElement !== 'function') return;
   const listView = document.getElementById('list-view');
   if (!listView) return;
   const hasGoodAttr = allRows.some(r => r.dataset.isGood !== undefined);
   if (!hasGoodAttr) return;
-  const goodCount = allRows.filter(r => r.dataset.isGood === '1').length;
   let bar = document.getElementById('switch-good-bar');
   if (!bar) {
     bar = document.createElement('div');
@@ -3552,14 +3677,20 @@ function _renderSwitchGoodBar(allRows, matchedRows) {
       listView.insertBefore(bar, listView.firstChild);
     }
   }
-  const showingCls = switchState.showGood ? ' showing' : '';
-  const pressed = switchState.showGood ? 'true' : 'false';
-  const btnText = switchState.showGood ? `Hide Good (${goodCount})` : `Show Good (${goodCount})`;
-  bar.innerHTML = `<span id="switch-vis-summary">Showing <strong>${matchedRows.length}</strong> of <strong>${allRows.length}</strong> switches</span>` +
-    `<button id="switch-show-good-btn" type="button" class="switch-good-btn${showingCls}" aria-pressed="${pressed}" onclick="toggleSwitchShowGood()">${btnText}</button>`;
+  // Global counts always use the complete inventory, including off-screen rows.
+  const focusId = bar.contains?.(document.activeElement) ? document.activeElement.id : '';
+  const controls = SWITCH_CHECKS.map(([key, label, title]) => {
+    const n = allRows.filter(r => switchRowMatchesButton(r, key)).length;
+    const pressed = !switchState.pie && !!switchState.btn.global?.includes(key);
+    return `<button type="button" id="switch-${key}-btn" class="switch-check" data-check="${key}" title="${title}" aria-pressed="${pressed}" onclick="toggleSwitchCheck(this)">${label} <strong>${n}</strong></button>`;
+  });
+  bar.innerHTML = `<span id="switch-vis-summary" aria-live="polite">Showing <strong>${matchedRows.length}</strong> of <strong>${allRows.length}</strong> switches</span>` +
+    `<div class="switch-checks" role="group" aria-label="Filter all switches">${controls.join('')}</div>`;
+  if (focusId) document.getElementById(focusId)?.focus({preventScroll: true});
 }
 
-function applySwitchFilters() {
+function applySwitchFilters(expand = false) {
+  const checks = switchState.btn.global || [];
   const q = switchState.q.trim().toLowerCase();
   const search = document.getElementById('eth-search');
   if (search && search.value !== switchState.q) search.value = switchState.q;
@@ -3573,12 +3704,18 @@ function applySwitchFilters() {
       if (pieGroup) {
         visible = group === pieGroup && row.dataset.cat === pieCat && row.dataset.bucket === pieBucket;
       } else {
-        visible = switchRowMatchesButton(row, group ? switchState.btn[group] : '');
+        const selected = switchState.btn[group];
+        // Explicit checks and local filters are additive. With no global check,
+        // unfiltered groups keep their normal attention list.
+        visible = checks.length || selected?.length
+          ? checks.some(key => switchRowMatchesButton(row, key)) ||
+            !!selected?.some(key => switchRowMatchesButton(row, key))
+          : switchRowMatchesButton(row, '');
       }
     }
     row.classList.toggle('hidden', !visible);
   });
-  const filtering = !!(q || switchState.pie || Object.keys(switchState.btn).length || (hasV25Good && !switchState.showGood));
+  const filtering = !!(q || switchState.pie || Object.keys(switchState.btn).length || hasV25Good);
   _switchQueryAll('#lst-body tr.lst-cat').forEach(cat => {
     cat.classList.toggle('hidden', filtering && !switchCatHasVisibleRow(cat));
   });
@@ -3602,9 +3739,29 @@ function applySwitchFilters() {
   });
   const syncGrpBtns = btns => btns.forEach(button => {
     const group = button.dataset.group;
-    const defaultSel = hasV25Good ? (switchState.showGood ? 'all' : '') : 'all';
-    const selected = pieGroup === group ? '' : (switchState.btn[group] || defaultSel);
-    button.classList.toggle('grp-active', button.dataset.button === selected);
+    // The default attention list also contains resource and sensor alerts.
+    const selected = switchState.btn[group];
+    const active = pieGroup !== group && (selected?.length
+      ? selected.includes(button.dataset.button)
+      : button.dataset.button === 'all' && !hasV25Good && !checks.length);
+    button.classList.toggle('grp-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  // The short static table and the virtual table share the same selection predicate.
+  _switchQueryAll('#lst-body button.grp-btn').forEach(button => {
+    if (button.disabled) return;
+    const selected = allMasterRows.filter(r => r.dataset.group === button.dataset.group &&
+      switchRowMatchesButton(r, button.dataset.button));
+    const n = button.querySelector('.grp-num');
+    if (n) n.textContent = String(selected.length);
+    if (button.dataset.button === 'device') {
+      const missing = selected.filter(r => r.dataset.bucket === 'offline').length;
+      const noData = button.querySelector('.grp-nodata'), notOk = button.querySelector('.grp-notok');
+      if (noData) noData.textContent = String(missing);
+      if (notOk) notOk.textContent = String(selected.length - missing);
+    }
+    button.classList.toggle('grp-warn', button.dataset.button === 'all' ? selected.some(r => r.dataset.problem === '1') : selected.length > 0);
+    button.classList.toggle('grp-ok', !button.classList.contains('grp-warn'));
   });
   syncGrpBtns(_switchQueryAll('#lst-body button.grp-btn'));
   syncGrpBtns(Array.from(document.querySelectorAll('button.grp-btn')));
@@ -3626,9 +3783,10 @@ function applySwitchFilters() {
       tag.appendChild(chip);
     }
   }
+  if (expand) expandSwitchMatches();
   syncGroupLeafCollapseButtons();
   const matchedNow = allMasterRows.filter(r => !_isSwitchRowHidden(r));
-  _renderSwitchGoodBar(allMasterRows, matchedNow);
+  _renderSwitchChecks(allMasterRows, matchedNow);
   _syncSwitchViewportToDom();
 }
 
@@ -3638,7 +3796,9 @@ function selectPieSlice(element) {
   const targetGroup = figure.dataset.group || '';
   const targetCat = figure.dataset.cat || '';
   const targetBucket = element.dataset.bucket || '';
+  switchState.q = '';
   switchState.pie = [targetGroup, targetCat, targetBucket].join('|');
+  delete switchState.btn.global;
   delete switchState.btn[targetGroup];
   setView('list');
 
@@ -3696,15 +3856,17 @@ function selectGroupButton(button) {
   const group = button.dataset.group;
   if (switchState.pie.split('|')[0] === group) switchState.pie = '';
   const hasV25Good = _switchQueryAll('#lst-body tr.lst-row').some(r => r.dataset.isGood !== undefined);
-  if (button.dataset.button === 'all') {
-    if (hasV25Good && !switchState.showGood) {
-      if (switchState.btn[group] === 'all') delete switchState.btn[group];
-      else switchState.btn[group] = 'all';
-    } else {
-      delete switchState.btn[group];
-    }
+  const key = button.dataset.button;
+  const current = switchState.btn[group] || [];
+  // All overrides this group. Diff and Check buttons are independent, additive filters.
+  if (key === 'all') {
+    if (hasV25Good && !current.includes('all')) switchState.btn[group] = ['all'];
+    else delete switchState.btn[group];
   } else {
-    switchState.btn[group] = button.dataset.button;
+    const next = current.filter(item => item !== 'all' && item !== key);
+    if (!current.includes(key)) next.push(key);
+    if (next.length) switchState.btn[group] = next;
+    else delete switchState.btn[group];
   }
   applySwitchFilters();
   writeSwitchHash();
@@ -3726,8 +3888,7 @@ function clearSwitchFilters() {
   switchState.q = '';
   switchState.pie = '';
   switchState.btn = {};
-  switchState.showGood = false;
-  applySwitchFilters();
+  applySwitchFilters(true);
   writeSwitchHash();
 }
 
@@ -4088,7 +4249,7 @@ function initSwitchStatus() {
   // An old 'card' preference (R-027 removed the card view) falls back to the pie view.
   const view = fromHash?.view || (stored === 'list' ? 'list' : 'pie');
   if (stored === 'card') storageSet(SWITCH_VIEW_KEY, 'pie');
-  switchState = {view, q: fromHash?.q || '', pie: fromHash?.pie || '', btn: fromHash?.btn || {}, showGood: false};
+  switchState = {view, q: fromHash?.q || '', pie: fromHash?.pie || '', btn: fromHash?.btn || {}};
   setView(view, false);
 }
 
@@ -4362,7 +4523,13 @@ function _resolveSwitchStatusXlsxExportData(scope = 'all') {
         const isGood = devs.is_switch_all_good
           ? Boolean(devs.is_switch_all_good[i])
           : Number(devs.verdict?.[i] ?? 0) === 0;
-        if (!switchState.showGood && isGood) continue;
+        const checks = switchState.btn.global;
+        if (checks?.length) {
+          const bucket = s(devs.bucket_s?.[i]);
+          const upgrade = s(devs.priority_rule_s?.[i]) === 'VERSION_DIFF' ? '1' : '0';
+          const dataset = {bucket, upgrade, isGood: isGood ? '1' : '0'};
+          if (!checks.some(k => switchRowMatchesButton({dataset}, k))) continue;
+        } else if (isGood) continue;
         if (q && !hn.includes(q)) continue;
         if (hn) fltHosts.add(hn);
       }
@@ -4417,15 +4584,16 @@ function makeCtx(pfx) {
       : sessionKey;
   }
 
-  function syncGoodDevicesButton(countOverride = null) {
+  function syncGoodDevicesButton(good, total) {
     const goodBtn = document.getElementById(`${pfx}-good-dev-btn`);
     if (!goodBtn) return;
-    const cnt = typeof countOverride === 'number'
-      ? countOverride
-      : Number(goodBtn.dataset.goodCount || 0);
+    // Keep network-wide counts on the button when only the view or search changes.
+    if (good != null) goodBtn.dataset.goodCount = String(good);
+    if (total != null) goodBtn.dataset.totalCount = String(total);
+    const { goodCount = '0', totalCount = '0' } = goodBtn.dataset;
     goodBtn.classList.toggle('showing', showGoodDevices);
     goodBtn.setAttribute('aria-pressed', showGoodDevices ? 'true' : 'false');
-    goodBtn.textContent = `${showGoodDevices ? 'Hide Good' : 'Show Good'} (${cnt})`;
+    goodBtn.textContent = `${showGoodDevices ? 'Hide Good' : 'Show Good'} (${goodCount}/${totalCount})`;
   }
 
   function _visibleExpandableGroups() {
@@ -4560,8 +4728,19 @@ function makeCtx(pfx) {
     applyFilters();
   }
 
+  function foldHealthySummaries(fold) {
+    const bundle = _activeBundle();
+    for (const i of bundle?.good_dev_indices || []) {
+      const hostname = bundle.strings[bundle.devices.hostname_s[i]];
+      if (fold) collapsedDevs.add(hostname);
+      else collapsedDevs.delete(hostname);
+    }
+  }
+
   function toggleGoodDevices() {
     showGoodDevices = !showGoodDevices;
+    // Attention view adds one green summary per healthy device, keeping faults in sight.
+    foldHealthySummaries(showGoodDevices && showMode === 'problems' && !badge);
     saveSessionState();
     syncToolbarUi();
     applyFilters();
@@ -4617,6 +4796,8 @@ function makeCtx(pfx) {
   }
 
   function onShowSelectChange(mode) {
+    badge = null;
+    if (showGoodDevices) foldHealthySummaries(mode === 'problems');
     if (mode === 'problems') {
       activeProbs = new Set(allProbs);
       showUnused = false;
@@ -4641,6 +4822,7 @@ function makeCtx(pfx) {
           || (typeof RefreshCoordinator.isDomainEmptyOrNa === 'function' && RefreshCoordinator.isDomainEmptyOrNa(pfx))) {
         const tb = document.getElementById(pfx + '-tbody');
         if (tb) tb.innerHTML = '';
+        syncGoodDevicesButton(0, 0);
         const ri = document.getElementById(pfx + '-row-info');
         if (ri) ri.innerHTML = '<span class="row-vis">0</span> / <span class="row-total">0</span> ports';
         document.querySelectorAll('#panel-' + pfx + ' .dl-btn').forEach(b => { b.disabled = true; });
@@ -4740,7 +4922,12 @@ function makeCtx(pfx) {
         noIssueBadge?.classList.add('hidden');
       }
     });
-    syncGoodDevicesButton(goodDevCount);
+    const button = document.getElementById(`${pfx}-good-dev-btn`);
+    if (button && button.dataset.totalCount == null) {
+      syncGoodDevicesButton(goodDevCount, tbody.querySelectorAll('tr.grp').length);
+    } else {
+      syncGoodDevicesButton();
+    }
     syncCollapseDevicesButton();
 
     tbody.querySelectorAll('tr.link-env').forEach(env => {
@@ -5435,6 +5622,23 @@ function sanitizeCsvCell(val) {
   return '"' + safe.replace(/\r?\n/g, ' ').replace(/"/g, '""') + '"';
 }
 
+// Bit positions follow health_classifier.encode_tone_bits. Only mark the affected values.
+function linkCellTone(header, tone, delta, value) {
+  if (!tone) return '';
+  if (delta) return (tone & (1 << 9)) && parseFloat(value) > 0 ? 'cell-warn' : '';
+  const pair = (warn, bad) => tone & bad ? 'sig-bad' : tone & warn ? 'cell-warn' : '';
+  switch (header) {
+    case 'Transceiver Temp': return pair(0, 1);
+    case 'Oper-Status': case 'State': return pair(2, 4);
+    case 'UFM_Unhealthy': case 'UFM_Condition': return pair(0, 8);
+    case 'Signal': return pair(16, 32);
+    case 'Effective-BER': return pair(64, 128);
+    case 'Effective-Error': return pair(256, 0);
+    case 'Carrier-Transitions': case 'Carrier-Down-Count': case 'Link-Downed': return pair(0, 1024);
+    default: return '';
+  }
+}
+
 function _buildPortCellsFromBundle(bObj, pIdx) {
   const s = idx => bObj.strings[idx] || '';
   const devs = bObj.devices;
@@ -5587,9 +5791,12 @@ function deriveDisplayPlan(bObj, spec) {
       const matchQ = !q || dev.hostname.toLowerCase().includes(q) || portName.toLowerCase().includes(q);
       if (!matchQ) continue;
 
-      if (badge === 'new' && !isNew) continue;
-      if (badge === 'same' && isNew) continue;
-      if (showMode === 'changes' && !isNew) continue;
+      if (badge || showMode === 'changes') {
+        const changed = !!ports.is_changed?.[pIdx];
+        const state = isNew ? 'new' : changed ? 'chg' : 'same';
+        if (badge ? state === badge : state !== 'same') devPortsMatched.push(pIdx);
+        continue;
+      }
 
       if (showMode === 'all' && activeProbs.size === 0) {
         if (isUnused && !showUnused) continue;
@@ -5636,7 +5843,7 @@ function deriveDisplayPlan(bObj, spec) {
 
     if (devGoodSearchHit && devPortsMatched.length === 0) hiddenGoodDevs++;
 
-    if (devPortsMatched.length > 0 || (dev.isAllGood && showGoodDevices && (!q || dev.hostname.toLowerCase().includes(q)))) {
+    if (devPortsMatched.length > 0 || (!badge && showMode !== 'changes' && dev.isAllGood && showGoodDevices && (!q || dev.hostname.toLowerCase().includes(q)))) {
       const sortMeta = scol > 0 ? new Map() : null;
       if (sortMeta) {
         for (const pIdx of devPortsMatched) {
@@ -5768,7 +5975,7 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
   }
 
   if (typeof syncGoodBtnFn === 'function') {
-    syncGoodBtnFn(Number(bObj.summary?.good_devices || 0));
+    syncGoodBtnFn(Number(bObj.summary?.good_devices || 0), bObj.devices.count);
   }
 
   const customBanner = _ensurePanelBanner(panel, pfx + '-custom-filter-banner', 'custom-filter-banner');
@@ -5874,25 +6081,49 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
       htmlRows.push(`<tr class="link-env" data-environment="${escapeHtml(it.env)}"><td colspan="${colCount}">${label}</td></tr>`);
     } else if (it.kind === 'unverified') {
       htmlRows.push(
-        `<tr class="grp grp-unverified" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}">` +
+        `<tr class="grp grp-unverified" data-verdict="3" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}">` +
         `<td colspan="${colCount}"><span class="grp-title">${escapeHtml(it.dev.hostname)}</span> ` +
         `<span class="badge-stale">UNVERIFIED / Collection Missing (0 measured ports)</span></td></tr>`
       );
     } else if (it.kind === 'grp') {
-      const cls = it.collapsed ? 'grp collapsed' : 'grp';
+      // Health belongs to the whole device, including ports outside the current filter.
+      const { isAllGood, portCount, probCnt, warnCnt, verdict } = it.dev;
+      const cls = 'grp' + (it.collapsed ? ' collapsed' : '') + (isAllGood ? ' grp-no-issue' : '');
+      const summary = isAllGood
+        ? `<span class="grp-no-issue-badge">No problem ports (${portCount} ${portCount === 1 ? 'port' : 'ports'})</span>`
+        : `<span class="grp-pill">Problems: ${probCnt} | Warnings: ${warnCnt}</span>`;
       htmlRows.push(
-        `<tr class="${cls}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-sort-value="${escapeHtml(it.dev.hostname)}" onclick="${pfx}.toggleSingleDevice(this.dataset.dev)">` +
-        `<td colspan="${colCount}"><span class="grp-title">${escapeHtml(it.dev.hostname)}</span> ` +
-        `<span class="grp-pill">Problems: ${it.dev.probCnt} | Warnings: ${it.dev.warnCnt}</span></td></tr>`
+        `<tr class="${cls}" data-verdict="${Number(verdict)}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-port-count="${portCount}" data-sort-value="${escapeHtml(it.dev.hostname)}" onclick="${pfx}.toggleSingleDevice(this.dataset.dev)">` +
+        `<td colspan="${colCount}"><span class="grp-title">${escapeHtml(it.dev.hostname)}</span> ${summary}</td></tr>`
       );
     } else {
       const built = _buildPortCellsFromBundle(bObj, it.pIdx);
       const sev = bObj.ports.severity[it.pIdx];
       const portStr = bObj.strings[bObj.ports.port_s[it.pIdx]] || '';
       const rowCls = sev === 2 ? 'r-prob' : (sev === 1 ? 'r-warn' : 'r-good');
-      const tds = built.displayCells.map(v => `<td>${escapeHtml(v)}</td>`).join('');
+      const tone = bObj.ports.tone_bits?.[it.pIdx] || 0;
+      const front = bObj.headers.front_headers;
+      // Decorate only the rendered interface. Sorting, search and CSV use the raw port name.
+      const unused = bObj.ports.is_unused[it.pIdx] === 1;
+      const unusedTag = unused
+        ? ` <span class="unused-port-tag${tone & 2 ? ' cell-warn' : ''}" title="Port is absent from P2P topology table">(Unused)</span>`
+        : '';
+      const tds = built.displayCells.map((v, i) => {
+        const cls = linkCellTone(front[i], tone, i >= front.length, v);
+        if (front[i] === 'Signal') {
+          // Keep power readings off the label so filters, sorting and CSV retain H/L/N.
+          const tip = bObj.strings[bObj.ports.signal_tip_s?.[it.pIdx]] || '';
+          const evidence = bObj.strings[bObj.ports.optical_ev_s?.[it.pIdx]] || '';
+          const text = [tip, evidence].filter(Boolean).join('\n');
+          const title = text ? ` title="${escapeHtml(text)}"` : '';
+          return `<td class="c-sig${cls ? ' ' + cls : ''}"${title}>${escapeHtml(v)}</td>`;
+        }
+        const value = front[i] === 'Transceiver Temp' ? displayTemperature(v) : v;
+        const tag = front[i] === 'Interface' ? unusedTag : '';
+        return `<td${cls ? ' class="' + cls + '"' : ''}>${escapeHtml(value)}${tag}</td>`;
+      }).join('');
       htmlRows.push(
-        `<tr class="${rowCls}" data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-port="${escapeHtml(portStr)}">${tds}</tr>`
+        `<tr class="${rowCls}"${unused ? ' data-unused="1"' : ''} data-environment="${escapeHtml(it.dev.env)}" data-dev="${escapeHtml(it.dev.hostname)}" data-port="${escapeHtml(portStr)}">${tds}</tr>`
       );
     }
   }
@@ -6045,17 +6276,41 @@ function getTopologyDisplayPlan(prefix) {
   const s = idx => bObj.strings[idx] || '';
   const expanded = _topoExpandedCategories[prefix] || new Set(['miswired', 'down', 'undefined', 'unchecked']);
   const searchInput = document.getElementById(prefix + '-search');
-  const q = String(searchInput?.value || '').trim().toLowerCase();
+  const q = String(searchInput?.value || '').trim();
+  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
+  const mode = document.getElementById(prefix + '-search-mode')?.value || 'contains';
+  const columns = Array.from(panel?.querySelectorAll('.topo-col-filter') || []).map(input => {
+    const index = Number(input.dataset.col);
+    const op = panel.querySelector(`.topo-col-mode[data-col="${index}"]`)?.value || 'contains';
+    input.classList.toggle('filter-active', hasTopologyFilterTerm(input.value));
+    input.classList.remove('filter-invalid');
+    return {input, index, op};
+  });
   const catFilter = document.getElementById(prefix + '-category')?.value || 'all';
   const statusFilter = document.getElementById(prefix + '-status')?.value || 'all';
 
+  const clear = document.getElementById(prefix + '-clear');
+  if (clear) clear.disabled = !(q || mode !== 'contains' || catFilter !== 'all' || statusFilter !== 'all'
+    || columns.some(c => c.input.value || c.op !== 'contains'));
+  const filters = columns.filter(c => hasTopologyFilterTerm(c.input.value));
+  if (searchInput) {
+    searchInput.classList.toggle('filter-active', hasTopologyFilterTerm(q));
+    searchInput.classList.remove('filter-invalid');
+  }
   const allItems = [];
+  const detailCol = (bObj.headers || []).indexOf('Detail');
+  const totals = {};
   for (let i = 0; i < bObj.rows.count; i++) {
     const cat = s(bObj.rows.category_s[i]);
     const slug = _topoSlug(cat);
+    totals[slug] = (totals[slug] || 0) + 1;
     const env = s(bObj.rows.env_s[i]) || 'production';
     const st = s(bObj.rows.status_s[i]);
     const cells = (bObj.rows.cells_s[i] || []).map(x => s(x));
+    if (slug === 'down' && (/^(?:UNVERIFIED_)?MISSING_(?:DEVICE|INTERFACE)$/i.test(st)
+        || /^NO DATA - /.test(cells[detailCol] || ''))) {
+      totals.noData = (totals.noData || 0) + 1;
+    }
     allItems.push({ idx: i, category: cat, categorySlug: slug, environment: env, status: st, cells, searchBlob: cells.join(' ').toLowerCase() });
   }
   allItems.sort((a, b) => {
@@ -6072,31 +6327,34 @@ function getTopologyDisplayPlan(prefix) {
   let hiddenLooseHitCount = 0;
   let hiddenMatchingHitCount = 0;
 
+  const sections = [];
   for (const row of allItems) {
     if (catFilter !== 'all' && _topoSlug(catFilter) !== row.categorySlug) continue;
-    if (statusFilter !== 'all' && statusFilter !== row.status) continue;
-    if (q && !row.searchBlob.includes(q)) continue;
-    if (!expanded.has(row.categorySlug)) {
+    if (statusFilter !== 'all' && statusFilter.toLowerCase() !== row.status.toLowerCase()) continue;
+    if (q && !matchesTopologyFilter(row.searchBlob, q, mode, searchInput)) continue;
+    if (!filters.every(c => matchesTopologyFilter(row.cells[c.index], c.input.value, c.op, c.input))) continue;
+    let group = sections[sections.length - 1];
+    if (!group || group.slug !== row.categorySlug || group.env !== row.environment) {
+      group = {slug: row.categorySlug, label: row.category, env: row.environment, count: 0, rows: [],
+               open: catFilter !== 'all' || expanded.has(row.categorySlug)};
+      sections.push(group);
+    }
+    group.count++;
+    if (!group.open) {
       if (row.categorySlug === 'loose_matching') hiddenLooseHitCount++;
       else if (row.categorySlug === 'matching') hiddenMatchingHitCount++;
       continue;
     }
+    group.rows.push(row);
     matchedRows.push(row);
   }
-  return { matchedRows, hiddenLooseHitCount, hiddenMatchingHitCount, headers: bObj.headers || [] };
+  return { matchedRows, sections, totals, totalRows: bObj.rows.count, hiddenLooseHitCount, hiddenMatchingHitCount, headers: bObj.headers || [] };
 }
 
 function _revealTopologyMatchedGood(prefix) {
   const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
   set.add('loose_matching');
   set.add('matching');
-  const panel = document.getElementById('panel-' + prefix.split('-')[0]);
-  if (panel) {
-    panel.querySelectorAll('.topo-loose-chip, .topo-matching').forEach(btn => {
-      btn.setAttribute('aria-pressed', 'true');
-      btn.classList.add('showing');
-    });
-  }
   _filterTopologyWithBundleV25(prefix);
 }
 
@@ -6105,6 +6363,8 @@ function _filterTopologyWithBundleV25(prefix) {
   if (typeof RefreshCoordinator !== 'undefined' && (RefreshCoordinator.isAuthHalted() || RefreshCoordinator.isDomainEmptyOrNa(dom))) {
     const panelEmpty = document.getElementById('panel-' + prefix.split('-')[0]);
     if (panelEmpty) panelEmpty.querySelectorAll('tbody').forEach(tb => { tb.innerHTML = ''; });
+    const oldBatch = dom === 'eth_val' && document.getElementById('etop-device-lldp');
+    if (oldBatch) oldBatch.textContent = 'Unavailable';
     return true;
   }
   const bObj = RefreshCoordinator.getBundle(dom);
@@ -6112,7 +6372,39 @@ function _filterTopologyWithBundleV25(prefix) {
   const panel = document.getElementById('panel-' + prefix.split('-')[0]);
   if (!panel) return false;
 
+  const batch = dom === 'eth_val' && document.getElementById('etop-device-lldp');
+  if (batch) {
+    batch.textContent = bObj.eth_device_observed_at || 'Unavailable';
+    convertDisplayedTimes(batch);
+  }
   const plan = getTopologyDisplayPlan(prefix);
+  // Report totals include collapsed and filtered-out rows.
+  panel.querySelectorAll('.topo-count[data-total]').forEach(el => {
+    const slug = el.dataset.total;
+    const label = slug === 'loose_matching' ? 'Loose Match' : slug[0].toUpperCase() + slug.slice(1);
+    const suffix = slug === 'down' && plan.totals.noData ? ` (${plan.totals.noData} No Data)` : '';
+    const text = `${label} ${plan.totals[slug] || 0}${suffix}`;
+    if (el.textContent !== text) el.textContent = text;
+  });
+  if (dom === 'ib_val') {
+    const toggle = panel.querySelector('.topo-plane-toggle');
+    if (toggle && toggle._planeSource !== bObj) {
+      const rows = bObj.plane_faulty?.rows_s || [];
+      toggle._planeSource = bObj;
+      toggle.disabled = !rows.length;
+      toggle.setAttribute('aria-expanded', 'false');
+      const list = panel.querySelector('.plane-detail') || document.createElement('ul');
+      list.className = 'plane-detail';
+      list.id = prefix + '-plane-detail';
+      list.hidden = true;
+      list.innerHTML = rows.map(r => `<li>${r.map(i => escapeHtml(bObj.strings[i])).join(' | ')}</li>`).join('');
+      if (!list.parentNode) panel.insertBefore(list, panel.querySelector('.topo-content'));
+      toggle.onclick = () => {
+        list.hidden = !list.hidden;
+        toggle.setAttribute('aria-expanded', String(!list.hidden));
+      };
+    }
+  }
   const banner = _ensurePanelBanner(panel, prefix + '-hidden-hit-banner', 'hidden-good-banner v25-hidden-good-banner');
   const q = String(document.getElementById(prefix + '-search')?.value || '').trim();
   if (banner) {
@@ -6134,7 +6426,7 @@ function _filterTopologyWithBundleV25(prefix) {
   const hdrs = plan.headers;
   const colCount = Math.max(1, hdrs.length);
   panel.querySelectorAll('table.topo-tbl').forEach(tbl => {
-    if (tbl.tHead && hdrs.length > 0 && tbl.tHead.querySelectorAll('th').length !== colCount) {
+    if (tbl.tHead && hdrs.length > 0 && tbl.tHead.querySelector('tr')?.querySelectorAll('th').length !== colCount) {
       tbl.tHead.innerHTML = '<tr>' + hdrs.map(h => `<th class="th-val-src">${escapeHtml(h)}</th>`).join('') + '</tr>';
     }
   });
@@ -6164,13 +6456,9 @@ function _filterTopologyWithBundleV25(prefix) {
   const rowBudget = Math.max(0, maxAvailable - reserveSpacerTds);
 
   const flatItems = [];
-  let prevCat = null;
-  for (const r of plan.matchedRows) {
-    if (r.categorySlug !== prevCat) {
-      flatItems.push({ kind: 'cat', categorySlug: r.categorySlug, category: r.category, tdCost: 1 });
-      prevCat = r.categorySlug;
-    }
-    flatItems.push({ kind: 'row', row: r, tdCost: colCount });
+  for (const section of plan.sections) {
+    flatItems.push({kind: 'cat', section, tdCost: 1});
+    for (const row of section.rows) flatItems.push({kind: 'row', row, tdCost: colCount});
   }
 
   const rowHeight = 28;
@@ -6207,7 +6495,9 @@ function _filterTopologyWithBundleV25(prefix) {
   for (let i = startIdx; i < endIdx; i++) {
     const it = flatItems[i];
     if (it.kind === 'cat') {
-      htmlRows.push(`<tr class="lst-cat" data-category="${escapeHtml(it.categorySlug)}"><td colspan="${colCount}">${escapeHtml(it.category)}</td></tr>`);
+      const g = it.section;
+      htmlRows.push(`<tr class="lst-cat${g.open ? '' : ' collapsed'}" data-category="${escapeHtml(g.slug)}" role="button" tabindex="0" aria-expanded="${g.open}" onclick="toggleTopologyCategory(this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}">` +
+        `<td colspan="${colCount}"><span class="topo-collapse-icon">&#9662;</span> <span class="topo-section-title">${escapeHtml(g.label)}</span> (${g.count})</td></tr>`);
     } else {
       const r = it.row;
       htmlRows.push(
@@ -6235,27 +6525,14 @@ function _filterTopologyWithBundleV25(prefix) {
   return true;
 }
 
-function _toggleTopologyChipV25(prefix, categorySlug, button) {
-  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
-  if (!RefreshCoordinator.getBundle(dom)) return false;
-  const slug = _topoSlug(categorySlug);
-  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
-  const next = !set.has(slug);
-  if (next) set.add(slug); else set.delete(slug);
-  if (button) {
-    button.setAttribute('aria-pressed', next ? 'true' : 'false');
-    button.classList.toggle('showing', next);
-  }
-  _filterTopologyWithBundleV25(prefix);
-  return true;
-}
-
 function _toggleTopologyCategoryV25(prefix, catRow) {
   const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
   if (!RefreshCoordinator.getBundle(dom)) return false;
   const slug = _topoSlug(catRow?.dataset?.category || '');
   const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
-  if (set.has(slug)) set.delete(slug); else set.add(slug);
+  const select = document.getElementById(prefix + '-category');
+  if (select && select.value !== 'all') select.value = 'all';
+  if (catRow.getAttribute('aria-expanded') === 'true') set.delete(slug); else set.add(slug);
   _filterTopologyWithBundleV25(prefix);
   return true;
 }
@@ -6352,13 +6629,32 @@ function _applySwitchStatusBundleToDom(bObj) {
         row.setAttribute('data-verdict', String(rec.verdict));
         row.setAttribute('data-disposition', String(rec.disposition));
         row.setAttribute('data-is-good', String(rec.isGood));
+        row.setAttribute('data-problem', rec.isGood ? '0' : '1');
       }
     });
   }
   if (typeof applySwitchFilters === 'function') applySwitchFilters();
 }
 
+function syncDiagram(tab) {
+  const frame = document.querySelector('#panel-' + tab + ' iframe.p2p-frame');
+  if (!frame) return;
+  const apply = () => {
+    const data = RefreshCoordinator.getBundle('topology');
+    if (!data || RefreshCoordinator.isAuthHalted()) return;
+    const target = frame.contentWindow;
+    if (!frame.contentDocument || !target || typeof target.applyMonitorTopologyAnomalies !== 'function') return;
+    const names = indices => (indices || []).map(i => data.strings[i]);
+    target.applyMonitorTopologyAnomalies({
+      anomalyNodes: names(data.anomaly_nodes_s), unverifiedNodes: names(data.unverified_nodes_s)
+    });
+  };
+  frame.onload = apply;
+  apply();
+}
+
 function _remountActivePanelTable(activeTab) {
+  if (activeTab === 'p2p' || activeTab === 'air') syncDiagram(activeTab);
   if (activeTab === 'eth') {
     const swBundle = RefreshCoordinator.getBundle('switch_status');
     if (swBundle) _applySwitchStatusBundleToDom(swBundle);
@@ -6477,7 +6773,20 @@ const RefreshCoordinator = (() => {
     });
   }
 
+  function clearPlaneDetails() {
+    const toggle = document.querySelector('#panel-itop .topo-plane-toggle');
+    if (toggle) {
+      toggle._planeSource = null;
+      toggle.disabled = true;
+      toggle.onclick = null;
+      toggle.setAttribute('aria-expanded', 'false');
+    }
+    const list = document.querySelector('#panel-itop .plane-detail');
+    if (list) { list.textContent = ''; list.hidden = true; }
+  }
+
   function discardDomain(dom) {
+    if (dom === 'ib_val') clearPlaneDetails();
     decodedBundles.delete(dom);
     domainShaMap.delete(dom);
     staleDomains.add(dom);
@@ -6499,6 +6808,9 @@ const RefreshCoordinator = (() => {
   }
 
   function purgeAllState() {
+    clearPlaneDetails();
+    panelScroll.clear();
+    document.querySelectorAll('iframe.p2p-frame').forEach(frame => { frame.onload = null; frame.remove(); });
     for (const ctrl of inFlightControllers) ctrl.abort();
     inFlightControllers.clear();
     decodedBundles.clear();
@@ -6549,7 +6861,16 @@ const RefreshCoordinator = (() => {
       const info = sumDoc?.domains?.[dom];
       if (!info?.observed_at || domainShaMap.get(dom) !== info.content_sha256 || staleDomains.has(dom)) continue;
       const el = document.querySelector(`#${dom}-topbar .link-meta`);
-      if (el) el.innerHTML = `Latest Snapshot: <strong>${escapeHtml(info.observed_at)}</strong>`;
+      const stamp = el?.querySelector('strong');
+      if (el && !stamp) {
+        el.textContent = `Latest Snapshot: ${info.observed_at}`;
+        continue;
+      }
+      if (stamp && stamp.dataset.observed !== info.observed_at) {
+        stamp.dataset.observed = info.observed_at;
+        stamp.textContent = info.observed_at.replace(/(\d\d:\d\d):00$/, '$1');
+        convertDisplayedTimes(stamp);
+      }
     }
   }
 
@@ -6579,6 +6900,12 @@ const RefreshCoordinator = (() => {
         const body = document.getElementById('lst-body');
         if (body) body.innerHTML = '';
         if (obj.table_rows_s) SWITCH_XLSX_PAYLOAD.rows = obj.table_rows_s.map(r => r.map(i => obj.strings[i]));
+      }
+      if (dom === 'ib_val') {
+        const planes = document.querySelector('#panel-itop .topo-plane-faulty');
+        if (planes && info.plane_faulty_links != null) {
+          planes.textContent = `Plane Faulty ${info.plane_faulty_links} (${info.plane_faulty_rows} rows)`;
+        }
       }
       decodedBundles.set(dom, obj);
       domainShaMap.set(dom, info.content_sha256);

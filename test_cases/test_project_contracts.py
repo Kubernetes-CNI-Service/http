@@ -11,6 +11,7 @@ import contextlib
 from datetime import date, datetime, timedelta, timezone
 import gzip
 import hashlib
+from html import unescape
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import ipaddress
@@ -5763,8 +5764,8 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         row = self.monitor.render_sw_list_row(switch)
         self.assertIn('<span class="t-ok" title="Asic-Temp-Sensor:', row)
         self.assertIn('<span class="t-ok" title="PSU1-Temp-Sensor:', row)
-        self.assertIn('Max 105.0C', row)
-        self.assertIn('Crit 85.0C', row)
+        self.assertIn('Max 105.0°C', unescape(row))
+        self.assertIn('Crit 85.0°C', unescape(row))
         # v3.1.6 R-027 (guide :2223): the card half is the same ASIC sensor shown once.
         self.assertEqual(1, row.count('<span class="t-ok" title="Asic-Temp-Sensor:'))
 
@@ -5887,7 +5888,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertIn(
             '>NTP Sync</th><th data-col="interfaces" class="th-sw-net">Interfaces (A/P/T)</th>'
             '<th data-col="bgp" class="th-sw-net">BGP</th><th data-col="bond" class="th-sw-net">HA</th>'
-            '<th data-col="upgrade" class="th-sw-hlth">Upgrade Needed</th><th data-col="health" class="th-sw-hlth">Health</th>',
+            '<th data-col="upgrade" class="th-sw-hlth">Upgrade Check</th><th data-col="health" class="th-sw-hlth">Health</th>',
             eth_hdr,
         )
         self.assertIn("SWITCH_LIST_COLUMN_COUNT = 23", source)

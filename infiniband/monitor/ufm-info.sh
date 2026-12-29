@@ -110,6 +110,8 @@ CMD_LIST=(
     "ipmitool sdr type Temperature"
     "ipmitool sdr type 'Power Supply'"
     "ipmitool sdr type Fan"
+    # Keep the BMC's own LAN MAC only. The full LAN report also contains the SNMP community.
+    "ipmitool lan print 1 | grep -E '^[[:space:]]*MAC Address[[:space:]]*:'"
     "top -bn2 -d 1"
     "df -PT"
     "free -b"

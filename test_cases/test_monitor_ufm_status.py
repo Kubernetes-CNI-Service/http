@@ -1,6 +1,7 @@
 """Direct tests: UFM servers in the monitor page's Switch Status, at the top of the InfiniBand group
 (owner 2026-10-21; docs/scripts/monitor/generate-monitor-html.md and user-manual.html)."""
 
+from html import unescape
 import re
 import shutil
 import tarfile
@@ -346,7 +347,7 @@ class UfmStatusTest(unittest.TestCase):
         self.assertEqual(row.count("<td"), 23)
         self.assertIn("Not Ready", row)
         self.assertIn("MT4131 40.50.1002 x2", row)
-        self.assertIn("64C", row)
+        self.assertIn("64°C", unescape(row))
         self.assertIn('data-cat="ib-ufm"', row)
         primary, _standby = self.pair()
         row = self.monitor.render_sw_list_row(primary)

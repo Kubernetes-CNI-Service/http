@@ -20,7 +20,7 @@ Verifies:
    - Full-dataset deterministic sort (`AIR` first, natural port `swp1 < swp2 < swp10`, missing `"-"` last) before
      slicing: row `1`, row `201`, and `last` row match DOM-decoupled CSV export with `Record_Type` in
      `{"port_attention", "device_unverified"}`, UTF-8 BOM, formula-injection `'` escaping, SPX `48` cols without
-     `Peer / Peer-Interface`, and Validation `Loose Match (N)` chip + `scout` raw placeholder preservation;
+     `Peer / Peer-Interface`, and Validation `Loose Match` total + `scout` raw placeholder preservation;
    - `deriveDisplayPlan(bundle, viewState)` click-order independence, `[Reveal Matched Good]` search penetration,
      and `monitor_view_v25:<project>:<scope>:<tab>` `sessionStorage` isolation + hidden-attention banner.
 4. `RefreshCoordinatorAndSecurityPurgeTests`:
@@ -587,8 +587,8 @@ class MiniElement {
     while ((bm = btnRe.exec(s)) !== null) {
       const b = _elFromAttrs('BUTTON', bm[1]);
       b._text = bm[2].replace(/<[^>]*>/g, '');
-      if (b.attributes.onclick === 'toggleSwitchShowGood()') {
-        b.onclick = () => global.toggleSwitchShowGood();
+      if (b.attributes.onclick === 'toggleSwitchCheck(this)') {
+        b.onclick = () => global.toggleSwitchCheck(b);
       }
       this.appendChild(b);
     }
@@ -1028,8 +1028,8 @@ function mountRenderedHtmlSkeleton(htmlText) {
     const p = new MiniElement('DIV', 'panel-' + pname, ['panel', 'topo-panel']);
     const pfx = pname + '-topo';
     const sum = new MiniElement('DIV', '', ['topo-summary']);
-    sum.appendChild(new MiniElement('BUTTON', '', ['topo-count', 'topo-matching', 'good-dev-btn'], { 'data-category': 'matching' }));
-    sum.appendChild(new MiniElement('BUTTON', '', ['topo-count', 'topo-loose-chip'], { 'data-category': 'loose_matching' }));
+    sum.appendChild(new MiniElement('SPAN', '', ['topo-count', 'topo-matching'], { 'data-total': 'matching' }));
+    sum.appendChild(new MiniElement('SPAN', '', ['topo-count', 'topo-loose-chip'], { 'data-total': 'loose_matching' }));
     p.appendChild(sum);
     const tb = new MiniElement('DIV', '', ['topo-toolbar']);
     const sm = new MiniElement('SELECT', pfx + '-search-mode'); sm.value = 'contains'; tb.appendChild(sm);
@@ -1406,7 +1406,7 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
     checkTdCap('tab_' + t);
   }}
 
-  // SPX R25-32 check + Validation Loose Match (N) & scout raw placeholder CSV check:
+  // SPX R25-32 check + Validation Loose Match total & scout raw placeholder CSV check:
   switchTab('spx');
   await RefreshCoordinator.ensureActiveTabHydrated();
   const spxAllCsv = spx.buildExportCsvText('all');
@@ -1421,9 +1421,12 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
   const etopScoutHiddenPlan = getTopologyDisplayPlan('etop-topo');
   const etopRevealBanner = document.getElementById('etop-topo-hidden-hit-banner')?.textContent || '';
   document.getElementById('etop-topo-search').value = '';
-  // Toggle Loose Match chip ON:
-  const looseBtn = document.querySelector('#panel-etop .topo-loose-chip');
-  toggleTopologyChip('etop-topo', 'loose_matching', looseBtn);
+  // The category row opens the group. Totals are still for the entire report.
+  const looseTotal = document.querySelector('#panel-etop .topo-loose-chip');
+  const totalDuringSearch = looseTotal.textContent;
+  const looseRow = new MiniElement('TR', '', ['lst-cat'], {{'data-category':'loose_matching', 'aria-expanded':'false'}});
+  document.querySelector('#panel-etop tbody').appendChild(looseRow);
+  toggleTopologyCategory(looseRow);
   const etopWithLoosePlan = getTopologyDisplayPlan('etop-topo');
   const etopLooseCsv = buildTopologyCsvText('etop-topo', 'loose');
   const etopAttnCsv = buildTopologyCsvText('etop-topo', 'attention');
@@ -1436,6 +1439,7 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
     etopDefaultCats: etopDefaultPlan.matchedRows.map(r => r.categorySlug),
     etopScoutHiddenHits: etopScoutHiddenPlan.hiddenLooseHitCount,
     etopRevealBanner,
+    looseTotals: [totalDuringSearch, looseTotal.textContent, looseTotal.getAttribute('aria-pressed')],
     etopWithLooseCats: etopWithLoosePlan.matchedRows.map(r => r.categorySlug),
     etopLooseCsv,
     etopAttnCsv,
@@ -1444,6 +1448,7 @@ global.fetch = async () => ({{ ok: true, status: 200, headers: {{ get: () => nul
 """
         out = _run_node_json(driver)
 
+        self.assertEqual(["Loose Match 1", "Loose Match 1", None], out["looseTotals"])
         for step_name, td_cnt in out["tdPeaks"].items():
             self.assertLessEqual(td_cnt, 8000, f"{step_name} exceeded 8000 TDs: {td_cnt}")
 
@@ -2003,7 +2008,7 @@ class CodexR29FullPageClickBudgetSwitchStatusAndPollTests(unittest.TestCase):
             '<tr class="lst-sec lst-grp" data-group="production-eth" data-family="eth"><td colspan="27">Production / ETH (907)</td></tr>',
             '<tr class="lst-btns" data-group="production-eth"><td colspan="27">'
             '<button type="button" class="grp-btn grp-warn" data-group="production-eth" data-button="all" onclick="selectGroupButton(this)">All</button>'
-            '<button type="button" class="grp-btn grp-warn" data-group="production-eth" data-button="check" onclick="selectGroupButton(this)">Check Needed</button>'
+            '<button type="button" class="grp-btn grp-warn" data-group="production-eth" data-button="device" onclick="selectGroupButton(this)">Device Check</button>'
             '</td></tr>',
             '<tr class="lst-cat" data-group="production-eth" data-cat="eth-leaf"><td colspan="27">Leaf (907)</td></tr>',
         ]
@@ -2091,8 +2096,12 @@ const rawCountBeforeBoot = document.querySelectorAll('td').length;
   res.hasMgmt002 = matched433.includes('mgmt-leaf002');
   res.hasAnyGoodInDefault = matched433.some(h => h.startsWith('good-sw-'));
 
-  // Toggle Show Good ON -> 907, scroll to bottom, then OFF -> 433:
-  document.getElementById('switch-show-good-btn').click();
+  // Global All Good filters to 474. The group All view still visits all 907 rows.
+  document.getElementById('switch-good-btn').click();
+  res.goodOnly = getSwitchMatchedRows().length;
+  document.getElementById('switch-good-btn').click();
+  res.afterGood = getSwitchMatchedRows().length;
+  _switchQueryAll('#lst-body button.grp-btn[data-button="all"]')[0].click();
   res.ethListExpandedCount = getSwitchMatchedRows().length;
   res.ethListExpandedTds = document.querySelectorAll('td').length;
   const lv = document.getElementById('list-view');
@@ -2101,13 +2110,19 @@ const rawCountBeforeBoot = document.querySelectorAll('td').length;
   res.ethListBottomTds = document.querySelectorAll('td').length;
   const botLstRows = document.getElementById('lst-body').querySelectorAll('tr.lst-row');
   res.ethListLastRenderedHost = botLstRows[botLstRows.length - 1]?.dataset?.hostname || '';
-  document.getElementById('switch-show-good-btn').click();
+  _switchQueryAll('#lst-body button.grp-btn[data-button="all"]')[0].click();
   res.ethListCollapsedBackCount = getSwitchMatchedRows().length;
+  // Filter near a group header in the middle of the virtualized list.
+  lv.scrollTop = 3600;
+  lv.dispatchEvent('scroll');
+  const leadingHeight = () => document.getElementById('lst-body').innerHTML.match(/^<tr class="virtual-spacer-top[^>]*><td [^>]*height:([0-9]+)px/)?.[1] || '';
+  res.beforeNarrowing = leadingHeight();
 
-  // Click Check Needed button -> must match all 433 non-Good (NOT miss the 141 link-fault/warn/unv switches!):
-  const chkBtn = _switchQueryAll('#lst-body button.grp-btn[data-button="check"]')[0];
+  // Device Check includes two hardware faults and 290 missing devices, excluding link-only alerts.
+  const chkBtn = _switchQueryAll('#lst-body button.grp-btn[data-button="device"]')[0];
   chkBtn.click();
-  res.checkNeededCount = getSwitchMatchedRows().length;
+  res.deviceCheckCount = getSwitchMatchedRows().length;
+  res.afterNarrowing = leadingHeight();
   document.getElementById('switch-clear').click();
 
   // 3) Click all 5 Link & Validation tabs via pure button.tab.click() (ZERO ensureActiveTabHydrated calls!):
@@ -2145,12 +2160,16 @@ const rawCountBeforeBoot = document.querySelectorAll('td').length;
         self.assertTrue(out["hasMgmt001"])
         self.assertTrue(out["hasMgmt002"])
         self.assertFalse(out["hasAnyGoodInDefault"])
+        self.assertEqual(474, out["goodOnly"])
+        self.assertEqual(433, out["afterGood"])
         self.assertEqual(907, out["ethListExpandedCount"])
         self.assertLessEqual(out["ethListExpandedTds"], 8000)
         self.assertLessEqual(out["ethListBottomTds"], 8000)
         self.assertEqual("good-sw-906", out["ethListLastRenderedHost"])
         self.assertEqual(433, out["ethListCollapsedBackCount"])
-        self.assertEqual(433, out["checkNeededCount"])
+        self.assertEqual(292, out["deviceCheckCount"])
+        self.assertTrue(out["beforeNarrowing"])
+        self.assertEqual(out["beforeNarrowing"], out["afterNarrowing"])
 
         for tab_name in ("nvl", "ibl", "spx", "etop", "itop"):
             t_info = out["tabs"][tab_name]

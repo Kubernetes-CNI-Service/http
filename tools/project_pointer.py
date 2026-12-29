@@ -345,3 +345,53 @@ def require_project_eligible(project: Path) -> None:
 def active_project_dir(http_root: str | os.PathLike[str]) -> Path | None:
     """Resolve the complete pointer using this module\'s current eligibility hook."""
     return _active_project_dir(http_root, require_project_eligible)
+
+
+def tools_project_directory(http_root: str | os.PathLike[str]) -> Path:
+    """Resolve the setup link once and reject missing, mismatched or incomplete projects."""
+    root = Path(http_root)
+    link = root / "tools/project-files"
+    project = active_project_dir(root)
+    if os.path.lexists(link):
+        if not link.is_symlink():
+            raise ValueError(f"{link} must be a setup-managed symlink")
+        try:
+            selected = link.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"invalid tools/project-files: {link}") from exc
+        if project is None or selected != project:
+            raise ValueError("tools/project-files does not match DAY0-Prepare/activate-project")
+        project = selected
+    if project is None:
+        raise ValueError("no active project for tools/project-files; run 01-a-setup.py")
+    return project
+
+
+def tools_output_directory(
+    http_root: str | os.PathLike[str], name: str, *, project: Path | None = None,
+) -> Path:
+    """Bind a default tools output to one real project. Never create a link or directory."""
+    if not re.fullmatch(r"99-output-[A-Za-z0-9_-]+", name):
+        raise ValueError(f"invalid project output directory: {name}")
+    if project is None:
+        project = tools_project_directory(http_root)
+    else:
+        # A project already selected by the caller takes precedence over a later switch.
+        project = project.resolve(strict=True)
+        if not project.is_dir():
+            raise ValueError(f"not a project directory: {project}")
+    dest = project / name
+    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+        raise ValueError(f"project output must be a real directory: {dest}")
+    return dest
+
+
+def p2p_input_project(path: Path) -> Path | None:
+    """A DOT or CVT already in a project's P2P output belongs to that project."""
+    directory = path.expanduser().parent
+    if directory.name != "99-output-p2p":
+        return None
+    project = directory.parent.resolve()
+    if project.parent.name == "DAY0-Prepare" or (project / "p2p-rules").is_dir():
+        return project
+    return None

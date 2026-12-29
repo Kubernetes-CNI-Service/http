@@ -735,15 +735,11 @@ def resolve_project_dir(explicit_project: Optional[str]) -> Path:
             return cand_in_day0.resolve()
         raise FileNotFoundError(f"Project directory not found: {explicit_project}")
 
-    for ptr in (
-        SCRIPT_DIR / "project-files",
-        HTTP_ROOT / "DAY0-Prepare/activate-project",
-    ):
-        if ptr.exists() and ptr.is_dir():
-            return ptr.resolve()
-    raise FileNotFoundError(
-        "No active project found; pass -p/--project <PROJECT> or --csv <02-devices_config.csv>."
-    )
+    from tools.project_pointer import tools_project_directory
+    try:
+        return tools_project_directory(HTTP_ROOT)
+    except (OSError, ValueError) as exc:
+        raise FileNotFoundError(f"{exc}; pass -p/--project or --csv") from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -756,13 +752,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cli_args.add_project_arg(parser)
     parser.add_argument(
-        "--csv",
+        "--csv", "--devices-file",
         dest="csv_file",
         metavar="FILE",
         help=(
             "显式指定待回填或核验的 02-devices_config.csv 文件路径。"
             " 取值格式：可读 CSV 文件路径。"
-            " 默认行为：未传时读取目标项目的 <project>/02-devices_config.csv。"
+            " 未指定项目或文件时，优先读取当前目录 02-devices_config.csv，再读取活动项目同名文件。"
             " 约束：原表头顺序与其余列内容完整保留。"
         ),
     )
@@ -835,8 +831,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
 
-    if args.csv_file:
-        csv_path = Path(args.csv_file).expanduser().resolve()
+    local_csv = Path.cwd() / "02-devices_config.csv"
+    use_local = not args.csv_file and not args.project and local_csv.is_file()
+    if args.csv_file or use_local:
+        csv_path = Path(args.csv_file).expanduser().resolve() if args.csv_file else local_csv.resolve()
         if not csv_path.is_file():
             print(f"[ERROR] CSV file not found: {csv_path}", file=sys.stderr)
             return 1
@@ -846,6 +844,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             or (csv_path.parent / "99-output-backup").is_dir()
         ):
             project_dir = csv_path.parent
+        if use_local and project_dir is None and not args.info_paths:
+            try:
+                project_dir = resolve_project_dir(None)
+            except FileNotFoundError as exc:
+                print(f"[ERROR] {exc}; specify --info for local sources", file=sys.stderr)
+                return 1
     else:
         if project_dir is None:
             try:

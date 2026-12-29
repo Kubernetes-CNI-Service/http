@@ -158,11 +158,20 @@ class SwitchStatusV2Workflow(unittest.TestCase):
             self.assertEqual({"nv-group-pod1": (1, 0, 0)},
                              {key: pie_counts(figure)
                               for key, figure in pies_of(document, "production-nvl").items()})
-            for group, total, check in (("production-ib", 5, 3), ("production-eth", 2, 1),
-                                        ("production-nvl", 1, 0)):
+            # Both IB devices with Health OK have sw2p1 down in the Interfaces column.
+            for host in ("public-ib-spine01", "public-ib-leaf01"):
+                row = row_for(document, host)
+                self.assertIn("(1 down)", row.text())
+                self.assertIn("hn-problem", row.find("td").classes())
+            # Four online IB devices have a down interface. Two also have bad health.
+            for group, total, device, config in (("production-ib", 5, 3, 4), ("production-eth", 2, 1, 0),
+                                                 ("production-nvl", 1, 0, 0)):
                 buttons = {b.attrs["data-button"]: b for b in buttons_of(document, group)}
                 self.assertEqual(total, button_number(buttons["all"]), group)
-                self.assertEqual(check, button_number(buttons["check"]), group)
+                self.assertEqual(device, button_number(buttons["device"]), group)
+                self.assertEqual(config, button_number(buttons["config"]), group)
+                self.assertEqual(config, sum(r.attrs.get("data-config-check") == "1" for r in rows_of(document)
+                                             if r.attrs.get("data-group") == group), group)
                 self.assertEqual(total, sum(row.attrs.get("data-group") == group
                                             for row in rows_of(document)), group)
 
@@ -236,7 +245,7 @@ class SwitchStatusV3V4Workflow(unittest.TestCase):
             document = parse_html(html)
             heads = [node.text() for node in document.find_all("th")]
             self.assertEqual("CPLD Version", heads[heads.index("SSD Version") + 1])
-            self.assertEqual("Upgrade Needed", heads[heads.index("Health") - 1])
+            self.assertEqual("Upgrade Check", heads[heads.index("Health") - 1])
             leaf01 = row_for(document, "public-ib-leaf01")
             leaf02 = row_for(document, "public-ib-leaf02")
             leaf03 = row_for(document, "public-ib-leaf03")
@@ -252,7 +261,7 @@ class SwitchStatusV3V4Workflow(unittest.TestCase):
             self.assertEqual([("BIOS", "upg-warn"), ("SSD", "upg-warn")], V.upgrade_tags(leaf01))
             self.assertEqual([("Unknown", "upg-warn")], V.upgrade_tags(leaf03))
             buttons = {b.attrs["data-button"]: b for b in buttons_of(document, "production-ib")}
-            self.assertEqual({"all": 3, "sw": 1, "bios": 2, "ssd": 2, "cpld": 0, "upgrade": 2, "check": 1},
+            self.assertEqual({"all": 3, "sw": 1, "bios": 2, "ssd": 2, "cpld": 0, "upgrade": 2, "device": 1, "config": 0},
                              {name: button_number(button) for name, button in buttons.items()})
             self.assertEqual(sum(row.attrs.get("data-upgrade") == "1" for row in rows_of(document)
                                  if row.attrs.get("data-group") == "production-ib"),

@@ -11,7 +11,7 @@
 # then run on the host and ibdiagnet's /var/tmp/ibdiagnet2 is packed there. In either mode the fixed
 # /opt/ufm/opensm path comes first, otherwise the name from PATH (owner 2026-11-20); root either way.
 #
-# Usage: bash monitor/ufm-ibdiagnet.sh [<run-id>] [--iblinkinfo]
+# Usage: bash monitor/ufm-ibdiagnet.sh [<run-id>] [--iblinkinfo | --timeout=900..3600]
 #   cron.sh passes the run-id it generated; run by hand without one, the script makes its own of
 #   the same form and prints it (owner 2026-10-21: every script runs on its own).
 # Output (relative to the working directory, /root on the UFM):
@@ -19,15 +19,20 @@
 #   monitor/iblinkinfo/iblinkinfo_<run-id>.{log,stderr,node,done}
 
 usage() {
-    echo "usage: ufm-ibdiagnet.sh [<YYYYMMDD-HHMM-prod|air-16hex run-id>] [--iblinkinfo]" >&2
+    echo "usage: ufm-ibdiagnet.sh [<YYYYMMDD-HHMM-prod|air-16hex run-id>] [--iblinkinfo | --timeout=900..3600]" >&2
     exit 2
 }
+RUN_DURATION=""
 RUN_ID=""
 RUN_ID_GIVEN=0
 KIND=ibdiagnet
+RUN_TIMEOUT=900
 for arg in "$@"; do
     if [[ "$arg" == "--iblinkinfo" ]]; then
         KIND=iblinkinfo
+    elif [[ "$arg" == --timeout=* ]]; then
+        RUN_TIMEOUT=${arg#--timeout=}
+        [[ "$RUN_TIMEOUT" =~ ^[1-9][0-9]{2,3}$ ]] && (( RUN_TIMEOUT >= 900 && RUN_TIMEOUT <= 3600 )) || usage
     elif (( RUN_ID_GIVEN )); then
         usage
     else
@@ -35,6 +40,7 @@ for arg in "$@"; do
         RUN_ID_GIVEN=1
     fi
 done
+[[ "$KIND" == ibdiagnet || "$RUN_TIMEOUT" == 900 ]] || usage
 if (( ! RUN_ID_GIVEN )); then
     RUN_ID="$(date -u +%Y%m%d-%H%M)-prod-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
     echo "run-id: ${RUN_ID}"
@@ -47,7 +53,6 @@ IBDIAGNET_ARGV=(/opt/ufm/opensm/bin/ibdiagnet --sc --extended_speeds all -P all=
                 --get_cable_info --cable_info_disconnected --get_phy_info --sharp
                 --phy_cable_disconnected --rail_validation)
 IBLINKINFO=/opt/ufm/opensm/sbin/iblinkinfo
-RUN_TIMEOUT=900                             # owner 2026-10-22: at most 15 minutes inside the container
 IBLINKINFO_MAX_BYTES=$((64 * 1024 * 1024))  # owner 2026-10-22: iblinkinfo output has a size limit
 # Inside the container (it has /usr/bin/timeout, owner 2026-10-22), so the timeout ends the tool
 # itself and not only the docker client; on the host the same wrapper (R-037).
@@ -113,6 +118,9 @@ finish() {
         printf 'result=%s\nkind=%s\nrun_id=%s\nartifact=%s\nsha256=%s\nsize=%s\n' \
             "$result" "$KIND" "$RUN_ID" "$artifact" "$sum" "$size"
         printf 'rc=%s\nhostname=%s\nreason=%s\n' "${RUN_RC:-}" "$(hostname)" "$reason"
+        if [[ -n "$RUN_DURATION" ]]; then
+            printf 'timeout_sec=%s\nduration_sec=%s\n' "$RUN_TIMEOUT" "$RUN_DURATION"
+        fi
     } > "$OUTDIR/${PREFIX}.done.part" && mv "$OUTDIR/${PREFIX}.done.part" "$OUTDIR/${PREFIX}.done"
 }
 
@@ -204,6 +212,7 @@ fi
 # ── ibdiagnet in the container or on the host ──────────────────────────────────
 run_tool "${IBDIAGNET_ARGV[@]}" > "$OUTDIR/${PREFIX}.log" 2>&1
 RUN_RC=$?
+RUN_DURATION=$(( $(date +%s) - started ))
 # Owner 2026-10-22: success needs ibdiagnet2.net_dump, written by this run (a run that stops half way
 # can leave the rest of the directory behind).
 if [[ "$MODE" == container ]]; then

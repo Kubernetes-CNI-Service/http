@@ -120,6 +120,33 @@ class CvtProjectOutputDirectTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_hall_row_and_rack_isolate_repeated_numbers(self):
+        c = self.converter
+        conf = ROOT / "DAY0-Prepare/template/p2p-rules"
+        rules = c.RuleSet(*(conf / f for f in ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")))
+        meta = {
+            "ew-leaf001": dict(floor="102", row="02", rack="14", ru="10", su_pod="SU1"),
+            "gpu-gb300-001": dict(floor="102.0", row="05", rack="14", ru="11", su_pod="SU5"),
+            "gpu-gb300-002": dict(floor="102", row="05", rack="14", ru="12", su_pod="SU5"),
+            "gpu-gb300-003": dict(floor="202", row="05", rack="14", ru="11", su_pod="SU5"),
+        }
+        links = [c.ExtractedLink("CL", i + 1, "ew-leaf001", f"sw{i}p1", "", "", "",
+                                 name, "G1", "", "", "") for i, name in enumerate(list(meta)[1:], 1)]
+        nodes, layout = c.build_nodes_and_layout(links, rules, "fabric", meta)
+        self.assertEqual(3, len(layout))
+        self.assertEqual({(row[1], row[2], row[3], row[4]) for row in layout}, {
+            ("102F", "SU1", "102F-02-14", "NetworkRack"),
+            ("102F", "SU5", "102F-05-14", "GPURack"),
+            ("202F", "SU5", "202F-05-14", "GPURack"),
+        })
+        self.assertEqual({row[4]: (row[1], row[2]) for row in nodes}, {
+            "ew-leaf001": ("102F-02-14", "10"), "gpu-gb300-001": ("102F-05-14", "11"),
+            "gpu-gb300-002": ("102F-05-14", "12"), "gpu-gb300-003": ("202F-05-14", "11"),
+        })
+        # A workbook without row/hall context keeps the original rack label.
+        single = {"ew-leaf001": dict(rack="R01", ru="10")}
+        self.assertEqual(c.build_nodes_and_layout(links[:1], rules, "", single)[1][0][3], "R01")
+
     def test_a_cvt_may_go_into_the_project_99_output_p2p(self):
         target = self.project / "99-output-p2p/fabric-blue-cvt.xlsx"
         self.converter.publish_cvt_workbook(target, [], [], [], [])
@@ -491,6 +518,48 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
 
 
 class CvtProjectOutputWorkflowTest(unittest.TestCase):
+    def test_repeated_rack_numbers_survive_converter_and_ib_payload(self):
+        import pandas as pd
+        from test_cases.test_ib_analysis_domain import IBDIAGNET_ROOT, isolated_tool_imports
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            setup, project, source = converter_layout(root)
+            with xlsxwriter.Workbook(str(source)) as book:
+                cl = book.add_worksheet("CL links")
+                cl.write_row(0, 0, ("Name", "Port", "Name", "Port"))
+                cl.write_row(1, 0, ("leaf01", "sw1p1", "server01", "mlx5_0"))
+                cl.write_row(2, 0, ("leaf01", "sw10p1", "server02", "mlx5_0"))
+                bd = book.add_worksheet("Basicdata")
+                bd.write_row(0, 0, ("hostname", "Data Hall", "ROW", "RACK", "U", "SU"))
+                bd.write_row(1, 0, ("leaf01", 102, "02", "14", 10, 1))
+                bd.write_row(2, 0, ("server01", "102.0", "05", "14", 11, 5))
+                bd.write_row(3, 0, ("server02", 202, "05", "14", 11, 5))
+            run_converter(setup)
+            cvt = project / "99-output-p2p/fabric-blue-cvt.xlsx"
+            sheets = pd.read_excel(cvt, sheet_name=None, dtype=str, keep_default_na=False)
+            self.assertEqual(3, len(sheets["DC Floor Layout"]))
+            self.assertEqual(sheets["Nodes"].set_index("NodeName")["Rack"].to_dict(), {
+                "leaf01": "102F-02-14", "server01": "102F-05-14", "server02": "202F-05-14"})
+            wire = root / "iblinkinfo.log"
+            wire.write_text('Switch: 0x0100000000000100 MF0;leaf01:MQM9700/U1:\n'
+                            '  1   sw10p1[  ] ==( 4X 200 Gbps Active/  LinkUp)==>  101   1[  ] "server01 mlx5_0" ( )\n')
+            with isolated_tool_imports(IBDIAGNET_ROOT) as load:
+                topology = load("lib.topology")
+                plan = topology.parse_cvt_plan(sheets, [])
+                payload = topology.build_cvt_payload_from_iblinkinfo(
+                    plan, wire, collected_epoch=1700000000, location_payload={})
+            self.assertEqual(len(payload), 2)
+            endpoints = {r[k]["node"]: r[k] for r in payload for k in ("a_endpoint", "z_endpoint")}
+            self.assertEqual({k: (v["data_hall"], v["rack"], v["unit"]) for k, v in endpoints.items()},
+                             {"leaf01": ("102F", "14", 10), "server01": ("102F", "14", 11),
+                              "server02": ("202F", "14", 11)})
+            wire_link = next(r for r in payload if r["a_endpoint"]["port"] == "sw10p1")
+            sw, host = wire_link["a_endpoint"], wire_link["z_endpoint"]
+            self.assertEqual((sw["node"], sw["actual_node"], sw["actual_port"]), ("leaf01", "leaf01", "sw10p1"))
+            self.assertEqual((host["node"], host["actual_node"], host["actual_port"]),
+                             ("server02", "server01", "mlx5_0"))
+
     def test_the_converter_run_on_its_own_publishes_the_cvt_into_the_project(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

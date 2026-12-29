@@ -641,7 +641,7 @@ class AnalyzeLldpBf3ShortAliasAndSummaryTests(unittest.TestCase):
         self.assertIn("swp6", miswired)
         self.assertEqual("SW_LLDP_PRESENT", miswired["swp6"]["status"])
 
-    def test_no_bcm_mac_port_fallback_matches_sw_other_only(self) -> None:
+    def test_mac_port_without_registered_evidence_cannot_confirm_a_peer(self) -> None:
         aliases = {"gpu-01": frozenset({"su03-601.cm.example.invalid"})}
         eth_names = {"leaf01", "leaf02"}
         snapshots = {
@@ -669,7 +669,7 @@ class AnalyzeLldpBf3ShortAliasAndSummaryTests(unittest.TestCase):
             host_index=empty_hi,
         )
         assert r_mac is not None
-        self.assertEqual("CONFIRMED_SW_SIDE", r_mac.status)
+        self.assertEqual("NO_LLDP", r_mac.status)
 
         r_non_mac = self.analyzer.analyze_link(
             self.analyzer.ExpectedLink(

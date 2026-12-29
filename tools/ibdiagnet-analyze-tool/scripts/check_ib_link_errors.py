@@ -62,10 +62,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to ibdiagnet2 dump folder (snapshot X)",
     )
     p.add_argument(
-        "-o", "--output",
-        required=True,
-        metavar="FILE",
-        help="Output Excel (.xlsx) file path",
+        "-o", "--output", metavar="FILE",
+        help="Excel output (default: tools/project-files/99-output-ib-analysis/)",
     )
     p.add_argument(
        "-p", "--compare",
@@ -108,6 +106,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # ─── CLI output helpers ───────────────────────────────────────────────────────
 
 from lib.reporting import (
+    report_output,
     count_line as _summary_line,
     section as _section_full,
     text_line as _text_line,
@@ -390,6 +389,7 @@ def comparison_excel(
 
 def main() -> None:
     args = parse_args()
+    args.output = report_output(args.output, __file__)
 
     ibdir = Path(args.ibdiagnet)
     if not ibdir.is_dir():

@@ -2,12 +2,12 @@
 """Collect read-only information from switches and servers with the items in the .sh file of the same name.
 
 Install in tools/ next to its .sh file of the same name and link the .py (same name)
-wherever operators run it.  Run through a link, it uses that directory:
+wherever operators run it. The entry directory selects the device family.
 
-  - the inventory CSV in the current directory (ib.csv / eth.csv / nvsw.csv by the family of
-    the link directory, else 02-devices_config.csv);
-  - results under <link dir>/99-output-info, a link to
-    DAY0-Prepare/activate-project/99-output-info that is created on first use.
+  - --devices-file overrides the family CSV in the current directory. If neither that CSV nor
+    02-devices_config.csv exists there, read tools/project-files/02-devices_config.csv.
+  - Write ordinary and full samples into tools/project-files/99-output-info. Never create or
+    follow an extra 99-output-info link in tools/ or a monitor entry directory.
 
 Selection: items are `group` or `group.item` (see --list); --commands "CMD" (repeatable) runs a
 command line of your own on every selected device as an extra item (cmd.1, cmd.2, ...), with or
@@ -93,8 +93,6 @@ ITEM_TIMEOUT = {"full": 60, "info": 120}        # per item without #@timeout and
 DEVICE_MARGIN = 30                               # a device's limit: the sum of its items' limits + this
 META_KEYS = ("model", "os_version")
 META_SCHEMA = "http.helper-info-collect.full/v1"
-OUTPUT_LINK = "99-output-info"
-OUTPUT_TARGET = Path("DAY0-Prepare/activate-project/99-output-info")
 COMMON_OPTIONS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                   "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=2",
                   # a half-dead device is dropped after about 60 s instead of holding a slot (04 Q-151)
@@ -648,55 +646,25 @@ def choose_devices(devices, args, family, selector):
 
 
 # ------------------------------------------------------------------ output place
-def output_root(entry_dir):
-    """<entry>/99-output-info, created on first use as a link to the active project's directory."""
-    link = entry_dir / OUTPUT_LINK
-    http_root = Path(__file__).resolve().parent.parent              # tools/ -> repository root
-    target = http_root / OUTPUT_TARGET
-    if not target.parent.exists():
-        raise SystemExit(f"ERROR: {target.parent} does not exist (no active project?)")
-    # Results live in the project: whoever owns it must create them, or a sudo run leaves root-owned
-    # directories that the owner's later runs cannot write (and root has other SSH keys anyway).
-    owner = target.parent.resolve().stat().st_uid
-    if os.geteuid() != owner:
-        raise SystemExit(f"ERROR: run as the owner of {target.parent} (uid {owner}), not uid {os.geteuid()}; "
-                         "do not use sudo")
-    if not link.exists() and not link.is_symlink():
-        link.symlink_to(os.path.relpath(target, entry_dir))
-    if link.is_symlink() and not link.exists():                     # new project: its directory is missing
-        target.mkdir()
-    if not link.is_dir():
-        raise SystemExit(f"ERROR: {link} is not a usable directory")
-    return link
-
-
-def full_output_root(entry_dir):
-    """Validate the active project's full-sample destination before creating either leaf."""
-    link = entry_dir / OUTPUT_LINK
-    target = Path(__file__).resolve().parent.parent / OUTPUT_TARGET
-    # The lexical target is only for the existing relative monitor link. Never
-    # follow the active-project pointer again to check ownership or make the output directory.
+def info_destination():
+    """Resolve once, before reading a project inventory or connecting to a device."""
+    from tools.project_pointer import tools_output_directory
     try:
-        project = target.parent.resolve(strict=True)
-    except FileNotFoundError:
-        raise SystemExit(f"ERROR: {target.parent} does not exist (no active project?)") from None
-    if not project.is_dir():
-        raise SystemExit(f"ERROR: {project} is not an active project directory")
+        return tools_output_directory(Path(__file__).resolve().parent.parent, "99-output-info")
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"ERROR: info/full output: {exc}") from None
+
+
+def output_root(destination):
+    project = destination.parent
     owner = project.stat().st_uid
     uid = os.geteuid()
     if uid != owner:
         raise SystemExit(f"ERROR: run as the owner of {project} (uid {owner}), not uid {uid}; do not use sudo")
-    expected = project / target.name
-    if expected.is_symlink() or (expected.exists() and not expected.is_dir()):
-        raise SystemExit("ERROR: full output must be a directory inside the active project")
-    existing_link = os.path.lexists(link)
-    if existing_link and (not link.is_symlink() or link.resolve() != expected):
-        raise SystemExit("ERROR: full output link does not point to the active project")
-    if not existing_link:
-        link.symlink_to(os.path.relpath(target, entry_dir))
-    if not expected.exists():
-        expected.mkdir()
-    return expected
+    destination.mkdir(mode=0o700, exist_ok=True)
+    if destination.is_symlink() or not destination.is_dir():
+        raise SystemExit("ERROR: info/full output must be a directory inside the active project")
+    return destination
 
 
 # ------------------------------------------------------------------ remote run
@@ -982,7 +950,7 @@ def _reject_retired_verbose(argv):
 def main():
     _reject_retired_verbose(sys.argv[1:])
     started_at = datetime.now(timezone.utc)
-    family, entry_dir = entry_context()
+    family, _ = entry_context()
     items_file = Path(__file__).resolve().with_suffix(".sh")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -996,7 +964,7 @@ def main():
                         help="run this command line on each device as item cmd.N (repeatable)")
     parser.add_argument("--devices-file", dest="devices_file", metavar="PATH",
                         help="inventory CSV file path (default: the family CSV in the current directory, "
-                             "else 02-devices_config.csv)")
+                             "else local or project-files/02-devices_config.csv)")
     parser.add_argument("--csv", dest="legacy_csv", help=argparse.SUPPRESS)
     parser.add_argument("--device-type", dest="device_type", metavar="TYPE[,TYPE...]",
                         help="comma-separated CSV device types (default: the family's types)")
@@ -1069,24 +1037,26 @@ def main():
                        "meta": {}, "timeout": None})
     selection = ",".join(filter(None, [args.selection, "cmd" if args.commands else ""])) or "full"
 
+    destination = info_destination()
     csv_path = Path(args.csv) if args.csv else Path.cwd() / (FAMILIES[family]["csv"] if family else "02-devices_config.csv")
     if not csv_path.is_file() and not args.csv:
         csv_path = Path.cwd() / "02-devices_config.csv"
+        if not csv_path.is_file():
+            csv_path = destination.parent / "02-devices_config.csv"
     if not csv_path.is_file():
         raise SystemExit(f"ERROR: inventory not found: {csv_path} (use --devices-file)")
     try:
         devices = choose_devices(read_inventory(csv_path), args, family, selector)
     except SelectorError as exc:
         parser.error(str(exc))
-    if full:
-        for device in devices:
-            leaf = device["hostname"] + ".out"
-            if "\x00" in leaf or Path(leaf).name != leaf:
-                raise SystemExit("ERROR: full output requires one filename per selected hostname")
+    for device in devices:
+        leaf = device["hostname"] + ".out"
+        if "\x00" in leaf or Path(leaf).name != leaf:
+            raise SystemExit("ERROR: info/full output requires one filename per selected hostname")
     if not devices:
         raise SystemExit(f"ERROR: no devices selected from {csv_path}")
 
-    root = full_output_root(entry_dir) if full else output_root(entry_dir)
+    root = output_root(destination)
     if full:
         types = [t.strip().lower() for t in (args.type or "").split(",") if t.strip()]
         scope = ("all" if args.all or not (types or family) else

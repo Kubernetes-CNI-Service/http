@@ -375,6 +375,7 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
             # 5) Ambiguous duplicate rf0 MAC across two hosts -> SW_LLDP_PRESENT ("ambiguous BMC MAC across multiple hosts")
             "bcm,dup-host-a,SNA,rf0,02:00:00:aa:99:99,192.0.2.201,,2026-12-23T01:00:00Z\n"
             "bcm,dup-host-b,SNB,rf0,02:00:00:aa:99:99,192.0.2.202,,2026-12-23T01:00:00Z\n"
+            "bcm,dup-host-a,SNA,enP22s22f0np0,02:00:00:bb:98:00,,,\n"
             # 6) cpu-gen6-02 has manual rf0 ONLY (zero non-BMC MAC entries!) -> Rule 2 still confirms data port!
             "manual,cpu-gen6-02,,rf0,02:00:00:dd:02:00,192.0.2.220,,\n",
             encoding="utf-8",
@@ -398,14 +399,15 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
             '  "leaf01":"swp7" -- "su01-072":"P1"\n'
             # swp8: ambiguous duplicate rf0 BMC MAC -> SW_LLDP_PRESENT ("ambiguous BMC MAC across multiple hosts")
             '  "leaf01":"swp8" -- "su01-068":"P2"\n'
-            # swp9: Rule 2 non-BCM host cpu-gen6-01 (zero entries in CSV) with OS hostname + MAC -> CONFIRMED_SW_SIDE
+            # swp9: Rule 2 non-BCM host cpu-gen6-01 (zero entries in CSV) with OS hostname + MAC -> unverified
             '  "leaf01":"swp9" -- "cpu-gen6-01":"enp1s0f0"\n'
-            # swp10: Rule 2 non-BCM host cpu-gen6-02 (only rf0 in CSV, zero non-BMC MACs) -> CONFIRMED_SW_SIDE
+            # swp10: Rule 2 non-BCM host cpu-gen6-02 (only rf0 in CSV, zero non-BMC MACs) -> unverified
             '  "leaf01":"swp10" -- "cpu-gen6-02":"enp1s0f0"\n'
             # swp11: Rule 2 negative guard: su01-068 HAS non-BMC NIC MACs in CSV, unknown MAC -> SW_LLDP_PRESENT!
             '  "leaf02":"swp11" -- "su01-068":"P1"\n'
             # swp12: Rule 2 negative guard: cpu-gen6-01 advertises MAC owned by su01-068 -> WRONG_HOST_MAC!
             '  "leaf02":"swp12" -- "cpu-gen6-01":"enp1s0f1"\n'
+            '  "leaf02":"swp13" -- "dup-host-a":"enP22s22f0np0"\n'
             '}\n',
             encoding="utf-8",
         )
@@ -428,6 +430,7 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
                 "leaf02.info": _nv_show_interface_bytes([
                     ("swp11", "up", "su01-068", "02:00:00:ee:ff:99"),
                     ("swp12", "up", "cpu-gen6-01", "02:00:00:bb:01:00"),
+                    ("swp13", "up", "node-02-00-00-aa-99-99-device-02-00-00-bb-98-25", "02:00:00:bb:98:10"),
                 ]),
             },
         )
@@ -483,9 +486,16 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
         self.assertEqual("SW_LLDP_PRESENT", miswired["swp8"]["status"])
         self.assertIn("ambiguous BMC MAC across multiple hosts", miswired["swp8"]["detail"])
 
-        # Rule 2: Non-BCM hosts with zero non-BMC MAC entries -> CONFIRMED_SW_SIDE
-        self.assertEqual("CONFIRMED_SW_SIDE", matching["swp9"]["status"])
-        self.assertEqual("CONFIRMED_SW_SIDE", matching["swp10"]["status"])
+        # Its own unique PF MAC is sufficient even when the BMC MAC was filtered.
+        self.assertEqual("dup-host-a", loose_matching["swp13"]["actual_peer_host"])
+        self.assertEqual("enP22s22f0np0", loose_matching["swp13"]["actual_peer_port"])
+
+        # A hostname and MAC Port ID alone cannot prove a named interface.
+        pending = {r["interface_a"]: r for r in payload["undefined_links"]}
+        for port in ("swp9", "swp10"):
+            self.assertNotIn(port, matching)
+            self.assertNotIn(port, loose_matching)
+            self.assertIn("lacks a verified LLDP interface", pending[port]["detail"])
 
         # Rule 2 negative guards
         self.assertEqual("SW_LLDP_PRESENT", miswired["swp11"]["status"])
@@ -520,7 +530,7 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
         cpu_state = self.analyzer.InterfaceState(
             "swp9", "up", "up", "100G", "swp", "cpu-gen6-01", "02:00:00:dd:01:01"
         )
-        self.assertTrue(
+        self.assertFalse(
             self.analyzer.expected_peer_matches(
                 cpu_state,
                 self.analyzer.Endpoint("cpu-gen6-01", "enp1s0f0"),

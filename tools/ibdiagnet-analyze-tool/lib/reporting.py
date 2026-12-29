@@ -13,12 +13,33 @@ sections with long string values (e.g. SM Version, Master Start Time).
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
+import sys
 from typing import Any, Iterable, Mapping, Sequence
 
 import pandas as pd
 import xlsxwriter
 
 from lib.excel import write_dataframe
+
+
+def report_output(explicit: str | None, script: str | Path) -> str:
+    """A standalone Excel report is private to the selected project."""
+    if explicit is not None:
+        return explicit
+    script = Path(script).resolve()
+    root = script.parents[3]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from tools.project_pointer import tools_output_directory
+    try:
+        out = tools_output_directory(root, "99-output-ib-analysis")
+        out.mkdir(mode=0o700, exist_ok=True)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"ERROR: {exc}; specify --output for standalone use") from None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    return str(out / f"{stamp}-{script.stem}.xlsx")
 
 
 # ─── Constants ───────────────────────────────────────────────────────────────

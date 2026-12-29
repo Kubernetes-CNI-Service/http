@@ -659,10 +659,36 @@ class TopologyRefreshCliAndHotRefreshWorkflowTests(unittest.TestCase):
                 "bcm,gpu01,SN-GPU01,eth0,02:00:00:aa:bb:01,192.0.2.80,,2026-12-19T03:05:00Z\n",
                 encoding="utf-8",
             )
+            # A duplicate must not stop a real refresh, alter the registry, or
+            # turn the FDB-only link green. Removing the conflict must be enough
+            # for the following refresh to promote that one port without load.
+            registry = project / "04-host-interfaces.csv"
+            clean = registry.read_bytes()
+            duplicate = clean + b"bcm,gpu02,SN-GPU02,eth0,02:00:00:aa:bb:01,192.0.2.81,,2026-12-19T03:05:00Z\n"
+            registry.write_bytes(duplicate)
+            conflict = _run_refresh("-p", project.name, "--json")
+            self.assertEqual(0, conflict.returncode, conflict.stdout + conflict.stderr)
+            receipt = json.loads(conflict.stdout)
+            self.assertTrue(receipt["ok"])
+            self.assertEqual(1, len(receipt["duplicate_mac_warnings"]))
+            self.assertIn("[WARN]", conflict.stderr)
+            for marker in ("source=bcm", "gpu01:eth0", "gpu02:eth0"):
+                self.assertIn(marker, receipt["duplicate_mac_warnings"][0])
+                self.assertIn(marker, conflict.stderr)
+            self.assertEqual(duplicate, registry.read_bytes())
+            conflict_b = json.loads((eth_status / "latest-b.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(b_eth_2["dedup_key"]["eth_validation_provenance_sha256"],
+                                conflict_b["dedup_key"]["eth_validation_provenance_sha256"])
+            report = json.loads(Path(conflict_b["payload"]["path"]).read_bytes())
+            verdicts = {row["local_port"]: row["status"] for row in report["rows"]}
+            self.assertEqual("SUCCESS", verdicts["swp1"])
+            self.assertEqual("WARNING", verdicts["swp2"])
+            registry.write_bytes(clean)
             r3 = _run_refresh("-p", project.name, "--json")
             self.assertEqual(0, r3.returncode, r3.stdout + r3.stderr)
             j3 = json.loads(r3.stdout)
             self.assertFalse(j3["config_drift_notice"])
+            self.assertEqual([], j3["duplicate_mac_warnings"])
             b_eth_3 = json.loads((eth_status / "latest-b.json").read_text(encoding="utf-8"))
             self.assertNotEqual(
                 b_eth_2["dedup_key"]["eth_validation_provenance_sha256"],

@@ -1153,6 +1153,26 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
                 self.assertIn("eno8303", row_html)
                 self.assertIn("mlx5_0/1", row_html)
 
+    def test_ib_flapping_requires_recent_activity_and_clears_after_two_quiet_intervals(self):
+        from datetime import datetime, timedelta
+        t = datetime(2026, 12, 22, 9, 26)
+        key = ("leaf01", "sw1p1")
+        for values, expected in (
+            ([99], False), ([98, 98, 98], False), ([15, 15, 15], False),
+            ([1, 3], False), ([1, 4], True), ([1, 2, 3], True),
+            ([1, 2, 3, 3], True), ([1, 2, 3, 3, 3], False),
+            ([1, 5, 5], True), ([1, 5, 5, 5], False), ([1, 2, 2, 3], False),
+            ([50, 3], False), ([50, 0, 3], True),
+        ):
+            with self.subTest(values=values):
+                prior = [(t - timedelta(hours=i), None, {key: [str(n)]})
+                         for i, n in enumerate(reversed(values[:-1]), 1)]
+                enabled, reason = self.page.domain_bundle_store.evaluate_port_flapping_impl(
+                    key, str(values[-1]), flap_idx=0, multiplier=1, latest_ts=t, domain="ibl",
+                    in_24h=prior, prior_valid=prior, uptime_days=1,
+                )
+                self.assertEqual(expected, enabled, reason)
+
     def test_unified_flapping_across_spx_ib_nvl_and_link_visuals_and_unused_ports(self) -> None:
         from datetime import datetime, timedelta
         import re as _re
@@ -1163,9 +1183,9 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
         #  - ib-leaf01:sw1p1: multi-interval oscillation (10 -> 11 -> 12 in 24h) -> FLAP (Rule 1 only)
         #  - ib-leaf01:sw1p2: single-interval planned reboot (10 -> 12 -> 12 in 24h, +2 once, 12/30d=0.4/d) -> NO FLAP
         #  - ib-leaf01:sw1p3: single-interval burst >= 3 (10 -> 13 -> 13 in 24h) -> FLAP (Rule 2a only)
-        #  - ib-leaf01:sw1p4: severe cumulative >= 50 with 0 delta (98 -> 98 -> 98) -> FLAP (Rule 3 severe total)
+        #  - ib-leaf01:sw1p4: severe cumulative >= 50 with 0 delta (98 -> 98 -> 98) -> stable counter, keep Down only
         #  - ib-leaf01:sw1p6: confirmed unused port (not in P2P for ib-leaf01) down -> data-unused="1", excluded from Down!
-        #  - ib-leaf02:sw1p1: high uptime rate (15 -> 15 -> 15 over 2d = 7.5/d >= 3/d, < 50) -> FLAP (Rule 3 rate only)
+        #  - ib-leaf02:sw1p1: high uptime rate (15 -> 15 -> 15 over 2d = 7.5/d >= 3/d, < 50) -> stable counter, ignore historical rate
         #  - ib-unplanned:sw1p1: switch NOT in P2P plan, down -> NEVER marked unused, MUST count in Down!
         ib_hdrs = [
             "Hostname", "Interface", "Effective-BER", "Effective-Error",
@@ -1230,9 +1250,10 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
         self.assertEqual({"flap", "ber", "signal"}, row_probs("ib-leaf01", "sw1p1"))
         self.assertNotIn("flap", row_probs("ib-leaf01", "sw1p2"))
         self.assertIn("flap", row_probs("ib-leaf01", "sw1p3"))
-        self.assertIn("flap", row_probs("ib-leaf01", "sw1p4"))
+        self.assertNotIn("flap", row_probs("ib-leaf01", "sw1p4"))
         self.assertIn("down", row_probs("ib-leaf01", "sw1p4"))
-        self.assertIn("flap", row_probs("ib-leaf02", "sw1p1"))
+        self.assertEqual(set(), row_probs("ib-leaf02", "sw1p1"))
+        self.assertEqual(2, meta["problem_counts"]["flap"])
         # Confirmed unused port sw1p6 -> data-unused="1", not in Down; unplanned switch -> NOT unused, counted in Down!
         self.assertEqual(set(), row_probs("ib-leaf01", "sw1p6"))
         self.assertEqual({"down"}, row_probs("ib-unplanned", "sw1p1"))
@@ -1241,7 +1262,7 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
         self.assertRegex(ib_tb, r'<tr[^>]*data-unused="1"[^>]*data-dev="ib-leaf01"[^>]*data-port="sw1p6"')
         self.assertNotRegex(ib_tb, r'<tr[^>]*data-unused="1"[^>]*data-dev="ib-unplanned"')
 
-        # Isolate >24h snapshot gap fallback with cumulative < 50 (10 -> 18 over 53h gap)
+        # A 53h gap is not a current IB baseline, even for an increase of 8.
         t_53h = now - timedelta(hours=53)
         s_53h = {("ew-spine010", "sw58p2"): ["ew-spine010", "sw58p2", "1E-254", "0", "10", "0", "0", "up"]}
         s_cur_53h = {("ew-spine010", "sw58p2"): ["ew-spine010", "sw58p2", "1E-254", "0", "18", "0", "0", "up"]}
@@ -1251,8 +1272,9 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
             ib_hdrs, s_cur_53h, now, [1, 24], self.page.IBL_WATCH_FIELDS,
             domain="ibl", meta_out=meta_gap,
         )
-        self.assertEqual(1, meta_gap["problem_counts"]["flap"])
-        self.assertIn("sig-bad", tb_gap)
+        self.assertEqual(0, meta_gap["problem_counts"]["flap"])
+        self.assertNotIn('class="sig-bad"', tb_gap)
+        self.assertIn(">18</td>", tb_gap)
 
         # Also verify SPX (multiplier=2: 2 transitions = 1 down) and NVLink (Link-Downed, counter reset 40 -> 3 -> FLAP)
         spx_hdrs = ["Hostname", "Interface", "Oper-Status", "Effective-BER", "Effective-Error", "Carrier-Transitions", "ECN-Marked", "PFC-Receive", "PFC-Send", "Peer"]

@@ -14,7 +14,7 @@ domains previously implemented in `ethernet/monitor/cron.sh`:
   4. `--credentials-fd` one-shot read/close & FIFO askpass, `SSH_ASKPASS` private dir,
      `prepare_ssh_host_resilient` / `prepare_ssh_batch_resilient`, `deploy_ssh_keys`.
   5. Six-way switch trigger (`ETH`, `SPX`, `IB`, `IBL`, `NV`, `NVL`) + `retrieve_when_ready`
-     with `15s` initial wait and `10s` polling (preserving UFM `ibdiagnet` `300s/30s/1020s`).
+     with `15s` initial wait and `10s` polling (initial UFM `ibdiagnet` timing `300s/30s/1020s`).
   6. Complete UFM state machine (`ufm_info`, `ufm_ha`, `ufm_vip`, active-primary
      `ufm_ibdiag` with SHA-256 + `net_dump` check + `iblinkinfo` fallback, `ufm_run_record_write`).
   7. Immutable plan & archive publication (`collection.json`, `eth-status/plans/`, no-clobber).
@@ -39,6 +39,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -94,6 +95,8 @@ DEFAULT_UFM_WAIT = 120
 DEFAULT_UFM_IBDIAG_FIRST_WAIT = 300
 DEFAULT_UFM_IBDIAG_POLL = 30
 DEFAULT_UFM_IBDIAG_WAIT = 1020
+UFM_IBDIAG_MIN_TIMEOUT = 900
+UFM_IBDIAG_MAX_TIMEOUT = 3600
 UFM_IBDIAG_FAIL_LIMIT = 3
 UFM_IBDIAG_RETRY_EVERY = 6
 
@@ -1181,6 +1184,127 @@ def build_collection_result_payload(
     return payload, (1 if state == "failed" else 0)
 
 
+def ufm_interface_facts(text: str, vip: str) -> list[dict[str, str]]:
+    """Read only this node's command sections. No project lookups or file writes."""
+    parts = re.split(r"(?m)^# Execute Command:[ \t]*([^\r\n]+)\r?\n#+\r?\n", text)
+    serial = re.search(r"(?m)^Serial:[ \t]*(.*)$", parts[0])
+    collected = re.search(r"(?m)^Collect Time:[ \t]*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", parts[0])
+    timestamp = collected[1].replace(" ", "T") if collected else ""
+    sn = _normalize_observed_sn(serial[1]) if serial else ""
+    macs: dict[str, str] = {}
+    addresses: dict[str, set[str]] = {}
+    for cmd, body in zip(parts[1::2], parts[2::2]):
+        cmd = cmd.strip()
+        if cmd == "ipmitool lan print 1" or cmd.startswith("ipmitool lan print 1 |"):
+            match = re.search(r"(?im)^[ \t]*MAC Address[ \t]*:[ \t]*(\S+)[ \t]*$", body)
+            if match:
+                macs["mgmt"] = match[1].lower()
+        elif cmd in {"ip -br link", "ip -br addr"}:
+            for line in body.splitlines():
+                fields = line.split()
+                if len(fields) < 3 or not re.fullmatch(r"(?:eno|enp|ens|eth)\d+[a-z0-9]*", fields[0]):
+                    continue
+                if cmd == "ip -br link":
+                    macs[fields[0]] = fields[2].lower()
+                    continue
+                for value in fields[2:]:
+                    if "/" not in value:
+                        continue
+                    try:
+                        ip = ipaddress.IPv4Interface(value).ip
+                    except ValueError:
+                        continue
+                    if not ip.is_unspecified and not ip.is_loopback and str(ip) != vip:
+                        addresses.setdefault(fields[0], set()).add(str(ip))
+    rows = []
+    for interface, mac in sorted(macs.items()):
+        if not _COLON_MAC_RE.fullmatch(mac) or int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00":
+            continue
+        ips = addresses.get(interface, set())
+        rows.append(dict(interface=interface, mac=mac, ip=next(iter(ips)) if len(ips) == 1 else "",
+                         sn=sn, timestamp=timestamp))
+    return rows
+
+
+def merge_ufm_interfaces(project: Path, nodes: Mapping[str, list[dict[str, str]]],
+                         log: Callable[[str], None]) -> None:
+    """Update missing UFM MACs. Preserve all other sources, comments and GUIDs."""
+    import device_identity
+    from fs_atomic import atomic_write_bytes
+
+    target = project / "04-host-interfaces.csv"
+    if target.is_symlink():
+        raise ValueError(f"refusing symbolic link {target.name}")
+    aliases = device_identity.read_device_aliases(project / "04-device-aliases.csv")
+
+    def canonical(host: str) -> str:
+        key = device_identity.normalize_alias_token(host)
+        resolved = aliases.alias_to_canonical.get(key) or aliases.alias_to_canonical.get(key.split(".")[0])
+        return aliases.display_canonical.get(resolved, resolved or host)
+
+    columns = "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid".split(",")
+    original = target.read_bytes() if target.exists() else b""
+    lines = original.decode("utf-8-sig").splitlines(keepends=True)
+    header = None
+    known: dict[tuple[str, str], tuple[int, list[str]]] = {}
+    for i, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        row = next(csv.reader([line], strict=True))
+        if header is None:
+            header = [x.strip().casefold() for x in row]
+            if header not in (columns, columns[:-1]):
+                raise ValueError("unsupported 04-host-interfaces.csv header")
+        elif row[0].strip().casefold() == "ufm" and len(row) >= 4:
+            key = (canonical(row[1].strip()).casefold(), row[3].strip().casefold())
+            known[key] = (i, row)
+    nl = "\r\n" if b"\r\n" in original else "\n"
+
+    def encode(values: list[str]) -> str:
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator=nl).writerow(values)
+        return buf.getvalue()
+
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += nl
+    if header is None:
+        header = columns
+        lines.append(encode(header))
+    changed = 0
+    for name, facts in nodes.items():
+        host = canonical(name)
+        for fact in facts:
+            iface, mac = fact["interface"], fact["mac"]
+            key = (host.casefold(), iface.casefold())
+            if key in known:
+                index, row = known[key]
+                old = device_identity.normalize_mac(row[4]) if len(row) > 4 else ""
+                if old:
+                    if old != mac:
+                        log(f"[UFM] WARN: {host} {iface} retained MAC {old}, observed {mac}")
+                    continue
+                row.extend([""] * (len(header) - len(row)))
+                for col in ("mac", "sn", "ip", "timestamp"):
+                    pos = header.index(col)
+                    if col == "mac" or not row[pos].strip():
+                        row[pos] = fact[col]
+                lines[index] = encode(row)
+            else:
+                record = dict(fact, source="ufm", hostname=host)
+                row = [record.get(col, "") for col in header]
+                known[key] = (len(lines), row)
+                lines.append(encode(row))
+            changed += 1
+    if changed:
+        if target.is_symlink() or (target.read_bytes() if target.exists() else b"") != original:
+            raise ValueError("04-host-interfaces.csv changed during collection")
+        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
+        bom = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
+        atomic_write_bytes(target, bom + "".join(lines).encode("utf-8"), mode=mode)
+        log(f"[UFM] {target.name}: {changed} interface MACs added")
+
+
+
 # ── Main Stateful Collector Orchestrator ──────────────────────────────────────
 class CollectorRun:
     def __init__(self, args: ParsedCollectorArgs) -> None:
@@ -1212,6 +1336,9 @@ class CollectorRun:
         )
 
         self.ufm_wait = _env_int("HTTP_COLLECTOR_UFM_WAIT", "UFM_WAIT", DEFAULT_UFM_WAIT)
+        self.ufm_ibdiag_timeout = UFM_IBDIAG_MIN_TIMEOUT
+        self.ufm_ibdiag_rc: Optional[int] = None
+        self.ufm_ibdiag_duration: Optional[int] = None
         self.ufm_ibdiag_first_wait = _env_int(
             "HTTP_COLLECTOR_UFM_IBDIAG_FIRST_WAIT", "UFM_IBDIAG_FIRST_WAIT", DEFAULT_UFM_IBDIAG_FIRST_WAIT
         )
@@ -4241,6 +4368,8 @@ class CollectorRun:
         if self.ufm_info_dir is None or not self.ufm_info_dir.is_dir():
             return False
         pending = list(self.ufm_triggered)
+        verified: dict[str, str] = {}
+        output = self.ufm_info_dir.resolve().parent
         elapsed = time.monotonic() - self.ufm_info_started
         if elapsed < self.retrieve_first_wait:
             _sleep(max(0, int(self.retrieve_first_wait - int(elapsed))))
@@ -4282,6 +4411,7 @@ class CollectorRun:
                     self.ufm_discard(snapshot)
                     failed = True
                     continue
+                verified[name] = text
                 self.log(f"[UFM] {name} ({host}): snapshot collected")
                 self._fetch_ufm_obs_from_node(name, host)
             pending = still
@@ -4316,6 +4446,17 @@ class CollectorRun:
             return False
         self.ufm_collected = True
         self.ufm_info_archive = f"{self.ufm_info_dir}.tar.gz"
+        # Write only for live collection, after archival, in the project owning both setup links.
+        try:
+            project = output.parent.parent.parent
+            if (output == project / "99-output-monitor/infiniband/ufm-info"
+                    and (self.base / "ib.csv").resolve() == project / "02-devices_config.csv"):
+                rc, vip = self.ufm_vip()
+                if rc:
+                    raise ValueError("cannot establish UFM VIP from 01-global.yaml")
+                merge_ufm_interfaces(project, {n: ufm_interface_facts(t, vip) for n, t in verified.items()}, self.log)
+        except (OSError, ValueError, csv.Error, ImportError) as exc:
+            self.log(f"[UFM] WARN: 04-host-interfaces.csv not updated: {exc}")
         self.log(f"[UFM] done → {self.ufm_info_archive} ({count} UFM)")
         return not failed
 
@@ -4329,26 +4470,40 @@ class CollectorRun:
         self.ufm_run_reason = message
         self.log(f"[UFM-IBDIAG] SKIPPED: {message}")
 
-    def ufm_ibdiag_state(self) -> tuple[int, int]:
-        failures = 0
-        since = 0
-        if self.ufm_ibdiag_state_path and os.path.isfile(self.ufm_ibdiag_state_path):
-            try:
-                for line in Path(self.ufm_ibdiag_state_path).read_text(encoding="utf-8", errors="replace").splitlines():
-                    if line.startswith("failures=") and line[9:].strip().isdigit():
-                        failures = int(line[9:].strip(), 10)
-                    elif line.startswith("since_probe=") and line[12:].strip().isdigit():
-                        since = int(line[12:].strip(), 10)
-            except OSError:
-                pass
-        return failures, since
+    def ufm_ibdiag_state(self) -> dict[str, int]:
+        try:
+            lines = Path(self.ufm_ibdiag_state_path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return {}
+        state = {}
+        for line in lines:
+            key, _, value = line.partition("=")
+            if key in {"failures", "since_probe", "last_rc", "last_duration", "last_timeout",
+                       "last_success_duration", "next_timeout"} and re.fullmatch(r"[0-9]{1,10}", value.strip()):
+                state[key] = int(value)
+        return state
+
+    def configure_ibdiag_timing(self) -> None:
+        state = self.ufm_ibdiag_state()
+        self.ufm_ibdiag_timeout = max(UFM_IBDIAG_MIN_TIMEOUT, min(UFM_IBDIAG_MAX_TIMEOUT,
+                                                                  state.get("next_timeout", 0)))
+        first = DEFAULT_UFM_IBDIAG_FIRST_WAIT
+        if "last_success_duration" in state:
+            first = min(first, max(60, math.ceil(state["last_success_duration"] * 0.8)))
+        self.ufm_ibdiag_first_wait = _env_int("HTTP_COLLECTOR_UFM_IBDIAG_FIRST_WAIT",
+                                             "UFM_IBDIAG_FIRST_WAIT", first)
+        # Keep the same 120 seconds of transfer headroom. Explicit collector overrides still win.
+        wait = DEFAULT_UFM_IBDIAG_WAIT + self.ufm_ibdiag_timeout - UFM_IBDIAG_MIN_TIMEOUT
+        self.ufm_ibdiag_wait = _env_int("HTTP_COLLECTOR_UFM_IBDIAG_WAIT", "UFM_IBDIAG_WAIT", wait)
+        self.ufm_ibdiag_first_wait = min(self.ufm_ibdiag_first_wait, self.ufm_ibdiag_wait)
 
     def ufm_ibdiag_record(self) -> None:
         if not self.ufm_ibdiag_state_path or self.ufm_ibdiag_outcome not in {"ok", "failed", "pending"}:
             return
         outcome = "failed" if self.ufm_ibdiag_outcome == "pending" else self.ufm_ibdiag_outcome
         self.ufm_ibdiag_outcome = outcome
-        failures, since = self.ufm_ibdiag_state()
+        state = self.ufm_ibdiag_state()
+        failures, since = state.get("failures", 0), state.get("since_probe", 0)
         if self.ufm_ibdiag_kind == "iblinkinfo":
             since += 1
         elif outcome == "ok":
@@ -4369,11 +4524,29 @@ class CollectorRun:
                     f"[UFM-IBDIAG] ibdiagnet 连续失败 {failures} 次"
                     f"（达到 {UFM_IBDIAG_FAIL_LIMIT} 次后改采 iblinkinfo）"
                 )
+        # A partial net_dump can be usable even though the fabric scan timed out.
+        # Missing receipts, transport errors and iblinkinfo never train the ibdiagnet timer.
+        state.update(failures=failures, since_probe=since)
+        if self.ufm_ibdiag_kind == "ibdiagnet" and self.ufm_ibdiag_rc is not None:
+            rc, duration = self.ufm_ibdiag_rc, self.ufm_ibdiag_duration
+            timeout = self.ufm_ibdiag_timeout
+            state.update(last_rc=rc, last_timeout=timeout)
+            state.pop("last_duration", None)
+            if duration is not None:
+                state["last_duration"] = duration
+            if rc in (124, 137):
+                timeout += 300
+            elif outcome == "ok" and rc == 0 and duration is not None:
+                state["last_success_duration"] = duration
+                timeout = math.ceil(1.5 * duration / 60) * 60
+            state["next_timeout"] = max(UFM_IBDIAG_MIN_TIMEOUT, min(UFM_IBDIAG_MAX_TIMEOUT, timeout))
+            self.log(f"[UFM-IBDIAG] rc={rc} duration={duration}s next_timeout={state['next_timeout']}s")
         state_target = Path(self.ufm_ibdiag_state_path)
         part = Path(f"{self.ufm_ibdiag_state_path}.part")
         updated = _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            part.write_text(f"failures={failures}\nsince_probe={since}\nupdated={updated}\n", encoding="utf-8")
+            fields = "".join(f"{key}={value}\n" for key, value in state.items())
+            part.write_text(f"{fields}updated={updated}\n", encoding="utf-8")
             os.replace(part, state_target)
         except OSError:
             part.unlink(missing_ok=True)
@@ -4428,7 +4601,8 @@ class CollectorRun:
             return False
         self.ufm_ibdiag_run_id = run_id
 
-        failures, since = self.ufm_ibdiag_state()
+        state = self.ufm_ibdiag_state()
+        failures, since = state.get("failures", 0), state.get("since_probe", 0)
         kind_arg = ""
         if failures >= UFM_IBDIAG_FAIL_LIMIT and since < UFM_IBDIAG_RETRY_EVERY - 1:
             self.ufm_ibdiag_kind = "iblinkinfo"
@@ -4439,6 +4613,12 @@ class CollectorRun:
             )
         elif failures >= UFM_IBDIAG_FAIL_LIMIT:
             self.log(f"[UFM-IBDIAG] ibdiagnet 已连续失败 {failures} 次：本轮再试一次 ibdiagnet")
+
+        if self.ufm_ibdiag_kind == "ibdiagnet":
+            self.configure_ibdiag_timing()
+            kind_arg = f" --timeout={self.ufm_ibdiag_timeout}"
+            self.log(f"[UFM-IBDIAG] timeout={self.ufm_ibdiag_timeout}s first_check={self.ufm_ibdiag_first_wait}s "
+                     f"poll={self.ufm_ibdiag_poll}s wait={self.ufm_ibdiag_wait}s")
 
         self.ufm_ibdiag_outcome = "failed"
         holder = self.ufm_vip_holder(probe.stdout or "")
@@ -4558,6 +4738,13 @@ class CollectorRun:
                 done_part.unlink(missing_ok=True)
                 self.ufm_ibdiag_done_file = ""
 
+        if (rid_val == run_id_req and kind_val == self.ufm_ibdiag_kind == "ibdiagnet"
+                and res_val in {"ok", "failed"} and re.fullmatch(r"[0-9]{1,3}", rc_val)):
+            self.ufm_ibdiag_rc = int(rc_val)
+            duration = _field("duration_sec")
+            if re.fullmatch(r"[0-9]{1,6}", duration):
+                self.ufm_ibdiag_duration = int(duration)
+
         if res_val != "ok":
             msg = reason_val or f"{self.ufm_ibdiag_kind} 采集失败（exit {rc_val or '?'}）"
             self.ufm_ibdiag_error(f"{msg}（run-id {run_id_req}）")
@@ -4661,12 +4848,7 @@ class CollectorRun:
             if report_id is None or receipt_id is None:
                 analysis = "failed"
 
-        failures_val: Optional[int] = None
-        if self.ufm_ibdiag_state_path and os.path.isfile(self.ufm_ibdiag_state_path):
-            for line in Path(self.ufm_ibdiag_state_path).read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("failures="):
-                    val_s = line.split("=", 1)[1].strip()
-                    failures_val = int(val_s, 10) if val_s.isdigit() else None
+        failures_val = self.ufm_ibdiag_state().get("failures")
 
         status = self.ufm_run_status or "skipped"
         doc = {
@@ -5546,6 +5728,31 @@ class CollectorRun:
         except Exception:
             self._trace_session = None
 
+    def _collect_ib_switches(self) -> bool:
+        ok = True
+        if self.category in {"all", "device"} and self.ib_hosts:
+            ok = self.collect_ib_info()
+        if self.category in {"all", "link"} and self.ib_hosts:
+            if not self.collect_ib_link():
+                ok = False
+        return ok
+
+    def _collect_ufm(self) -> bool:
+        info = self.category in {"all", "link"}
+        fabric = self.category in {"all", "ufm_slow"}
+        ok = True
+        if info and not self.ufm_info_start():
+            ok = False
+        if fabric and not self.ufm_ibdiag_start():
+            ok = False
+        if info and not self.ufm_info_fetch():
+            ok = False
+        if fabric:
+            if not self.ufm_ibdiag_fetch():
+                ok = False
+            self.ufm_ibdiag_record()
+        return ok
+
     def execute(self) -> int:
         self.run_started_epoch = time.time()
         self.read_and_close_credentials_fd()
@@ -5674,20 +5881,20 @@ class CollectorRun:
             except Exception:
                 pass
 
-        if ufm_active and self.category in {"all", "link"} and not self.ufm_info_start():
-            ufm_failed = True
-        if self.category in {"all", "device"} and self.ib_hosts and not self.collect_ib_info():
+        # SSH credentials and target lists are ready. Only the switch branch updates
+        # device counts. Join both branches before post-collection work and publication.
+        if ufm_active and self.ib_hosts:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ufm") as pool:
+                ufm_task = pool.submit(self._collect_ufm)
+                if not self._collect_ib_switches():
+                    collection_failed = True
+                if not ufm_task.result():
+                    ufm_failed = True
+        elif ufm_active:
+            if not self._collect_ufm():
+                ufm_failed = True
+        elif self.ib_hosts and not self._collect_ib_switches():
             collection_failed = True
-        if ufm_active and self.category in {"all", "link"} and not self.ufm_info_fetch():
-            ufm_failed = True
-        if ufm_active and self.category in {"all", "ufm_slow"} and not self.ufm_ibdiag_start():
-            ufm_failed = True
-        if self.category in {"all", "link"} and self.ib_hosts and not self.collect_ib_link():
-            collection_failed = True
-        if ufm_active and self.category in {"all", "ufm_slow"} and not self.ufm_ibdiag_fetch():
-            ufm_failed = True
-        if ufm_active and self.category in {"all", "ufm_slow"}:
-            self.ufm_ibdiag_record()
 
         if self.category in {"all", "device"} and self.nv_hosts and not self.collect_nv_info():
             collection_failed = True

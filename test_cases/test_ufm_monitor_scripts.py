@@ -36,6 +36,7 @@ EXPECTED_COMMANDS = [
     "ipmitool sdr type Temperature",
     "ipmitool sdr type 'Power Supply'",
     "ipmitool sdr type Fan",
+    "ipmitool lan print 1 | grep -E '^[[:space:]]*MAC Address[[:space:]]*:'",
     "top -bn2 -d 1",
     "df -PT",
     "free -b",
@@ -63,7 +64,13 @@ FAKES = {
     "lsblk": 'echo "NAME MODEL SERIAL REV SIZE TYPE"; echo "nvme0n1 TestDisk S1 3.0.1 2.9T disk"',
     "ibstat": "echo \"CA 'mlx5_0'\"; echo '        Firmware version: 40.50.1002'",
     "mget_temp": 'echo "temp-of-$2"',
-    "ipmitool": 'echo "sdr $*"',
+    "ipmitool": """case "$*" in
+        "lan print 1")
+            echo 'MAC Address             : 02:00:00:00:aa:01'
+            echo 'Default Gateway MAC     : 02:00:00:00:bb:02'
+            echo 'SNMP Community String   : private-test-value' ;;
+        *) echo "sdr $*" ;;
+    esac""",
     "top": 'echo "%Cpu(s):  1.0 us"',
     "df": 'echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"',
     "free": 'echo "Mem: 100 10 90"',
@@ -121,6 +128,9 @@ class UfmInfoTest(unittest.TestCase):
                                       "====================================================\n"), text[-200:])
         self.assertIn("temp-of-mlx5_1", text)
         self.assertIn("SN0001", text)
+        self.assertEqual(text.count("MAC Address             : 02:00:00:00:aa:01"), 1)
+        self.assertNotIn("02:00:00:00:bb:02", text)
+        self.assertNotIn("private-test-value", text)
         self.assertEqual(sorted(path.name for path in (self.work / "monitor").iterdir()), [f"{HOST}.info"],
                          "only the finished snapshot is left behind")
 
@@ -522,6 +532,20 @@ class UfmIbdiagnetTest(unittest.TestCase):
         self.assertEqual(len(IBDIAGNET_ARGV), 13)
         self.assertNotIn("--routing", run)
         self.assertIn('exec timeout -k 30 900 "$@"', run[4])
+
+    def test_ibdiagnet_custom_timeout_and_elapsed_time(self):
+        for invalid in ("899", "3601", "9xx", "900;exit"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(2, self.run_ibdiagnet(RUN_ID, "--timeout=" + invalid).returncode)
+        self.assertFalse(self.docker_log.exists())
+        result = self.run_ibdiagnet(RUN_ID, "--timeout=3600", FAKE_IBDIAGNET_RC="124")
+        self.assertEqual(0, result.returncode, result.stderr)
+        done = self.done()
+        self.assertEqual(("ok", "124", "3600", "ibdiagnet timed out after 3600s; partial output"),
+                         (done["result"], done["rc"], done["timeout_sec"], done["reason"]))
+        self.assertGreaterEqual(int(done["duration_sec"]), 0)
+        self.assertTrue(any('exec timeout -k 30 3600 "$@"' in part for call in self.docker_calls()
+                            for part in call))
 
     def test_a_timed_out_run_with_fresh_output_is_ok_with_the_partial_notice(self):
         # I-065 8.2 item 1: 124/137 with this run's net_dump, archived: result=ok, the vendor rc, the notice.

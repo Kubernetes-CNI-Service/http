@@ -1170,6 +1170,91 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
                 self.assertEqual("pm_agg", pm_agg["counter_source"])
                 self.assertIs(True, pm_agg["counters_healthy"])
 
+    def test_configured_test_names_are_strict_only_and_incomplete_hca_uses_portguid(self) -> None:
+        planned = pd.DataFrame([{
+            "SrcDevice": "ew-leaf01", "SrcPort_Alias": "sw1p1", "SrcPort": "sw1p1",
+            "DstDevice": "gpu-01", "DstPort_Alias": "G1", "DstPort": "mlx5_0",
+            "SrcType": "switch", "DstType": "host", "Source-Ref": "H!1",
+        }])
+        host_csv = self.workdir / "04-host-interfaces.csv"
+        guid, other = "0x4813890300bb0011", "0x4813890300bb0012"
+        host_csv.write_text(
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            f"ufm,gpu-01,,mlx5_0,,,,,{guid}\nufm,gpu-02,,mlx5_0,,,,,{other}\n", encoding="utf-8")
+        with isolated_tool_imports(IBDIAGNET_ROOT) as load:
+            topology = load("lib.topology")
+            for name, port, observed, is_switch, accepted in (
+                ("test-001", "mlx5_0", guid, False, False),
+                ("test-002", "", guid, False, False),
+                ("test-003", "mlx5_0", guid, False, False),
+                ("test003", "mlx5_0", guid, False, False),
+                ("test-001", "smi2", guid, False, False),
+                ("test-001", "mlx5_0", other, False, False),
+                ("test-001", "mlx5_0", "", False, False),
+                ("test-001", "mlx5_0", guid, True, False),
+                ("test-server", "mlx5_0", guid, False, False),
+                ("gpu-01", "mlx5_1", guid, False, False),
+                ("gpu-02", "mlx5_0", guid, False, False),
+                ("gpu-01", "", guid, False, True),
+                ("gpu-01", guid, guid, False, True),
+                ("gpu-01", guid, "", False, True),
+                ("gpu-01", "", other, False, False),
+                ("gpu-01", "", "", False, False),
+                ("", "", guid, False, True),
+                ("", "", guid, True, False),
+                ("local", "mlx5_0", guid, False, True),
+                ("scott", "mlx5_0", guid, False, True),
+                ("scout", "mlx5_0", guid, False, True),
+                ("scout", "mlx5_0", "", False, False),
+                ("localhost", "mlx5_0", guid, False, True),
+                ("unknown-image", "mlx5_0", guid, False, True),
+                ("192-0-2-4-node", "mlx5_0", guid, False, True),
+            ):
+                with self.subTest(name=name, port=port, observed=observed, switch=is_switch):
+                    actual = pd.DataFrame([{
+                        "SrcDevice": "ew-leaf01", "SrcPort": "sw1p1", "DstDevice": name,
+                        "DstPort": port, "_dst_is_sw": is_switch, "_dst_guid": guid, "_dst_port_guid": observed,
+                    }])
+                    result = topology.compare_links(actual, planned, host_interfaces=host_csv)
+                    self.assertEqual(int(accepted), len(result.loose_matching))
+                    self.assertEqual(int(not accepted), len(result.miswired))
+                    if accepted:
+                        self.assertEqual(name, result.loose_matching.iloc[0]["Actual_DstDevice"])
+                    if port == "smi2":
+                        action = result.miswired.iloc[0]["_cross_wire_action"]
+                        self.assertIn("smi2", action)
+                        self.assertIn("mlx5_0", action)
+
+            for name in ("gpu-01", "test-001"):
+                formal = planned.assign(DstDevice=name)
+                exact = pd.DataFrame([dict(SrcDevice="ew-leaf01", SrcPort="sw1p1", DstDevice=name,
+                                           DstPort="mlx5_0", _dst_is_sw=False, _dst_port_guid=guid)])
+                exact_result = topology.compare_links(exact, formal, host_interfaces=host_csv)
+                self.assertEqual(1, len(exact_result.matching))
+                self.assertTrue(exact_result.loose_matching.empty)
+            # Real db_csv / net_dump parsers must use the port's GUID, not the node's GUID.
+            members = self._base_xdr_members()
+            dump = "ibdiagnet2/ibdiagnet2.net_dump"
+            members[dump] = members[dump].replace(b" : 1 : 101 :", b" : ibB3D0F0HCA0p1s3 : 101 :")
+            members["ibdiagnet2/ibdiagnet2.aports"] = b"APort=1 Host=ew-leaf01 Label=sw1p1\n"
+            members["ibdiagnet2/ibdiagnet2.db_csv"] += (
+                f"START_PORTS\nNodeGUID,PortNum,PortGUID\n0x4813890300aa0001,1,{guid}\nEND_PORTS\n"
+            ).encode()
+            for filename, data in members.items():
+                (self.workdir / Path(filename).name).write_bytes(data.replace(b"srv01", b"test-002"))
+            actual = topology.build_actual_links(self.workdir).links
+            result = topology.compare_links(actual, planned, host_interfaces=host_csv)
+            self.assertTrue(result.loose_matching.empty)
+            self.assertEqual(["test-002"], result.miswired["Actual_DstDevice"].tolist())
+            for desc in (b"gpu-01", b"scout", b""):
+                for filename, data in members.items():
+                    (self.workdir / Path(filename).name).write_bytes(data.replace(b"srv01 mlx5_0", desc))
+                actual = topology.build_actual_links(self.workdir).links
+                result = topology.compare_links(actual, planned, host_interfaces=host_csv)
+                self.assertEqual([guid], result.loose_matching["Actual_DstGUID"].tolist(), desc)
+            self.assertEqual("ib-validation-rules-v3.1.26-host-port",
+                             ib_topology_provenance.IB_VALIDATION_RULES_VERSION)
+
     def test_r25_35_36_portguid_loose_matching_iron_law_tmp_log_and_single_guid_provenance_invalidation(self) -> None:
         project = self.workdir / "DAY0-Prepare/site-r2535"
         out_p2p = project / "99-output-p2p"
@@ -1261,6 +1346,13 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
             "0x4813890300440030,1,localhost ibp3s0,0x4813890300440030",
             "0x4813890300555555,1,scout ibp3s0,0x4813890300555555",
             "END_NODES",
+            "START_PORTS", "NodeGUID,PortNum,PortGUID",
+            "0x4813890300111111,1,0x4813890300111111",
+            "0x4813890300222222,1,0x4813890300222222",
+            "0x4813890300999999,1,0x4813890300999999",
+            "0x4813890300440030,1,0x4813890300440030",
+            "0x4813890300555555,1,0x4813890300555555",
+            "END_PORTS",
         ]
         net_dump_lines = [
             f'"MF0;ew-leaf01:Q3400_RA/U1", Mellanox, {g_leaf}, LID 11',
@@ -1653,6 +1745,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
                     "START_NODES\nNodeGUID,NodeType,NodeDesc,SystemImageGUID\n"
                     f"{g_sw},2,MF0;ew-leaf01:Q3400_RA/U1,{g_sw}\n"
                     "0x4813890300222222,1,scout eth0,0x4813890300222222\nEND_NODES\n"
+                    "START_PORTS\nNodeGUID,PortNum,PortGUID\n0x4813890300222222,1,0x4813890300222222\nEND_PORTS\n"
                 ).encode("utf-8"),
                 "ibdiagnet2/ibdiagnet2.net_dump": (
                     f'"MF0;ew-leaf01:Q3400_RA/U1", Mellanox, {g_sw}, LID 11\n'
@@ -1672,7 +1765,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
 
         # 1) Default production mode: `oem_lom_sim` skipped -> 0 Loose_Matching_Links
         ib_r_prod1 = subprocess.run(
-            [sys.executable, "-B", str(analyzer_py), str(ib_out)],
+            [sys.executable, "-B", str(analyzer_py), str(ib_out), "--output", str(ib_out)],
             cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(0, ib_r_prod1.returncode, ib_r_prod1.stdout + ib_r_prod1.stderr)
@@ -1685,7 +1778,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
 
         # 2) `--allow-sim-sources`: `oem_lom_sim` enabled -> 1 Loose_Matching_Links; default `read_report_provenance` rejects it!
         ib_r_sim = subprocess.run(
-            [sys.executable, "-B", str(analyzer_py), str(ib_out), "--allow-sim-sources"],
+            [sys.executable, "-B", str(analyzer_py), str(ib_out), "--output", str(ib_out), "--allow-sim-sources"],
             cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(0, ib_r_sim.returncode, ib_r_sim.stdout + ib_r_sim.stderr)
@@ -1701,7 +1794,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
 
         # 3) Switch back to default production mode -> `[STALE]` recompute (NOT `[SKIPPED]`!), Loose_Matching_Links cleared!
         ib_r_prod2 = subprocess.run(
-            [sys.executable, "-B", str(analyzer_py), str(ib_out)],
+            [sys.executable, "-B", str(analyzer_py), str(ib_out), "--output", str(ib_out)],
             cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(0, ib_r_prod2.returncode, ib_r_prod2.stdout + ib_r_prod2.stderr)
@@ -2237,17 +2330,23 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
         # 2) Round 2: Only `04-host-interfaces.csv` changes -> P2P conversion cache reused (`p2p_conversion_reused == True`)!
         (proj / "04-host-interfaces.csv").write_text(
             "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
-            "bcm,gpu01,SN01,mlx5_0,02:00:00:00:01:01,,,2026-12-25T00:05:00Z,0x4813890300222222\n",
+            "bcm,gpu01,SN01,mlx5_0,02:00:00:00:01:01,,,2026-12-25T00:05:00Z,0x4813890300222222\n"
+            "bcm,gpu01,,rf0,02:00:00:00:99:99,,,,\n"
+            "bcm,gpu02,,rf0,02:00:00:00:99:99,,,,\n",
             encoding="utf-8",
         )
-        out_buf2 = io.StringIO()
-        with redirect_stdout(out_buf2), redirect_stderr(io.StringIO()):
+        out_buf2, err_buf2 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_buf2), redirect_stderr(err_buf2):
             rc2 = self.topo_mod.run_topology_refresh(project=proj, scope="prod", as_json=True, http_root=repo)
         self.assertEqual(0, rc2)
         j2 = json.loads(out_buf2.getvalue())
         self.assertTrue(j2["p2p_conversion_reused"])
         snap2_bytes = snap_path.read_bytes()
         self.assertNotEqual(snap1_bytes, snap2_bytes)
+        self.assertIn("[WARN]", err_buf2.getvalue())
+        self.assertIn("02:00:00:00:99:99", err_buf2.getvalue())
+        self.assertEqual(1, len(j2["duplicate_mac_warnings"]))
+        self.assertEqual(j2["duplicate_mac_warnings"], json.loads(snap2_bytes)["host_interfaces"]["duplicate_mac_warnings"])
 
         # 3) Round 3: Partial domain failure (`TEST_FAIL_DOMAIN=ib`) -> exit 1 `partial_refresh_failed`,
         #    HTML NOT regenerated, and `active-topology-snapshot.json` retains Round 2 generation byte-for-byte!
@@ -2368,8 +2467,31 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
         snap6_doc = json.loads(snap_path.read_text(encoding="utf-8"))
         self.assertEqual(j6["input_snapshot_sha256"], snap6_doc["input_snapshot_sha256"])
 
+    def test_same_source_duplicate_mac_warns_and_preserves_independent_guid_checks(self) -> None:
+        _, proj = self._create_mini_project()
+        path = proj / "04-host-interfaces.csv"
+        raw = (
+            "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+            "bcm,gpu01,,rf0,02:00:00:aa:bb:01,,,,0x4813890300111111\n"
+            "# preserve physical line numbers\n"
+            "BCM,gpu02,,rf0,02-00-00-AA-BB-01,,,,0x4813890300222222\n"
+            "manual,gpu03,,eth0,02:00:00:aa:bb:01,,,,\n"
+        )
+        path.write_text(raw, encoding="utf-8")
+        info = self.topo_mod._validate_host_interfaces_precheck(path)
+        self.assertEqual(3, info["row_count"])
+        self.assertEqual(1, len(info["duplicate_mac_warnings"]))
+        msg = info["duplicate_mac_warnings"][0]
+        for token in ("source=bcm", "line 2", "line 4", "gpu01:rf0", "gpu02:rf0"):
+            self.assertIn(token, msg)
+        self.assertNotIn("gpu03", msg)
+        self.assertEqual(raw, path.read_text(encoding="utf-8"))
+        path.write_text(raw.replace("0300222222", "0300111111"), encoding="utf-8")
+        with self.assertRaisesRegex(self.topo_mod.TopologyRefreshError, "PortGUID"):
+            self.topo_mod._validate_host_interfaces_precheck(path)
+
     def test_topology_refresh_host_interfaces_strict_precheck_and_allow_sim_forwarding(self) -> None:
-        """Codex R27 §五.2–3: `_validate_host_interfaces_precheck` blocks unauthorized source, bad MAC/GUID & cross-device dupes with exact line numbers."""
+        """Codex R27 §五.2–3: `_validate_host_interfaces_precheck` blocks unauthorized source, bad MAC/GUID & cross-source owner conflicts and duplicate GUIDs with exact line numbers."""
         from contextlib import redirect_stderr, redirect_stdout
 
         repo, proj = self._create_mini_project()
@@ -2425,7 +2547,7 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
                 2,
             ),
             (
-                "cross_device_duplicate_mac",
+                "cross_source_conflicting_mac_owners",
                 "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
                 "bcm,gpu01,SN01,eth0,02:00:00:aa:bb:01,,,2026-12-27T00:00:00Z,\n"
                 "# blank/comment line 3\n"
