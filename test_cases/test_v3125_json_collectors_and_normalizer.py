@@ -2179,6 +2179,13 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
 
         repo, proj = self._create_mini_project()
 
+        # R26-28: inventory uses the UFM login FQDN, while the DOT uses the P2P name.
+        with (proj / "02-devices_config.csv").open("a", encoding="utf-8") as f:
+            f.write("ufm01.lab.example,server_ufm,NA,192.0.2.41,24,192.0.2.1,02:00:00:10:00:41\n")
+        (proj / "04-device-aliases.csv").write_text(
+            "Source,P2P Device Name,Alias,Generator Name\n"
+            "bcm,ufm-01,ufm01.lab.example,\nufm,ufm-01,ufm01,\n", encoding="utf-8",
+        )
         # 1) 9-column 04-host-interfaces.csv with `guid` passes precheck cleanly!
         (proj / "04-host-interfaces.csv").write_text(
             "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"

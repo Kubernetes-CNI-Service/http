@@ -483,6 +483,27 @@ class ProjectLoaderAndBoundaryTests(unittest.TestCase):
         # Explicit cli_project still overrides cleanly without consulting broken links
         self.assertEqual(proj_b, project_loader.resolve_project_dir("proj-beta", caller_file=caller, http_root=self.root))
 
+    def test_ufm_login_fqdn_and_short_alias_resolve_to_one_planned_host(self) -> None:
+        from tools import project_loader
+
+        proj = self.root / "DAY0-Prepare/proj-ufm"
+        self._populate_project(proj, "ctx")
+        devices = proj / "02-devices_config.csv"
+        devices.write_text(devices.read_text().replace("ctx-ufm01", "ufm01.lab.example"), encoding="utf-8")
+        aliases = proj / "04-device-aliases.csv"
+        rows = ("Source,P2P Device Name,Alias,Generator Name\n"
+                "bcm,ufm-01,ufm01.lab.example,\nufm,ufm-01,ufm01,\n")
+        aliases.write_text(rows, encoding="utf-8")
+        ctx = project_loader.load_project_context(proj, http_root=self.root)
+        self.assertFalse(ctx.aliases.diagnostics)
+        self.assertEqual("ufm01.lab.example", ctx.get_device("ufm01").hostname)
+        for alias in ("ufm01.lab.example", "ufm01"):
+            self.assertEqual("ufm-01", ctx.aliases.alias_to_canonical[alias])
+        # An alias of an independent inventory switch is still a conflict.
+        aliases.write_text(rows + "manual,other,ctx-eth01,\n", encoding="utf-8")
+        bad = project_loader.load_project_context(proj, http_root=self.root)
+        self.assertIn("alias_claimed_by_multiple_devices", {d.reason for d in bad.aliases.diagnostics})
+
     def test_load_project_context_readonly_short_rows_ib_subset_and_aliases(self) -> None:
         from tools import project_loader
 

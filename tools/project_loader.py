@@ -403,11 +403,19 @@ def load_project_context(
         project_dir / "02-dhcp-subnet_config.csv",
         allow_missing=allow_missing_subnets,
     )
+    alias_file = project_dir / _device_identity.DEVICE_ALIASES_FILENAME
+    canonicals = set(by_host_mut)
+    # A UFM inventory FQDN is a login identity. Only accept a distinct planned
+    # name when the short and full login names independently agree on it.
+    ufm_logins = [d.hostname.casefold() for d in devices if d.type == "server_ufm" and "." in d.hostname]
+    if ufm_logins and alias_file.is_file():
+        declared = _device_identity.read_device_aliases(alias_file, strict_header=True).alias_to_canonical
+        for login in ufm_logins:
+            owner = declared.get(login)
+            if owner and owner not in canonicals and declared.get(_device_identity.short_key(login)) == owner:
+                canonicals.discard(login)
     aliases = _device_identity.read_device_aliases(
-        project_dir / _device_identity.DEVICE_ALIASES_FILENAME,
-        allow_missing=True,
-        known_canonicals=[d.hostname for d in devices],
-        strict_header=True,
+        alias_file, allow_missing=True, known_canonicals=canonicals, strict_header=True,
     )
 
     return ProjectContext(
