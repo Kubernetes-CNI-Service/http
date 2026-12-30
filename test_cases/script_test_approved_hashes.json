@@ -24,14 +24,14 @@
       "root-entrypoint-workflow": "NOT COVERED (requires Linux EUID 0 private namespace)"
     },
     "schema_version": 1,
-    "snapshot_sha256": "c9eb3e2d275e14d822c19876d3c087a642c2f1e3d67218e1725b6e4eee600899"
+    "snapshot_sha256": "4a042b9c7994df4599bf5462c3054809e02a6c922948786ac3524ccbc6464fed"
   },
-  "impact_manifest_sha256": "dc6e569f055e6e64c26e5631a3984d6c4fbbee4f2e23c960275dd2bb15d7af77",
+  "impact_manifest_sha256": "58710935abff8bc7442bf036f604c4a6dedcfb5460acc07eee0a6937a564615f",
   "schema_version": 1,
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": {
       "canonical": "DAY0-Prepare/01-a-setup.py",
-      "sha256": "bb8753b58d9a6477ba649ec27be8fb06e8b992a34999f425f0f870e5d5dd5009"
+      "sha256": "f324101bbaed7d2fb3e4e95e6ca12039ab94934b04375a681bb19af0371340ce"
     },
     "DAY0-Prepare/02-unsetup.py": {
       "canonical": "DAY0-Prepare/02-unsetup.py",
@@ -39,7 +39,7 @@
     },
     "DAY0-Prepare/11-load.py": {
       "canonical": "DAY0-Prepare/11-load.py",
-      "sha256": "480f9ab34d3bf321fd70dbe610fced58d7269cedd3809018cecd111f5925a442"
+      "sha256": "031dee78c2c63d44d9751b4c9ee1c42699df2d1ecdef2a212df8f764d823b17f"
     },
     "DAY0-Prepare/12-ztp-monitor.py": {
       "canonical": "DAY0-Prepare/12-ztp-monitor.py",
@@ -48,6 +48,10 @@
     "DAY0-Prepare/13-unload.py": {
       "canonical": "DAY0-Prepare/13-unload.py",
       "sha256": "9cc91bf8444c70acec43b0f402019937764afe3a489707c20633a36c9a5bb6f8"
+    },
+    "DAY0-Prepare/devices-classify.py": {
+      "canonical": "DAY0-Prepare/devices-classify.py",
+      "sha256": "a954081fe10979884d665329dc9dae342c155d3676566a558ab0ccac6e411535"
     },
     "docker/entrypoint.py": {
       "canonical": "docker/entrypoint.py",
@@ -59,7 +63,7 @@
     },
     "ethernet/bringup/bringup.py": {
       "canonical": "infiniband/bringup/bringup.py",
-      "sha256": "587af94437a5550bc18efc781cbc528b413af2b58c98c9be0f4528e87ef901fb"
+      "sha256": "eabcdc96c756b50c8a27c4417e9184a511f41ce9af80bff1146d119f94a18a66"
     },
     "ethernet/monitor/analyze-tool": {
       "canonical": "tools/lldp-analyze-tool/analyze_lldp.py",
@@ -79,7 +83,7 @@
     },
     "ethernet/monitor/post-collect.py": {
       "canonical": "ethernet/monitor/post-collect.py",
-      "sha256": "6aeb31e2e03fe34af0fd1a5c03e76d1f6e5dfbe0257a2514f94dc3ccfc675502"
+      "sha256": "166d658aa94823a9b0ca422dce85d379034d869ecab185a04cbf68e03ee02c52"
     },
     "ethernet/monitor/sw-info.sh": {
       "canonical": "ethernet/monitor/sw-info.sh",
@@ -95,11 +99,11 @@
     },
     "infiniband/bringup/bringup.py": {
       "canonical": "infiniband/bringup/bringup.py",
-      "sha256": "587af94437a5550bc18efc781cbc528b413af2b58c98c9be0f4528e87ef901fb"
+      "sha256": "eabcdc96c756b50c8a27c4417e9184a511f41ce9af80bff1146d119f94a18a66"
     },
     "infiniband/bringup/ndr/OS-CPLD-upgrade.sh": {
       "canonical": "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
-      "sha256": "004766d347af049fa2db69ee063aa1fb2dde0256b092fa24bd85d4f257b72277"
+      "sha256": "81a9954b6490e67bfd35890285547f9b917eac444ce3fab688a374adc2be9412"
     },
     "infiniband/bringup/ndr/data-collect-IB.sh": {
       "canonical": "infiniband/bringup/ndr/data-collect-IB.sh",
@@ -107,7 +111,7 @@
     },
     "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py": {
       "canonical": "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
-      "sha256": "28681058d36a76c2a9bba42a5f49f437c2534566d341a0b720aa6740a1d9af00"
+      "sha256": "fdd4827ce9de488cc7bda283eed6febbaf7b11e70eaf6e097635bd26d8680474"
     },
     "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh": {
       "canonical": "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh",
@@ -115,7 +119,7 @@
     },
     "infiniband/bringup/xdr-initial-setup/initial-setup.py": {
       "canonical": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-      "sha256": "2800b6ba0b1f05a5ae2be3f2467faebb911cc3f1ac75ff09c05339750d5f0335"
+      "sha256": "da85959ff0b682b08cf2ead1a24f046b731bb77befd17983efebed833f15d1f3"
     },
     "infiniband/bringup/xdr-upgrade/ibsw-check.sh": {
       "canonical": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
@@ -131,7 +135,7 @@
     },
     "infiniband/bringup/xdr-upgrade/upgrade.py": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.py",
-      "sha256": "ce37e2408cf1db793c0dae77106435d5381166ac24f0653a09934380b16f9df4"
+      "sha256": "1b5682d7df5e5b4f526b087c9006e4fe11e1478d833b527c282e1f7628ca6364"
     },
     "infiniband/bringup/xdr-upgrade/upgrade.sh": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.sh",
@@ -151,7 +155,7 @@
     },
     "infiniband/monitor/post-collect.py": {
       "canonical": "infiniband/monitor/post-collect.py",
-      "sha256": "1c5bc89260b9158471dbceb4911ded258b5e099d589672ed6a3ac50535b8be8d"
+      "sha256": "7aad6f319a71058b0f61f3d98d8146e639a862c704b43e3ef65512a022a703fc"
     },
     "infiniband/monitor/sw-info.sh": {
       "canonical": "ethernet/monitor/sw-info.sh",
@@ -163,7 +167,7 @@
     },
     "infiniband/monitor/ufm-ibdiagnet.sh": {
       "canonical": "infiniband/monitor/ufm-ibdiagnet.sh",
-      "sha256": "44e745e99b166bcb559b3e2c8bd1ff270d16009588d780ac0368ca781ee3a7f7"
+      "sha256": "6c5691a99012a8128ce04fa9bcb2482d9017851e27ce943539b8e20cfd0918c8"
     },
     "infiniband/monitor/ufm-info.sh": {
       "canonical": "infiniband/monitor/ufm-info.sh",
@@ -171,7 +175,7 @@
     },
     "infra/apache/boundary.py": {
       "canonical": "infra/apache/boundary.py",
-      "sha256": "881133e6790d0d20549d76a795ed7d8c4a852407f5499eb55eac23ef50525e7c"
+      "sha256": "c0502afbb335a7d635ace805916cbecb76cdeee291a6930549d6551722478965"
     },
     "infra/check_infra.py": {
       "canonical": "infra/check_infra.py",
@@ -183,11 +187,11 @@
     },
     "infra/deps.py": {
       "canonical": "infra/deps.py",
-      "sha256": "7730cd3585ba149d1308a1545edb9b6a42aebcbe5e3701b188ae09b388bcd221"
+      "sha256": "7fdd9f6d7afa200cda6f2b259c636f036cef83d7e8b1b11a26de20b6b280245c"
     },
     "infra/infra-setup.py": {
       "canonical": "infra/infra-setup.py",
-      "sha256": "a5c2174644e445a72049f260fa581f02c1b78dead5519134a0ebe3ad4b4c87cb"
+      "sha256": "dd22bf1c2b1efb80de17b4d97480dcf6a45d6bcabe0a7e26bdbe89ab042a14f5"
     },
     "infra/infra-teardown.sh": {
       "canonical": "infra/infra-teardown.sh",
@@ -199,11 +203,11 @@
     },
     "monitor/collector-cron.py": {
       "canonical": "monitor/collector-cron.py",
-      "sha256": "6643b813a9bac5d1fc5fd1bd986bbcd131b9774c6c44d8127458643f7c448422"
+      "sha256": "fe28e1d622c5e0230fcdbf604207b920d03fbca09dc397a7ee41c8a183055b6e"
     },
     "monitor/generate-monitor-html.py": {
       "canonical": "monitor/generate-monitor-html.py",
-      "sha256": "815533e228d447cc296ef5577b9a1401bdfa5afa6e7cf630237cd8f5c609446c"
+      "sha256": "2563936b07e2d22362d704cd12df7bfaaedba718bd89e88b3dd8a7192142f437"
     },
     "monitor/issue-tracker/cabletracker/cabletracker_runner.py": {
       "canonical": "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
@@ -243,11 +247,11 @@
     },
     "monitor/switch-collection-control.cgi": {
       "canonical": "monitor/switch-collection-control.cgi",
-      "sha256": "ef6e857a1e29cb9bd10452a6c283e4df954b0d2d054dea7bd3f77f47b73dad7a"
+      "sha256": "bae115518731c7c5839a99b25e74201023dd14f0edd85b0004c334568323ef47"
     },
     "monitor/switch-collection-worker.py": {
       "canonical": "monitor/switch-collection-worker.py",
-      "sha256": "554c2d97a18a7dc4ffb5fcb765b1a436ed7952ce68f6fe17b4b30cf18d439f0f"
+      "sha256": "058410497f6d87696077a31c6a8b8dff8128bbce49adc49c3b36a9d8f9cf76aa"
     },
     "monitor/tools/alias_extractor.py": {
       "canonical": "monitor/tools/alias_extractor.py",
@@ -255,7 +259,7 @@
     },
     "monitor/tools/auto_schedule_contract.py": {
       "canonical": "monitor/tools/auto_schedule_contract.py",
-      "sha256": "4cd94b61be8461c9c83956e45fa950faab7879495fb7447a2ebea71dc0fbee47"
+      "sha256": "19921a30f0f20c396d1ac56635463d70c7aa840aa6d23b4fcbdb7c059a1018a4"
     },
     "monitor/tools/collection_ufm_run_binding.py": {
       "canonical": "monitor/tools/collection_ufm_run_binding.py",
@@ -263,15 +267,15 @@
     },
     "monitor/tools/collection_v2_emitter.py": {
       "canonical": "monitor/tools/collection_v2_emitter.py",
-      "sha256": "bf731caa601164451e2769d685edc520f416f3aba6a1da1160edc8443ee8949a"
+      "sha256": "8ef49d3b68338b662d5ca1685130f7a615386fdbb03337583c8124ef4be8b53b"
     },
     "monitor/tools/domain_bundle_store.py": {
       "canonical": "monitor/tools/domain_bundle_store.py",
-      "sha256": "b6629e0fd27562d8746740722c51b340412b49a6aebae93408a56b1e1cf8ec11"
+      "sha256": "93ed63a961bbf01b0c9412815b18729e7c085984f0eeaaefa3c3d263070ee219"
     },
     "monitor/tools/dot_to_html.py": {
       "canonical": "monitor/tools/dot_to_html.py",
-      "sha256": "ce45bcd36c81f7a2829ccc98b5ac77e36a767ce1da2f8f17cea007289e32c2d4"
+      "sha256": "9029c75cba28b12e3757a26e63ad410684e19c632882432e779f537a57428f12"
     },
     "monitor/tools/health_classifier.py": {
       "canonical": "monitor/tools/health_classifier.py",
@@ -299,7 +303,7 @@
     },
     "monitor/tools/switch_collection_gate.py": {
       "canonical": "monitor/tools/switch_collection_gate.py",
-      "sha256": "a6aca9a216b457af38e0505deeb4f689f4894dd50163f99ee5b03a9b7eae1a06"
+      "sha256": "d384126902c2234ec69dd9ef6edbd9d15f919fa3d5371d26e3196bb3158da900"
     },
     "monitor/tools/switch_status_xlsx.py": {
       "canonical": "monitor/tools/switch_status_xlsx.py",
@@ -311,19 +315,19 @@
     },
     "nvlink/bringup/bringup.py": {
       "canonical": "infiniband/bringup/bringup.py",
-      "sha256": "587af94437a5550bc18efc781cbc528b413af2b58c98c9be0f4528e87ef901fb"
+      "sha256": "eabcdc96c756b50c8a27c4417e9184a511f41ce9af80bff1146d119f94a18a66"
     },
     "nvlink/bringup/initial-setup/initial-setup.py": {
       "canonical": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-      "sha256": "2800b6ba0b1f05a5ae2be3f2467faebb911cc3f1ac75ff09c05339750d5f0335"
+      "sha256": "da85959ff0b682b08cf2ead1a24f046b731bb77befd17983efebed833f15d1f3"
     },
     "nvlink/bringup/nmx-setup/nmx-setup.py": {
       "canonical": "nvlink/bringup/nmx-setup/nmx-setup.py",
-      "sha256": "3a4b70b62e609f0fb6fa7735818e224461e77a73e773643bcf8abd4fb258eb78"
+      "sha256": "0d1f8a7469f1c20ea08d02d5270feeec309498456119cce6ac16efec6c9a8974"
     },
     "nvlink/bringup/upgrade/upgrade.py": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.py",
-      "sha256": "ce37e2408cf1db793c0dae77106435d5381166ac24f0653a09934380b16f9df4"
+      "sha256": "1b5682d7df5e5b4f526b087c9006e4fe11e1478d833b527c282e1f7628ca6364"
     },
     "nvlink/monitor/cron.sh": {
       "canonical": "ethernet/monitor/cron.sh",
@@ -335,7 +339,7 @@
     },
     "nvlink/monitor/post-collect.py": {
       "canonical": "nvlink/monitor/post-collect.py",
-      "sha256": "1b5bbdcac1cf191d83c959863965d85e2ecc4dcb7a3ded9b7f397f10d95dc1bb"
+      "sha256": "ed6cc072761f765cfa4356c94a28276a14f822bbd19bad8d15ca9dfd6b740aee"
     },
     "nvlink/monitor/sw-info.sh": {
       "canonical": "ethernet/monitor/sw-info.sh",
@@ -403,7 +407,7 @@
     },
     "tools/device_lifecycle.py": {
       "canonical": "tools/device_lifecycle.py",
-      "sha256": "b951059f664b755b829c7602dde3dcd666a0f2243ad213cc2c9f5a36e310450c"
+      "sha256": "c6db6c2a40feafa0b735db82e1949bf74dbb39a0e40a6b0e464bae87328ae3c5"
     },
     "tools/devices_csv.py": {
       "canonical": "tools/devices_csv.py",
@@ -419,11 +423,11 @@
     },
     "tools/fleet_distribution.py": {
       "canonical": "tools/fleet_distribution.py",
-      "sha256": "56ccd08174ac10580f96c3ea826e408adc531afdd1cb175cfa6dc9f219ebb36e"
+      "sha256": "4d607f1278cbaba1d46d1d0749aa4c3b4460553d1d3031cadb1d70cab1833c6f"
     },
     "tools/fleet_engine.py": {
       "canonical": "tools/fleet_engine.py",
-      "sha256": "f76655ba7185ac61e380e5a7f3b308cd353dc35ac3a32415177b605fea722122"
+      "sha256": "2b49ee99df8d21c8193599a00bf5a342b46ae574c51c062d1aeea1a5969de34d"
     },
     "tools/fleet_fetch_helper.py": {
       "canonical": "tools/fleet_fetch_helper.py",
@@ -455,7 +459,7 @@
     },
     "tools/helper-extract-snmac.py": {
       "canonical": "tools/helper-extract-snmac.py",
-      "sha256": "c9e28e26dc61a5e17d83ece576f7336e5ebc067b9d381268a7f1e919b3abfb47"
+      "sha256": "1570edffcb2e78e845c0974a3c5825df34168a669adf34bba6e084ee658b4f96"
     },
     "tools/helper-info-collect.py": {
       "canonical": "tools/helper-info-collect.py",
@@ -469,13 +473,17 @@
       "canonical": "tools/helper-nv-verify.py",
       "sha256": "78efdab0e4e04633ea40dd2da34991c825508a2c6c7bfc01d6482ffea4dfe813"
     },
+    "tools/helper-prepare-ssh.py": {
+      "canonical": "tools/helper-prepare-ssh.py",
+      "sha256": "64f8b135d6bc4eb251b40e235988fb41193ab2513ec6d4e9872263643545508b"
+    },
     "tools/hostname_ranges.py": {
       "canonical": "tools/hostname_ranges.py",
       "sha256": "b10b578087871600f6da0af5731a7365172446604712236e90d9d0f0c73e021b"
     },
     "tools/hotfix.py": {
       "canonical": "tools/hotfix.py",
-      "sha256": "080e50e5265b273a4f09972172c8e38b615042550d8734090d8f066bf4e4aaf9"
+      "sha256": "43f53ba2cd80fae2767639620cb946b4a6ba94c4617402e94cb7b4998e6c98dd"
     },
     "tools/http-doctor.py": {
       "canonical": "tools/http-doctor.py",
@@ -583,7 +591,7 @@
     },
     "tools/ibsw_device.py": {
       "canonical": "tools/ibsw_device.py",
-      "sha256": "4c865eb9802970ce289616c6759ff5b84ac42faba046e52056e41b20aaeabdce"
+      "sha256": "c7e3facd43de37d599aa7276c1d2e51a199815b5412bf839d62ef933fd401fec"
     },
     "tools/ibsw_upgrade_access.py": {
       "canonical": "tools/ibsw_upgrade_access.py",
@@ -611,7 +619,7 @@
     },
     "tools/import-from-download.py": {
       "canonical": "tools/import-from-download.py",
-      "sha256": "11de5dacbc552d4bb9bec4739a181711f525dd10e28be6abf0b3f7d861fcaf32"
+      "sha256": "e5a79ccfb154166005dbad11a3e0796c3a24461c49ff2f14b0962cad6f26e895"
     },
     "tools/infra_components.py": {
       "canonical": "tools/infra_components.py",
@@ -619,7 +627,7 @@
     },
     "tools/inventory_subset.py": {
       "canonical": "tools/inventory_subset.py",
-      "sha256": "42465c24b801c5fe042f0593011f12e77715ccdd5c212d46cc054dc1887c595b"
+      "sha256": "a5ec48dfcd44e9d66e8931fc670cefcf230aaf3489a777340e7f7409cd49a934"
     },
     "tools/lldp-analyze-tool/analyze_lldp.py": {
       "canonical": "tools/lldp-analyze-tool/analyze_lldp.py",
@@ -687,11 +695,11 @@
     },
     "tools/project_contract.py": {
       "canonical": "tools/project_contract.py",
-      "sha256": "a1ee47425fc8ab6fa2f3511ef5093105d569940832f355e0e31b479d7c6b51e1"
+      "sha256": "15aa274cb99b98b995ec57647759f2a72697f1a130a5cdc4ce986249ae197ee8"
     },
     "tools/project_loader.py": {
       "canonical": "tools/project_loader.py",
-      "sha256": "a8f5658080ff656ed1123d1e9bdc55c78201d79f54819705c1eeda955503ee3e"
+      "sha256": "19d711bce961e3bcd445bb9aabb67c1c5240d38897d05cedcdd83c63bcc544bf"
     },
     "tools/project_pointer.py": {
       "canonical": "tools/project_pointer.py",
@@ -699,11 +707,11 @@
     },
     "tools/release_publisher.py": {
       "canonical": "tools/release_publisher.py",
-      "sha256": "b08a856af87b5270555f397f06ad86e2f9b77da87e485f9dc795607913fc7468"
+      "sha256": "e9362150733fccd65cc42c0205a633a1d0c98da6006f28903778d5fb30544fd3"
     },
     "tools/ssh_key_preparation.py": {
       "canonical": "tools/ssh_key_preparation.py",
-      "sha256": "5353bb6b9dfb60317f59cd31bf853bcc21cae3855fd05b365f3dd98db15eaa4d"
+      "sha256": "3f2496d6000dfe25cbe8b995373c6907d2b2481253ec939a65a6e5cb9e6780e7"
     },
     "tools/storage_budget.py": {
       "canonical": "tools/storage_budget.py",
@@ -719,7 +727,7 @@
     },
     "tools/topology_refresh.py": {
       "canonical": "tools/topology_refresh.py",
-      "sha256": "15ee101b34997cd850b9b3d56c9efecbfc0bcc31cdc4e7e55cb5fe6b5c88eed8"
+      "sha256": "e6c6168517227e7c43df5ab278de1b240338fc990f79a095f5b78bae9db38d8d"
     },
     "tools/ufm_rest_snapshot.py": {
       "canonical": "tools/ufm_rest_snapshot.py",
@@ -735,7 +743,7 @@
     },
     "ztp/backup/yaml-collect.py": {
       "canonical": "ztp/backup/yaml-collect.py",
-      "sha256": "e65359ba09bbec223063cfc4914a62120864e56a7e5fbee26b1e3dd7b7dbd938"
+      "sha256": "b2c1f3c7974c35259783dccdced9de55b893b43bfb685c05ad20e4cfa2ba847e"
     },
     "ztp/config/cumulus/d-hostname2mac.py": {
       "canonical": "ztp/config/cumulus/d-hostname2mac.py",
@@ -779,7 +787,7 @@
     },
     "ztp/templates/ztp-bootstrap.sh": {
       "canonical": "ztp/templates/ztp-bootstrap.sh",
-      "sha256": "640b3bffdff6682350beafe4745531290443c3f87d014876895cc59b7508dc97"
+      "sha256": "2950834f018662155862a19f6ed40eb74db415f6d94c5b2428224a8f2f1dab60"
     },
     "ztp/tools/_bounded_process.py": {
       "canonical": "ztp/tools/_bounded_process.py",
@@ -1127,7 +1135,7 @@
     ".gitattributes": "d7bfa1a8596479c7b28ac39bb094b2a389fc8dcf9c3cd923b66a95eff96d9f97",
     ".github/workflows/monitor-authority-root.yml": "e2149e9b78f70bff197973bebf8609cb923925064671a363072c39e8a7b37e38",
     ".github/workflows/tests.yml": "a0db50165094f82ef45b87d7dfe42c4f6ed91bb7fa7b4060b6f22a03a9e02335",
-    ".gitignore": "22d45db821c85102005ee11b32e94b68525f06cdf857fd0d1ae45f24af41c53d",
+    ".gitignore": "8ad38dfa3317fa9d8f03daaeac31667f4e8a0b93f723d9bb23e3c971bc78d480",
     "AGENTS.md": "c4f7d2f60d5334793ddcf546e349d92b329d345d1ebe66eec9511be5635c4163",
     "DAY0-Prepare/template/.management-pubkeys": "6bbef498c3d3a8a46290347f0d849048e16de36f906c85f08b49038c97c08f67",
     "DAY0-Prepare/template/01-global.yaml": "c55f1a18f049b1d17ef63c23db67ed1bbb24289fa02718b93abb0c2272e26ddc",
@@ -1150,8 +1158,7 @@
     "DAY0-Prepare/template/99-output-monitor/nvlink/.gitkeep": "b8d5f8d9d6fbc9a6148dffadb85c5afdc65cd1b705ecc858f761afa902a98f44",
     "DAY0-Prepare/template/99-output-p2p/.gitkeep": "b8d5f8d9d6fbc9a6148dffadb85c5afdc65cd1b705ecc858f761afa902a98f44",
     "DAY0-Prepare/template/99-output-ztp/.gitkeep": "b8d5f8d9d6fbc9a6148dffadb85c5afdc65cd1b705ecc858f761afa902a98f44",
-    "DAY0-Prepare/template/ib.csv": "1a42cb2838236310c92c93a78ec7a833d5e232b21faf314455021f9d81c4985f",
-    "DAY0-Prepare/template/intra-rack.xlsx": "3839b6c36cbcb8e3eaf33979404f584994288e02c0331ffe52640b55eef7f500",
+    "DAY0-Prepare/template/intra-rack.xlsx": "816c5d8a6baaafd90d05365c627e6a2a396402ccb15fdb4031b91e6bc06b8cfe",
     "DAY0-Prepare/template/laptop.pub": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "DAY0-Prepare/template/mgmt-server.pub": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "DAY0-Prepare/template/p2p-rules/01-inventory.log": "e4cfea5acdc2c575f7c060dd72ac96f8292ba8a9927e3f14934e580cf15d007f",
@@ -1161,30 +1168,30 @@
     "DAY0-Prepare/template/p2p-rules/air-template.json": "aa0a54187961c0e321adf3eb43317ebbdb38bf2eeeec3d092940fef791d44cec",
     "DAY0-Prepare/template/p2p-rules/cvt-template.xlsx": "80e4d1260c24fd33dae6b4cefaf92ac0db5462a30202bc4126ca43aff1a3ba87",
     "DAY0-Prepare/template/p2p-rules/lldpq-template.dot": "daecb807b08077aef957611694af12376e10eb1c0252a4b6f779cf9dfcf04184",
-    "Dockerfile": "67d883974b64101a8425c4ba392fadf59797a4651d5ece0d182e795a54bb933d",
+    "Dockerfile": "0912adc518ec4a16dcc617f27d09a7d408b255c15d56ec1db24a3904bccbbd7e",
     "apps/README.md": "e5ef8bd547aca470d85cc2dbe01d11558aff5e04c7fbf3cd8c882bc57df26cd0",
     "docker/logrotate-http-ztp.conf": "40a40f0274aa31b8500fa3bcf97c78f0099f778778294fdc7b16756d4c8b62be",
     "docker/rsyslog-dhcp.conf": "4405518d80794097e25b1e1f235c96a29a7373c8b750a275ec7d18c260e435c2",
     "docker/supervisord.conf": "49291b2755fb8a955b44c1f279fe89b01d27b37dc06698c5ec03469b89ed7db7",
-    "docs/scripts/README.md": "5f7cd17cd2ddb879c9dc02f2ab960f915adf1f03b943b1d0a040a02d78d7dbcd",
+    "docs/scripts/README.md": "c96c2febec0b2a25544069dcb98427a7249c50c1e9cbc57241d9f160ecf2c716",
     "firmware/README.md": "2a52f832336d504b5c5a311a8bbd54e6f91f9be2e51d5f4714025477c4adb2ef",
     "image/README.md": "1c09d4fee8eee1f748f3bdc3b97b9d3d36f97abc0fd83a9ffcd44e2123ebe4e9",
-    "index.html": "82873bbd23bb058ac50b7156880f846461a0855b13492b304f07afecb3c4eac2",
+    "index.html": "e072760b8b7276c17263c52d11ef8332f5db60f34098ad2faa29a3bc8db9aa8f",
     "infiniband/bringup/xdr-initial-setup/infra-neutral.conf": "238bec3c9be34fc5a7bf097e36012133da4a30b90cabdf17d758796ecdab24f8",
-    "infra/dependencies.json": "26c6cf95dc907ddb4e6071fca36ffbda1e1ef4dfc02e1d112276a5344a4e0985",
+    "infra/dependencies.json": "a8548d3d7b100aa1c7f5aa0b92cc23d2b7d17ef966a08bf5e8c8ec66c3f90cb2",
     "infra/infra-neutral.conf": "238bec3c9be34fc5a7bf097e36012133da4a30b90cabdf17d758796ecdab24f8",
     "infra/requirements-ibsw-upgrade-macos-cp39.txt": "3b903f0084cf0a7f3be5934a25d37964742de4a23ec18f5840280d200406eff3",
     "infra/requirements-ibsw-upgrade.txt": "7e970e6becdbbf0d81fcfcecdd5cedae4e1978793fdc1a59d0b6b1f76c1b8db3",
     "infra/requirements-issue-tracker-engine.txt": "a61ddec33a76627447fde78fab81ca9bf3f3b8df4bb9357b0776c0ccbc5312f3",
     "monitor/issue-tracker/cabletracker/mapping_v4.json": "fa8ec80d39c6a968b74059cd79978fef5bee6ec823dd4a6b2321191acd4300f7",
     "monitor/issue-tracker/engine.lock.json": "066394e98c46bd0d5a4b17d8d2cb30c00f4f522554652a82a0096154246bfd15",
-    "monitor/templates/monitor_app.js": "1b849e8343006b9c5b98b55a2aac550696db0c2aa01f711ee8a6a952ff7499a7",
-    "monitor/templates/monitor_shell.html": "d31f4663b30fac395ba45c09db59f47b2a5ac2c5b100f7f53da0cf63b25fc323",
-    "monitor/templates/monitor_styles.css": "aef6b4503ebc5260a33cfb624be0adf4b98189e3e2c8484ac0008632305be217",
-    "monitor/templates/topology_viewer.html": "7bf6e3ec7a3da1e1758a18df77b86aee88dd27d39e8a9acbca72f2d2f26bdbbe",
+    "monitor/templates/monitor_app.js": "a58191ff37cbfba26988b840154d1de8e85d3524706e66e20b50d923947a3ac1",
+    "monitor/templates/monitor_shell.html": "e89483e6650dae41f1ed42a1fc491686a3008e1be3e5fee8d49681ea52332868",
+    "monitor/templates/monitor_styles.css": "6d26203cabf24bf13b49ba1c5d8403beadde539c507513ee7f596f64cf6d8618",
+    "monitor/templates/topology_viewer.html": "7d8a71840b4e16b1963fe1703a6c0988ca1763d394fa81c6328cba9fa5a15a76",
     "requirements-dev.txt": "2047cfeb6e7d7c3b02380624cd212528fb8416cf3e76dd924d2e2cba8567a50a",
-    "test_cases/REAL_ENVIRONMENT.md": "78840705310f66214a2d9804a1d53873bf7d0bd2d449d1875717ab1d5fb897d8",
-    "test_cases/audit_public_tree.py": "454dfd0aa44262a98e2e2f231066ef018481d264283ec24bdfccc1dab014357d",
+    "test_cases/REAL_ENVIRONMENT.md": "69aa945a50939283c5bd7c6bf4b2c0ca18f88cc25bf0475369b9e493a21c865a",
+    "test_cases/audit_public_tree.py": "b69602ce3e924e767fe544e51f88ae484ac6fd6563a5460901c2297b37661771",
     "test_cases/fixtures/bounded_inner_fd_fixture.py": "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",
     "test_cases/fixtures/mac_spellings.tsv": "c39ae4160f2d296864db7993819118e96b141ea2fde775c9d10082a70df23411",
     "test_cases/fixtures/nvos-25.02.8008-system-version.txt": "22287db514fd0059cafb5d64b61ac89dae3a793de0e14c2c5408543d817561aa",
@@ -1193,7 +1200,7 @@
     "test_cases/fixtures/public-project/01-global.yaml.example": "539fc9ba304e21c465e2dcbbb1bdb8e2afb1063d421e3f947b05add144733928",
     "test_cases/fixtures/public-project/02-devices_config.csv.example": "29be52a23309b415d8cbd9b314844aa4a4e6a0ad70f32b7bcce510a13fa39fd1",
     "test_cases/fixtures/public-project/02-dhcp-subnet_config.csv.example": "f99e2e7e1ff7b7fb2089c1fe6bda42ac24394c0d04f89bfab3cc0dacd72b097c",
-    "test_cases/full_shard_plan.json": "60175728d23c27adf95ebe7b4130bb737f22dc1f52b1b14f921bfe85ec569169",
+    "test_cases/full_shard_plan.json": "ff021a78435161c563e86c840e518524233895fecb8149359f2bbe4bdb31678f",
     "test_cases/ibsw_linux_fixture_tools.py": "daca91990e4ca3a3b75e664337d2b6d3edc7566f8054144c0e27fd4c2a4a309d",
     "test_cases/ibsw_switch_sim.py": "d957fbe3cb562584251387b16110b613aa6d7b81844155de8c7b7a04d59fd64f",
     "test_cases/ibsw_upgrade_runtime_fixture.py": "1a6d2bce087669eb2208ef92a26d19871579276bcfeeb6681ad11cadb5bf2810",
@@ -1231,7 +1238,7 @@
     "tools/ibdiagnet-analyze-tool/config/port_profiles.csv": "e7ae6b43105be68b6d1fc58403de22cd6e06ab2977f6657948abe1228a648c57",
     "tools/lldp-analyze-tool/04-lldp-device-aliases.json": "595529fac28098b504d67809026a59ecfa0345375ada9b16057ff069e5179250",
     "tools/os-image-sources.json": "961e178483e7b537ab6ed4db7fc015e2cf9caeaa9d544bb8c52fde1e4afaefa7",
-    "user-manual.html": "aff683b906580ac383c782c844dad439cfcb7757788ef9e89d79d4702ca826ea",
+    "user-manual.html": "3446e48fc8d80380078308c67201e4228453fb4d726929ceb35100a3504972b7",
     "ztp/config/cumulus/ar_profile_custom.conf": "9316fe81c3238ef99076ee598abf303c955dc38343df4176ba22bc4c27729c1c",
     "ztp/config/cumulus/default.yaml": "6e3f950a5c964fabbac8106720920d3061e90bf94436f22b6ad049c64c1b5934",
     "ztp/config/cumulus/default_5.16.5.yaml": "6e3f950a5c964fabbac8106720920d3061e90bf94436f22b6ad049c64c1b5934",
@@ -1368,43 +1375,43 @@
   "tests": {
     "test_cases.test_activate_project_air_contract": "0293e86d7f2a5b17498e6853eec692bc403c19b4d3593b458ea9c7049815da21",
     "test_cases.test_activate_project_air_workflow": "f1b59c36c2aa7a392bf6260674bf84d6c9b0bef149c948751d87b24fa958933e",
-    "test_cases.test_activate_project_contract": "9809a4f4fd041851d153c08213c6d63ae1c830dff6e01427aac7fcafc304deb3",
+    "test_cases.test_activate_project_contract": "309451b9f0b68ecf57850a78b3d2061dbbf9dea998528c732717478a81b21b66",
     "test_cases.test_activate_project_readers_workflow": "974ba80aa17552cea195c963f845501bb0ecd1bab1484836ae7be2ad340aa521",
     "test_cases.test_activate_project_services_workflow": "19cd194708c1ce0fe324839342bdbae701cc8b3876c2bcb49b4ef48b09baa070",
     "test_cases.test_activate_project_status_workflow": "efd5513197462738d4dc4a7e19edcd6b2475ce2600660963448f4336fdf31936",
     "test_cases.test_activate_project_unsetup_workflow": "ba872174cc313bb3c284d48cfa41b2610ee120ea2b845151a9cceb7f7e4272b8",
-    "test_cases.test_activate_project_workflow": "6ae7c34e426efe75c2255dbcd71daea725fad152e7caa422b0a9551c8c73e6c1",
+    "test_cases.test_activate_project_workflow": "819e24ce6cb2f2b321d8ee944b9ccea9cf4935e233c4e8fa5238c3e91eaf11bc",
     "test_cases.test_air_link_endpoint_contract": "3c00064cc2e2ae7920f768660388175638dc67c4ca186845de5a987c6ad61b81",
     "test_cases.test_air_retained_servers_contract": "bf0b8aa9a2d841ae3ff0ad76179c5e341c483d3b4ee25eeee4ba64903ee86ec8",
     "test_cases.test_all_script_entrypoints": "4e904e0649e0cadb4d60e97f24532150023ea4edb9db45760fe20be1bf3c20ed",
-    "test_cases.test_apache_publication_boundary": "bf80df0eb1f5f0b29e9cd5930b0a069e08aa6ed7017f408fb2a5cf9f120cd250",
+    "test_cases.test_apache_publication_boundary": "c1677ac341cac480f326be2b86cd8588421f95aa09c71ccd1eac899548361681",
     "test_cases.test_backup_auth_transport_workflow": "ffcc140a500dbbf17f08d080d15fe81a378b3a2c577252531f3652a124936242",
     "test_cases.test_backup_bounded_delivery": "9c1d76f3594ffe4feffaacb9ac27d06243ab2d82cf9f845b5bd3c5d88ec7d7ce",
     "test_cases.test_backup_bounded_process": "59f0bdcd7b7f98c09bab702e75c2fced453418eab8ccb89912ec412867669496",
-    "test_cases.test_backup_bounded_process_workflow": "5af02cf5375f5b5031470554d652e4379c6ef34d0116279f760bf63df8a859d0",
+    "test_cases.test_backup_bounded_process_workflow": "c617b8fc9e99477a5b8253758975718def93737ffb44ea9ea37bdcf5b3354f27",
     "test_cases.test_backup_bounded_protocol": "1aee51d014a5fe7ae1e4abf22aefe7c82ce033dc0431542c66c9319bc901e371",
     "test_cases.test_backup_dialog_clear": "15a42a1157a7a6bcee47880dfb4d0009461004822eb5765660c16c0dd4a4c417",
     "test_cases.test_backup_permission_convergence_workflow": "118aab24c40365ffab39072e2a0e04eccb00a7c1ce734c4bb6d48f01e58e76e1",
     "test_cases.test_backup_zero_target_contract": "61091b3fb5f478af457692e9afff3475b9b88aa1f724f6af3a0e7ee19d84a3c2",
     "test_cases.test_bootstrap_config_fetch_contract": "aeafac668ab97273c7eb7908e1cc8fee5eb250dd1ff765970f7588d753f9c832",
     "test_cases.test_bootstrap_config_fetch_workflow": "9be3667421d0f6fc008156631334d8e4d7eb07893d7e26248030b75270ab0149",
-    "test_cases.test_change_aware_test_runner": "f3d50d437184c26f68b4c3ffe39a6ba56ebf5aee3677aeebb4e85585cebb7b2b",
+    "test_cases.test_change_aware_test_runner": "bb406968cd2043bf1438d0906a3328e6cb749b03d982e34e644bb06eb0c72ea8",
     "test_cases.test_collection_archive": "ff3704783d0f832b2eac7cc98908c218d6e92d8cf748c69e8430d49f4757add0",
     "test_cases.test_collection_cycle_contract": "7c60cc1c7f2c40426ec0dd97d0a945183e1a62f2357b850bb2f5bf22651a24f8",
     "test_cases.test_collection_cycle_handoff_workflow": "d347d894f27255e4b01ca2473136eedb035148e048d5435f1dcdc1ba91002fec",
     "test_cases.test_collection_cycle_persistence": "86b7e77ee5a633bde0d45939c20132ebac0ca66acc330d99b98a75650f03a0dc",
-    "test_cases.test_collection_cycle_worker_contract": "1649fabecdaeaa1ffd636b45a9491baa7d6b2386d8a20daf1d5ee0e60d52fef8",
+    "test_cases.test_collection_cycle_worker_contract": "f9c74450ac25cb0c1b8d940381bccca5c5814fe1d539de852924f1063614974e",
     "test_cases.test_collection_d70_retirement": "f72d7ae388342ebeabbec6d1ca4c539fabbe40b39c756370e2cce06e69a5f47b",
     "test_cases.test_collection_d70_retirement_workflow": "520e63a001891b3c58834d6212cc0eb67750eca716f20c5682be1159578b6ebe",
     "test_cases.test_collection_lock_owner": "7ba0346516945ced9817009cd5b8d0bf626b75a8522d3b56b1969796150135ee",
     "test_cases.test_collection_ufm_run_binding": "cc9cb0b9f821417b26b750751e53a3f0d2aa705db0efd6246b2c37fdfbeaa1fc",
-    "test_cases.test_collection_v2_emitter_contract": "d5a5641411807dee966fed67427cc35a345c183bfc15c8edd12273afbb51fa18",
+    "test_cases.test_collection_v2_emitter_contract": "2acbab80718e48e31a09e37925478e4764b91a743f624d71ae509120073d1915",
     "test_cases.test_collector_inventory_pubkey": "6e313032ecb72294746da810027110ca1f2fd4379e1aa2aae56b3f966430726b",
     "test_cases.test_collector_inventory_pubkey_workflow": "3248aca62b23ef19557685a330b911cc0ecd9453f1c736192f4956eeac2b43de",
     "test_cases.test_collector_publication": "e5bf1c7e8d7b6fb97f056f7a0f6db7d2e5d5644144f10a458410a793d00b228c",
     "test_cases.test_collector_retrieval": "1e6a01e639135307549e9af6b85d6e8c0ff4b902d665efa8629c79396469e6fc",
     "test_cases.test_config_sync_authority": "f5ed15b91dd5689e742698baae6f8ee9a49c041cfbbcf2f0c628a21dc68c0f00",
-    "test_cases.test_config_sync_authority_workflow": "a6411039f026b8827fec0a80c01a867ae5e322db1d987a92f82fb3d5977bdacb",
+    "test_cases.test_config_sync_authority_workflow": "23675f58047b04430ab4bbe6f7ed442fc66fd0dd98113d31525159203f4dcee7",
     "test_cases.test_config_sync_sort_metadata": "c1c7c2eb930b88b3b1963e74ad57be12de0629087c5858089091d9e614f8876b",
     "test_cases.test_continuous_interval_handoff_workflow": "32f0c04cd2ea6ae5f5bda3ee1f32e50f1809888066ee6c13a2e43f2f59751990",
     "test_cases.test_control_auth": "b0bd9f54f649477648d11a1a180b2e7e16cf4c3ac6b29eb4930d80caf12ccb7d",
@@ -1420,7 +1427,7 @@
     "test_cases.test_current_exclusive_deployment_lock": "4b1b226de7147446b6a492aa8adeac016ba9e7a8dab96b97a7bff389946c56a2",
     "test_cases.test_darwin_lock_kernel_witness": "c27e5e40095553b2c0bfd4eed87eae36821641ec5dd08cbe543e6e366b93e922",
     "test_cases.test_deployment_writer_lock": "82b5b1b42bf357aa6947d7dadff9cdcf6a87beb26d9a2fbecbc1072160b6bdf0",
-    "test_cases.test_deps_table": "e49e83680f3c5e57d0b9e13af02ad97a1f544f6893f64bc1a242c024919a1ac0",
+    "test_cases.test_deps_table": "181469a5100fef73377d32559730facf5b611d773c01e301da696eeb3fde71fd",
     "test_cases.test_deps_table_workflow": "b24c7b6f96714afd1e1168880c9ec7c3e174a2c97f537e115f909b6447c34682",
     "test_cases.test_device_identity": "b8c6ca375dcd999b56b8f289c18513b585267e6d4d602524c4a617a45ac86dd8",
     "test_cases.test_device_identity_workflow": "f6242b7246de95727ff4a8fd45a767bdbe47f9ca320dafedbefab0daa60a5f0f",
@@ -1432,7 +1439,7 @@
     "test_cases.test_dhcp_switch_scope_preservation": "74b2259811e9d419d0383137a701f624cbb92358769f3b5186e15ea322cb4023",
     "test_cases.test_dhcp_switch_scope_preservation_workflow": "62a54531a9bac84f6f6cfc6c6e5a6bc97caf7174a481d418182aaff97c3396de",
     "test_cases.test_diagnostic_bundle": "f9511efaf645fc1eb8a3d73373ed55a68146039e1d3c7ea2b451c1c4e6fa6993",
-    "test_cases.test_documentation_catalog": "b24ef1f97267df5d844bfe974ec4b3117621f373dcbd226af4c13469ca0e8ce9",
+    "test_cases.test_documentation_catalog": "00f4f8c092bab6eb32a0a2c0409f19e736d22967d35d2d34098fff50ebd4af28",
     "test_cases.test_download_cli_contract": "953cc81b68ad9459f30f061932455b00b259b7df66f1d0847e82b89af50839f7",
     "test_cases.test_etc_hosts": "c937546042ec7a80dd9c5fa3d4bc1fd315799347cce1ea348d696169996926c1",
     "test_cases.test_eth_activity_cycle_handoff_workflow": "70fa98e638aa8a7ed7069798c6289dd243b53c8b72568081136a05640a4c424f",
@@ -1445,7 +1452,7 @@
     "test_cases.test_feedback_global_writeback_workflow": "3073b6b90143d3ffc70f7565a6f440d0c2f722fd0e7017e87d22a97c39102a96",
     "test_cases.test_fleet_canary_routes": "9ac8e91e0aa161105080eefe45ef7004ce73b1a93ab51f7dc6716ba19778761d",
     "test_cases.test_fleet_distribution": "9db293a9eb23a239e4dcf8aea27fe70b5fc3549cadc62d25a92eafcee7e1fd31",
-    "test_cases.test_fleet_engine": "2af99cbbe0124c5110aca1d20d4feeda5f90f6feaaea5bc5b6276e9b51c7bf5e",
+    "test_cases.test_fleet_engine": "e026aa9be7d03fbf304f985ea4699413939a731a53ebeb910aad6202b6393108",
     "test_cases.test_fleet_link": "a963831c3e44fe5d2dbd2ba85e7274cbeb98d865eb560fec0dcd5c79554c4e3d",
     "test_cases.test_fleet_probe": "1f125069cd1cc9903a27de0b4c6c58e752428849758dbfbe43f814816891d4f4",
     "test_cases.test_fleet_ssh": "03313257871b19cbd4327b50f264714e65934f0dd4d593f5c7b183821e720242",
@@ -1459,13 +1466,13 @@
     "test_cases.test_helper_info_collect_full": "68216231766442e6f13041b2ceee7fecc280bcac9166ba8fb96e0ed995f22d66",
     "test_cases.test_hostname_ranges": "984d7b0160bc98227c008d2d5b93b7e43c2d076c2cdfa41f2ade1afcd1bdd87a",
     "test_cases.test_hostname_rules_ztp_inputs": "f662d99e04c97fd1d6b7e7ee580a87fa48f425acae379ff0bac7131e026a8a6c",
-    "test_cases.test_http_port_contract": "2f904e452a8379294444d731fbda449eb54480a56e254ee79844bd2951a6e858",
+    "test_cases.test_http_port_contract": "ab35897626a86135316053b5327a37b028115561908debeaff6f39df13c1ef8a",
     "test_cases.test_http_port_workflow": "be48756f42aecfa5941464af27694097c7900fec7a26aaee4a3f72a7c4a6a356",
     "test_cases.test_ib_analysis_domain": "b7f00366ca99ee0f2fc3b2b6a665025cecac57c0ad0473d543a17c6d94b5307e",
     "test_cases.test_ib_cvt_project_output": "460867b642256cc724b5322d710ff3bada1756cc4fc54f56b16a0cc9e41cbf46",
     "test_cases.test_ib_post_collect": "0b3554ee2700cadfd325be0f5f392ee001e9704816206a77144698f3d15a51a3",
     "test_cases.test_ibdiagnet_analyzer_shipping_workflow": "3f1c38b51707fc9796934d4284b08c363940daeefb9026d1c1dc504a8fdae696",
-    "test_cases.test_ibsw225_ib_alias_derivation_workflow": "e35fcbbcd2c17164d867017b7622291509a85bfbc46eeef3122eb5c181551886",
+    "test_cases.test_ibsw225_ib_alias_derivation_workflow": "e8290eabf7532227223aa4ee3d1a934d27f53d5aab15de859b49c93586efd670",
     "test_cases.test_ibsw225_initializer_help_guard": "4030f0bc937cd26ba001afbdb0328c009d0a65752629ee13c1ff894d60d5a2ae",
     "test_cases.test_ibsw225_initializer_report_finally_direct": "dc6384a95ae64892d4d2793f2527a06ba5c0bc4e502d893c1f11961d05d285b1",
     "test_cases.test_ibsw225_managed_outer_guard_workflow": "a494e71210e6094772e4921f8a7a2e5bf703dd3e6177ccf1c6c0dbe83afb54b7",
@@ -1482,28 +1489,28 @@
     "test_cases.test_ibsw_upgrade_entry_runtime": "ec896e2f4a00f5607c01ecce7fe1a706555e68ed71d95d0bc7a4945faa17b745",
     "test_cases.test_ibsw_upgrade_layout_independence": "85337582efe37425f63649d47a5b0368d4a940b3b69157b24d6cd6a6a82ffa13",
     "test_cases.test_ibsw_upgrade_layout_independence_workflow": "f6b29e0f4da77bc0f397b3a62afdae6b2ec3826a0f55a051daa2122ea62c23e8",
-    "test_cases.test_ibsw_upgrade_project_inventory_workflow": "f649761b4bb6fbe47a09b34b76f47156b580ad1ceebc9db675994e9d9841fb5f",
+    "test_cases.test_ibsw_upgrade_project_inventory_workflow": "0624e6ebf1cef21da825c4ae985dc6bf2b505028cea04f5511d0255e2604ab5e",
     "test_cases.test_ibsw_upgrade_retirement": "c6c87f0ecdb0f3fa7964cbad3d9af64d63e2279b730cd0fbd65f9d866f8c89c2",
     "test_cases.test_ibsw_upgrade_runtime_lock_workflow": "d34d99831d5fd4ab04e6c9556b619e45e911e9f30a0895b5aab51af2e5559980",
     "test_cases.test_ibsw_upgrade_schedule": "742e43d8f568d2d185590814a0121ac0c5dad8bfa64261d414f8d2fdad8b62c9",
     "test_cases.test_ibsw_upgrade_unversioned_workflow": "802d0eb508a476463673d983e12b96d2c5b2f0e5ff5d8db15487ce386d8a0a85",
     "test_cases.test_ibsw_workflow": "fd7d49fa63a99c60b0390d5ddedecd853df0fda967d0e24f1ca2f55b4b5e53db",
     "test_cases.test_import_from_download_target": "1aaeee13fc35d261b961c7850ea3fde99359602fe5b1a6832235fea7e3408c1c",
-    "test_cases.test_independent_ib_csv_workflow": "3b154ec61926d6cab51defda243768246f56bb713fdb300fe3cd02730d81f9e9",
+    "test_cases.test_independent_ib_csv_workflow": "7bddb52e93c1f495900d4eda4603bf5e9c0ddc6bacf15e4f0d8db99c85b62326",
     "test_cases.test_infra_check_and_manual_reset": "cebabd196a9c01f250a6ccd728838d8fcbe8eb8cc5eab60f7d76f30aa2d36e42",
     "test_cases.test_infra_component_contract": "4d179d93f9b2e8f03a807e31c3f6ec3f4689a9fa7b86bacbb28c33f13ba8b4d3",
-    "test_cases.test_infra_component_entry_contract": "dd3a7f905f146b24de94cbdf6619a04784892e2525161b34fc7898ebc523f1c0",
-    "test_cases.test_infra_component_workflow": "862d9c710e0655090a48a61689152327b3dff3fed2b3bf70526dd4e218a1de6c",
+    "test_cases.test_infra_component_entry_contract": "2b9a90a800b3cd8f915540a37c377e47aba278e0523dd72c16c0f5155f4abda0",
+    "test_cases.test_infra_component_workflow": "21895e6824b3d3f35088d35bba1c299bd407d5c7c2a981acc5911e21009fe90e",
     "test_cases.test_infra_neutral_defaults": "43cdc5a41a15b1642fa13109e1bb58091cc9b23e0aedd53834a7e624aebb1801",
     "test_cases.test_infra_neutral_parser": "b130ee58be888533461124cfe1899597cb4b6f47e0a51db43d84ce75768afbea",
     "test_cases.test_infra_neutral_producer": "98a3012050ac4f40751862105d34137dccfd6ba95ff8a20bea4cee57faf8f103",
     "test_cases.test_infra_neutral_producer_workflow": "ef939f337ba2c9d6427b8f0b20065275786d5029cc8cff497e673f56e16deafb",
-    "test_cases.test_infra_setup_py": "954eddc656d948b582a4d118f0cb88f8fc79a4f9138da46f72644732bce642d6",
+    "test_cases.test_infra_setup_py": "c836a574d2f8c0897b1dd8a91144361bf7838a56274e9a0286f558ae84a563bc",
     "test_cases.test_infra_setup_py_workflow": "0c3fcaa92482b6492e7ec9da7b97476fbaf8d6e805a620b0332976ccb54a15db",
     "test_cases.test_initial_setup_authorized_key_quoted_options": "519869aebf30f939f01cd3357ab09231a5e00815a89610e93240c8861e45d04f",
     "test_cases.test_initial_setup_authorized_key_shell_workflow": "232e3401d289f299286c870f7935979616bb3c724853b7673cbba63f4e65b133",
     "test_cases.test_initial_setup_bare_expiry_readonly": "960fa362cacb63dc952aebdfbb3d26df57f2f2a6da48765c2c61ee6eb1e0d4f0",
-    "test_cases.test_initial_setup_base_and_subset": "38f52d490671e991d08f3dc6c0d948e2f1d6057f2571d00b44e3ff0480ee42de",
+    "test_cases.test_initial_setup_base_and_subset": "85043c17562454e9316630864dae8d2fbcd1b4b8dad3de726945eadeda42cbbb",
     "test_cases.test_initial_setup_bringup_results": "647c3f3018209f1bb9feda4b8b856da8cd067ec63f60189cec7d219449ac9a4d",
     "test_cases.test_initial_setup_bringup_results_workflow": "ac21b47804c95d6921688d6cec576ad2650cb074cc7a7d14f5270d85ea1c0dc1",
     "test_cases.test_initial_setup_cable_check": "7a3af7466e33a720cae2706fb4788e1bb71d7ca2f19380684ed6dce1c6b4c5d6",
@@ -1554,7 +1561,7 @@
     "test_cases.test_initial_setup_operator_reexec": "56f6ab50f74890dfc177ee928c8397380abc569f4a23cceaadbaf64b05c9e1dd",
     "test_cases.test_initial_setup_operator_reexec_workflow": "3da7015eb09f42c45490e9f0a107ef551fba856bea865e7354c16ab3ee62d087",
     "test_cases.test_initial_setup_pending_diff": "d2aae61ac441f04b2c72dc7d648bd4085d6e8b15ea002dcc6932db2618657fe1",
-    "test_cases.test_initial_setup_project_names_workflow": "aab84618ee62fe2b72cf0f81869f879696b07fd013c2233067ccbae8ed7b93b8",
+    "test_cases.test_initial_setup_project_names_workflow": "de072b7910bd44657ff193b75c709df2e15a010fcac60487b1c63086185eaab1",
     "test_cases.test_initial_setup_pty_cleanup": "131f3ca7c384ef09cd953629d09c00173b0eccee4ca352f83429b1ac30e0b5ab",
     "test_cases.test_initial_setup_replace_workflow": "a1b800a40264d471e4a22fd57f32fc701907734637130ed5ac6d2e9c5798cce7",
     "test_cases.test_initial_setup_selfcontained_neutral": "5d47b69612850d77417e3eb7ad3ee98750db28679ed7d05738b00ccf4175e31f",
@@ -1583,11 +1590,11 @@
     "test_cases.test_load_permission_repair_contract": "6c8a77b4c43d6cdeb48ec575949bc9260ce848a859508ee76a6823d3d8cb7d2c",
     "test_cases.test_load_record_reader": "05e86f9f60149d08f0e4bbcbb8cce5bc4ede2b096481e358b6108fcca1d7b91b",
     "test_cases.test_load_record_store": "6b908ea3033f0b233bf97d93ba78d702b0c8b1e41cc4deb1bb7344f4ac431658",
-    "test_cases.test_load_release_transaction": "fef95665e688c0d9487877766d252ad02a40da0c5128142cb9504388c62b386e",
+    "test_cases.test_load_release_transaction": "f82580028a41d82e3d3f4272c3d3a81a68ca610e8448f713b366a0c6ab645639",
     "test_cases.test_log_rotation": "85d3984fe1753d7ee8ded2cb3641011d21994ead675ff78006c33e5174025f52",
     "test_cases.test_login_path": "4abe10c624be694fcf5384da94986f48a1aac383025c02c2120b84194630efc1",
     "test_cases.test_mac_entry_points_workflow": "0201d976c38e7c651ace2ff0ce79f1106b2374981d03a546223c314345a2c43b",
-    "test_cases.test_manual_applied_config": "ccd588ec487e811472846e000ddc557f39d0490753ddafb29cbffd0ae0ff483e",
+    "test_cases.test_manual_applied_config": "d0af5a837269eb88b3279fa5b5190319dbb9eff20e8b4f4bbf38c0b063f378a1",
     "test_cases.test_mini_target_producer_workflow": "5fa88b010015590365a7a280414045edacee3f1783ccdcb50e2f018995094895",
     "test_cases.test_mlag_evpn_generation": "a7e706713f9684f6dc0546e835ab7228bc81425a5d0aacf7fb5d5fd7212a8e60",
     "test_cases.test_module_loader_contract": "70f5910689d83a83367c6618aad27c8ec94884b175e1188e4f34eea7dccbbcc0",
@@ -1601,13 +1608,13 @@
     "test_cases.test_monitor_imported_configs_parent_release": "81b9fdcf04e6292e165716d8f823fc4d277dda7a2a3aba57df295ae734d28937",
     "test_cases.test_monitor_legacy_tracker_retirement": "d22d3f111b8ad353a8f0c06f3945d8c2e7ab7f8344fd08e0f745523f342afc3d",
     "test_cases.test_monitor_legacy_tracker_retirement_workflow": "d4f59ba3e436869bf1e5a5dad4b253f863f5e4f9433dc5d97dc7f25df9eb41b0",
-    "test_cases.test_monitor_stack_review": "e9679647418c00de11c49a3d93a4f38cf66446fa2132685f844ca1338a0f6eb6",
+    "test_cases.test_monitor_stack_review": "be3cf1ffa3c8d4b1a06029d1f3aa8fb55aaabcebddb837954b584e6f62299850",
     "test_cases.test_monitor_switch_status_eth_dot_workflow": "3c588bda7a25c1b03f3104d485c38e03768ed8b14a7957f01278fcf6444fefd9",
     "test_cases.test_monitor_switch_status_view": "22f3fa2ae2ca5e39ec73a1338fd20e50138f583d9f362485ce3e0e4fa9092bbf",
     "test_cases.test_monitor_switch_status_view_workflow": "b0e2e4fdc135b1217fd86bc8c0092c1b923c382596263db2dcef1c79355efd20",
     "test_cases.test_monitor_ufm_status": "401a4d2b2514b26ebaf25839db0b46241791b80e02b328c1535fba16117cf876",
     "test_cases.test_monitor_writer_quiesce": "29045dd5f88af47fb72e4bb7314477e5876b98974f5214e844bb8dce61991f83",
-    "test_cases.test_monitor_writer_quiesce_workflow": "42959e3bd6454da4fb8a46be76312438f986f9f0e2218f00a70beb3af690f8ed",
+    "test_cases.test_monitor_writer_quiesce_workflow": "cd13c62d21cbe174f95aedd3bda16e09c107dacc7610810a68c7d55d616d2fb0",
     "test_cases.test_native_cpld_safe_image_fail_closed": "cd11e9730e6dfd7ebf50b3232ad9a2c6b85c0edb3905da22f3ce3ef2b1e8d154",
     "test_cases.test_native_os_fixture_timeout": "d979745ae4765193851b2ed6be75d5ae5b6a2f9234e8dd2c179f0c027f66c68a",
     "test_cases.test_ntp_servers": "a43e8729188d52f61edebf3540dffb3e088ae9e73a3183d61766b2fc9b479c38",
@@ -1621,7 +1628,7 @@
     "test_cases.test_nvue_normalizer": "feb008821ddf453685a8ed7058209c5a113f3fe4eb9b4542cb9989126c5ef7de",
     "test_cases.test_operator_identity": "a5733eb76a365c931639647a8dead63a24d551a2976c0b117788627fdebb9ce7",
     "test_cases.test_operator_peripheral_contract": "75d59391bd5e10b4e28eec8b5f5924ec6d270eee09cdfa01953ae650230c4fb1",
-    "test_cases.test_ops_deployment_review": "181bbe466c34fff26e24140d75324da5e6938d8be60e9cc11334b46a2e97d1e8",
+    "test_cases.test_ops_deployment_review": "3788c0264bbba06e627685767c9c31c9b8869f8317fbf65109aea31e5994b7e6",
     "test_cases.test_optimize_output_layout": "09ae466ccc8bbd8d35161c25909ae725d03dccc1b489b1ae6cf047f36b05df32",
     "test_cases.test_os_image_download": "9e9fa22d86df1f91efd081f08bf98cdce4da6798655a9a2a2c20e4bcd0acb4fd",
     "test_cases.test_p10_rdma_unchecked_workflow": "74774cd509a33ed232f8b4f31bddafe1ff6551ca7ef30539178f005ecd57c267",
@@ -1630,26 +1637,26 @@
     "test_cases.test_p2p_selection_workflow": "977394f5590f943b875498e4cc8931530295a2f4117b2ad3726b15b3d106593f",
     "test_cases.test_password_update": "5beb88f5adede2768940a3dbed2e52af56c556498d1f9abb2afa92b5edb78c6b",
     "test_cases.test_private_public_fixture_input": "410e5c91cfc02ff8d41d859a486e29b184e917c10c3933bd56a48759e0cb7b6a",
-    "test_cases.test_project_contracts": "e3a3111ca31349e28f65d0d229f3aec3708baef2c6d90f9b1cc1d4a4149aca38",
+    "test_cases.test_project_contracts": "e99db58c24ca866b89568e35fe04bd50bafa2e44da1fedb5e21b826065accd7f",
     "test_cases.test_project_link_inputs_workflow": "c40d3d5a6aa23ddd8cef1bf9625aad1bfcc4014cdcece0d4362231c2779ffe93",
     "test_cases.test_project_pointer_contract": "c5e354aa04bf36aba21b24f7146c5698014def711c74fc6225f1f82347252f7e",
     "test_cases.test_project_pointer_entry_workflow": "0bed5fc37bb5dfa619b0acbd4bdfed82e9b9f89e3b3f42d4a2317f98d975763e",
     "test_cases.test_public_project_fixture_contract": "e919982fbb319577d9e518b3d675120c633b0d07ec6f6efb51f10e7dde6681c2",
     "test_cases.test_public_project_fixture_workflow": "f833b67ebe75c5eab12574c8254491dcf2f376f68abf7b0cee1a10315a3f87db",
-    "test_cases.test_public_repository_contract": "0d073e151b0b7f9c4ddb1eac01ebe5cfed8f436da7c5338bed0f1d669248d4ca",
+    "test_cases.test_public_repository_contract": "a836b4e51f60b1c30f0169641c4b69dd1ff9a079f528a0ba1bc1e45d2fc20a08",
     "test_cases.test_qos_evpn_uplink_generation": "35b8f6285be154b383030a7e6f479e99483f5bf51bbe18871a13079be5618638",
     "test_cases.test_quiesce_static_classifier": "79b846e554d1c2ee432325f8918c224d9e89836c8ac3b0db17a53f3b7881228a",
     "test_cases.test_reference_only_path_disposition": "dfb5fca6ae39d7d6edb701d36c3c652a2748aa70e5cda4ed7459913a58386a23",
     "test_cases.test_reference_only_selector_workflow": "686dee715c2997d26561e014724432c6f5bd66d2a2f6bac566f7cb0b25710d97",
     "test_cases.test_req10b_global_link_contract": "c6bd322424b1a3b0dc52840c2e2b01b7a62cc848331f0e6bbfe2d76dc0f13301",
-    "test_cases.test_req10b_global_link_workflow": "b24806432e725130ca2bcbd768603dbdd468cba6fd943f4aac2f680ab79271e7",
-    "test_cases.test_req10b_services_keys_contract": "076aed95692333e728efd6c738e4bcc054d2f507a33470250e9fddb8107604ed",
+    "test_cases.test_req10b_global_link_workflow": "2dc637c3fff9fa77a1dad881b024cf3cdc9d03814e2e72434066e55f227c35f2",
+    "test_cases.test_req10b_services_keys_contract": "248808063c29b47bee17435a8ac110d9259653392f98589c9311f66a65889ba4",
     "test_cases.test_req10b_services_keys_workflow": "757aed8370682b0300b6eab5f79bbfad456a58ce823aaddca81fc80e354d9ce8",
     "test_cases.test_req10c_auto_contract": "6c011f171bc7ce3ad50731102b025ce51e0ee5f3473ac7d0e8f2f53301a28cef",
     "test_cases.test_req14_active_provenance_workflow": "726aad77f3189eac306d7616ad1b07579d0eb0f3bd0d77e375c3af49ac490fc5",
     "test_cases.test_req14_splitter_hostname_binding": "5a918d5c466ba033cfe17e8ce49a1b6046f95e6b4eb6f561c17ae38705894c4a",
-    "test_cases.test_req19_infra_log_contract": "cc34df050c731e58f8e2798952d385220cda1eebed1be8212863197aeaba60b6",
-    "test_cases.test_req19_infra_log_workflow": "48985aeceb94a2a1dbc0ab989035d2051bd87383089ca7797f440159574e00bb",
+    "test_cases.test_req19_infra_log_contract": "b8a3efec833c6c48f7c3c138df9296c57b1e0f6b4675dc81c18f76c358b56f93",
+    "test_cases.test_req19_infra_log_workflow": "c118e7a5eb73761de3f9e16561ab594bf272d01c2a0785541e71c61aa7f140ee",
     "test_cases.test_req22_runtime_contract": "86e5931bcdea7ca78d9d8df0b672a6f622b6bb3c0c95111ffe067de17739ac4d",
     "test_cases.test_req22_setup_contract": "fafd3826d2e4b37dce5c3d26b144c1d722df4e1bd91029e6f3b7dc89a61e4b31",
     "test_cases.test_req7_ib_provenance": "ddc4e37810b13152814edc6c49876e9828a3ec390c6c8fb6538211262905c5f3",
@@ -1662,12 +1669,12 @@
     "test_cases.test_server_device_types_workflow": "5b2c2587dda2b2da847befdf571c5127146ee81163b10a164c8842d1c0bdca5a",
     "test_cases.test_service_endpoint_convergence": "3118b7e5e799489d24628f81abf91da584fe68aa36aba6dcafc8a5405683b888",
     "test_cases.test_setup_collection_link_evidence_workflow": "85f84df0bb0832cccc0ffd18a7d273c3f9b0c0c6324616b6c18d0df55aba6a7a",
-    "test_cases.test_setup_link_reconcile_contract": "84bd96a4d4e2955a3ec509e939d2506d9eeb11873c20cf009133204c52eb8f4e",
-    "test_cases.test_setup_link_spec_contract": "053b9e1dc7e63be1b5462c86d35d71930108c36dc92a4d6cd5c0b446fc68b4fb",
+    "test_cases.test_setup_link_reconcile_contract": "0d33e57ea4648ccb5edae6c83a4e389ff3013373c67a0025c3a2bd37e68b2890",
+    "test_cases.test_setup_link_spec_contract": "3790d8c6c1b3eabed033cd7907b7d0c60acb757d7f60e74a195195871f2e1144",
     "test_cases.test_setup_operator_identity": "8569fb48b57f7cb3db754975f6636dfa35f72b2332ffa0def63cfc44b8ab6659",
     "test_cases.test_setup_operator_identity_workflow": "32166ce1ea7600eb078f0260fca4d08886cc5904e3cebde8c009f6f3ce534e8a",
     "test_cases.test_setup_switch_scope_contract": "d630b79bc2e480ae4436c5940d6d92fb114ba4b9a1f4c31404b0a8555057bd8a",
-    "test_cases.test_setup_ufm_links_workflow": "de57c272a6f9feb157c7209acbbe20d1ae4b7b3cdac01cba69ef0fd8d23034bf",
+    "test_cases.test_setup_ufm_links_workflow": "7179b2a834065a0be2d6b1af9db565419fa6f37ab2c0f9f4873157274316f0a7",
     "test_cases.test_source_tools_fixture_contract": "ec5fcb748dc97fdef8445bc46e81a9163d52fa1807fe83081854199a3ef7fb30",
     "test_cases.test_splitter_profile_breakout": "5fe0566fc1a2a6614e8ce19706effe97e9a5b1aea8be56422b2a66bd3b82872f",
     "test_cases.test_splitter_profile_breakout_workflow": "e88418d02b8b72cd3ceaca00f3826516785e0340fbdfd0df9e522d01e3bf810b",
@@ -1688,13 +1695,13 @@
     "test_cases.test_ufm_jump_transport_workflow": "bf3033257c8fc028ac071428b0c5a41beef22e5060849e0e89c339c35ac0da0b",
     "test_cases.test_ufm_login_routes": "23b7c7a302abcd9176dd0254f184f9238369eb9782022807e99bd389c69a88b7",
     "test_cases.test_ufm_login_routes_workflow": "51277bcf9601354b986da3e182717451e49ca935715d30c4501f2437efd2f4ad",
-    "test_cases.test_ufm_monitor_cron_workflow": "77a57d00581c27a292ae0c0780517787f00d9966efbae5c43b824e0f0f85e54f",
-    "test_cases.test_ufm_monitor_scripts": "6357a826ddcfb95cc0c5f4afc61ba5dbad917deb19b0cc53da81549832881978",
+    "test_cases.test_ufm_monitor_cron_workflow": "3b9cda7bebba02907b20c50a6cae2c9d180afe586eb70d41841f98faa2f53094",
+    "test_cases.test_ufm_monitor_scripts": "2c5b7bc8100420cb6c840653ee4373d057264f5b80ee4675e8a49bbf795b4338",
     "test_cases.test_ufm_node_selection": "445815112ae738dd6cbb92dca31c463e5652244247ca572b2be63ff249c3baa7",
     "test_cases.test_ufm_partial_notice_workflow": "81a23e2c12dbf4eaea2ef44e850e767b3e97f840957ec0011605dc24e4bd4042",
     "test_cases.test_ufm_req7_ib_cycle_workflow": "3ee9ac9cad28f98dc81bc59c13f0fa838653a7cd1bbb391392af041f59edd722",
-    "test_cases.test_ufm_setup_upgrade": "e8f02a86d400237c266e5c6c343c6c169bb80a614c767ff13d0acad07a6b9787",
-    "test_cases.test_ufm_setup_upgrade_workflow": "b7acc8af76e7353a4d9b00d64752d0a097990a2aca4803e95fe997273d2b08bc",
+    "test_cases.test_ufm_setup_upgrade": "cc2990a30edd1e4df1f09d04ff736e045a8b14c4113ee39f69ec752b4fa17dea",
+    "test_cases.test_ufm_setup_upgrade_workflow": "40262fa8f8affd62cf113b6ab30d11c049fd725935f9e00445789fe274107cc6",
     "test_cases.test_ufm_worker_collection": "9cb084c9b0cb6efdd6a0a2952f3cba04be13421921989d9c277def4b40cd267b",
     "test_cases.test_unsetup_operator_crontab": "937699e267d1e3446025ec8d4fbaac726900bebe18701c4e3225d7222be0c033",
     "test_cases.test_upgrade_operator_reexec": "49ec8193208babcb3b5c6ff5250d0cada4583d0e72110c3d9fffba48f0a4503c",
@@ -1705,7 +1712,7 @@
     "test_cases.test_v3116_mk1_identity": "8ca913a1c3a94dd810ba2068612b2833fe58f1b6c063c1663afb6f3a249e9964",
     "test_cases.test_v3116_mk2_p2p_std": "3feed3240de3e0ca77f358ca9444f87fdafd13b56e791dd0f25e684b17606c0e",
     "test_cases.test_v3116_realdata_day0_hardening": "a61e9ffb1d6ed3d2acf1c36b0936e571d40dddc6f92dad0f4058e9a3da213f8c",
-    "test_cases.test_v3116_realdata_hardening": "ae9b56bdb1f73ceeeb5c0135883487afb76c5375a27cb67536bb122eb01910fb",
+    "test_cases.test_v3116_realdata_hardening": "fead64294a91d06796be91f64a15d0b0bb5aa90a609e5055ffb5d36382a66776",
     "test_cases.test_v3116_wt1a2_day0_identity": "654fa11da99d76806c5243995ba298c16ed21ee4157eefc4a1b54c3bedefee71",
     "test_cases.test_v3116_wt1b_names_air": "f8a191796004e5ee9f6afa05f959f06e3a26917ad22ce34376e86c17097cea89",
     "test_cases.test_v3116_wt1c_runtime_mac_bug08": "61964e2e6569465c64aa07b38b0c45a339e0ec2069cc199a3591301f144ef0e6",
@@ -1713,7 +1720,7 @@
     "test_cases.test_v3116_wt1e_parsers_probes_jie": "b8c6d479e40c7be504262d807391d96d2041a72a77cf1e3e989639b746b47cf2",
     "test_cases.test_v3116_wt1f_init_mac": "b9877ffae88d9c1b252f1a908e2c5b494d3cba03c7ec60c13169cd171c285b1c",
     "test_cases.test_v3116_wt2a2_dual_render_air_bug03": "7cd5552f8c77b7aa372662463b3ab12226e4fc036e0201f5ead906b2a989adcd",
-    "test_cases.test_v3116_wt2b1_day0_pkg": "0085345f761cc10dbcf41f61d39ba61b8f782aa98914a4ebbba733418ca2beb3",
+    "test_cases.test_v3116_wt2b1_day0_pkg": "9110910ca1243d50ab1b64555c5898b8c5db5f9ec4e344d461691df8bf3d9893",
     "test_cases.test_v3116_wt2b2_load_sync_air": "758bda99d8f264871c997131475d4eeb1e828cfb9927439b48a6ecc135049760",
     "test_cases.test_v3116_wt2c_cfg_k16_bug07": "2d6c6b5e6dc5e80fa4268e74184d44d836fac0cf1ae3432f2f7b491840ebfe43",
     "test_cases.test_v3116_wt2d_ops_bug06": "2ab00e0811b6c17d737cbc10333c00d68c081dfae20352706059bed884d29e29",
@@ -1724,35 +1731,35 @@
     "test_cases.test_v3116_wt3c2_post_collect_autoalias": "fff95aa9f054ed265c425dbd2eee2810bc0d8dfb286dd0ba5fc93aa78a5337f8",
     "test_cases.test_v3116_wt3d1_switch_status_history": "8a8163bf07961cb4d05b83ea5439e8ff3b4e8dbc4e0b1facc44210d9379ff870",
     "test_cases.test_v3116_wt3d2_monitor_html": "1bb6b2ba4dbfa8335ca23480314f0c1d48700e13de0be83aaf48ccd98450166e",
-    "test_cases.test_v3121_apache_alias_k4": "cb5663a7877449f97d092d2197bb86ab85a96cc4afc8e41851cf17dfa87f944e",
+    "test_cases.test_v3121_apache_alias_k4": "06569447425a2d92f99ead26fe3b531a49f110f8125200215af60b44de752d43",
     "test_cases.test_v3121_bios_auto_update": "c154970f26aca999703641b7e2556f68c93e3a66d9bedf258811860a7a80cc0c",
     "test_cases.test_v3121_bringup_cli_workflow": "fad131b468fb1e8dc08469f81b62f3c71e7715723a3f195554af9a146de21de6",
     "test_cases.test_v3121_day0_owner_lock": "70cacb92738920e1fe2417661b5349072a4e763027c47b716468538da825d803",
     "test_cases.test_v3121_mk_auth_atomic": "b4530876f0e3f1e7d841d5b5530c3b68fbae914a7f6e20c7b6f5e694496c316a",
     "test_cases.test_v3121_mk_bringup_state": "dae3ec63b1642d4d1175493d466594fd4a9026bca988387d3f920ba10cc941b2",
     "test_cases.test_v3121_monitor_link_status_xlsx": "0293e669e260ac0ba0d2fb1be9861f25b1bad27f4c68357a2c59450e54dcb40e",
-    "test_cases.test_v3121_monitor_tpl_extract": "ccc2f7e7ea99d592dcfc1eab1c786165e07ff779a9434a51d21f37cb11c75ef4",
+    "test_cases.test_v3121_monitor_tpl_extract": "67fbe25a8ca6de01d2b99e839bddbdb0961357ba776e5657ee4d4e08621441dd",
     "test_cases.test_v3121_ndr_and_jump_probes": "72dc3a3220e8f50b0de16a63977e10e21a52f79b65bb1e75f3a7785b4db77f5b",
-    "test_cases.test_v3121_retention_168h": "a6e03976bd49e6b86209c76462b5319780aa38787a53bfb5fb3b6ab3c19b3526",
+    "test_cases.test_v3121_retention_168h": "37edc3e3187741f316116a314e2b391119683c7ff6874082a7d6d09c360f0fe5",
     "test_cases.test_v3121_worker_nonroot": "737cffa75cc535b0fc8d020a930d18cc1eebcdbd820653a080c0730af89d080b",
     "test_cases.test_v3122_cabletracker_p10": "0700bf312b2b1cdeb0dc0352b5a96ca1a36c04fd05fe52668d215ef9e3336a53",
     "test_cases.test_v3122_cli_unified": "136c1ec5b7221d65fa2fc73e25eea46f7af82293d634e9955f80793ce1403f8e",
-    "test_cases.test_v3122_collector_cron": "a4c46bc141c6ce1395f5b6cae8fa5d3f73a388a1cc88a09b863826774b933182",
-    "test_cases.test_v3122_fb8_hardening": "92ca23b2cf9178a584e7db22da59746bd2415517034381afdfe99bd8f88cfef0",
+    "test_cases.test_v3122_collector_cron": "280e200806fcb93026bb51538b2b56c975603714cc4b231f58704be72d111b73",
+    "test_cases.test_v3122_fb8_hardening": "d1bcab0d7a7cca2edd58d7404e8f4b345cda0aafe3cb73568e60423bdd1a4618",
     "test_cases.test_v3122_generic_docker_deploy": "ced70936bad3c9a97044b8735392ab1d3b8b201db75ebd31ec1bc82df6f156e8",
     "test_cases.test_v3122_hotfix_doctor_download": "e73f0948b45f41542a6d2b8e3a8b1cd98334e5c1e50115b1195b9c61da2057c8",
     "test_cases.test_v3122_legacy_retire": "c6388670f64d19203e2ab5c38ac7fc175a3f94978ed85de7563011edf45c8732",
-    "test_cases.test_v3122_manual_slim": "b153613ad7137a20f2caaa514a433ead67b47fb088063458530a7d60fda93e0c",
+    "test_cases.test_v3122_manual_slim": "1a2feb5849901fb21a6b8c5d676be350ec8f8994f8ed08c84e6f7144d4a5248c",
     "test_cases.test_v3122_miswire_attribution": "dfe84fdda8bbb7b0dd7514285830764b58b3b874c5fb22645894d160e8857fc6",
-    "test_cases.test_v3122_mk_project_loader": "77ad9fe723aa30a956f8568ea318410c962e1279f34ce2a15760fd54b42541b1",
+    "test_cases.test_v3122_mk_project_loader": "c4a555bd5565b77d1db961f23a481184b861e232288ce45d7f09079fae422e64",
     "test_cases.test_v3122_monitor_5in1": "352d285bc7828e5bb4039c13b50725a1026e89363a4b6fd64be1f668bbdb0a08",
     "test_cases.test_v3122_nmx_setup": "bf370af83abaa4b896cd62334a175578a00b9b0339ae436bf7c02c9751983423",
     "test_cases.test_v3122_nvsw_bringup_relay": "2de1d6f304d3ca5d08b0b30fba09798c447f2f8f6ba856f7bc341f4330519c0b",
     "test_cases.test_v3122_offline_wheelhouse": "af80b9ea85c313f27ec8abfd6fcd031336ad56fc0d7294da95f06ab296c6a430",
     "test_cases.test_v3122_p2p_intra_rack": "999428689ace21bf41de3c7e65da5c31919c1510225a86d52bfd4241a5647e19",
-    "test_cases.test_v3122_setup_validate": "549a30adc3abd7dcec1702f11a3ab5a0b3f300e6a214f643fc2d39e4173456d4",
+    "test_cases.test_v3122_setup_validate": "60170d4b465bcd7f8b56e2ae2ea148fecfbcada176882b9da3e418adf9427e7b",
     "test_cases.test_v3122_spx_dualhash": "4e83be08a925950e730b8bb89757525e4f79608c1390580786cb5bb1e4780a6a",
-    "test_cases.test_v3122_ztp_sn_provision": "c7ab35dd18213bf879ebf97cdb781da5c66f88e33a55646689fbf8b568423523",
+    "test_cases.test_v3122_ztp_sn_provision": "9ed7a4aa3b9b49f836f0c08df5c1aa736a27f327e903c13304368a82b8de818d",
     "test_cases.test_v3123_bringup_reentry_trace": "e502619fce1f83cf4583880a68eb8f6f56f49975973f396f7eb93acd8422fe10",
     "test_cases.test_v3123_consistency_and_id_guard": "eb5b7dd9f173ad0c4cdd1ea5af29bdbee6618869fd6043351166ebab422de514",
     "test_cases.test_v3123_csv_ext_any_column": "e4db0800fad9eb3507df48541c1d435c809f786fbe9bc9eadd6dec7c09578fa8",
@@ -1760,36 +1767,38 @@
     "test_cases.test_v3123_fb10_docker_bootstrap": "2b6c4b6f0303bb936b843723435bad5b4e018035aded9f576f83e8f731db86ca",
     "test_cases.test_v3123_fb11_hardening": "618e59961d19b7c1b1321ab8b8e8e21b3c450a56f3dd19ca99227914507e6a07",
     "test_cases.test_v3123_fb13_collector_identity_docker": "8f7e18514631bb8caa6dac323b879726b2684a76c3cf31d57e645f9dfc97d6aa",
-    "test_cases.test_v3123_fb13_lifecycle_load_unload": "885c677c135b810c916859da821d2489cf8b8de4a30eabe6bce8b1148c6373ea",
-    "test_cases.test_v3123_load_diff_drift": "e8f0772116d869ceb5357b8815b17b702616d6811f67c097ccfd5765a4f686ec",
+    "test_cases.test_v3123_fb13_lifecycle_load_unload": "b81598bcb85dcda1500313cc823bd9c3e3c887c43c6e140d3deb09dacf856ef6",
+    "test_cases.test_v3123_load_diff_drift": "2683d43ed4edce68fef98ddb327147bda779e048228bd36e1586b71d1dd0973b",
     "test_cases.test_v3123_mk_exec_trace": "4e3005ea53110750eb6c00c6046a59178c0f74f082fb5872fa0583de289e260f",
-    "test_cases.test_v3123_owner_drift_closure": "79c872b5a143b6b46aa27fbe5306b644b37ba6a4658f4c3f438480bd5717a165",
+    "test_cases.test_v3123_owner_drift_closure": "475501dd601b6df81f82183040c6cb9e525b391ffa9a2e30001b5310e64ae114",
     "test_cases.test_v3123_real_project_bringup_ops_fixes": "ffd875f70f56185d0bcd8146e72f66a4afc984b2d6a428c6df2029c9e2cc57ed",
     "test_cases.test_v3123_real_project_load_fixes": "5c1e47b5d7e37f170077d75ab2015615fba505a0b6d35a4088cb439fc634bb35",
-    "test_cases.test_v3123_real_project_monitor_scale_fixes": "9ac3984abb87f899c20fcb08dd45fb58fae731f929800000395e13a784b5612e",
-    "test_cases.test_v3123_topology_refresh": "99a8fa49da6b5d2039c9b96a8c75b2250cb34459bfbd9fcc5e2c56faa91a47a4",
+    "test_cases.test_v3123_real_project_monitor_scale_fixes": "114a5aeb2d8e2417274b79ac41403632eb39bdc41bd8135f7216725d930ef9ff",
+    "test_cases.test_v3123_topology_refresh": "b199be698b18789f5c2c8fd12857f95294dc45aa9c33c76adc5d00aa04f88c8a",
     "test_cases.test_v3123_ufm_obs_collector": "57be695a13b3030f51d99d3a895db3cd10f85ba50407c8285dce3d55f35c8c2c",
     "test_cases.test_v3123_ufm_obs_unhealthy_port": "8ba6253d61e3f28600659dd687723a73bc91f7143a465cfeb36f2d12cbeb04b4",
     "test_cases.test_v3123_ztp_timeline_unassociated": "e6b25991419b2ea77163799c8483a29a4906e9f508890c150cc254fac1f04e06",
-    "test_cases.test_v3124_eth_bf3_strike_and_link_id": "45d3b6665c367ad2ebac5b6467a99ce6bba38574c66dc0bec3a7df77842f79f4",
-    "test_cases.test_v3124_extract_snmac_and_backup": "7a8b44e8db872a2d29d9a319a9f3b655ce1bf504e32353ba5e2fe4a7899b84c6",
+    "test_cases.test_v3124_eth_bf3_strike_and_link_id": "1d30538e7fd18221128e605e9e412fc1a80bb95d3a72c276ffbb6cd00f350be6",
+    "test_cases.test_v3124_extract_snmac_and_backup": "21432934ed77fd3cfb69a81cf7939239d240f9a10db810b353e7f77a04e888d3",
     "test_cases.test_v3124_ib_scout_nicos_and_headers": "32938414565f688e18949c723f71af4182468293097279e94646e9e7705f49dd",
     "test_cases.test_v3124_infra_ubuntu2604_cgi": "321394ab92a6e7fcc5a30817ae684051cd85726713f1793988e8de993a92e95c",
-    "test_cases.test_v3124_lldp_bf3_asu_and_refresh": "585de0c2b6d19f021d9c738aaba4ed485bb38ffb519fd66f21d4b01cb9199289",
+    "test_cases.test_v3124_lldp_bf3_asu_and_refresh": "96280c55e0ac6631dd0cf4dc0f58f2c52684ea9ddf56a8c2a7239ec8722caaa2",
     "test_cases.test_v3124_load_home_acl_and_perms": "5ac24d232eef1496aa18d45d7005d9439cc545f298bdd3fb6bc36648b756ecb0",
     "test_cases.test_v3124_mk24a_core": "ab8e41e931de72c4caf93bc1d87959c10394474cbfc09440475470d11993b5d9",
-    "test_cases.test_v3124_monitor_ui_and_switch_status": "604c5d0e0e0f7505d22d902320f4edadf8deb1bf745aead71d7bff0fea1287ef",
+    "test_cases.test_v3124_monitor_ui_and_switch_status": "aee9331ba9eafc8ed6bee6cd05bde5e43cd33f6bb8c459461356bf197823f9fb",
     "test_cases.test_v3124_parallel_worker_and_collector": "1b49c00af2f434690c0f12de4add3039fb253051e17f92acd879b46cdf530b5c",
-    "test_cases.test_v3125_auto_scheduler_and_ram_auth": "40a735f95b810ae6ae6870b7c5dee6e4839db2b3c5290aa9a310e8400f0eaabb",
-    "test_cases.test_v3125_deflate_bundle_and_incremental_ui": "4e364b1237b273c2b531d22ccf125616f2dc832466bef3da64848303bf8dfc29",
+    "test_cases.test_v3125_auto_scheduler_and_ram_auth": "c3ff21a67f11f3cf3a8ebc76fd95246d13f20bb4e7fedeb460f2750d3c0219d0",
+    "test_cases.test_v3125_deflate_bundle_and_incremental_ui": "cc0493a1d5ee21b65fab79ac5ac5d02b48eb85a5f5531d554853e66527bbc34c",
     "test_cases.test_v3125_joint_multifreq_workflow": "d280755a7306416f943600a973ef3233ad576336bab47d315b47e77cb9924bcb",
     "test_cases.test_v3125_json_collectors_and_normalizer": "a86ca6a74ba997132ad7d3513eaed8c7434959a3749befc59322720d3a5bfb2f",
-    "test_cases.test_v3125_lifecycle_diff_and_hotfix": "735e4d3c04d2785c6c29f6a55b239cab3a0e6ff45683f52b8a2c314ad924b0e5",
-    "test_cases.test_v3125_mk25a_health_and_summary": "5527726c28b679f4393b583818c2691b2299b98df2a678b4f5270e71ddea815d",
+    "test_cases.test_v3125_lifecycle_diff_and_hotfix": "671639be3ada29b2a5b6a6159b16b5dfc9f6ddbfeea9699b90af61079dad213f",
+    "test_cases.test_v3125_mk25a_health_and_summary": "e63747b251b72e8bfca3bbe07396430b997c36c929575587fb1d4be4e434b269",
     "test_cases.test_v3125_switch_json_collectors_and_cron": "521522a906204013113b241e43fdb0cc28eee9cc91fc95a54293f4e3dd837203",
-    "test_cases.test_v3125_viewport_sort_filter_export": "5436c31bf03979afcb9a44294206a6bee0b6239eaec976cf9f25c87a60c7da8c",
-    "test_cases.test_v3126_monitor_page_workflow": "fde799ee29f13797c1c53921166626aeec6478a476aae9ea581bf4ec8e9b459e",
+    "test_cases.test_v3125_viewport_sort_filter_export": "0c615a9a30b9ab75059ed378c9c02b04b50e12421380c853c62cca11fee94c0e",
+    "test_cases.test_v3126_monitor_page_workflow": "5e9cb1ea7cebe1038a69263d101d51034dea29b2281d31b37e3726f8da117d11",
     "test_cases.test_v3126_tools_project_output": "9114325c29082d4a00b95aaecc2d5ad841947739ff1a9b8bd1c9ee43891fbaa2",
+    "test_cases.test_v3127_inventory": "1a3b8fba86dcdd14415445970637ff2048b7b274a84cee39616497f99bfa9c0f",
+    "test_cases.test_v3127_operations": "8b66c01066f54c92a1facdb093abe3dce0ab5c31f5f4f2030970e70def01afd4",
     "test_cases.test_v5r_page_lock_workflow": "d1b6c08f48c48230df490808251cce92fe8ad957dc84f0b732dd24b8e7694294",
     "test_cases.test_vm_validation_runner": "69f9f4c2d56302cea2e89bed3c3376660badd4ab9cfb15bf2826f3c7dca10d58",
     "test_cases.test_worker_status_publication": "314560fdaa1ee5aa710d4aeb29f8f66831d16a28eaaa0149d81c4b774b4295b5",
@@ -1797,14 +1806,14 @@
     "test_cases.test_writer_retention_workflow": "69930b86b52268cb794465f77ad7525ebee3630f5fbbd521f872d39eb08d2338",
     "test_cases.test_xlsx_zero_row_fail_closed": "6f4836644855e0dc2d5bf4d6eaec05c2b3854e0b32f4d6a93dd7d18b119faa94",
     "test_cases.test_xlsx_zero_row_workflow": "abf157d185baf0bfd24229480b61902d26e1a62685ad568a5c004c738c54879f",
-    "test_cases.test_ztp_applied_receipt": "f99ddaf51377488ccbe8fc943a8d3a0f2fdc774c529f7ff6e03283220e83a8e6",
+    "test_cases.test_ztp_applied_receipt": "8331eb74e4b18413ac994522c7df672f4b237a03124c4de92db2deccbadfdcce",
     "test_cases.test_ztp_collection_attribution": "d0cd46a5123fd18349b393725a218021599e6707378e37dc1e0e1aa3b7a17fa2",
     "test_cases.test_ztp_collection_attribution_workflow": "782bbbf2611d216aebd1eed7430ba4c2705ea9dabc447bc3a30967429c89b614",
-    "test_cases.test_ztp_group_handoff": "ad68ba18df633ba28ce60152eadcc2dec8daba9269b6b2fdba86d93c67ad0110",
+    "test_cases.test_ztp_group_handoff": "11f064724a1637e6d980f2cdad5c3a1a54b8177b66116d786ab98f29a4a14e38",
     "test_cases.test_ztp_group_handoff_display": "3221496f7832a8effcc1a627d23ae7fa2c48683846d43a17a46b2966afe9bc41",
     "test_cases.test_ztp_http_identity_binding": "c724e99c571bf76817991c6f22213b67eea0be5156ac35748d5bd22fa3bdd2b6",
     "test_cases.test_ztp_monitor_shared_module_move": "f3f440832811ff0186074885b580feac05e093be8dbca5d7f2ea6cdd06356c80",
-    "test_cases.test_ztp_monitor_watch_resilience": "150290d34ef26ac09ef8a986ad65adc782ad2608d200c3cdcb0593e5961cd416",
+    "test_cases.test_ztp_monitor_watch_resilience": "5bc25dbb0eb139a00deade0d47cfab366ffe90134342ab4533cdd73cc7d9399c",
     "test_cases.test_ztp_monitor_watch_runtime_workflow": "e1112103cf8b2797f21fc9b6a6c031ddb4a8d5c1137ed7e41fed0e1f92582bb8",
     "test_cases.test_ztp_prefix_runtime_boundary": "156b727b0c09b43c59fa0b50e1a4d49aef09290ffa3a685aeab654c599385899",
     "test_cases.test_ztp_release_core_review": "7f66f8374c76186ac247ede47b60ef3d8d1e9dbcc1fc55350e11d2a85b4eca31",
