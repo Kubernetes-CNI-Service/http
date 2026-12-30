@@ -234,7 +234,9 @@
         "test_cases.test_v3124_mk24a_core",
         "test_cases.test_v3124_infra_ubuntu2604_cgi",
         "test_cases.test_v3124_load_home_acl_and_perms",
-        "test_cases.test_v3125_lifecycle_diff_and_hotfix"
+        "test_cases.test_v3125_lifecycle_diff_and_hotfix",
+        "test_cases.test_v3127_inventory",
+        "test_cases.test_v3127_operations"
       ]
     },
     {
@@ -530,14 +532,6 @@
         "test_cases.test_v3124_eth_bf3_strike_and_link_id",
         "test_cases.test_v3124_ib_scout_nicos_and_headers"
       ]
-    },
-    {
-      "id": "inventory-and-operations",
-      "description": "项目分类、管理口识别、免密准备与升级流程",
-      "tests": [
-        "test_cases.test_v3127_inventory",
-        "test_cases.test_v3127_operations"
-      ]
     }
   ],
   "tracked_support": [
@@ -663,7 +657,6 @@
     "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-info/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/nvlink/.gitkeep",
-    "DAY0-Prepare/template/ib.csv",
     "test_cases/initial_setup_jump_fixture.py",
     "test_cases/ibsw_linux_fixture_tools.py",
     "test_cases/ibsw_upgrade_runtime_fixture.py",
@@ -8509,11 +8502,14 @@
     },
     {
       "paths": [
-        "DAY0-Prepare/template/ib.csv"
+        "DAY0-Prepare/devices-classify.py",
+        "DAY0-Prepare/template/02-devices_config.csv"
       ],
       "tests": [
         "test_cases.test_config_sync_authority_workflow",
-        "test_cases.test_ztp_monitor_watch_resilience"
+        "test_cases.test_ztp_monitor_watch_resilience",
+        "test_cases.test_v3127_inventory",
+        "test_cases.test_independent_ib_csv_workflow"
       ]
     },
     {

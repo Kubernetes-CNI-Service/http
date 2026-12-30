@@ -213,7 +213,7 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
             root = project / "99-output-ztp/configuration-methods"
             if changed == "ib.csv":
                 alias = project / "ib.csv"
-                alias.symlink_to((ROOT / "DAY0-Prepare/template/ib.csv").readlink())
+                alias.symlink_to("02-devices_config.csv")
                 self.assertTrue(alias.samefile(project / "02-devices_config.csv"))
                 with alias.open("ab") as f:
                     f.write(b"\n")  # valid same inventory, different release-bound bytes

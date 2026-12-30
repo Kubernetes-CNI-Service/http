@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 from collections import defaultdict
@@ -233,13 +234,25 @@ process.stdout.write(JSON.stringify({plan,layers}));
 """
 
 
+def _node_runtime() -> str:
+    candidates = ["node", "/usr/local/bin/node", "/usr/bin/node"]
+    if sys.platform == "darwin":
+        candidates.extend(("/opt/homebrew/bin/node", "/Applications/Codex.app/Contents/Resources/node",
+                           "/Applications/Grok Build.app/Contents/Resources/app/resources/helpers/node",
+                           "/Applications/Cursor.app/Contents/Resources/app/resources/helpers/node"))
+    for candidate in candidates:
+        if executable := shutil.which(candidate):
+            return executable
+    raise ValueError("Ethernet SVG rendering requires Node.js. Install nodejs or add node to PATH.")
+
+
 def _render_svg(document: str, graph: dict) -> tuple[str, str]:
     template = _load_topology_template()
     js = template.split("<script>",1)[1].split("</script>",1)[0]
     js = js.split("svg.addEventListener('pointermove'",1)[0]
     restore = template[template.index("function restoreFocus()"):template.index("function clearSelection()")]
     program = _SVG_DOM + js.replace("__TOPOLOGY_GRAPH_PAYLOAD__", "JSON.parse(require('fs').readFileSync(0,'utf8'))") + restore + _SVG_RESULT
-    result = subprocess.run(["node","-e",program],input=json.dumps(graph),text=True,
+    result = subprocess.run([_node_runtime(), "-e", program],input=json.dumps(graph),text=True,
                             capture_output=True, timeout=120, check=False)
     if result.returncode:
         raise ValueError(f"SVG renderer failed: {result.stderr[-500:]}")
@@ -347,35 +360,23 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("-f", "--dot-file", type=Path, help="convert one specified .dot file")
     source.add_argument(
-        "-d",
-        "--directory",
-        type=Path,
+        "-d", "--directory", type=Path,
         help="convert every *-lldpq.dot file directly inside this directory",
     )
     parser.add_argument(
-        "--network-list",
-        type=parse_network_terms,
-        default=(),
-        metavar="NAME[,NAME...]",
+        "--network-list", type=parse_network_terms, default=(), metavar="NAME[,NAME...]",
         help="keep links where either device name contains one of these values",
     )
     parser.add_argument(
-        "--network-exclude",
-        type=parse_network_terms,
-        default=(),
-        metavar="NAME[,NAME...]",
+        "--network-exclude", type=parse_network_terms, default=(), metavar="NAME[,NAME...]",
         help="remove links where either device name contains one of these values",
     )
     parser.add_argument(
-        "-o",
-        "--output",
-        type=Path,
+        "-o", "--output", type=Path,
         help="output HTML path (only valid when exactly one DOT file is selected)",
     )
     parser.add_argument(
-        "input",
-        nargs="?",
-        type=Path,
+        "input", nargs="?", type=Path,
         help="legacy form: a .dot file or a directory containing *-lldpq.dot",
     )
     args = parser.parse_args()

@@ -2596,7 +2596,7 @@ def stage_and_publish_identity_release(
         if not active_csv_path.is_file() or active_csv_path.read_bytes() != candidate_csv_bytes:
             _atomic_write_bytes(active_csv_path, candidate_csv_bytes, mode=0o644, preserve_owner_of=active_csv_path)
         from tools.inventory_subset import refresh_classifications
-        refresh_classifications(active_csv_path)
+        refresh_classifications(active_csv_path, identity_only=True)
         txn_doc["steps"]["devices_csv_replaced"] = True
         txn_doc["updated_at"] = eff_iso
         write_replace_transaction_journal(project_dir, txn_doc)
@@ -2897,7 +2897,7 @@ def resume_incomplete_cutover_if_needed(
         if frozen_csv.is_file() and (not active_csv.is_file() or active_csv.read_bytes() != frozen_csv.read_bytes()):
             _copy_single_link_regular(frozen_csv, active_csv, mode=0o644, owner_ref=active_csv)
         from tools.inventory_subset import refresh_classifications
-        refresh_classifications(active_csv)
+        refresh_classifications(active_csv, identity_only=True)
         steps["devices_csv_replaced"] = True
         txn_doc["updated_at"] = eff_iso
         write_replace_transaction_journal(project_dir, txn_doc)

@@ -404,32 +404,33 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
                                  if output.parent.exists() else [])
 
 
-    def test_check_template_finds_the_default_ib_csv_link_and_misses_it_when_gone(self):
+    def test_template_has_no_generated_tables_and_legacy_project_links_are_replaced(self):
         sandbox = self.sandbox()
         checked = sandbox.run([sys.executable, "-B", os.fspath(sandbox.http / "DAY0-Prepare/01-a-setup.py"),
                                "--check-template"])
         self.assertEqual(0, checked.returncode, checked.stdout)
-        self.assertRegex(checked.stdout, r"\[OK\] ib\.csv\b")
-        link = sandbox.http / "DAY0-Prepare/template/ib.csv"
-        link.rename(sandbox.base / "template-ib.csv.aside")
-        missing = sandbox.run([sys.executable, "-B", os.fspath(sandbox.http / "DAY0-Prepare/01-a-setup.py"),
-                               "--check-template"])
-        self.assertEqual(1, missing.returncode, missing.stdout)
-        self.assertRegex(missing.stdout, r"\[MISSING\] ib\.csv\b")
+        for name in ("ib.csv","eth.csv","nvsw.csv"):
+            self.assertFalse(os.path.lexists(sandbox.http / "DAY0-Prepare/template" / name))
+            (sandbox.project / name).symlink_to("02-devices_config.csv")
+        setup = sandbox.setup()
+        self.assertEqual(0, setup.returncode, setup.stdout)
+        for name in ("ib.csv","eth.csv","nvsw.csv"):
+            self.assertFalse((sandbox.project / name).is_symlink())
+            self.assertTrue((sandbox.project / name).is_file())
+        self.assertEqual(sandbox.devices,(sandbox.project / "02-devices_config.csv").read_bytes())
 
 
 class IndependentIbInventoryDirectTests(unittest.TestCase):
     """Single-script facts of the same contract, without a copied workspace."""
 
-    def test_template_holds_the_tracked_default_link(self):
+    def test_template_inventory_is_not_a_tracked_master_alias(self):
         link = ROOT / "DAY0-Prepare/template/ib.csv"
-        self.assertTrue(link.is_symlink())
-        self.assertEqual("02-devices_config.csv", os.readlink(link))
+        self.assertFalse(os.path.lexists(link))
         listed = subprocess.run(
             ["git", "-C", os.fspath(ROOT), "ls-files", "-s", "--", "DAY0-Prepare/template/ib.csv"],
             check=True, stdout=subprocess.PIPE, text=True,
         ).stdout.split()
-        self.assertEqual("120000", listed[0] if listed else None, "git tracks the link itself")
+        self.assertEqual([], listed)
 
     def test_packaging_lists_ib_csv_as_materialized_but_never_required(self):
         self.assertIn("ib.csv", PACKAGE.PROJECT_MATERIALIZED_INPUTS)

@@ -717,6 +717,12 @@ class TrackBLifecycleSealedPublisherAndDhcpTests(unittest.TestCase):
                 now="2026-12-25T06:15:00Z",
             )
         self.assertEqual(0, rc, out_buf.getvalue())
+        # Identity-only updates must not depend on parsing the sealed topology again.
+        with (self.proj / "eth.csv").open(encoding="utf-8-sig", newline="") as source:
+            self.assertEqual([(r["hostname"], r["sn"]) for r in csv.DictReader(source)],
+                             [("eth-leaf-01", "MT2401ETH811")])
+        with (self.proj / "ib.csv").open(encoding="utf-8-sig", newline="") as source:
+            self.assertEqual([r["hostname"] for r in csv.DictReader(source)], ["ib-leaf-01"])
         payload = json.loads(out_buf.getvalue())
         new_rid = payload["release_id"]
         self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{20}", new_rid))

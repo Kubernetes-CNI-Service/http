@@ -215,7 +215,7 @@ def management_peers(project, devices, selected, p2p_file=None):
     for network in sorted(peers.keys() & {"ib", "nvsw"}):
         count = sum(NETWORK[devices[n]] == network for n in targets)
         matched = sum(NETWORK[devices[n]] == network for n in connections)
-        print(f"[P2P] {network}: management={matched}/{count} uplinks={len(peers[network])}")
+        print(f"[P2P] {network}: management={matched}/{count} uplinks={len(peers[network])}", file=sys.stderr)
     return peers
 
 
@@ -281,13 +281,24 @@ def _write(path, payload, owner):
             tmp.unlink(missing_ok=True)
 
 
-def refresh_classifications(master, types=None, *, dry_run=False, p2p_file=None):
+def _published_peers(path):
+    """Reuse the last verified management endpoints for MAC/SN-only updates."""
+    if path.stem == "eth" or not generated(path):
+        return set()
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return {r["hostname"].strip().casefold() for r in csv.DictReader(stream)
+                if r.get("type") == JUMP_TYPE}
+
+
+def refresh_classifications(master, types=None, *, dry_run=False, p2p_file=None, identity_only=False):
     master = Path(master).absolute()
     project = master.parent
     types = tuple(NETWORK_TYPES if types is None else types)
     if not types or set(types) - NETWORK_TYPES.keys():
         raise ValueError("output-types: eth,ib,nvsw")
-    data = _projections(master, types, p2p_file=p2p_file)
+    jumps = ({key: _published_peers(project / (key + ".csv")) for key in types}
+             if identity_only else None)
+    data = _projections(master, types, p2p_file=p2p_file, jumps=jumps)
     record = _record(project)
     pending = {}
     for key in types:
@@ -333,11 +344,7 @@ def network_path(directory: Path, project: Path, name: str) -> Path:
         raise ValueError(f"{target}: unexpected inventory symlink")
     if target.is_file() and not target.is_symlink():
         # Validate the complete projection without re-reading the workbook on every poll.
-        jumps = set()
-        if target.stem != "eth" and generated(target):
-            with target.open(encoding="utf-8-sig", newline="") as stream:
-                jumps = {r["hostname"].strip().casefold() for r in csv.DictReader(stream)
-                         if r.get("type") == JUMP_TYPE}
+        jumps = _published_peers(target)
         expected = _projections(master, (target.stem,), jumps={target.stem: jumps})
         if target.read_bytes() != expected[target.stem]:
             raise ValueError(f"{target}: 请重新执行 DAY0-Prepare/devices-classify.py")

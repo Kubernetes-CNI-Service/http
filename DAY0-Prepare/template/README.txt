@@ -256,7 +256,8 @@ ib.csv
         load 和配置生成读取总清单 02-devices_config.csv。读它的 xdr-upgrade v1 升级库已于
         v3.1.9 退役。
   只编辑 02-devices_config.csv，保存后从仓库根执行 python3 DAY0-Prepare/devices-classify.py。
-  正式 load 自动生成 eth.csv、ib.csv、nvsw.csv。eth_jump 同时保留于 IB 和 NVSwitch 清单。
+  正式 load 在确定 P2P 之后生成 eth.csv、ib.csv、nvsw.csv。显式 eth_jump 保留于 IB 和 NVSwitch 清单。
+  自动推导的管理上联只在对应的分类表中标为 eth_jump。模板不再携带 ib.csv 链接。
   操作范围放在启动目录的同名普通文件中。清单各行必须与总表对应，删除后回到项目范围。
   首次迁移时已有手工清单需要移到操作目录。不得通过修改项目网络表限制升级范围。
   打包与同步：tar-for-upload、sync-code 把 ib.csv 作为普通文件带走（是链接时带链接指向的内容）；

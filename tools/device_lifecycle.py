@@ -4639,6 +4639,8 @@ def run_replace_device(
                 from_csv=from_csv,
                 intent=eff_intent,
             )
+            from tools.inventory_subset import refresh_classifications
+            refresh_classifications(project_dir / "02-devices_config.csv", dry_run=True, identity_only=True)
             if target_csv_sha256 != pre_csv_sha and not auto_yes and inc_in_lock is None:
                 raise DeviceLifecycleError(
                     "02-devices_config.csv 在确认后发生变化，已中止本次换机操作（请重新核对后重试）"
@@ -4806,8 +4808,7 @@ def run_replace_device(
                             if pre_cutover_hook is not None:
                                 pre_cutover_hook(txn_pre)
                             _atomic_write_bytes(project_dir / "02-devices_config.csv", candidate_csv_bytes, mode=0o644)
-                            from tools.inventory_subset import refresh_classifications
-                            refresh_classifications(project_dir / "02-devices_config.csv")
+                            refresh_classifications(project_dir / "02-devices_config.csv", identity_only=True)
                             if not any(p.needs_5step for p in plans):
                                 txn_pre["status"] = "completed"
                                 txn_pre["completed_at"] = eff_iso

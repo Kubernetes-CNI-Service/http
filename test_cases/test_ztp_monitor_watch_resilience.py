@@ -433,7 +433,7 @@ class MonitorWatchResilienceDirectTests(unittest.TestCase):
                 }
                 if drift == "ib.csv":
                     alias = project / "ib.csv"
-                    alias.symlink_to((ROOT / "DAY0-Prepare/template/ib.csv").readlink())
+                    alias.symlink_to("02-devices_config.csv")
                     self.assertTrue(alias.samefile(inventory))
                     release_payload["inputs"]["devices"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
                 basis_keys = (

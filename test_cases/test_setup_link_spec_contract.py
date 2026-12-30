@@ -469,7 +469,7 @@ class GitIgnoreCoverageTest(unittest.TestCase):
         "DAY0-Prepare/.activate-project.12345.tmp",
         "DAY0-Prepare/site-a/99-output-bringup",
     )
-    PUBLIC = ("DAY0-Prepare/template/ib.csv",)
+    PUBLIC = ("DAY0-Prepare/template/02-devices_config.csv",)
 
     def ignored(self, names):
         result = subprocess.run(
@@ -500,8 +500,10 @@ class GitIgnoreCoverageTest(unittest.TestCase):
                                                     cwd=ROOT))
         self.assertEqual(set(), runtime - self.ignored(sorted(runtime)))
 
-    def test_the_template_inventory_link_stays_public(self):
+    def test_template_master_is_public_and_generated_tables_are_private(self):
         self.assertEqual(set(), self.ignored(self.PUBLIC))
+        outputs = {"DAY0-Prepare/template/"+n+".csv" for n in ("eth","ib","nvsw")}
+        self.assertEqual(outputs, self.ignored(sorted(outputs)))
 
 
 TEMPLATE = ROOT / "DAY0-Prepare/template"

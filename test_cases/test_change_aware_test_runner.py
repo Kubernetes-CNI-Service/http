@@ -1116,8 +1116,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-info/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/nvlink/.gitkeep",
-                # 2026-11-08 (v3.1.1 WP-12, R-016 AP-c, dfe69a3): the template's default ib.csv link.
-                "DAY0-Prepare/template/ib.csv",
                 # v3.1.5 WP-9 P050: the exact shared initial-setup test helper.
                 "test_cases/initial_setup_jump_fixture.py",
                 "test_cases/ibsw_linux_fixture_tools.py",

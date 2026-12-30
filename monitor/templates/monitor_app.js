@@ -3491,7 +3491,7 @@ function _syncSwitchViewportToDom(forcedTab) {
 
   const maxCols = 27;
   const budgetCap = typeof MAX_TOTAL_PAGE_TDS === 'number' ? MAX_TOTAL_PAGE_TDS : 8000;
-  const totalPageTds = document.querySelectorAll('td').length;
+  const totalPageTds = pageTdCountWithPendingSchedule();
   const ownTableTds = lstBody.querySelectorAll('td').length;
   const otherTds = Math.max(0, totalPageTds - ownTableTds);
   const maxAvailable = Math.max(0, budgetCap - otherTds);
@@ -5291,6 +5291,13 @@ function makeCtx(pfx) {
 // -- v3.1.25 Pure-ASCII MDB1 Engine, VirtualTableController & RefreshCoordinator --
 const MAX_TOTAL_PAGE_TDS = 8000;
 
+// The three Auto rows can arrive after a virtual table mounted on any tab.
+function pageTdCountWithPendingSchedule() {
+  const schedule = document.getElementById('auto-schedule-state');
+  const reserved = schedule ? Math.max(0, 3 * 3 - schedule.querySelectorAll('td').length) : 0;
+  return document.querySelectorAll('td').length + reserved;
+}
+
 function escapeHtml(val) {
   return String(val ?? '')
     .replace(/&/g, '&amp;')
@@ -6113,7 +6120,7 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
   const pinnedToBottom = savedScrollTop > 0 && prevClientH > 0 && prevScrollH > prevClientH
     && (savedScrollTop + prevClientH >= prevScrollH - 4);
 
-  const totalPageTds = document.querySelectorAll('td').length;
+  const totalPageTds = pageTdCountWithPendingSchedule();
   const ownTableTds = tbody.querySelectorAll('td').length;
   const otherTds = Math.max(0, totalPageTds - ownTableTds);
   const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);
@@ -6551,7 +6558,7 @@ function _filterTopologyWithBundleV25(prefix) {
   const pinnedToBottom = savedScrollTop > 0 && prevClientH > 0 && prevScrollH > prevClientH
     && (savedScrollTop + prevClientH >= prevScrollH - 4);
 
-  const totalPageTds = document.querySelectorAll('td').length;
+  const totalPageTds = pageTdCountWithPendingSchedule();
   const ownTableTds = tbodies.reduce((acc, tb) => acc + tb.querySelectorAll('td').length, 0);
   const otherTds = Math.max(0, totalPageTds - ownTableTds);
   const maxAvailable = Math.max(0, MAX_TOTAL_PAGE_TDS - otherTds);

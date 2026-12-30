@@ -6487,14 +6487,13 @@ def check_template():
     """R-016 §4.6 (B 方案): which fixed names of the link table template carries, by class.
 
     Read-only; no link is touched.  As if DAY0-Prepare/activate-project pointed at template, each project row's
-    fixed name must be there as its kind; a link member counts when it leads to one (v3.1.1 WP-12 adds the
-    template's first link, ib.csv).  Returns {"required": {...}, "prepared": {...}, "optional": {...}}, each
+    fixed name must be there as its kind; a link member counts when it leads to one (classified network files are created by setup).  Returns {"required": {...}, "prepared": {...}, "optional": {...}}, each
     mapping a fixed name to whether template has it.  Repository aliases and publisher rows name no project file.
     """
     report = {"required": {}, "prepared": {}, "optional": {}}
     for row in SETUP_LINK_SPECS:
         if row.base == "project" and row.role in report:
-            role = "prepared" if row.target in {"p2p.xlsx", "eth.csv", "nvsw.csv"} else row.role
+            role = "prepared" if row.target in {"p2p.xlsx", "eth.csv", "ib.csv", "nvsw.csv"} else row.role
             path = os.path.join(TEMPLATE_DIR, row.target)
             report[role][row.target] = os.path.isdir(path) if row.kind == "dir" else os.path.isfile(path)
     return report

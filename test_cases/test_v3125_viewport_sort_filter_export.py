@@ -1337,6 +1337,34 @@ global.fetch = async (url) => {{ offlineFetches.push(String(url)); throw new Err
 
 
 class RemainingBudgetVirtualViewportAndExportTests(unittest.TestCase):
+    def test_late_auto_response_keeps_link_table_within_page_budget(self) -> None:
+        _, _, _, summary, html = _build_full_9domain_artifacts()
+        bundle = _build_40col_link_bundle(201, domain="ibl")
+        out = _run_node_json(f"""
+{_node_dom_prelude()}
+const HTML_TEXT = {json.dumps(html)};
+const SUMMARY_DOC = {json.dumps(summary)};
+mountRenderedHtmlSkeleton(HTML_TEXT);
+global.window.location.protocol='file:';
+{_extract_last_script(html)}
+// One other summary row is already mounted when IB Link renders.
+const staticTable=document.createElement('table'), staticRow=document.createElement('tr');
+staticTable.appendChild(staticRow);
+for (let i=0;i<28;i++) staticRow.appendChild(document.createElement('td'));
+document.body.appendChild(staticTable);
+RefreshCoordinator.injectDecodedBundleForTest('ibl','f'.repeat(64),{json.dumps(bundle)});
+switchTab('ibl');
+ibl.onShowSelectChange('all');
+ibl.expandAllGroups();
+const before=document.querySelectorAll('td').length;
+renderAutoScheduleControl({{process_alive:true,categories:{{}}}});
+const after=document.querySelectorAll('td').length;
+console.log(JSON.stringify({{before,after}}));process.exit(0);
+""")
+        self.assertGreater(out["before"], 7900)
+        self.assertEqual(out["before"] + 9, out["after"])
+        self.assertLessEqual(out["after"], 8000)
+
     def test_40col_199_200_201_1200_rows_9tabs_expand_stay_under_8000_tds_and_match_csv(self) -> None:
         _bundles, _bins, _shas, summary_doc, rendered_html = _build_full_9domain_artifacts()
         app_script = _extract_last_script(rendered_html)

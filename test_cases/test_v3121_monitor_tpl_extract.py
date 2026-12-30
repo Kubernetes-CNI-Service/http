@@ -596,6 +596,21 @@ def _load_module_at(name: str, path: Path):
 class MonitorTemplateExtractionDirectTests(unittest.TestCase):
     """Direct static & fail-closed contracts for `monitor/templates/*` and `/var/www/html` removal."""
 
+    def test_svg_renderer_resolves_node_under_restricted_service_path(self) -> None:
+        dot = _load_module_at("tpl_resolve_node", DOT_SCRIPT)
+        bundled = "/Applications/Codex.app/Contents/Resources/node"
+        with mock.patch.object(dot.sys, "platform", "darwin"), mock.patch.object(dot.shutil, "which") as find:
+            find.return_value = "/opt/site/bin/node"
+            self.assertEqual("/opt/site/bin/node", dot._node_runtime())
+            find.assert_called_once_with("node")
+            find.side_effect = lambda path: path if path in ("/opt/homebrew/bin/node", bundled) else None
+            self.assertEqual("/opt/homebrew/bin/node", dot._node_runtime())
+            find.side_effect = lambda path: path if path == bundled else None
+            self.assertEqual(bundled, dot._node_runtime())
+            with mock.patch.object(dot.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "Node.js"):
+                dot._node_runtime()
+            self.assertEqual(sum(call.args[0] == bundled for call in find.call_args_list), 1)
+
     def test_templates_directory_contains_only_nonempty_static_web_assets(self) -> None:
         self.assertTrue(TEMPLATES_DIR.is_dir(), "monitor/templates/ must exist")
         entries = sorted(p.name for p in TEMPLATES_DIR.iterdir() if not p.name.startswith("."))

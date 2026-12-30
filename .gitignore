@@ -326,8 +326,10 @@ core.*
 !/DAY0-Prepare/template/
 !/DAY0-Prepare/template/01-global.yaml
 !/DAY0-Prepare/template/02-devices_config.csv
-# R-016 §7, §10.2: the template's default ib.csv link is public (AP-c).
-!/DAY0-Prepare/template/ib.csv
+# Network inventories are generated for the selected project, never shipped.
+/DAY0-Prepare/template/ib.csv
+/DAY0-Prepare/template/eth.csv
+/DAY0-Prepare/template/nvsw.csv
 !/DAY0-Prepare/template/02-dhcp-subnet_config.csv
 !/DAY0-Prepare/template/.management-pubkeys
 !/DAY0-Prepare/template/laptop.pub
