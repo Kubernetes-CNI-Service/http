@@ -794,7 +794,7 @@ def check_venv_target(
 ) -> None:
     target = table["targets"][target_name]
     venv = venv_path(target)
-    fix = f"python3 infra/deps.py install --target {target_name}"
+    fix = f"python3 infra/deps.py install --target {target_name} --prepare-python"
     if not (venv / "pyvenv.cfg").is_file():
         report.add(target_name, "missing", f"venv {venv}", "not created", fix)
         return
@@ -1124,6 +1124,38 @@ def run_bundle_verify(table: dict, wheelhouse_dir: Path, *, target_names=(), set
     return report
 
 
+def compatible_python(target, venv, current_platform, *, prepare=False):
+    """Select a base interpreter only from platforms with a target lock."""
+    family, _, machine = current_platform.partition("-cp")
+    machine = machine.partition("-")[2]
+    platforms = [tag for tag in target["platforms"]
+                 if tag.startswith(family + "-cp") and tag.endswith("-" + machine)]
+    versions = list(dict.fromkeys(platform_python_version(tag) for tag in platforms))
+    home = Path.home() / ".local/share/http-ztp/python"
+    candidates = [venv / "bin/python"]
+    for ver in versions:
+        found = shutil.which("python" + ver)
+        if found:
+            candidates.append(Path(found))
+        candidates.extend(sorted(home.glob(f"*/bin/python{ver}")))
+    for candidate in candidates:
+        if candidate == venv / "bin/python" and not (venv / "pyvenv.cfg").is_file():
+            continue
+        try:
+            if probe_platform(str(candidate)) in platforms:
+                return str(candidate)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            continue
+    if prepare and versions:
+        uv = shutil.which("uv")
+        if not uv:
+            raise ValueError("缺少 uv，请先安装 uv 或提供兼容解释器 --python")
+        subprocess.run([uv, "python", "install", "--install-dir", str(home),
+                        "--no-bin", versions[0]], check=True)
+        return compatible_python(target, venv, current_platform)
+    return None
+
+
 def install(
     root: Path,
     table: dict,
@@ -1134,6 +1166,7 @@ def install(
     wheelhouse: object = None,
     set_names=(),
     venv_override: object = None,
+    prepare_python=False,
 ) -> int:
     wheelhouse_dir = None
     if wheelhouse is not None:
@@ -1185,6 +1218,19 @@ def install(
     if is_standard_target:
         assert target_name is not None
         target = table["targets"][target_name]
+        if platform_name not in target["platforms"] and wheelhouse_dir is None and python == sys.executable:
+            folder = Path(str(venv_override)).expanduser() if venv_override else venv_path(target)
+            try:
+                base = compatible_python(target, folder, platform_name, prepare=prepare_python and not dry_run)
+                if base:
+                    python, platform_name = base, probe_platform(base)
+                    py_ver = platform_python_version(platform_name)
+                    print(f"[PYTHON] {target_name}: {base} ({platform_name})")
+                else:
+                    print(f"python3 infra/deps.py install --target {target_name} --prepare-python", file=sys.stderr)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"[ERROR] {target_name}: {exc}", file=sys.stderr)
+                return EXIT_USAGE
         if platform_name not in target["platforms"]:
             if wheelhouse_dir is None:
                 status = table["platforms"].get(platform_name, {}).get("status", "unsupported")
@@ -1250,6 +1296,33 @@ def install(
             existing = probe_platform(str(venv_python))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
             return half_built(venv, label, f"its interpreter {venv_python} cannot be identified ({exc})")
+        if (existing != platform_name and prepare_python and is_standard_target
+                and existing not in target["platforms"] and not venv.is_symlink()
+                and existing.partition("-cp")[0] == platform_name.partition("-cp")[0]
+                and existing.rsplit("-", 1)[-1] == platform_name.rsplit("-", 1)[-1]):
+            previous = venv.with_name(f"{venv.name}.previous-{existing}")
+            if os.path.lexists(previous):
+                print(f"[ERROR] 保留目录已存在，请先核对 {previous}", file=sys.stderr)
+                return EXIT_USAGE
+            print(f"[PYTHON] 保留旧环境 {venv} -> {previous}")
+            if dry_run:
+                return EXIT_OK
+            venv.rename(previous)
+            try:
+                rc = install(root, table, target_name, python, False,
+                             wheelhouse=wheelhouse, venv_override=venv_override)
+                if rc == EXIT_OK:
+                    return rc
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                rc = EXIT_PROBLEM
+            if venv.exists():
+                import tempfile
+                leftover = tempfile.mkdtemp(prefix=f"{venv.name}.failed-", dir=venv.parent)
+                venv.rename(Path(leftover) / venv.name)
+                print(f"[WARN] 新环境安装未完成，保留在 {leftover}", file=sys.stderr)
+            previous.rename(venv)
+            return rc
         if existing != platform_name:
             selected_desc = str(requirements.relative_to(root)) if requirements is not None else label
             print(f"[ERROR] {venv} holds a {existing} interpreter, but {python} is {platform_name}, which selects "
@@ -1407,6 +1480,8 @@ def parser() -> argparse.ArgumentParser:
             "约束：必须配合 --wheelhouse / --find-links 在 --no-index 离线模式下运行。"
         ),
     )
+    install_parser.add_argument("--prepare-python", action="store_true",
+                                help="本机没有兼容解释器时用 uv 在用户独立目录准备该目标所需版本，默认不安装")
     install_parser.add_argument(
         "--python",
         default=sys.executable,
@@ -1538,6 +1613,7 @@ def main(argv=None) -> int:
             wheelhouse=args.wheelhouse,
             set_names=args.sets,
             venv_override=args.venv_dir,
+            **({"prepare_python": True} if args.prepare_python else {}),
         )
     known = ["files", *table["targets"]]
     targets = []

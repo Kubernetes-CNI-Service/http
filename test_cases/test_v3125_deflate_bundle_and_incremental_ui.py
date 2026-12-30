@@ -723,7 +723,9 @@ class GenerateMonitorHtmlBundleAndUnifiedColumnsTests(unittest.TestCase):
         self.assertNotIn(("port_attention", "ib-sw01", "sw1p3"), rec_types)  # GOOD_UNUSED_DOWN excluded!
 
         # R25-04: 1 planned switch, 0 snapshots, 0 ports -> 0 port attention, 1 unverified device, 0 Good!
-        with tempfile.TemporaryDirectory(prefix="wt25-1d-0snap-", dir=_temp_root_dir()) as td0:
+        with tempfile.TemporaryDirectory(prefix="wt25-1d-0snap-", dir=_temp_root_dir()) as td0, mock.patch.object(
+            PAGE_MOD, "LOG_FILE", Path(td0) / "generate-monitor.log"
+        ):
             _, _, _, _, snap_c, meta0 = PAGE_MOD._load_link_domain_section(
                 Path(td0) / "empty-nvl-link",
                 domain="nvl",

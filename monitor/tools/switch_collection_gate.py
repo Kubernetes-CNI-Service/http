@@ -180,6 +180,23 @@ def _legacy_schema1_devices_lines(project_dir: Path, devices: Path) -> Optional[
         return None
 
 
+def collector_inventory(directory: Path, area: str) -> tuple[Path, Path | None]:
+    """Return the network inventory and, for a local selector, its project master."""
+    name = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}[area]
+    pointer = directory / "project-files"
+    if not pointer.is_dir():
+        if pointer.is_symlink() or pointer.exists():
+            raise ValueError(f"{pointer}: invalid monitoring project link")
+        return directory / name, None
+    from tools import inventory_subset
+    project = pointer.resolve(strict=True)
+    active = directory.parent.parent / "DAY0-Prepare/activate-project"
+    if active.is_dir() and project != active.resolve():
+        raise ValueError(f"{pointer}: not the active monitoring project")
+    selected = inventory_subset.network_path(directory, project, name)
+    return selected, project / inventory_subset.MASTER if selected.parent == directory else None
+
+
 def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, ...]]:
     """Return collector-eligible inventory hostnames, excluding jump transports.
 
@@ -246,7 +263,17 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
     sources: list[tuple[Path, Optional[list[str]], frozenset[str]]] = [
         (devices, devices_lines, accepted)
     ]
-    if (
+    if (project_dir / ".devices-classified.json").is_file() and "ib.csv" in json.loads(
+        (project_dir / ".devices-classified.json").read_text(encoding="utf-8")
+    ):
+        # Published mini/AIR scope comes from the effective parent, not a raw projection.
+        from tools import inventory_subset
+        try:
+            for name in ("eth.csv", "ib.csv", "nvsw.csv"):
+                inventory_subset.network_path(project_dir, project_dir, name)
+        except (ValueError, OSError) as exc:
+            raise CollectionGateError(str(exc)) from exc
+    elif (
         "ib" in accepted
         and os.path.lexists(ib_inventory)
         and ib_inventory.resolve(strict=False) != canonical_devices

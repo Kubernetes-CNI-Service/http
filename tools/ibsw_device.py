@@ -827,6 +827,7 @@ class LiveOps:
         self.http_origins = None if http_origins is None else dict(http_origins)
         self.http_base = http_base
         self.available_packages = None
+        self.resolve_packages = None
 
     def bind_available_packages(self, available):
         """Engine's successful package reads, frozen before any precheck."""
@@ -887,6 +888,30 @@ class LiveOps:
         observed, code, admitted = health_state(facts.health_record, complete=facts.health_complete,
                                                 force=self.force_health)
         guard = facts.guard()
+        package_error = ""
+        if getattr(self, "resolve_packages", None) and plan.needed:
+            if plan.os_path and any(not Path(p.path).is_file() for p in plan.os_path):
+                available = frozenset(p.path for p in self.policy.os if Path(p.path).is_file())
+                alternative = plan_device(self.policy, self.selected, facts, available=available)
+                if alternative.os_path:
+                    plan = alternative
+            try:
+                packages = self.resolve_packages(plan)
+                checks = [info for info in packages if info.sidecar]
+                if checks and upgrade and not guard[0] and admitted:
+                    check_session, _ = self._connect(device)
+                    with check_session:
+                        for info in checks:
+                            side = shlex.quote(posixpath.join(self.dir_for(device), info.file + ".sha256"))
+                            check = check_session.run(
+                                f"set -e; umask 077; t=$(mktemp); trap 'rm -f -- \"$t\"' EXIT; "
+                                f'cat > "$t"; mv -f -- "$t" {side}; sha256sum -- {side}',
+                                stdin=info.sidecar, timeout=CHECK_SECONDS)
+                            if not check.ok or check.stdout.split()[:1] != [hashlib.sha256(info.sidecar).hexdigest().encode()]:
+                                raise ValueError(f"SHA256 transfer failed: {info.file}")
+                            journal(f"sha256-{info.file}.json", {"expected": info.sha256, "sidecar": "verified"})
+            except (OSError, ValueError) as exc:
+                package_error = f"PACKAGE_UNAVAILABLE {list(plan.needed)}: {exc}"
         if self.policy.family == "nvl" and facts.firmware_record.returncode == 0 and not facts.firmware_record.stderr:
             try:
                 ro_fw = parse_readonly_firmware_info(facts.firmware_record.stdout)
@@ -896,7 +921,7 @@ class LiveOps:
                 journal("readonly-firmware.json", dict(mode="READ_ONLY_NOT_FLASHED", versions=ro_fw))
         backup = None
         held = {component for component, _code in plan.issues}   # G1: a BIOS/CPLD issue holds only itself
-        if upgrade and set(plan.needed) - held and held <= set(IbFamily.held_alone) and guard[0] is None:
+        if upgrade and not package_error and set(plan.needed) - held and held <= set(IbFamily.held_alone) and guard[0] is None:
             def record_import(current, desired):
                 journal("access-bootstrap.json", dict(state="MANAGEMENT_KEY_IMPORT_REQUESTED",
                                                       original_base64=base64.b64encode(current).decode(),
@@ -911,7 +936,7 @@ class LiveOps:
             journal("authorized_keys.before", backup.payload)
             journal("access-backup.json", backup.document(device, self.creds.key_fingerprint))
         return dict(facts=facts, plan=plan, health=dict(observed=observed, reason=code, admitted=admitted),
-                    guard=guard, backup=backup, key_rejected=key_rejected,
+                    guard=guard, backup=backup, key_rejected=key_rejected, package_error=package_error,
                     ssd=ssd_row(self.policy, facts, "PREFLIGHT_OS_AT_TARGET"))   # U8: same firmware output
 
     def fetch(self, device, package, *, size, sha256, holder=None, url=None):
@@ -1255,6 +1280,9 @@ class IbFamily(fleet_engine.Family):
         if "cpld" in selected and policy.cpld_burn:
             wanted += [policy.cpld_burn, policy.cpld_refresh]
         return wanted
+
+    def required_packages(self, plan):
+        return list(plan.os_path) + self.packages(set(plan.needed) - {"os"})
 
     def optional_package_paths(self, selected):
         return frozenset(package.path for package in self.policy.os) if "os" in selected else frozenset()

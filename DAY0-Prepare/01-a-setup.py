@@ -285,6 +285,10 @@ def _reconcile_links(links):
         link_dir, name = os.path.split(link_path)
         shown = os.path.relpath(link_path, HTTP_BASE)
         current = os.readlink(link_path) if os.path.islink(link_path) else None
+        if current is None and name in {"ib.csv", "eth.csv", "nvsw.csv"} and os.path.isfile(link_path):
+            print(f"  [LOCAL] {shown}")
+            results.append("skipped")
+            continue
         if _DRY_RUN:
             change = f"{current} → {text}" if current not in (None, text) else text
             print(_c(CYAN, f"  [DRY] {shown}  →  {change}"))
@@ -4322,7 +4326,8 @@ def _check_ib_csv_subset_readonly(project_path):
     """纯内存校验项目 ib.csv 与主表 02-devices_config.csv 的设备行对齐，不写任何临时文件。"""
     ib_csv = project_path / "ib.csv"
     master_csv = project_path / "02-devices_config.csv"
-    if not os.path.lexists(ib_csv) or not master_csv.is_file():
+    from tools.inventory_subset import generated
+    if not os.path.lexists(ib_csv) or not master_csv.is_file() or generated(ib_csv):
         return
     try:
         resolved_ib = ib_csv.resolve(strict=True)
@@ -5704,6 +5709,16 @@ def _setup_impl(proj_dir, *, server_delegated=False):
     canonical_p2p = _P2P_SOURCE and _ensure_project_p2p_link(proj_dir, _P2P_SOURCE)
     if not canonical_p2p:
         sys.exit(1)
+    if not _DRY_RUN:
+        from tools.inventory_subset import refresh_classifications
+        root = Path(proj_dir)
+        legacy = root / "ib.csv"
+        from tools.inventory_subset import generated
+        if legacy.is_file() and legacy.resolve() != (root / "02-devices_config.csv").resolve() and not generated(legacy):
+            print(f"[WARN] {legacy} 为旧清单，正式 load 前请将手工范围移至操作目录")
+            refresh_classifications(root / "02-devices_config.csv", ("eth", "nvsw"))
+        else:
+            refresh_classifications(root / "02-devices_config.csv", p2p_file=canonical_p2p)
     for d in OUTPUT_DIRS:
         path = os.path.join(proj_dir, d)
         if os.path.exists(path):
@@ -6196,6 +6211,9 @@ def inspect_active_project():
             pointer = f"{ACTIVE_PROJECT_POINTER} → {project.name}：有效（{project}）"
 
     def judge(link, text, kind):
+        if (not os.path.islink(link) and os.path.isfile(link)
+                and os.path.basename(link) in {"ib.csv", "eth.csv", "nvsw.csv"}):
+            return "正确", "本地清单"
         if os.path.islink(link):
             actual = os.readlink(link)
             if actual != text:
@@ -6476,7 +6494,7 @@ def check_template():
     report = {"required": {}, "prepared": {}, "optional": {}}
     for row in SETUP_LINK_SPECS:
         if row.base == "project" and row.role in report:
-            role = "prepared" if row.target == "p2p.xlsx" else row.role
+            role = "prepared" if row.target in {"p2p.xlsx", "eth.csv", "nvsw.csv"} else row.role
             path = os.path.join(TEMPLATE_DIR, row.target)
             report[role][row.target] = os.path.isdir(path) if row.kind == "dir" else os.path.isfile(path)
     return report

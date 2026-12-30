@@ -87,7 +87,8 @@
         "test_cases.test_v3122_spx_dualhash",
         "test_cases.test_v3123_ufm_obs_unhealthy_port",
         "test_cases.test_v3124_extract_snmac_and_backup",
-        "test_cases.test_v3125_mk25a_health_and_summary"
+        "test_cases.test_v3125_mk25a_health_and_summary",
+        "test_cases.test_v3127_inventory"
       ]
     },
     {
@@ -159,7 +160,8 @@
         "test_cases.test_v3123_topology_refresh",
         "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
         "test_cases.test_v3124_load_home_acl_and_perms",
-        "test_cases.test_v3125_switch_json_collectors_and_cron"
+        "test_cases.test_v3125_switch_json_collectors_and_cron",
+        "test_cases.test_v3127_operations"
       ]
     },
     {

@@ -177,6 +177,10 @@ thead th.th-g6-temporal,
   gap: 3px; padding: 5px 9px; border: 1px solid #93c5fd; border-radius: 5px;
   background: #eff6ff;
 }
+#auto-schedule-state { font-size:11px; color:#334155; }
+#auto-schedule-state table { border-collapse:collapse; font-variant-numeric:tabular-nums; }
+#auto-schedule-state th, #auto-schedule-state td { text-align:left; padding:1px 5px; white-space:nowrap; }
+#auto-schedule-state th { color:#1e3a8a; border-bottom:1px solid #bfdbfe; }
 #auto-schedule-button {
   border: 1px solid #1d4ed8; background: #2563eb; color: #fff; font-weight: 700;
 }
@@ -951,8 +955,7 @@ tr.grp-hidden { display: none; }
 .monitor-control-item .ztp-monitor-state,
 .monitor-auto-entry .ztp-monitor-state,
 #switch-collect-state,
-#yaml-backup-state,
-#auto-schedule-state {
+#yaml-backup-state {
   max-width: 260px; max-height: 4.2em; overflow-y: auto; word-break: break-word; white-space: normal;
 }
 .ztp-monitor-control button { border:1px solid #8290a3; border-radius:4px; padding:6px 10px;

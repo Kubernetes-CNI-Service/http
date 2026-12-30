@@ -12,7 +12,7 @@
 
 <div id="topbar">
   <h1>Network Monitor Dashboard</h1>
-  <span class="meta">Generated: {{GEN_TIME}}</span>
+  <span id="monitor-generated" class="meta">Generated: {{GEN_TIME}}</span>
   <span id="monitor-refresh-banner" class="monitor-refresh-banner hidden" role="status" aria-live="polite"></span>
 </div>
 <div id="factory-credentials-warning" class="factory-credentials-warning hidden"
@@ -45,7 +45,7 @@
       Unbound/Unclassified: <strong>{{UNBOUND_COUNT}}</strong>
       <br>ETH Source: <strong>{{ETH_SOURCE_ESCAPED}}</strong>
     </span>
-    <span class="ztp-monitor-control">
+    <div class="ztp-monitor-control">
       <span class="monitor-control-item">
         <span class="monitor-control-actions">
           <button id="switch-collect-button" type="button" onclick="requestSwitchCollection()" disabled>Collect Now</button>
@@ -80,14 +80,13 @@
         <small class="monitor-control-help">Periodic run; stop cancels future rounds</small>
         <span id="continuous-backup-state" class="ztp-monitor-state" aria-live="polite">Auto Backup: Unknown</span>
       </span>
-      <span class="monitor-auto-entry">
+      <div class="monitor-auto-entry">
         <span class="monitor-control-actions">
           <button id="auto-schedule-button" type="button" onclick="openAutoScheduleDialog()" disabled>Auto</button>
         </span>
-        <small class="monitor-control-help">Device / Link / Config schedules</small>
-        <span id="auto-schedule-state" class="ztp-monitor-state" aria-live="polite">Auto: Paused</span>
-      </span>
-    </span>
+        <div id="auto-schedule-state" aria-live="polite">Auto: Unknown</div>
+      </div>
+    </div>
     {{AUTO_REFRESH_ETH}}
     <div class="view-toggle">
       <button id="btn-pie" class="vtbtn active" onclick="setView('pie')">Pie</button>
@@ -97,6 +96,8 @@
     <button id="btn-export-xlsx-filtered" type="button" class="dl-btn" data-export-scope="filtered" data-switch-export-scope="filtered" onclick="downloadSwitchStatusXlsx('filtered')"{{EXPORT_XLSX_DISABLED}}>Export Filtered XLSX</button>
     <button id="btn-export-xlsx" type="button" class="dl-btn" data-export-scope="all" data-switch-export-scope="all" onclick="downloadSwitchStatusXlsx('all')"{{EXPORT_XLSX_DISABLED}}>Export XLSX</button>
   </div>
+  <details id="switch-task-progress" hidden></details>
+  <details id="backup-task-progress" hidden></details>
   <dialog id="yaml-backup-dialog" class="yaml-backup-dialog">
     <form onsubmit="submitYamlBackupDialog(event)">
       <strong id="yaml-backup-dialog-title">Backup Config</strong>

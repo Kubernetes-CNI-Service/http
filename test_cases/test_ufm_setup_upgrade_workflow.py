@@ -54,6 +54,23 @@ class SetupLinksFeedUfmToolTest(unittest.TestCase):
             (tool / name).symlink_to(os.readlink(TOOL / name))
         return project, tool
 
+    def test_cli_uses_project_files_without_old_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, tool = self.build_repository(Path(tmp).resolve())
+            (tool / "01-global.yaml").unlink()
+            (tool / "project-files").symlink_to(project)
+            shutil.copy2(project / "02-devices_config.csv", project / "ib.csv")
+            result = subprocess.run([sys.executable, "-B", str(tool / "ufm-setup-upgrade.py"),
+                                     "check", "--inputs-only"], cwd=tool,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("oob-leaf117 (203.0.112.119) swp17", result.stdout)
+            self.assertIn("eno8403: ufm02.site01.example.test eno8403", result.stdout)
+            self.assertFalse((tool / "ufm-setup-upgrade-logs").exists())
+            help_text = subprocess.check_output([sys.executable, "-B", str(tool / "ufm-setup-upgrade.py"),
+                                                 "--help"], cwd=tool, text=True, timeout=60)
+            self.assertIn("project-files", help_text)
+
     def test_setup_links_feed_the_tool_and_unsetup_knows_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -63,18 +80,22 @@ class SetupLinksFeedUfmToolTest(unittest.TestCase):
             # template and the pointer names the activated project.
             (project / "99-output-ib_nvl/bringup/ufm-setup-upgrade-logs").mkdir(parents=True, exist_ok=True)
             (root / "DAY0-Prepare/activate-project").symlink_to(project.name)
+            from tools.inventory_subset import refresh_classifications
+            refresh_classifications(project / "02-devices_config.csv", ("ib",))
             rows = [row for row in SETUP.SETUP_LINK_SPECS if row.view in ("bringup-input", "bringup-output")]
             with mock.patch.multiple(SETUP, HTTP_BASE=str(root), _DRY_RUN=False, _AUTO_YES=True, _LINK_ERRORS=0):
                 SETUP._reconcile_links([(str(root / row.path), SETUP._spec_link_text(row)) for row in rows])
                 self.assertEqual(0, SETUP._LINK_ERRORS)
 
-            self.assertEqual(os.readlink(tool / "ib.csv"), "../../ib.csv")
+            self.assertEqual(os.readlink(tool / "ib.csv"), "../../../DAY0-Prepare/activate-project/ib.csv")
             self.assertEqual(os.readlink(tool / "p2p.xlsx"), "../../p2p.xlsx")
             logs = tool / "ufm-setup-upgrade-logs"
             archive = (project / "99-output-ib_nvl/bringup/ufm-setup-upgrade-logs").resolve()
             self.assertTrue(logs.is_symlink())
             self.assertEqual(logs.resolve(), archive)
-            self.assertEqual((tool / "ib.csv").resolve(), (project / "02-devices_config.csv").resolve())
+            self.assertFalse((project / "ib.csv").is_symlink())
+            self.assertEqual((tool / "ib.csv").resolve(), (project / "ib.csv").resolve())
+            self.assertNotEqual((tool / "ib.csv").resolve(), (project / "02-devices_config.csv").resolve())
 
             env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
             result = subprocess.run([sys.executable, "-B", str(tool / "ufm-setup-upgrade.py"), "check", "--inputs-only"],

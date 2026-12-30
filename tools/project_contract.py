@@ -69,6 +69,8 @@ PROJECT_FILES_LINK_DIRS: tuple[str, ...] = (
     "infiniband/bringup/xdr-upgrade",
     "infiniband/bringup/ufm-setup-upgrade",
     "nvlink/bringup",
+    "nvlink/bringup/initial-setup",
+    "nvlink/bringup/upgrade",
     "nvlink/bringup/nmx-setup",
     "ztp/backup",
 )
@@ -1345,17 +1347,14 @@ SETUP_LINK_SPECS = (
                   note="REQ7: the issue tracker's prepared data and log (owner 2026-10-23)",
                   view="monitor", published=True),
     # Network inventories, and the collectors' aliases of them.  R-016 §10.2 (decision E, owner 2026-11-04):
-    # infiniband/ib.csv stands on the project's own ib.csv, so every alias of it (monitor, xdr-upgrade,
-    # ufm-setup-upgrade, xdr-initial-setup) reaches it too; the template's default ib.csv links
-    # 02-devices_config.csv.  eth.csv and nvsw.csv stay on 02 (owner 2026-11-03: not split yet).
-    *(SetupLinkSpec(network + "/" + csv, csv if network == "infiniband" else "02-devices_config.csv", "file",
+    *(SetupLinkSpec(network + "/" + csv, csv, "file",
                     "required", view="network-csv", published=True)
       for network, csv, *_outputs in NETWORK_MONITOR_SPECS),
-    *(SetupLinkSpec(network + "/monitor/" + csv, network + "/" + csv, "file", "required", base="repository",
+    *(SetupLinkSpec(network + "/monitor/" + csv, csv, "file", "required", base="project",
                     view="network-inventory", published=True)
       for network, csv, *_outputs in NETWORK_MONITOR_SPECS),
-    SetupLinkSpec("infiniband/bringup/xdr-upgrade/ib.csv", "infiniband/ib.csv", "file", "required",
-                  note="IBSW 2.25: upgrade.py reads ib.csv beside itself", base="repository",
+    SetupLinkSpec("infiniband/bringup/xdr-upgrade/ib.csv", "ib.csv", "file", "required",
+                  note="IBSW 2.25: upgrade.py reads ib.csv beside itself", base="project",
                   view="network-inventory", published=True),
     # Topology analyzers: report directory, collected input.
     *(SetupLinkSpec(name, target, "dir", "prepared", view="analyzer-output",
@@ -1398,8 +1397,8 @@ SETUP_LINK_SPECS = (
                          ("xdr-initial-setup", "xdr-initial-setup-logs"),
                          ("xdr-upgrade", "xdr-upgrade-logs"),
                          ("ufm-setup-upgrade", "ufm-setup-upgrade-logs"))),
-    SetupLinkSpec("infiniband/bringup/ufm-setup-upgrade/ib.csv", "infiniband/ib.csv", "file", "required",
-                  base="repository", view="bringup-input"),
+    SetupLinkSpec("infiniband/bringup/ufm-setup-upgrade/ib.csv", "ib.csv", "file", "required",
+                  base="project", view="bringup-input"),
     SetupLinkSpec("infiniband/bringup/ufm-setup-upgrade/p2p.xlsx", "infiniband/p2p.xlsx", "file", "required",
                   base="repository", view="bringup-input"),
     SetupLinkSpec("infiniband/bringup/xdr-initial-setup/latest_yaml", "ztp/config/nvos/latest_yaml", "dir",
@@ -1444,8 +1443,8 @@ SETUP_LINK_SPECS = (
                   note="G14-2 status directory"),
     SetupLinkSpec("infiniband/bringup/99-output-bringup", "99-output-bringup", "dir", "prepared",
                   note="BU0.5 bringup state (O3 ①, owner 2026-11-07)"),
-    SetupLinkSpec("infiniband/bringup/xdr-initial-setup/ib.csv", "infiniband/ib.csv", "file", "required",
-                  note="initial-setup.py reads it beside itself (O2, owner 2026-11-07)", base="repository"),
+    SetupLinkSpec("infiniband/bringup/xdr-initial-setup/ib.csv", "ib.csv", "file", "required",
+                  note="initial-setup.py reads it beside itself (O2, owner 2026-11-07)", base="project"),
     SetupLinkSpec("infiniband/bringup/xdr-initial-setup/p2p.xlsx", "infiniband/p2p.xlsx", "file", "required",
                   note="initial-setup.py reads it beside itself (O2, owner 2026-11-07)", base="repository"),
 )
@@ -5710,6 +5709,18 @@ def recheck_release_inventory(project: Path, expected_binding: Mapping) -> Selec
 
 def release_inventory_for_csv(csv_path: Path) -> SelectedReleaseInventory | None:
     """Resolve deployed CSV aliases; only absent parents use legacy readers."""
+    def inventory_alias(slot, selected):
+        if slot in {selected.source_path, selected.effective_path}:
+            return True
+        project = selected.source_path.parent
+        if slot.parent != project or slot.name not in {"eth.csv", "ib.csv", "nvsw.csv"}:
+            return False
+        if __package__:
+            from . import inventory_subset
+        else:
+            import inventory_subset
+        return inventory_subset.network_path(project, project, slot.name).resolve() == slot.resolve(strict=True)
+
     def committed_marker(project):
         for name in ("current-release.json", "current"):
             try:
@@ -5730,7 +5741,7 @@ def release_inventory_for_csv(csv_path: Path) -> SelectedReleaseInventory | None
         canonical_project = logical_project.resolve(strict=True)
         selected = open_release_inventory(canonical_project)
         canonical_slot = canonical_project / logical.relative_to(logical_project)
-        if canonical_slot not in {selected.source_path, selected.effective_path}:
+        if not inventory_alias(canonical_slot, selected):
             raise ValueError("inventory alias is not the committed source/effective CSV")
         return selected
     path = Path(csv_path).resolve(strict=False)
@@ -5738,7 +5749,7 @@ def release_inventory_for_csv(csv_path: Path) -> SelectedReleaseInventory | None
     if not committed_marker(project):
         return None
     selected = open_release_inventory(project)
-    if path not in {selected.source_path, selected.effective_path}:
+    if not inventory_alias(path, selected):
         raise ValueError("inventory alias is not the committed source/effective CSV")
     return selected
 

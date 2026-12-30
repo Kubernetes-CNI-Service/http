@@ -161,8 +161,8 @@ class CollectionV2EmitterContractTests(unittest.TestCase):
             with mock.patch.object(EMITTER, "ROOT", root), self.assertRaises(ValueError):
                 EMITTER.build_result(args)
 
-    def fixture(self, root: Path) -> argparse.Namespace:
-        chosen = identity()
+    def fixture(self, root: Path, *, chosen=None) -> argparse.Namespace:
+        chosen = chosen or identity()
         slot = "infiniband/prod"
         leaf = (root / "monitor/status/collection-cycles" / chosen["project_key"]
                 / "prod/switch_collection/artifacts/00000000000000000007")
@@ -203,6 +203,42 @@ class CollectionV2EmitterContractTests(unittest.TestCase):
             context_file=context_path, legacy_result_file=legacy,
             planned_file=planned, info=paths[0], link=paths[1], csv=paths[2],
         )
+
+    def test_active_project_physical_outputs_work_without_legacy_links(self):
+        import runpy
+        worker = runpy.run_path(str(ROOT / "monitor/switch-collection-worker.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / "DAY0-Prepare/fabric"
+            project.mkdir(parents=True)
+            pointer = project.parent / "activate-project"
+            pointer.symlink_to("fabric")
+            chosen = identity()
+            del chosen["cycle_id"]
+            chosen["project_key"] = hashlib.sha256(str(project).encode()).hexdigest()
+            chosen["cycle_id"] = hashlib.sha256(json.dumps(
+                chosen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            args = self.fixture(root, chosen=chosen)
+            for name in ("info","link","csv"):
+                path = getattr(args,name)
+                target = project / "99-output-monitor/infiniband" / path.parent.name / path.name
+                target.parent.mkdir(exist_ok=True,parents=True)
+                path.replace(target)
+                setattr(args,name,target)
+            with mock.patch.object(EMITTER,"ROOT",root):
+                child, evidence, envelope, sidecar_dir = EMITTER.build_result(args)
+                EMITTER.publish(sidecar_dir,evidence,envelope)
+                roles = json.loads(evidence)
+                self.assertEqual("DAY0-Prepare/fabric/99-output-monitor/infiniband/ib-info/20260925-0315.tar.gz",roles["roles"][0]["relative_path"])
+                validate = worker["_collection_validate_artifact_roles"]
+                frozen = b"hostname,type,eth0_ip\nleaf-ib,ib,192.0.2.11\n"
+                self.assertTrue(validate(roles,root=root,child=child,inventory=frozen))
+                (project.parent/"other").mkdir()
+                pointer.unlink()
+                pointer.symlink_to("other")
+                with self.assertRaises(ValueError):
+                    EMITTER.build_result(args)
+                self.assertFalse(validate(roles,root=root,child=child,inventory=frozen))
 
     def test_exact_members_publish_atomically_and_bind_identity(self):
         with tempfile.TemporaryDirectory() as directory:

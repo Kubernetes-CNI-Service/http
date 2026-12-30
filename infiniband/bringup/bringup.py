@@ -534,6 +534,10 @@ def _load_and_verify_inventory(
 
     master_csv = project_dir / "02-devices_config.csv"
     ib_csv = project_dir / "ib.csv"
+    local = Path.cwd() / "ib.csv"
+    if local.exists() and not local.is_symlink() and local.parent.resolve() != project_dir.resolve():
+        inventory_subset.validate_local(local, project_dir)
+        ib_csv = local
     if not master_csv.is_file():
         raise ValueError(f"missing master inventory: {master_csv}")
     if not ib_csv.is_file():

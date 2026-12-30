@@ -2333,16 +2333,28 @@ def _read_bounded_source(name):
     fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid",
               "st_size", "st_mtime_ns", "st_ctime_ns")
     first = path.lstat()
+    def unsafe(reason):
+        return ValueError(
+            f"unsafe fixed bounded-process source: {path} owner={first.st_uid} "
+            f"euid={os.geteuid()} reason={reason}"
+        )
+
+    if not stat.S_ISREG(first.st_mode):
+        raise unsafe("type")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     primary = None
     closing = None
     payload = None
     try:
         held = os.fstat(fd)
-        if (not stat.S_ISREG(held.st_mode) or held.st_nlink != 1
-                or held.st_uid not in {0, os.geteuid()} or held.st_mode & 0o022
-                or not 0 < held.st_size <= 256 * 1024):
-            raise ValueError("unsafe fixed bounded-process source")
+        if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
+            raise unsafe("type-or-links")
+        if held.st_uid not in {0, os.geteuid()}:
+            raise unsafe("owner")
+        if held.st_mode & 0o022:
+            raise unsafe("permissions")
+        if not 0 < held.st_size <= 256 * 1024:
+            raise unsafe("size")
         parts = []
         total = 0
         while True:
@@ -2360,7 +2372,7 @@ def _read_bounded_source(name):
         payload = b"".join(parts)
         if (rows != [rows[0]] * 4
                 or hashlib.sha256(payload).hexdigest() != _BOUNDED_SOURCE_SHA256[name]):
-            raise ValueError("fixed bounded-process source changed")
+            raise unsafe("identity-or-digest")
     except BaseException as error:
         primary = error
     finally:
@@ -2567,8 +2579,38 @@ def _trusted_known_hosts_command_helper():
     return str(helper)
 
 
+def _operator_key_options():
+    """Use the same validated project operator directory for probe and reads."""
+    if os.geteuid() != 0 or os.environ.get("HTTP_ZTP_ROOT_PARENT") != "1":
+        return []
+    home = Path(os.environ.get("HTTP_ZTP_OPERATOR_SSH_HOME", ""))
+    ssh = home / ".ssh"
+    if not home.is_absolute() or str(ssh) != os.environ.get("HTTP_ZTP_SSH_IDENTITY_DIR"):
+        return []
+    try:
+        owner = home.lstat()
+        directory = ssh.lstat()
+        if (not stat.S_ISDIR(owner.st_mode) or not stat.S_ISDIR(directory.st_mode)
+                or directory.st_uid != owner.st_uid or directory.st_mode & 0o022):
+            return []
+    except OSError:
+        return []
+    keys = []
+    for name in ("id_ed25519", "id_rsa"):
+        path = ssh / name
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == owner.st_uid
+                and not info.st_mode & 0o077 and os.access(path, os.R_OK)):
+            keys.extend(["-i", str(path)])
+    return ["-o", "IdentitiesOnly=yes", *keys] if keys else []
+
+
 def _run_ssh(user, ip, cmd, timeout, extra_opts, env=None, stdin_text=None):
-    argv = [_ssh_binary(env), "-C"] + SSH_OPTS + extra_opts + [f"{user}@{ip}", cmd]
+    keys = _operator_key_options() if extra_opts == _KEY_AUTH_OPTS else []
+    argv = [_ssh_binary(env), "-C"] + SSH_OPTS + keys + extra_opts + [f"{user}@{ip}", cmd]
     max_out = getattr(_SSH_TLS, "max_output_bytes", None)
     if max_out is None:
         return _run_bounded_process(argv, timeout, env=env, stdin_text=stdin_text)
@@ -4334,10 +4376,22 @@ def _parse_args(argv):
     return auto_yes, environment, False, password_fd
 
 
+def _project_item(script_dir, local_name, project_name):
+    local = Path(script_dir) / local_name
+    pointer = Path(script_dir) / "project-files"
+    if pointer.is_dir() and (local.is_symlink() or not local.exists()):
+        return str(pointer / project_name)
+    return str(local)
+
+
+def _backup_root(script_dir):
+    return _project_item(script_dir, "yaml-backup", "99-output-backup")
+
+
 def _inventory_paths(script_dir, environment):
     """Select exactly one environment; never collect Production and AIR twice."""
     name = "02-devices_config.csv"
-    path = os.path.join(script_dir, name)
+    path = _project_item(script_dir, name, name)
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
     return [path]
@@ -4397,7 +4451,7 @@ def main():
         sys.exit(2)
     if migration_command is not None:
         _activate_backup_exec_trace()
-        backup_root = os.path.join(SCRIPT_DIR, "yaml-backup")
+        backup_root = _backup_root(SCRIPT_DIR)
         try:
             written = _write_legacy_retention_inventory(
                 backup_root,
@@ -4464,7 +4518,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
             print(f"[ERROR] 无法读取 Web YAML Backup 平台密码：{exc}")
             sys.exit(2)
 
-    prod_csv = os.path.join(SCRIPT_DIR, "02-devices_config.csv")
+    prod_csv = _project_item(SCRIPT_DIR, "02-devices_config.csv", "02-devices_config.csv")
     if requested_environment == "auto":
         try:
             _ENVIRONMENT, probe_details = detect_environment(prod_csv)
@@ -4547,6 +4601,19 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
     nvl_n = sum(1 for d in all_devices if d["fmt"] == "nvl")
     print(f"\n共 {len(all_devices)} 台设备（eth: {eth_n}，eth_spx: {eth_spx_n}，spx: {spx_n}，air: {air_n}，ib: {ib_n}，nvl: {nvl_n}）\n")
 
+    # Web and scheduled runs share one per-network view. Publish counts, never credentials.
+    progress_rows = {}
+    for item in all_devices:
+        network = _backup_category(item["fmt"])
+        progress_rows.setdefault(network, dict(network=network, planned=0, succeeded=0, failed_count=0))["planned"] += 1
+
+    def progress(phase, network=None):
+        if os.environ.get("HTTP_ZTP_LIVE_PROGRESS") == "1":
+            for key, row in progress_rows.items():
+                if not network or network == key:
+                    print("[HTTP_ZTP_PROGRESS] " + json.dumps(dict(row, phase=phase)), flush=True)
+
+    progress("ssh")
     # ── 提示输入密码 ──────────────────────────────────────────────────────────
     password_kwargs = (
         {"platform_passwords": platform_passwords}
@@ -4567,7 +4634,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
 
     ts      = datetime.now().strftime("%Y%m%d_%H%M")
     suffix = f"-{_ENVIRONMENT}-backup"
-    backup_root = os.path.join(SCRIPT_DIR, "yaml-backup")
+    backup_root = _backup_root(SCRIPT_DIR)
     try:
         out_dir, final_out_dir = _stage_private_backup_tree(
             backup_root, f"{ts}{suffix}",
@@ -4600,10 +4667,14 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
             all_log.extend(log)
         return dev, result, log
 
+    progress("read startup.yaml")
     with ThreadPoolExecutor(max_workers=_resolve_backup_max_workers()) as executor:
         futures = {executor.submit(worker, dev): dev for dev in all_devices}
         for future in as_completed(futures):
             dev, result, device_log = future.result()
+            family = _backup_category(dev["fmt"])
+            progress_rows[family]["succeeded" if result and result["yaml_ok"] else "failed_count"] += 1
+            progress("save", family)
             if result:
                 sn_str   = f"  sn={result['sn']}" if result["sn"] else ""
                 mac_str  = f"  eth0_mac={result['eth0_mac']}"
@@ -4733,7 +4804,14 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
         "failed_count": len(failed_devices),
         "failed_devices": failed_devices,
     }
+    failed = {item["hostname"].casefold() for item in failed_devices}
+    for row in progress_rows.values():
+        row["failed_count"] = row["succeeded"] = 0
+    for device in all_devices:
+        family = _backup_category(device["fmt"])
+        progress_rows[family]["failed_count" if device["hostname"].casefold() in failed else "succeeded"] += 1
     if state != "failed":
+        progress("publish")
         migration_inventory = (
             Path(backup_root).resolve(strict=True).parent
             / f".{Path(backup_root).resolve(strict=True).name}.retention-migration.json"
@@ -4751,6 +4829,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
                 f"batch={warning['batch']} devices={','.join(warning['devices'])}"
             )
         print(f"[OK] 已发布配置备份：{final_out_dir}")
+    progress("complete")
     print(
         "[HTTP_ZTP_TASK_RESULT] "
         + json.dumps(task_result, ensure_ascii=False, separators=(",", ":"))

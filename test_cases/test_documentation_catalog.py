@@ -505,7 +505,7 @@ class DocumentationCatalogTests(unittest.TestCase):
             "test_cases/REAL_ENVIRONMENT.md",
         }
         script_md = [p for p in all_md if p.startswith("docs/scripts/")]
-        self.assertEqual(53, len(script_md))
+        self.assertEqual(55, len(script_md))
         self.assertEqual(sorted([*expected_governance_md, *script_md]), all_md)
         self.assertFalse(os.path.lexists(ROOT / "examples"))
         self.assertTrue((ROOT / "apps/README.md").is_file())

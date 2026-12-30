@@ -14,6 +14,8 @@
   - **Native 管理机 `/etc/hosts` 同步（`H4`）**：当以 `sudo` 在具备 `/etc/http-ztp-native/h4-host-role.json` 声明的 Linux 原生管理服务器上完成 `--apply` 时，将本次 `verified_complete` 的交换机安全写入 `/etc/hosts` 受管块；
   - **本机互斥守卫**：与 [`xdr-upgrade/upgrade.py`](../xdr-upgrade/upgrade.md) 共享持久 inode 内核非阻塞文件锁 `/tmp/http-ib-bringup.runtime.lock`（绝不在释放时 `unlink` 锁文件）。
 
+显式路径优先。手工限定范围时，在操作目录放置经总表校验的对应 CSV。缺项从 project-files 读同名分类表。不要删除或覆写项目总表及其兼容链接。分类脚本仅把本网络管理上联在分类副本中标为 eth_jump。管理连接由 P2P 决定，支持别名，NVSwitch 还可使用项目机柜模板。初始化按跳板规则登录，--direct-access 指定直连。常规升级和采集直接连接目标设备。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

@@ -257,6 +257,28 @@ class InputContractTest(unittest.TestCase):
         for needle in needles:
             self.assertIn(needle, text)
 
+    def test_project_files_inputs_and_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            project = work / "project"
+            project.mkdir()
+            make_inputs(project)
+            (work / "project-files").symlink_to(project)
+            self.assertEqual(ufm.input_digests(project), ufm.input_digests(work))
+            self.assertEqual(2, len(ufm.build_plan(work).nodes))
+            (work / "ib.csv").write_text(HEADER + "\n" + UFM01 + "\n")
+            (work / "01-global.yaml").write_text(GLOBAL.replace("2.6.1-8", "2.7.10-3"))
+            plan = ufm.build_plan(work)
+            self.assertEqual(1, plan.source_ufm_count)
+            self.assertEqual("2.7.10-3", plan.version)
+            name = "ufm-setup-upgrade-logs"
+            self.assertEqual(project / "99-output-ib_nvl/bringup" / name, ufm.logs_dir(work))
+            (work / name).mkdir()
+            self.assertEqual(work / name, ufm.logs_dir(work))
+            (work / "ib.csv").write_text(HEADER + "\n")
+            args = argparse.Namespace(input_dir=work, inventory_checked=False, explicit_input_dir=False)
+            self.assertEqual(2, ufm.check_inventory(args))
+
     def test_owner_format_is_accepted_with_roles_addresses_and_oob(self):
         plan = self.plan()
         self.assertEqual(plan.errors, [])
@@ -1761,6 +1783,9 @@ def main():
         print("Sanity tests completed successfully!")
         return 0
     if tool == "wget" and "--spider" in args:
+        if args[-1].endswith('.sha256') and args[-1] not in state.get("served", {}):
+            print("  HTTP/1.1 404 Not Found",file=sys.stderr)
+            return 8
         if args[-1] != state.get("image_url"):
             return 8
         if "-S" in args:
@@ -6898,7 +6923,7 @@ class UpgradeScriptTest(unittest.TestCase):
                  "systemd-run", "ufm-os-upgrade.sh --appliance-sw-upgrade -r -y"]
         positions = [script.index(item) for item in order]
         self.assertEqual(positions, sorted(positions))
-        self.assertNotIn("sha256", script.lower(), "owner: no image checksum")
+        self.assertLess(script.index("sha256sum"),script.index("tar -C /root/ -xf"))
         self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
         with self.assertRaises(ufm.UfmError):
             ufm.upgrade_start_script("2.6.1-5", "http://evil/$(reboot)")
@@ -6950,7 +6975,7 @@ class UpgradeScriptTest(unittest.TestCase):
         self.assertLess(start, script.index("--setenv=NEEDRESTART_SUSPEND=1"))
         self.assertLess(script.index("--setenv=NEEDRESTART_SUSPEND=1"), script.index("/bin/bash -c"))
         self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
-        self.assertNotIn("sha256", script.lower(), "owner: no image checksum")
+        self.assertLess(script.index("sha256sum"),script.index("tar -C /root/ -xf"))
 
     def test_this_runs_block_counts_even_after_the_clock_went_back(self):
         # 问题文档 I-008 期望 3 and 验收: the block starts at this run's STARTED line; a FIRSTBOOT stamped before

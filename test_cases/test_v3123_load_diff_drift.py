@@ -50,6 +50,7 @@ from __future__ import annotations
 import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -923,6 +924,21 @@ class LoadDiffDelegationKeepaliveAndGateTests(unittest.TestCase):
             executed_cmds,
         )
 
+    def test_diff_child_lock_is_private_and_does_not_rebind_formal_writers(self) -> None:
+        from deployment_lock import LOCK_FD_ENV, resolve_lock_path
+
+        system_lock = self.root / "system" / "deployment.lock"
+        sandbox = self.root / "preview"
+        sandbox.mkdir(mode=0o700)
+        with mock.patch.dict(os.environ, {
+            "HTTP_ZTP_DEPLOYMENT_LOCK": str(system_lock), LOCK_FD_ENV: "12",
+        }):
+            child = self.load._diff_render_env(sandbox)
+            self.assertNotIn(LOCK_FD_ENV, child)
+            self.assertEqual(sandbox, resolve_lock_path(sandbox, environ=child).parent)
+            self.assertEqual(system_lock, resolve_lock_path(self.root))
+            self.assertEqual("12", os.environ[LOCK_FD_ENV])
+
     def test_diff_six_categories_bond_mac_vxlan_warning_expected_digest_and_prepublish_lease_gate(self) -> None:
         http_root = self.root / "http"
         day0 = http_root / "DAY0-Prepare"
@@ -1122,15 +1138,26 @@ class LoadDiffDelegationKeepaliveAndGateTests(unittest.TestCase):
         # Snapshot project mtimes/hashes before `--diff` to prove 100% zero-write read-only behavior!
         before_files = sorted(p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file())
 
+        # A private --diff conversion must succeed even when this management
+        # server's real deployment lock is read-only and held by another task.
+        system_lock = self.root / "deployment.lock"
+        system_lock.write_bytes(b"production")
+        system_lock.chmod(0o400)
         out_diff = io.StringIO()
-        with mock.patch.multiple(
+        with system_lock.open("rb") as held, mock.patch.dict(
+            os.environ, {"HTTP_ZTP_DEPLOYMENT_LOCK": str(system_lock)}
+        ), mock.patch.multiple(
             self.load,
             HTTP_ROOT=http_root,
             HERE=day0,
             ZTP_DIR=http_root / "ztp",
             TEMPLATE_DIR=day0 / "template",
         ), redirect_stdout(out_diff):
+            fcntl.flock(held.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
             rc_diff = self.load.cli(["--diff", "-p", str(proj), "--prod", "--json"])
+        self.assertEqual(b"production", system_lock.read_bytes())
+        self.assertEqual(0o400, stat.S_IMODE(system_lock.stat().st_mode))
+        self.assertEqual("site-diff", os.readlink(day0 / "activate-project"))
         self.assertEqual(0, rc_diff, out_diff.getvalue())
 
         after_files = sorted(p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file())

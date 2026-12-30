@@ -259,6 +259,18 @@ def yaml_backup_status():
 def status_with_remaining(value):
     """Derive a bounded live countdown from one worker-owned status payload."""
     value = dict(value)
+    progress = value.pop("progress", None)
+    if isinstance(progress,dict) and isinstance(progress.get("networks"),dict):
+        fields = {"phase","planned","succeeded","failed_count","remaining","log_path","elapsed_seconds","updated_at"}
+        value["progress"] = {
+            "category": progress.get("category"),
+            "trigger": progress.get("trigger"),
+            "networks": {
+                name: {k: v for k,v in row.items() if k in fields}
+                for name,row in progress["networks"].items()
+                if name in {"ethernet","infiniband","nvlink","eth","spx","ib","nvl"} and isinstance(row,dict)
+            },
+        }
     next_epoch = value.get("next_allowed_epoch")
     if isinstance(next_epoch, (int, float)) and not isinstance(next_epoch, bool):
         try:
@@ -528,6 +540,8 @@ def _sanitize_auto_schedule_payload(raw_doc, *, project, scope, activation_epoch
                     dst[epoch_key] = float(ev)
                 else:
                     dst[epoch_key] = None
+            if rc.get("last_start_is_auto") is not True:
+                dst["last_actual_started_epoch"] = None
             for int_key in ("enqueue_seq", "actual_yield_count"):
                 iv = rc.get(int_key, 0)
                 if not isinstance(iv, bool) and isinstance(iv, int) and iv >= 0:
@@ -1168,6 +1182,27 @@ def respond(payload, status="200 OK"):
     sys.stdout.buffer.write(body)
 
 
+def _reject_auto_conflict(action, schedule):
+    """The standalone CGI rejects stale manual submissions before dispatch."""
+    if action in {"collect", "manual_collect"}:
+        names = ("device", "link")
+    elif action in {"yaml_backup", "manual_yaml_backup"}:
+        names = ("config",)
+    else:
+        return False
+    cats = schedule["categories"]
+    blocked = [k for k in names if cats[k].get("enabled") or cats[k].get("in_flight_run_id")
+               or cats[k].get("status") in {"Scheduled", "Running"}]
+    if not blocked:
+        return False
+    respond({
+        "error": "Pause Auto " + ", ".join(blocked) + " and wait for completion",
+        "state": "blocked", "confirmed": False, "process_alive": True,
+        "blocking_categories": blocked, "reused_categories": [], "queued_categories": [],
+    }, "409 Conflict")
+    return True
+
+
 def main():
     allowed, reason = control_request_guard()
     if not allowed:
@@ -1361,6 +1396,9 @@ def main():
                 },
                 "409 Conflict",
             )
+            return
+
+        if _reject_auto_conflict(action, cur_sched):
             return
 
         pw_slots_present = [
@@ -1575,8 +1613,7 @@ def main():
                  "process_alive": True})
         return
 
-    # v3.1.25 R25-21: `Paused / Scheduled` allows manual `collect` & `yaml_backup`!
-    # Check unified `auto-schedule.status.json` for in-flight attachment semantics if present:
+    # Check the same Auto ownership rules on legacy form posts.
     sched_file = _runtime_path(
         AUTO_SCHEDULE_STATUS_FILE, _DEFAULT_AUTO_SCHEDULE_STATUS_FILE,
         "monitor/status/auto-schedule.status.json",
@@ -1601,9 +1638,10 @@ def main():
             respond({"error": "exactly one password field is required"}, "400 Bad Request")
             return
         if live_sched is not None:
-            cfg_row = live_sched["categories"]["config"]
+            if _reject_auto_conflict(action, live_sched):
+                return
             man_bak = live_sched["manual"]["yaml_backup"]
-            if cfg_row.get("in_flight_run_id") is not None or man_bak.get("state") in {
+            if man_bak.get("state") in {
                 "running", "started", "attached_in_progress",
             }:
                 respond(
@@ -1643,35 +1681,15 @@ def main():
         return
 
     if live_sched is not None:
-        dev_running = live_sched["categories"]["device"].get("in_flight_run_id") is not None
-        link_running = live_sched["categories"]["link"].get("in_flight_run_id") is not None
+        if _reject_auto_conflict(action, live_sched):
+            return
         man_col = live_sched["manual"]["collect"]
-        if (
-            man_col.get("state") in {"running", "started", "attached_in_progress"}
-            or (dev_running and link_running)
-        ):
+        if man_col.get("state") in {"running", "started", "attached_in_progress"}:
             respond(
                 {
                     "state": "attached_in_progress",
                     "reused_categories": ["device", "link"],
                     "queued_categories": [],
-                    "process_alive": True,
-                }
-            )
-            return
-        if link_running or dev_running:
-            reused = ["link"] if link_running else ["device"]
-            queued = ["device"] if link_running else ["link"]
-            try:
-                send_memory_request({"action": "manual_collect", "request_id": uuid.uuid4().hex})
-            except OSError as exc:
-                respond({"error": f"manual collection request failed: {exc}"}, "503 Service Unavailable")
-                return
-            respond(
-                {
-                    "state": "partial_attached_queued_missing",
-                    "reused_categories": reused,
-                    "queued_categories": queued,
                     "process_alive": True,
                 }
             )

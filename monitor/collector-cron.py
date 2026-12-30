@@ -1022,6 +1022,12 @@ def stage_selected_static_inventory(
         return "managed", str(path), json.dumps(rec, separators=(",", ":"))
 
     inventory = Path(inventory_raw)
+    local = None
+    if (inventory.parent / "project-files").is_dir():
+        from monitor.tools.switch_collection_gate import collector_inventory
+        current, master = collector_inventory(inventory.parent, area)
+        if master is not None:
+            local, inventory = current, master
     logical = Path(os.path.abspath(inventory))
     resolved = logical.resolve(strict=False)
 
@@ -1036,6 +1042,7 @@ def stage_selected_static_inventory(
         return False
 
     if not (_committed(logical) or _committed(resolved)):
+        inventory = local or inventory
         rec = {"mode": "legacy", "path": str(inventory)}
         return "legacy", str(inventory), json.dumps(rec, separators=(",", ":"))
 
@@ -1060,6 +1067,10 @@ def stage_selected_static_inventory(
     if selected is None:
         raise ValueError("committed inventory authority is unavailable")
 
+    payload = selected.effective_payload
+    if local is not None:
+        from tools.inventory_subset import restrict_payload
+        payload = restrict_payload(payload, local)
     outer_dir = Path(tempfile.gettempdir()).resolve(strict=True)
     outer_meta = outer_dir.lstat()
     if (
@@ -1104,7 +1115,7 @@ def stage_selected_static_inventory(
             raise ValueError("selected inventory creation descriptor is invalid")
         path = stage_dir / leaf_name
         with os.fdopen(descriptor, "w+b", closefd=False) as output:
-            output.write(selected.effective_payload)
+            output.write(payload)
             output.flush()
             written = os.fstat(descriptor)
             if _static_meta_identity(written)[:6] != _static_meta_identity(created)[:6]:
@@ -1118,7 +1129,7 @@ def stage_selected_static_inventory(
                 "directories": directories,
                 "stage_dir_identity": _static_meta_identity(os.fstat(stage_dir_fd), _STATIC_NAMESPACE),
                 "identity": _static_meta_identity(written),
-                "sha256": hashlib.sha256(selected.effective_payload).hexdigest(),
+                "sha256": hashlib.sha256(payload).hexdigest(),
             }
             recheck_release_inventory(selected.source_path.parent, selected.binding)
             _stage_guard(record, outer_fd, stage_dir_fd, descriptor)
@@ -1377,6 +1388,7 @@ class CollectorRun:
         self.ufm_candidates: list[str] = []
         self.dynamic_identities: list[str] = []
         self.planned_devices: list[str] = []
+        self._received_devices: dict[str, set[str]] = {}
         self.device_failures: list[tuple[str, str, str]] = []
         self._failure_lock = threading.Lock()
 
@@ -1420,6 +1432,7 @@ class CollectorRun:
         self.ufm_ibdiag_kind: str = "ibdiagnet"
         self.ufm_ibdiag_outcome: str = ""
         self.ufm_ibdiag_state_path: str = ""
+        self.ufm_success_seq = None
         self.ufm_ibdiag_started: float = 0.0
         self.ufm_ibdiag_archive: str = ""
         self.ufm_ibdiag_done_file: str = ""
@@ -1458,7 +1471,7 @@ class CollectorRun:
 
     def _resolve_lock_file_for_category(self, category: str) -> Path:
         if str(category or "").strip().casefold() == "ufm_slow":
-            ibdiag_dir = self.base / "ufm-ibdiagnet"
+            ibdiag_dir = self.data_path("ufm-ibdiagnet")
             if ibdiag_dir.is_dir():
                 return ibdiag_dir / ".ufm-slow.lock"
             if os.access(self.base, os.W_OK):
@@ -1820,10 +1833,32 @@ class CollectorRun:
         return True
 
     # ── Domain 2: Static/Frozen Inventory, Environment Probe & Discovery ──────
+    def data_path(self, name: str) -> Path:
+        pointer = self.base / "project-files"
+        if not pointer.is_dir():
+            return self.base / name
+        from tools.inventory_subset import output_path
+        target = name if name in {"99-output-p2p", "01-global.yaml"} else f"99-output-monitor/{self.area}/{name}"
+        return output_path(self.base, pointer.resolve(), name, target)
+
+    def _ufm_project_inventory(self, project: Path) -> bool:
+        if (self.base / "project-files").is_dir():
+            from monitor.tools.switch_collection_gate import collector_inventory
+            source, master = collector_inventory(self.base, "infiniband")
+            return master is None and source.resolve().parent == project.resolve()
+        return (self.base / "ib.csv").resolve() == project / "02-devices_config.csv"
+
     def prepare_static_inventory(self) -> bool:
         expected_name = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}.get(self.area, "")
         inv = ""
-        if expected_name and (self.base / expected_name).is_file():
+        if expected_name and (self.base / "project-files").is_dir():
+            from monitor.tools.switch_collection_gate import collector_inventory
+            try:
+                inv = str(collector_inventory(self.base, self.area)[0])
+            except (OSError, ValueError) as exc:
+                print(f"[CSV] ERROR: {exc}", file=sys.stderr)
+                return False
+        elif expected_name and (self.base / expected_name).is_file():
             inv = str(self.base / expected_name)
         else:
             for name in ("eth.csv", "ib.csv", "nvsw.csv"):
@@ -1887,7 +1922,7 @@ class CollectorRun:
         return None
 
     def detect_eth_environment(self) -> bool:
-        prod_csv = self.base / "eth.csv"
+        prod_csv = Path(self.static_inventory_file) if self.static_inventory_file else self.base / "eth.csv"
         if self.area != "ethernet" or not prod_csv.is_file():
             return True
         if self.static_inventory_binding:
@@ -2213,7 +2248,9 @@ class CollectorRun:
     def parse_csv_hosts(self) -> bool:
         expected_csv = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}.get(self.area, "")
         csv_file: Optional[Path] = None
-        if expected_csv and (self.base / expected_csv).is_file():
+        if expected_csv and self.static_inventory_binding:
+            csv_file = self.base / expected_csv
+        elif expected_csv and (self.base / expected_csv).is_file():
             csv_file = self.base / expected_csv
         else:
             for name in ("eth.csv", "ib.csv", "nvsw.csv"):
@@ -2607,6 +2644,27 @@ class CollectorRun:
         if self.area == "infiniband" and self.ufm_hosts:
             self.category_target_plan["ufm_targets"] = [u.split("|", 1)[0] for u in self.ufm_hosts if u.strip()]
 
+    def progress(self, phase: str) -> None:
+        if os.environ.get("HTTP_ZTP_LIVE_PROGRESS") != "1" or self.category == "ufm_slow":
+            return
+        planned = {d.casefold() for d in self.planned_devices}
+        failed = planned.intersection(name.casefold() for name, _, _ in self.device_failures)
+        if self.frozen_collection_payload:
+            succeeded = self.frozen_collection_payload["succeeded"]
+            count = self.frozen_collection_payload["failed_count"]
+        else:
+            spx = {row.partition("|")[0].casefold() for row in self.spx_hosts}
+            succeeded = 0
+            for name in planned - failed:
+                need = {"link"} if self.category == "link" else {"info"}
+                if self.category == "all" and (self.area != "ethernet" or name in spx):
+                    need.add("link")
+                succeeded += int(need <= self._received_devices.get(name,set()))
+            count = len(failed)
+        print("[HTTP_ZTP_PROGRESS] "+json.dumps(dict(
+            network=self.area,phase=phase,planned=len(planned),succeeded=succeeded,failed_count=count
+        )),flush=True)
+
     def record_planned_devices(self) -> None:
         if self.category == "ufm_slow":
             self.planned_devices = []
@@ -2628,6 +2686,7 @@ class CollectorRun:
                     seen.add(key)
                     planned.append(name)
         self.planned_devices = planned
+        self.progress("ssh")
 
     def freeze_device_collection_counts(self) -> tuple[dict[str, object], int]:
         """Freeze `(planned, succeeded, failed_count, failed_devices)` immediately after SSH collection ends."""
@@ -3200,9 +3259,8 @@ class CollectorRun:
         return out
 
     def exclude_vx_from_spx(self, entries: Sequence[str], user: str) -> tuple[bool, list[str]]:
-        filtered: list[str] = []
-        kept = 0
-        skipped = 0
+        started = time.monotonic()
+        targets: list[tuple[str, str]] = []
         failed = False
         for entry in entries:
             if not entry.strip() or entry.lstrip().startswith("#"):
@@ -3214,6 +3272,12 @@ class CollectorRun:
                 self.log(f"[SPX] ERROR: unsafe hostname/IP entry during platform check: {name}|{host}")
                 failed = True
                 continue
+            targets.append((name, host))
+        if failed:
+            return False, list(entries)
+
+        def query(target: tuple[str, str]) -> str:
+            _, host = target
             res = _run_cmd(
                 [
                     "ssh",
@@ -3224,7 +3288,16 @@ class CollectorRun:
                 ],
                 stdin=subprocess.DEVNULL,
             )
-            sys_type = "".join((res.stdout or "").split()) if res.returncode == 0 else ""
+            return "".join((res.stdout or "").split()) if res.returncode == 0 else ""
+
+        parallel = min(len(targets), _resolve_max_parallel(MAX_PARALLEL))
+        types = []
+        if parallel:
+            with ThreadPoolExecutor(max_workers=parallel) as pool:
+                types = list(pool.map(query, targets))
+        filtered: list[str] = []
+        skipped = 0
+        for (name, host), sys_type in zip(targets, types):
             if sys_type.upper() == "VX":
                 self.log(f"[SPX][SKIP] {name} ({host}): system-type=VX; sw-link.sh is not applicable")
                 skipped += 1
@@ -3234,10 +3307,8 @@ class CollectorRun:
                     f"[SPX][WARN] {name} ({host}): could not read system-type; keeping device in the sw-link.sh list"
                 )
             filtered.append(f"{name}|{host}")
-            kept += 1
-        if failed:
-            return False, list(entries)
-        self.log(f"[SPX] platform filter complete: eligible={kept}, skipped VX={skipped}")
+        self.log(f"[SPX] platform filter complete: eligible={len(filtered)}, skipped VX={skipped}, "
+                 f"parallel={parallel}, elapsed={time.monotonic() - started:.2f}s")
         return True, filtered
 
     # ── Domain 5 & 7: Parallel Trigger, `15s/10s` Retrieval & Archive ─────────
@@ -3304,6 +3375,7 @@ class CollectorRun:
         self.log(
             f"{label} waiting {first}s, then checking every {self.retrieve_poll}s for *.{ext} (at most {limit}s)"
         )
+        self.progress("wait")
         _sleep(first)
 
         checks = 0
@@ -3353,6 +3425,10 @@ class CollectorRun:
                             round_ready.add(entry)
 
             ready_set.update(round_ready)
+            for received in round_ready:
+                device = received.partition("|")[0].casefold()
+                self._received_devices.setdefault(device,set()).add(ext)
+            self.progress("collect")
             pending = [e for e in pending if e not in round_ready and valid_host_entry(
                 e.split("|")[0] or e.split("|")[1], e.split("|")[1] if len(e.split("|")) > 1 and e.split("|")[1] else e.split("|")[0]
             )]
@@ -3425,10 +3501,13 @@ class CollectorRun:
 
     def _compute_eth_subset_flag(self, env_scope: str, planned: Sequence[str]) -> bool:
         full_scope_skeys: set[str] = set()
-        if self.inventory_csv and os.path.isfile(self.inventory_csv):
+        inventory = self.inventory_csv
+        if (self.base / "project-files").is_dir():
+            inventory = str(self.base / "project-files/02-devices_config.csv")
+        if inventory and os.path.isfile(inventory):
             allowed = {"air"} if env_scope == "air" else {"eth", "eth_spx", "spx"}
             try:
-                with open(self.inventory_csv, encoding="utf-8-sig", newline="") as fh:
+                with open(inventory, encoding="utf-8-sig", newline="") as fh:
                     reader = csv.DictReader(fh)
                     if reader.fieldnames:
                         fmap = {c.strip().casefold(): c for c in reader.fieldnames if c}
@@ -3519,7 +3598,7 @@ class CollectorRun:
         return True
 
     def persist_eth_plan_snapshot(self, stamp_label: str, archive_file: str = "") -> bool:
-        status_link = self.base / "eth-status"
+        status_link = self.data_path("eth-status")
         if not status_link.is_dir():
             return True
         planned = list(self.planned_devices)
@@ -3630,7 +3709,7 @@ class CollectorRun:
         script_args: str = "",
     ) -> tuple[bool, Optional[Path], int]:
         """Shared deploy -> trigger -> retrieve pipeline for one switch info/link phase."""
-        directory = self.base / subdir / ts
+        directory = self.data_path(subdir) / ts
         directory.mkdir(parents=True, exist_ok=True)
         self.log(f"{log_pad} ── start ── {ts}")
 
@@ -4035,7 +4114,7 @@ class CollectorRun:
         return True
 
     def ufm_vip(self) -> tuple[int, str]:
-        global_path = self.base / "01-global.yaml"
+        global_path = self.data_path("01-global.yaml")
         if not global_path.is_file():
             return 2, ""
         try:
@@ -4130,7 +4209,7 @@ class CollectorRun:
     def ufm_info_start(self) -> bool:
         self.ufm_triggered = []
         self.ufm_info_dir = None
-        if not (self.base / "ufm-info").is_dir():
+        if not (self.data_path("ufm-info")).is_dir():
             self.log(
                 f"[UFM] ERROR: {self.base}/ufm-info 不存在：UFM 数据目录链接应由 setup 预先创建；本次不采集 UFM"
             )
@@ -4141,7 +4220,7 @@ class CollectorRun:
             return False
 
         ts = _now_utc().strftime("%Y%m%d-%H%M")
-        info_dir = self.base / "ufm-info" / ts
+        info_dir = self.data_path("ufm-info") / ts
         try:
             info_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -4450,7 +4529,7 @@ class CollectorRun:
         try:
             project = output.parent.parent.parent
             if (output == project / "99-output-monitor/infiniband/ufm-info"
-                    and (self.base / "ib.csv").resolve() == project / "02-devices_config.csv"):
+                    and self._ufm_project_inventory(project)):
                 rc, vip = self.ufm_vip()
                 if rc:
                     raise ValueError("cannot establish UFM VIP from 01-global.yaml")
@@ -4478,13 +4557,16 @@ class CollectorRun:
         state = {}
         for line in lines:
             key, _, value = line.partition("=")
+            if key == "scan_round" and re.fullmatch(r"[0-9]{1,20}", value):
+                state[key] = int(value)
             if key in {"failures", "since_probe", "last_rc", "last_duration", "last_timeout",
-                       "last_success_duration", "next_timeout"} and re.fullmatch(r"[0-9]{1,10}", value.strip()):
+                       "last_success_duration", "next_timeout", "success_seq"} and re.fullmatch(r"[0-9]{1,10}", value.strip()):
                 state[key] = int(value)
         return state
 
     def configure_ibdiag_timing(self) -> None:
         state = self.ufm_ibdiag_state()
+        self.ufm_success_seq = state.get("success_seq", 0)
         self.ufm_ibdiag_timeout = max(UFM_IBDIAG_MIN_TIMEOUT, min(UFM_IBDIAG_MAX_TIMEOUT,
                                                                   state.get("next_timeout", 0)))
         first = DEFAULT_UFM_IBDIAG_FIRST_WAIT
@@ -4500,9 +4582,24 @@ class CollectorRun:
     def ufm_ibdiag_record(self) -> None:
         if not self.ufm_ibdiag_state_path or self.ufm_ibdiag_outcome not in {"ok", "failed", "pending"}:
             return
+        state = self.ufm_ibdiag_state()
+        # A worker cycle can have multiple request IDs. An independent cron run
+        # has only its own run ID. Never group consecutive scans by wall clock.
+        identity = (self.context_data or {}).get("identity") or self.ufm_ibdiag_run_id
+        if identity:
+            raw = json.dumps(identity, sort_keys=True).encode("utf-8")
+            scan_round = int.from_bytes(hashlib.sha256(raw).digest()[:8], "big")
+            if state.get("scan_round") == scan_round:
+                self.log(f"[UFM-IBDIAG] duplicate or late result ignored: {self.ufm_ibdiag_run_id}")
+                return
+            state["scan_round"] = scan_round
+        if (self.ufm_ibdiag_kind == "ibdiagnet" and self.ufm_ibdiag_outcome == "pending"
+                and not self.ufm_ibdiag_done_file and self.ufm_success_seq is not None
+                and state.get("success_seq", 0) > self.ufm_success_seq):
+            self.log("[UFM-IBDIAG] successful scan during wait; ignoring late timeout")
+            return
         outcome = "failed" if self.ufm_ibdiag_outcome == "pending" else self.ufm_ibdiag_outcome
         self.ufm_ibdiag_outcome = outcome
-        state = self.ufm_ibdiag_state()
         failures, since = state.get("failures", 0), state.get("since_probe", 0)
         if self.ufm_ibdiag_kind == "iblinkinfo":
             since += 1
@@ -4510,6 +4607,7 @@ class CollectorRun:
             if failures >= UFM_IBDIAG_FAIL_LIMIT:
                 self.log("[UFM-IBDIAG] ibdiagnet 恢复成功：失败计数清零，之后仍采集 ibdiagnet")
             failures = 0
+            state["success_seq"] = state.get("success_seq", 0) + 1
             since = 0
         else:
             failures += 1
@@ -4566,10 +4664,10 @@ class CollectorRun:
         if self.ufm_partial_selection:
             self.ufm_ibdiag_skip("名单只含 HA 两台中的一台")
             return True
-        if not (self.base / "ufm-ibdiagnet").is_dir():
+        if not (self.data_path("ufm-ibdiagnet")).is_dir():
             self.ufm_ibdiag_error(f"{self.base}/ufm-ibdiagnet 不存在：数据目录链接应由 setup 预先创建")
             return False
-        self.ufm_ibdiag_state_path = str(self.base / "ufm-ibdiagnet/.ibdiagnet-state")
+        self.ufm_ibdiag_state_path = str(self.data_path("ufm-ibdiagnet") / ".ibdiagnet-state")
         ibdiag_sh = self.base / "ufm-ibdiagnet.sh"
         if not ibdiag_sh.is_file() or ibdiag_sh.stat().st_size <= 0:
             self.ufm_ibdiag_error(f"missing collector {ibdiag_sh}")
@@ -4728,7 +4826,7 @@ class CollectorRun:
         suffix_stem = suffix.rsplit(".", 1)[0]
 
         if _UFM_SHORT_NODE_RE.fullmatch(node_short) and rid_val == run_id_req:
-            done_target = self.base / "ufm-ibdiagnet" / f"{run_id_req}_{node_short}_{suffix_stem}.done"
+            done_target = self.data_path("ufm-ibdiagnet") / f"{run_id_req}_{node_short}_{suffix_stem}.done"
             done_part = Path(f"{done_target}.part")
             try:
                 done_part.write_text(done_text.rstrip("\n") + "\n", encoding="utf-8")
@@ -4744,6 +4842,12 @@ class CollectorRun:
             duration = _field("duration_sec")
             if re.fullmatch(r"[0-9]{1,6}", duration):
                 self.ufm_ibdiag_duration = int(duration)
+
+        if (rid_val == run_id_req and kind_val == self.ufm_ibdiag_kind
+                and res_val == "skipped" and reason_val == "scan_busy"):
+            self.ufm_ibdiag_outcome = "skipped"
+            self.ufm_ibdiag_skip(f"scan_busy (run-id {run_id_req})")
+            return True
 
         if res_val != "ok":
             msg = reason_val or f"{self.ufm_ibdiag_kind} 采集失败（exit {rc_val or '?'}）"
@@ -4773,7 +4877,7 @@ class CollectorRun:
             )
             return False
 
-        local_path = self.base / "ufm-ibdiagnet" / f"{run_id_req}_{node_short}_{suffix}"
+        local_path = self.data_path("ufm-ibdiagnet") / f"{run_id_req}_{node_short}_{suffix}"
         part_path = Path(f"{local_path}.part")
         remote_parent = remote.rsplit("/", 1)[0]
         scp_res = _run_cmd(
@@ -4820,7 +4924,7 @@ class CollectorRun:
         return True
 
     def ufm_run_record_write(self) -> bool:
-        ibdiag_dir = self.base / "ufm-ibdiagnet"
+        ibdiag_dir = self.data_path("ufm-ibdiagnet")
         if not ibdiag_dir.is_dir():
             return True
         record_id = self.ufm_ibdiag_run_id or (
@@ -4842,7 +4946,7 @@ class CollectorRun:
         receipt_id = None
         if analysis == "ok" and self.ufm_ibdiag_run_id and node_short:
             stem = f"{self.ufm_ibdiag_run_id}_{node_short}-{self.ufm_ibdiag_kind}-topology-validation"
-            reports_dir = self.base / "99-output-p2p"
+            reports_dir = self.data_path("99-output-p2p")
             report_id = _file_id(str(reports_dir / f"{stem}.xlsx"))
             receipt_id = _file_id(str(reports_dir / f"{stem}.receipt.json"))
             if report_id is None or receipt_id is None:
@@ -5055,7 +5159,7 @@ class CollectorRun:
         return 0 if rc == 0 else 1
 
     def _read_publish_every_cycles(self) -> tuple[int, Optional[Path]]:
-        candidates: list[Path] = [self.base / "01-global.yaml"]
+        candidates: list[Path] = [self.data_path("01-global.yaml")]
         pointer = self.http_root / "DAY0-Prepare/activate-project"
         if os.path.lexists(pointer):
             candidates.append(pointer / "01-global.yaml")
@@ -5249,7 +5353,7 @@ class CollectorRun:
             ):
                 candidates.append(mon_out / rel)
         for status_name in ("eth-status", "ib-status", "ufm-status", "nvsw-status", "nvl-status"):
-            link_cand = self.base / status_name
+            link_cand = self.data_path(status_name)
             if os.path.lexists(link_cand):
                 try:
                     resolved = link_cand.resolve(strict=True)
@@ -5802,7 +5906,7 @@ class CollectorRun:
         ufm_keys_rejected = False
         if self.ufm_hosts and self.category in {"all", "link", "ufm_slow"}:
             if self.category == "ufm_slow":
-                if not (self.base / "ufm-ibdiagnet").is_dir():
+                if not (self.data_path("ufm-ibdiagnet")).is_dir():
                     self.log(
                         f"[UFM-IBDIAG] ERROR: {self.base}/ufm-ibdiagnet 不存在："
                         "数据目录链接应由 setup 预先创建；本次不连接任何 UFM"
@@ -5812,7 +5916,7 @@ class CollectorRun:
                     ufm_active = True
                     self.ufm_planned = len(self.ufm_hosts)
                     self.ufm_candidates = list(self.ufm_hosts)
-            elif not (self.base / "ufm-info").is_dir() and not (self.base / "ufm-ibdiagnet").is_dir():
+            elif not (self.data_path("ufm-info")).is_dir() and not (self.data_path("ufm-ibdiagnet")).is_dir():
                 self.log(
                     f"[UFM] ERROR: {self.base}/ufm-info 与 ufm-ibdiagnet 都不存在："
                     "数据目录链接应由 setup 预先创建；本次不连接任何 UFM"
@@ -5903,6 +6007,7 @@ class CollectorRun:
 
         # Immediately freeze SSH device counts `(planned, succeeded, failed_count, failed_devices)` BEFORE any post-processing!
         frozen_payload, frozen_result_rc = self.freeze_device_collection_counts()
+        self.progress("parse")
         self.postprocess_status = "ok"
         self.postprocess_errors = []
         self.publication_status = "ok"
@@ -5926,7 +6031,8 @@ class CollectorRun:
                     self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
 
         if self.eth_archive:
-            eth_reports = self.base / "99-output-p2p"
+            self.progress("validate")
+            eth_reports = self.data_path("99-output-p2p")
             if not eth_reports.is_dir():
                 eth_reports = self.http_root / "tools/lldp-analyze-tool/99-output-p2p"
             post_env_flag = (
@@ -5966,7 +6072,7 @@ class CollectorRun:
                 if (
                     self.area == "ethernet"
                     and not activity_context
-                    and (self.base / "eth-status").is_dir()
+                    and (self.data_path("eth-status")).is_dir()
                     and eth_publish_allowed
                 ):
                     self.eth_post_dispatched_async = True
@@ -6026,7 +6132,7 @@ class CollectorRun:
                             sys.stderr.write(r.stderr)
                         return r.returncode
 
-                    if self.with_report_writer(self.base / "99-output-p2p", _run_ib_post) != 0:
+                    if self.with_report_writer(self.data_path("99-output-p2p"), _run_ib_post) != 0:
                         self.log("[IB-CLOSED-LOOP] ERROR: IB validation report failed; monitor.html is refreshed without it")
                         ufm_failed = True
                     else:
@@ -6063,6 +6169,7 @@ class CollectorRun:
                     self.postprocess_status = "failed"
                     self.postprocess_errors.append("NVLink post-collection handoff failed")
 
+            self.progress("refresh")
             if os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
                 self.log(f"[MONITOR-HTML] deferred scope={env_scope} (HTTP_TOPOLOGY_REFRESH_DEFER_HTML=1)")
             else:
@@ -6125,14 +6232,14 @@ class CollectorRun:
 
         # Domain 8: Retention cleanup & log rotation
         self.cleanup_data_dirs(
-            self.base / "eth-info",
-            self.base / "spx-link",
-            self.base / "ib-info",
-            self.base / "ib-link",
-            self.base / "nvsw-info",
-            self.base / "nvsw-link",
-            self.base / "ufm-info",
-            self.base / "ufm-ibdiagnet",
+            self.data_path("eth-info"),
+            self.data_path("spx-link"),
+            self.data_path("ib-info"),
+            self.data_path("ib-link"),
+            self.data_path("nvsw-info"),
+            self.data_path("nvsw-link"),
+            self.data_path("ufm-info"),
+            self.data_path("ufm-ibdiagnet"),
         )
         self.rotate_log(self.base / "cronjob.log")
         self.cleanup_shared_reports(self.http_root / "monitor/99-output-p2p")

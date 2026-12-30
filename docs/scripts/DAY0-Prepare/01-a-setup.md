@@ -13,6 +13,8 @@
   - 公共契约与基础库：`tools/project_contract.py`（维护 `SETUP_LINK_SPECS` 链接规格表、`ACTIVE_PROJECT_POINTER`、`PROJECT_FILES_LINK_DIRS` 与 `infra/logs` 同文件系统迁移锁）、`tools/devices_csv.py`（支持任意扩展列布局与列顺序感知解析）、`tools/device_identity.py`（主机名/MAC/SN 与 `04-device-aliases.csv` 校验）、`tools/p2p_project_rules.py`（P2P 工作簿选择规则）、`tools/operator_identity.py`（项目属主与 `sudo` 发起人身份核验）、`tools/deployment_lock.py`（全局部署互斥锁）、`tools/ztp_service_runtime.py`（切换前安全停止 Native `12-ztp-monitor.py`）以及 `tools/exec_trace.py`（脚本运行自证追踪）。
   - 反向复用关系：当以 `root` 代表普通操作员（方式 A）新建项目条目时，按需加载 `DAY0-Prepare/11-load.py` 的属主交接实现将新建条目归还给操作员 UID/GID。
 
+在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

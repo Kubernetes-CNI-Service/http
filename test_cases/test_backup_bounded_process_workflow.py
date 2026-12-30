@@ -81,7 +81,9 @@ PINS = {
     # 2026-12-23 v3.1.24 R22-C: re-pinned after mixed-sudo retry guard and strict UTF-8 startup.yaml integrity check;
     # 2026-12-25 v3.1.25 WT-25-1C/R28: re-pinned after RAM credential_version halt, empty-pw guard, and R25-28 identity projection;
     # the bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
-    SOURCE: "e65359ba09bbec223063cfc4914a62120864e56a7e5fbee26b1e3dd7b7dbd938",
+    # v3.1.27 R27-08/11/12/19: live progress, project paths, bounded diagnostics and operator key selection.
+    # Both bounded helper files and production trust pins are unchanged.
+    SOURCE: "b2c1f3c7974c35259783dccdced9de55b893b43bfb685c05ad20e4cfa2ba847e",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",

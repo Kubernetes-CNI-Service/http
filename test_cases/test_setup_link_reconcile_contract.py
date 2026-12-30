@@ -65,7 +65,7 @@ NEW_ROW_TEXTS = {
     "infiniband/monitor/ufm-status": "../../DAY0-Prepare/activate-project/99-output-monitor/infiniband/ufm-status",
     "nvlink/monitor/nvsw-status": "../../DAY0-Prepare/activate-project/99-output-monitor/nvlink/nvsw-status",
     "infiniband/bringup/99-output-bringup": "../../DAY0-Prepare/activate-project/99-output-bringup",
-    "infiniband/bringup/xdr-initial-setup/ib.csv": "../../ib.csv",
+    "infiniband/bringup/xdr-initial-setup/ib.csv": "../../../DAY0-Prepare/activate-project/ib.csv",
     "infiniband/bringup/xdr-initial-setup/p2p.xlsx": "../../p2p.xlsx",
 }
 # R-016 §3.4 "准备步骤负责建": the project directories behind the new prepared rows.
@@ -262,7 +262,7 @@ class ReconcileEngineTest(unittest.TestCase):
                 self.assertEqual(0, SETUP._LINK_ERRORS)
 
     def test_a_real_file_or_directory_is_reported_counted_kept_and_later_rows_still_run(self):
-        occupied_file = self.root / "infiniband/ib.csv"
+        occupied_file = self.root / "infiniband/02-devices_config.csv"
         occupied_file.parent.mkdir(parents=True)
         occupied_file.write_bytes(b"operator-owned file\n")
         occupied_directory = self.root / "nvlink/nvsw.csv"

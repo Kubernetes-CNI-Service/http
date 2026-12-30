@@ -148,6 +148,41 @@ class CrossNetAliasAndBcmAutoSyncTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.workdir = Path(self._tmp.name).resolve()
 
+    def test_device_status_precedes_background_validation(self):
+        post = _load_module("v27_eth_deferred", ETH_POST_COLLECT_PATH)
+        project = self.workdir / "DAY0-Prepare/fixture"
+        out = project / "99-output-p2p"
+        status = project / "99-output-monitor/ethernet/eth-status"
+        out.mkdir(parents=True)
+        status.mkdir(parents=True)
+        archive = self.workdir / "20261230-1241-prod.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            content = _make_eth_switch_info("leaf001", [])
+            member = tarfile.TarInfo("leaf001.info")
+            member.size = len(content)
+            tf.addfile(member, io.BytesIO(content))
+        events = []
+        def write_status(*_a, **_kw):
+            events.append("status")
+            (status / "eth-device-status.json").write_text(json.dumps({"source":{"archive":archive.name}}))
+            return {"name":"eth-switch-status.json"}
+        def enqueue(_status_dir, item, **_kw):
+            events.append("enqueue")
+            self.assertTrue(item["device_status_published"])
+            return 0
+        with (
+            mock.patch.dict(os.environ, HTTP_ZTP_ETH_HANDOFF="background", HTTP_TOPOLOGY_REFRESH_DEFER_HTML="1"),
+            mock.patch.object(post, "_run_optional_switch_status", side_effect=write_status),
+            mock.patch.object(post, "submit_or_coalesce_round", side_effect=enqueue),
+            mock.patch.object(post, "run_command", return_value=subprocess.CompletedProcess([],0,"","")) as run,
+        ):
+            self.assertEqual(0, post.main(["--archive",str(archive),"--project-dir",str(project),"--scope","prod"]))
+            self.assertEqual(["status","enqueue"],events)
+            self.assertEqual(0,post._refresh_html("prod", no_p2p_convert=True))
+            run.assert_not_called()
+            self.assertEqual(0,post._refresh_html("prod", no_p2p_convert=True, background_report="new.xlsx"))
+            run.assert_called_once()
+
     def test_default_port_mapping_has_p1_p2_for_gb300_and_gigabyte(self) -> None:
         analyzer = _load_module("wt24_lldp_pm", LLDP_ANALYZER_PATH)
         rules = analyzer.load_port_mapping_rules(PORT_MAP_TEMPLATE_PATH)
@@ -994,6 +1029,24 @@ class TopologyRefreshProgressAndSudoFallbackTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.workdir = Path(self._tmp.name).resolve()
         self.topo_mod = _load_module("wt24_topo_refresh", TOPOLOGY_REFRESH_PATH)
+
+    def test_classified_project_can_refresh_without_legacy_csv_links(self):
+        from monitor.tools import domain_bundle_store
+        from tools import inventory_subset
+        repo, proj = self._build_minimal_refresh_tree()
+        inventory_subset.refresh_classifications(proj / "02-devices_config.csv")
+        cfg=domain_bundle_store.monitor_project_paths(repo / "monitor")
+        self.assertEqual(proj / "eth.csv",cfg["ETH_LOG"])
+        self.assertEqual(proj / "nvsw.csv",cfg["NV_LOG"])
+        self.assertEqual(proj / "ib.csv",cfg["IB_LOG"])
+        self.assertEqual(proj / "99-output-monitor/infiniband/ufm-info",cfg["UFM_INFO_DIR"])
+        (repo/"monitor/99-output-p2p").unlink()
+        self.assertEqual(proj/"99-output-p2p",domain_bundle_store.monitor_project_paths(repo/"monitor")["P2P_OUTPUT_DIR"])
+        self.assertEqual((proj/"eth.csv",proj/"ib.csv",proj/"nvsw.csv"),
+                         self.topo_mod._project_monitor_inventories(proj))
+        (proj/"ib.csv").write_text("hostname,type\nwrong,ib\n")
+        with self.assertRaises(ValueError):
+            self.topo_mod._project_monitor_inventories(proj)
 
     def _build_minimal_refresh_tree(self) -> tuple[Path, Path]:
         repo = self.workdir / "repo"

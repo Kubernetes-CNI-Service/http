@@ -4,7 +4,7 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`monitor/collector-cron.py` 是 `v3.1.22` / `v3.1.23` 三网监控体系的**统一采集、身份核验、归档保留与后处理总编排器**。它完整收编了 Ethernet（`ETH` + `SPX` + `AIR`）、InfiniBand（`IB` + `IBL` + `UFM` 全量观测）与 NVLink（`NV` + `NVL`）三大网络的全部采集状态机。
+`monitor/collector-cron.py` 是三网监控体系的**统一采集、身份核验、归档保留与后处理总编排器**。它完整收编了 Ethernet（`ETH` + `SPX` + `AIR`）、InfiniBand（`IB` + `IBL` + `UFM` 全量观测）与 NVLink（`NV` + `NVL`）三大网络的全部采集状态机。
 
 - **上游调用方**：
   - **常驻守护进程 `monitor/switch-collection-worker.py`**：通过 `--worker-context-fd` 与 `--preheld-lock-fd` 驱动周期性或 Web 即时请求采集；
@@ -53,12 +53,51 @@
 - **公开命令行参数**：
   - `--network ethernet|infiniband|nvlink`：显式指定采集网络（经各目录 `cron.sh` 调用时由 `--entry-path` 自动推导）；
   - `--scope prod|air|auto`、`--prod`、`--air`：目标环境范围；
+  - `--category all|device|link|ufm_slow` 选择本轮任务。默认 `all`，Auto 分别使用 `device` 和 `link`，UFM 独立扫描用 `ufm_slow`。
   - `--device-type <TYPE>`：收窄设备子类型（如在 `infiniband` 通道仅采 `ib` 或 `server_ufm`）；
   - `--devices <EXPR>`：主机名选择器局部快速重采（如 `nvl-sw-01,nvl-sw-02`）；
   - `--wait-lock`：遇 `cron.lock` 忙碌时等待而非立即退出；
   - `--credentials-fd <FD>`：从已打开文件描述符单次读取 JSON 凭据并立即关闭。
-- **输入源**：`<project>/{01-global.yaml,02-devices_config.csv,ib.csv,04-device-aliases.csv,04-host-interfaces.csv}`、`99-output-p2p/` 拓扑基准及各网络采集探针脚本。
+- **输入源**：`<project>/{01-global.yaml,02-devices_config.csv,eth.csv,ib.csv,nvsw.csv,04-device-aliases.csv,04-host-interfaces.csv}`、`99-output-p2p/` 拓扑基准及各网络采集探针脚本。
 - **输出产物**：`<project>/99-output-monitor/{ethernet,infiniband,nvlink}/` 下的 `*-info/*.tar.gz`、`*-link/*.{tar.gz,csv}`、`ufm-ibdiagnet/*`、`*-status/*` 及更新后的 `/monitor/monitor.html`。
+
+### v3.1.27 清单和输出选择
+
+`11-load.py` 用项目总表 `02-devices_config.csv` 生成三张分类表。管理员直接改动总表后，在仓库根执行以下命令刷新当前活动项目。自动更新总表的维护流程会同步刷新分类表。
+
+```bash
+python3 -B DAY0-Prepare/devices-classify.py
+```
+
+| 任务目录 | 分类表 | 实际目标 | 默认输出 |
+| --- | --- | --- | --- |
+| `ethernet/monitor` | `eth.csv` | Device 选 ETH 和 SPX，Link 选 SPX，AIR 遵循发布范围 | `project-files/99-output-monitor/ethernet/` |
+| `infiniband/monitor` | `ib.csv` | IB 交换机。UFM 任务单列 | `project-files/99-output-monitor/infiniband/` |
+| `nvlink/monitor` | `nvsw.csv` | NVSwitch | `project-files/99-output-monitor/nvlink/` |
+
+各入口逐项选择文件与输出目录。优先采用本级已有的独立普通文件和实际输出目录，缺项再走 `project-files/`。原有受管链接按项目入口处理。子集清单须通过当前项目总表与发布范围校验。错误、空表、越界或异项目应先修正，避免误采全网。升级目录的局部清单不影响三网监控。只在项目内维护总表，测试小范围采集优先用 `--devices`。
+
+`eth_jump` 只供初始化使用。交换机采集继续直连，UFM 和跳板均不计入交换机数量。有效 UFM 归档在确认所属项目后，可把接口信息合并到项目 `04-host-interfaces.csv`。该动作不改设备总表。
+
+### v3.1.27 手动和 Auto 运行观察
+
+在 Switch Status 的进度区展开当前任务，查看触发方式、类别、状态、开始时间、各网计划、成功、失败、剩余、当前阶段、耗时和更新时间。查看日志时使用页面显示的部署服务器实际路径。以下命令适用于默认入口。
+
+```bash
+cd /srv/http-ztp
+sudo tail -n 30 -F ethernet/monitor/cronjob.log infiniband/monitor/cronjob.log nvlink/monitor/cronjob.log
+```
+
+单次 Backup 和 Auto Config 共用下面的实时日志。已发布批次保持其内部 `backup.log`、`diff.log` 以及独立的清理策略。
+
+```bash
+cd /srv/http-ztp
+sudo tail -n 30 -F monitor/status/yaml-backup.log
+```
+
+计划阶段退出码为 0 仅表示已生成目标。登录通过、文件暂存都不能证明本轮完成。剩余等于计划减去成功和失败，同一台设备只计一次。以最终 `[HTTP_ZTP_TASK_RESULT]` 回执和发布结果为准。启动即失败时先看页面原因，再查 `monitor/status/switch-collection.log`。
+
+手动全量采集由 IB 分支发起一轮 UFM 扫描。Auto Link 可独立调度 UFM。扫描忙碌跳过不会新增连续失败次数。ETH 验证归档和计划后先更新设备状态，后台核线成功且有新报告时再刷新页面。核对设备时看 Collection，核对布线时看相应验证报告的时间。
 
 ## 6. 安全边界、幂等性与排障要点
 

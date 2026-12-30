@@ -564,6 +564,70 @@ class YamlCollectV3124Tests(unittest.TestCase):
         (repo / "ztp/backup/yaml-backup").symlink_to(out_backup, target_is_directory=True)
         return repo / "ztp/backup/yaml-collect.py", proj
 
+    def test_backup_current_then_active_project(self):
+        local, project = self.base / 'backup', self.base / 'project'
+        local.mkdir()
+        project.mkdir()
+        (local/'project-files').symlink_to(project)
+        name = '02-devices_config.csv'
+        (project/name).touch()
+        self.assertEqual(Path(self.backup._inventory_paths(local, 'prod')[0]).resolve(),project/name)
+        self.assertEqual(Path(self.backup._backup_root(local)).resolve(),project/'99-output-backup')
+        (local/name).touch()
+        (local/'yaml-backup').mkdir()
+        self.assertEqual(Path(self.backup._inventory_paths(local, 'prod')[0]),local/name)
+        self.assertEqual(Path(self.backup._backup_root(local)),local/'yaml-backup')
+
+    def test_operator_key_is_shared_by_login_and_reads(self):
+        from types import SimpleNamespace
+        worker = _load_module("v27_yaml_worker", ROOT / "monitor/switch-collection-worker.py")
+        home = self.base / "operator"
+        keys = home / ".ssh"
+        keys.mkdir(parents=True, mode=0o700)
+        ed, rsa = keys / "id_ed25519", keys / "id_rsa"
+        for path in (ed, rsa):
+            path.write_text("sentinel")
+            path.chmod(0o600)
+        env = worker._apply_operator_ssh_env({"HTTP_ZTP_ROOT_PARENT": "1"}, SimpleNamespace(home=str(home)))
+        backup = self.backup
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(backup.os, "geteuid", return_value=0),
+            mock.patch.object(backup, "_ssh_binary", return_value="/usr/bin/ssh"),
+            mock.patch.object(backup, "_run_bounded_process") as run,
+        ):
+            for command in ("true", "sudo -n cat /etc/nvue.d/startup.yaml"):
+                backup._run_ssh("cumulus", "192.0.2.1", command, 10, backup._KEY_AUTH_OPTS)
+                argv = run.call_args.args[0]
+                self.assertEqual([str(ed), str(rsa)], [argv[i+1] for i, x in enumerate(argv) if x == "-i"])
+                self.assertIn("IdentitiesOnly=yes", argv)
+                self.assertNotIn("sentinel", str(argv))
+            ed.unlink()
+            ed.symlink_to(rsa)
+            backup._run_ssh("admin", "192.0.2.2", "true", 10, backup._KEY_AUTH_OPTS)
+            self.assertNotIn(str(ed), run.call_args.args[0])
+            self.assertIn(str(rsa), run.call_args.args[0])
+            backup._run_ssh("admin", "192.0.2.2", "true", 10, backup._PASSWORD_AUTH_BASE_OPTS)
+            self.assertNotIn("-i", run.call_args.args[0])
+            os.environ.pop("HTTP_ZTP_ROOT_PARENT")
+            backup._run_ssh("admin", "192.0.2.2", "true", 10, backup._KEY_AUTH_OPTS)
+            self.assertNotIn("-i", run.call_args.args[0])
+
+    def test_bounded_source_diagnostics_without_relaxation(self):
+        collector, _ = self._stage_collector_tree()
+        src = collector.parent.parent / "tools/_bounded_process.py"
+        with mock.patch.object(self.backup, "__file__", str(collector)):
+            for mode, reason in ((0o666, "permissions"), (0o644, "digest")):
+                src.chmod(mode)
+                if reason == "digest":
+                    src.write_bytes(src.read_bytes()+b" ")
+                with self.assertRaises(ValueError) as failure:
+                    self.backup._read_bounded_source(src.name)
+                self.assertIn(str(src), str(failure.exception))
+                self.assertIn(f"owner={src.stat().st_uid}", str(failure.exception))
+                self.assertIn(f"euid={os.geteuid()}", str(failure.exception))
+                self.assertIn(reason, str(failure.exception))
+
     def test_large_startup_yaml_over_100kib_succeeds_while_small_cmd_stays_bounded(self) -> None:
         self.assertEqual(64 * 1024, self.backup.MAX_SSH_OUTPUT_BYTES)
         self.assertEqual(64 * 1024 * 1024, getattr(self.backup, "MAX_YAML_OUTPUT_BYTES", None))

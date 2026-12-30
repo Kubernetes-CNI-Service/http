@@ -963,10 +963,8 @@ def _compare_nvl_subset(subset_path: Path, master_path: Path) -> list:
     sub_rows = {r.hostname.casefold(): r for r in devices_csv.read_columns(subset_path, columns=cols, types=("nvl",))}
     mas_rows = {r.hostname.casefold(): r for r in devices_csv.read_columns(master_path, columns=cols, types=("nvl",))}
     diffs = []
-    for key in sorted(set(sub_rows) | set(mas_rows)):
-        if key not in sub_rows:
-            diffs.append(SimpleNamespace(hostname=mas_rows[key].hostname, column="row", subset_value="MISSING", master_value="PRESENT", kind="missing_in_subset"))
-        elif key not in mas_rows:
+    for key in sorted(sub_rows):
+        if key not in mas_rows:
             diffs.append(SimpleNamespace(hostname=sub_rows[key].hostname, column="row", subset_value="PRESENT", master_value="MISSING", kind="extra_in_subset"))
         else:
             sr, mr = sub_rows[key], mas_rows[key]
@@ -1141,10 +1139,24 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         pass
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ") + "_upgrade_" + secrets.token_hex(16)
     subset_name = "nvsw.csv" if family == "nvl" else "ib.csv"
+    from tools.inventory_subset import validate_local, output_path
+    local = Path.cwd() / subset_name
+    use_local = (not args.ib_csv and local.exists() and not local.is_symlink()
+                 and local.parent.resolve() != project.resolve())
     csv_path = args.ib_csv or (str(project / subset_name) if (project / subset_name).exists() else None)
+    if use_local:
+        try:
+            validate_local(local, project)
+        except (ValueError, OSError, csv.Error) as exc:
+            print(f"ERROR: {exc}", file=out)
+            return EXIT_BAD_INPUT
     try:
         paths = plan_input_paths(str(ENTRY), cwd=os.getcwd(), run_id=run_id, project=args.project,
                                  csv_path=csv_path, global_path=args.global_path, family=family)
+        if use_local:
+            paths = replace(paths, csv_path=str(local))
+        logs = output_path(Path.cwd(), project, "xdr-upgrade-logs", "99-output-ib_nvl/bringup/xdr-upgrade-logs")
+        paths = replace(paths, output_path=str(logs / run_id))
     except ValueError as error:
         reason = ("explicit project input cannot silently use foreign source" if
                   str(error) == "explicit project input cannot silently use foreign source" else "invalid input path")
@@ -1329,7 +1341,7 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         else:
             setup = dist._p2p_module()
             try:
-                groups, notes = dist.oob_groups(p2p, names, module=setup)
+                groups, notes = dist.oob_groups(p2p, names, module=setup, project=project)
             except (setup.SetupError, setup.ET.ParseError, csv.Error, setup.zipfile.BadZipFile):
                 print(f"ERROR: invalid P2P input: {p2p}", file=out)
                 return EXIT_BAD_INPUT

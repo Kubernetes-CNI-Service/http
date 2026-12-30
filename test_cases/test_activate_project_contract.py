@@ -342,7 +342,7 @@ class ActivationStepsTests(unittest.TestCase):
     def test_reconcile_error_exits_1_after_switching(self):
         box = self.sandbox()
         self.activated(box, PROJECT)
-        blocked = box.root / "ethernet/eth.csv"
+        blocked = box.root / "ethernet/02-devices_config.csv"
         blocked.unlink()
         blocked.write_text("operator file\n", encoding="utf-8")
         code, output = self.activate(box, OTHER)
@@ -350,7 +350,7 @@ class ActivationStepsTests(unittest.TestCase):
         self.assertEqual(OTHER, box.pointer())
         self.assertFalse(blocked.is_symlink())
         self.assertEqual("operator file\n", blocked.read_text(encoding="utf-8"))
-        self.assertIn("ethernet/eth.csv", output)
+        self.assertIn("ethernet/02-devices_config.csv", output)
 
     def test_switch_replaces_a_temporary_link_over_the_pointer_and_fsyncs_day0(self):
         box = self.sandbox()
@@ -1117,7 +1117,7 @@ class WP4StatusTests(unittest.TestCase):
         self.assert_problem(path, "指向别处")
 
     def test_real_file_in_a_link_position_is_an_error_and_is_kept(self):
-        path = "ethernet/eth.csv"
+        path = "ethernet/02-devices_config.csv"
         link = self.root / path
         link.unlink()
         link.write_bytes(b"operator file\n")
@@ -1272,7 +1272,7 @@ class WP4CheckTemplateTests(unittest.TestCase):
     def required_names(self) -> set[str]:
         return {row.target for row in wp4_table().SETUP_LINK_SPECS
                 if row.base == "project" and row.role == "required"
-                and row.target != "p2p.xlsx"}
+                and row.target not in {"p2p.xlsx", "eth.csv", "nvsw.csv"}}
 
     def test_the_real_template_passes_and_nothing_changes(self):
         # R-013 acceptance (WP-8): --check-template on the repository's template returns 0.

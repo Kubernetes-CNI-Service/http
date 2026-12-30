@@ -199,7 +199,8 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
         devices = (sandbox.project / "02-devices_config.csv").resolve(strict=True)
         for relative in DEVICES_TREE_PATHS:
             with self.subTest(devices_link=relative):
-                self.assertEqual(devices, (sandbox.http / relative).resolve(strict=True))
+                expected = sandbox.project / Path(relative).name
+                self.assertEqual(expected.resolve(), (sandbox.http / relative).resolve(strict=True))
 
     def package(self, sandbox: IbInventorySandbox) -> Path:
         archive = sandbox.base / "upload.tar.gz"
@@ -278,10 +279,10 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
             setup = sandbox.setup()
             self.assertEqual(0, setup.returncode, setup.stdout)
             link = sandbox.project / "ib.csv"
-            # 项目里没有 ib.csv 时，模板补齐复制默认链接（模板链接按原文复制，WP-2）。
-            self.assertTrue(link.is_symlink())
-            self.assertEqual("02-devices_config.csv", os.readlink(link))
-            self.assert_ib_inventory_flow(sandbox, sandbox.devices)
+            self.assertFalse(link.is_symlink())
+            expected = b"".join(row for i,row in enumerate(sandbox.devices.splitlines(keepends=True))
+                                if not i or b",ib," in row or b",eth_jump," in row or b",server_ufm," in row)
+            self.assert_ib_inventory_flow(sandbox, expected)
             load = sandbox.load_dry_run()
             self.assertEqual(0, load.returncode, load.stdout)
             page = sandbox.reader("monitor/generate-monitor-html.py", "page")
@@ -291,14 +292,9 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
             self.assertEqual(["EXAMPLE-IB-Leaf01", "EXAMPLE-IB-Leaf02"],
                              [device["hostname"] for device in aligned])
             archive = self.package(sandbox)
-            self.assert_packaged_regular(archive, sandbox.devices)
-            self.assertEqual(
-                {"name": "ib.csv", "link": "02-devices_config.csv",
-                 "real_path": os.fspath((sandbox.project / "02-devices_config.csv").resolve()),
-                 "sha256": LINK_INPUTS.sha256_bytes(sandbox.devices)},
-                archive_receipt_entries(archive).get("ib.csv"),
-            )
-            self.assert_download_and_import_roundtrip(sandbox, sandbox.devices, expect_materialized=False)
+            self.assert_packaged_regular(archive, expected)
+            self.assertNotIn("ib.csv", archive_receipt_entries(archive))
+            self.assert_download_and_import_roundtrip(sandbox, expected, expect_materialized=True)
 
         with self.subTest(form="ib.csv -> outside file, materialized in download + import"):
             sandbox = self.sandbox()
@@ -356,7 +352,7 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
             dl_names = {n.removeprefix("./") for n in LINK_INPUTS.archive_members(dl_archive)}
             self.assertNotIn(f"DAY0-Prepare/{PROJECT}/ib.csv", dl_names)
             imported = sandbox.import_download_into(dl_archive, target_name="imported-absent")
-            self.assertFalse(os.path.lexists(imported / "ib.csv"))
+            self.assertTrue((imported / "ib.csv").is_file())
 
     def test_r22_refuses_an_ib_csv_changed_after_it_was_bound(self):
         def changed_before_publication(sandbox, path):

@@ -143,7 +143,7 @@ NEW_ROWS = {
     # BU0.5, O3 default ①.
     "infiniband/bringup/99-output-bringup": ("project", "99-output-bringup", "prepared"),
     # O2 default: setup builds initial-setup's two inputs beside it.
-    "infiniband/bringup/xdr-initial-setup/ib.csv": ("repository", "infiniband/ib.csv", "required"),
+    "infiniband/bringup/xdr-initial-setup/ib.csv": ("project", "ib.csv", "required"),
     "infiniband/bringup/xdr-initial-setup/p2p.xlsx": ("repository", "infiniband/p2p.xlsx", "required"),
     # D67-O10 B: setup-owned alias, never a third publisher pointer.
     "infiniband/bringup/xdr-initial-setup/latest_yaml": ("repository", "ztp/config/nvos/latest_yaml", "optional"),
@@ -170,17 +170,20 @@ REMOVED_ROWS = {
 }
 # R-016 §10.2 decision E (owner 2026-11-04「按照默认处理」; 详细工作指导 WP-12, AP-c): the IB inventory stands on
 # the project's own ib.csv; appendix A measured it on 02 before AP-c.  Its repository aliases follow it.
-AP_C_ROWS = {"infiniband/ib.csv": ("project", "ib.csv")}
+AP_C_ROWS = {path: ("project", Path(path).name) for path in (
+    "infiniband/ib.csv", "infiniband/monitor/ib.csv", "ethernet/eth.csv", "ethernet/monitor/eth.csv",
+    "nvlink/nvsw.csv", "nvlink/monitor/nvsw.csv", "infiniband/bringup/xdr-upgrade/ib.csv",
+    "infiniband/bringup/ufm-setup-upgrade/ib.csv")}
 # Link texts the guide writes out for the new repository aliases.
 NEW_ALIAS_TEXTS = {
     "ethernet/monitor/01-global.yaml": "../01-global.yaml",
     "nvlink/monitor/01-global.yaml": "../01-global.yaml",
-    "infiniband/bringup/xdr-initial-setup/ib.csv": "../../ib.csv",
+    "infiniband/bringup/xdr-initial-setup/ib.csv": "../../../DAY0-Prepare/activate-project/ib.csv",
     "infiniband/bringup/xdr-initial-setup/p2p.xlsx": "../../p2p.xlsx",
     "infiniband/bringup/xdr-initial-setup/latest_yaml": "../../../ztp/config/nvos/latest_yaml",
 }
 # R-016 §3.4.
-REQUIRED_INPUTS = {"01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv", "ib.csv", "p2p.xlsx"}
+REQUIRED_INPUTS = {"01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv", "ib.csv", "eth.csv", "nvsw.csv", "p2p.xlsx"}
 OPTIONAL_TARGETS = {
     "99-output-p2p/p2p-air.json", "04-device-aliases.csv",
     # "ndr-upgrade-logs 这类只有某些项目用的": the bringup tool logs.
@@ -319,9 +322,9 @@ class LinkSpecificationTableTest(unittest.TestCase):
                     expected = os.path.relpath(row.target, os.path.dirname(path))
                 self.assertEqual(expected, canonical[path])
         # R-016 §2 layout examples, written out.
-        self.assertEqual("../DAY0-Prepare/activate-project/02-devices_config.csv", canonical["ethernet/eth.csv"])
+        self.assertEqual("../DAY0-Prepare/activate-project/eth.csv", canonical["ethernet/eth.csv"])
         self.assertEqual("../DAY0-Prepare/activate-project/99-output-ztp", canonical["ztp/status"])
-        self.assertEqual("../ib.csv", canonical["infiniband/monitor/ib.csv"])
+        self.assertEqual("../../DAY0-Prepare/activate-project/ib.csv", canonical["infiniband/monitor/ib.csv"])
         self.assertEqual("../../../DAY0-Prepare/activate-project/laptop.pub",
                          CONTRACT.pointer_link_target("ztp/config/publickey/laptop.pub", "laptop.pub"))
         for path, text in NEW_ALIAS_TEXTS.items():

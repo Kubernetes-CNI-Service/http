@@ -46,7 +46,7 @@
 ## 4. 核心逻辑与端到端执行流程
 
 1. **阶段 1 — 参数解析与活动身份快照**：解析 `--scope all|prod|air`（或 `--prod`/`--air`）与 `--no-p2p-convert`，读取当前活动项目配置与 `active-identity.json` 的 `(project, scope, activation_epoch)`。
-2. **阶段 2 — 可选拓扑图更新与 L1/L2 受验证缓存加载**：未传 `--no-p2p-convert` 时按需调用 `dot_to_html.py` 更新交互拓扑 HTML；按受验证归档 `content_sha256` + 别名/主机接口/阈值全血统摘要命中或增量重算各监控域。
+2. **阶段 2 — 可选拓扑图更新与 L1/L2 受验证缓存加载**：`--no-p2p-convert` 控制源工作簿到 DOT 的转换。已有 DOT 或绘图模板变化时按需更新交互拓扑 HTML 和 SVG；按受验证归档 `content_sha256` + 别名/主机接口/阈值全血统摘要命中或增量重算各监控域。
 3. **阶段 3 — 锁外构建 `MDB1` 纯数据分块与 Base64 片段**：对 9 个域执行规范化序列化、`deflate-raw` 压缩、CRC32/SHA-256 校验与 HTML 内嵌片段预拼装，校验候选 `monitor.html <= 8,388,608 B` 且 `summary.json <= 8,192 B`。
 4. **阶段 4 — 持 `.summary-publish.lock` 身份复核、混合域收敛与双文件原子发布**：核对 `active-identity.json` 未变（若并发发布推进了更新依赖序号则锁外重算不倒退 `ui_version/config_warnings`），经 `.publish-journal.json` 原子发布 `monitor/data/<dom>-<sha16>.bin`、`monitor/data/summary.json` 与 `monitor/monitor.html`，安全回收 `<= N-2` 旧分块后释放锁。
 
@@ -57,6 +57,25 @@
   - `--no-p2p-convert`：跳过源 `p2p.xlsx` 到 DOT 的重转换检查，直接消费现有 `99-output-p2p/` 产物极速渲染（由 `collector-cron.py` 与 `topology_refresh.py` 标准传入）。
 - **输入源**：`monitor/{ethernet,infiniband,nvlink}/` 采集归档与状态文件、`monitor/99-output-p2p/`、`monitor/ztp-status/`、`99-output-bringup/device-state.json`、`01-global.yaml`、`02-devices_config.csv`、`04-device-aliases.csv`、`04-host-interfaces.csv`。
 - **输出产物**：`<HTTP_ROOT>/monitor/monitor.html`（`<= 8 MiB`）、`<HTTP_ROOT>/monitor/data/summary.json`（`<= 8 KiB`）、`<HTTP_ROOT>/monitor/data/<dom>-<sha16>.bin`、`<project>/99-output-p2p/` 交互拓扑图 HTML 及 `monitor/generate-monitor.log`。
+
+### v3.1.27 Switch Status 控制
+
+常驻表按 **Cronjob / Status / Last-Run** 显示 Device、Link、Backup。Backup 对应 Auto Config。Last-Run 只使用该类别有来源记录的 Auto 实际开始时间，并按页面时区显示。尚未启动及升级前来源不明的时间显示 `—`。手动任务不改 Auto 起点。
+
+| 操作 | 结果 |
+| --- | --- |
+| Auto 勾选 Device 或 Link，填写周期并 Apply | 该类别进入 Scheduled 或 Running。任一类别已启用或仍有在途轮次，Collect Now 置灰 |
+| Auto 勾选 Backup 并 Apply | Backup Config 单次按钮置灰。采集按钮仍按 Device 与 Link 独立判断 |
+| 手动任务执行中再 Apply 相应类别 | Auto 显示 Scheduled，等待手动结束后启动首轮。等待时不写入新的 Last-Run |
+| 选择类别并 Stop | 取消相应的待启动轮次。若仍有在途任务，结束后解除相应限制，既有冷却时间继续生效 |
+
+等待首次取得调度状态时单次按钮暂时不可用。Auto 设置仍可打开。Scheduled 表示下一次计划已安排，上一次是否成功请在任务进度区查看。具体命令见[采集和备份实时日志](collector-cron.md)。
+
+### v3.1.27 图形与刷新
+
+生成服务器需要 Node.js。Ethernet Diagram 以项目 DOT 与绘图模板生成默认布局和端口标签，按需加载 `99-output-p2p/ethernet-lldpq.html`，同目录保存 `ethernet-lldpq.svg`。有 AIR 图时入口为 `topology-air.html`。原始图名仍显示在页面，带空格的工作簿无需重命名。拓扑和模板未变时复用已有图。浏览器已保存的个人布局优先，重置后可重新使用默认布局。项目目录及原始日志不会通过这些图形入口公开。
+
+页面局部更新只在采用相应数据后更新时间。Generated 为本次页面发布时间，Switch Status 摘要取设备采集时间，每行 Collection 则反映该设备的实际状态。只更新 Link 时设备采集时间可保持不变。ETH 新一轮状态先发布，核线结果在后台完成后再发布。规划不可用时未使用端口标为 `Unused (Unknown)`。
 
 ## 6. 安全边界、幂等性与排障要点
 

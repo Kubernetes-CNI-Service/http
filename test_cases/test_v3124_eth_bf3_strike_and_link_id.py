@@ -1728,7 +1728,7 @@ class P2pHotConversionAndDoctorZtpDisabledTests(unittest.TestCase):
             self.assertEqual(200003, saved["next_seq"]["ib"])
             self.assertEqual(100001, saved["next_seq"]["eth"])
 
-        # 3) Standard DAY0-Prepare/template/intra-rack.xlsx contains all 4 OEM templates and zero customer names
+        # 3) The shared workbook contains generic OEM mappings only.
         tpl_wb = openpyxl.load_workbook(ROOT / "DAY0-Prepare/template/intra-rack.xlsx", data_only=True)
         self.assertEqual(["Summary", "OEM_Rules", "Rack_Templates", "Rack_Instances"], tpl_wb.sheetnames)
         rt_rows = list(tpl_wb["Rack_Templates"].iter_rows(min_row=2, values_only=True))
@@ -1742,9 +1742,24 @@ class P2pHotConversionAndDoctorZtpDisabledTests(unittest.TestCase):
                 "Dell_GB300_NVL72": 62,
                 "Foxconn_GB300_NVL72": 72,
                 "Supermicro_B300_HGX_9Node": 33,
+                "HPE_VR_NVL72": 64,
             },
             counts,
         )
+        # HPE's updated wiring sheet includes the port 50 ISL once per rack.
+        hpe = [r for r in rt_rows if r[0] == "HPE_VR_NVL72"]
+        self.assertIn(("HPE_VR_NVL72", "vr", 18, 2, 9, "no", "no"), list(tpl_wb["OEM_Rules"].values))
+        expected = {("{TOR_A}", "swp50", "{TOR_B}", "swp50")}
+        for i in range(1, 19):
+            tray = f"{{TRAY_{i:02d}}}"
+            expected.add(("{TOR_A}", f"swp{i + 12}", tray, "BF4-BMC"))
+            expected.add(("{TOR_A}", f"swp{49 - i}", tray, "BMC/OS NIC"))
+        for i in range(1, 10):
+            nvsw = f"{{NVSW_{i:02d}}}"
+            expected.add(("{TOR_A}", f"swp{i}", nvsw, "COMe-2"))
+            expected.add(("{TOR_B}", f"swp{i}", nvsw, "COMe-1"))
+            expected.add(("{TOR_B}", f"swp{12 + i}", nvsw, "BMC"))
+        self.assertEqual(expected, {(r[1], r[2], r[4], r[5]) for r in hpe})
         tpl_wb.close()
 
     def test_codex_r22_intra_rack_slot_preservation_missing_sw02_duplicate_slot_and_partial_external_psu(self) -> None:

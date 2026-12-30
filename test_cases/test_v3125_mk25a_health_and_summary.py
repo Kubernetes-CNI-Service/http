@@ -1290,11 +1290,25 @@ class AutoScheduleContractAndLoadExemptionTests(unittest.TestCase):
         win2 = asc.select_next_due_category(after_dev, now_mono=600.0)
         self.assertEqual("config", win2)
 
-        # Partial manual Collect Now overlap: only link in flight -> reuse link, queue device
-        overlap_link_only = asc.plan_manual_collect_now(running_st)
-        self.assertEqual("partial_attached_queued_missing", overlap_link_only["state"])
-        self.assertEqual(["link"], overlap_link_only["reused_categories"])
-        self.assertEqual(["device"], overlap_link_only["queued_categories"])
+        # R27-23: a single enabled category blocks the whole Collect request.
+        for scheduled in (st_link, running_st):
+            plan = asc.plan_manual_collect_now(scheduled)
+            self.assertEqual("blocked", plan["state"])
+            self.assertEqual(["link"], plan["blocking_categories"])
+            self.assertEqual([], plan["reused_categories"])
+            self.assertEqual([], plan["queued_categories"])
+
+        # Legacy timestamps include manual starts. They cannot prove Auto ran.
+        previous = asc.serialize_schedule_for_disk(running_st)
+        previous["categories"]["link"].pop("last_start_is_auto", None)
+        previous["manual"]["collect"]["state"] = "running"
+        recovered = asc.recover_schedule_after_restart(previous, now_mono=10, now_epoch=1100)
+        self.assertIsNone(recovered["categories"]["link"]["last_actual_started_epoch"])
+        self.assertEqual(4600.0, recovered["categories"]["link"]["next_due_epoch"])
+        self.assertEqual("idle", recovered["manual"]["collect"]["state"])
+        known = asc.recover_schedule_after_restart(
+            asc.serialize_schedule_for_disk(running_st), now_mono=10, now_epoch=1100)
+        self.assertEqual(1000.0, known["categories"]["link"]["last_actual_started_epoch"])
 
         overlap_none = asc.plan_manual_collect_now(asc.create_initial_schedule_state(project="site-a"))
         self.assertEqual("started", overlap_none["state"])
@@ -1304,8 +1318,8 @@ class AutoScheduleContractAndLoadExemptionTests(unittest.TestCase):
             running_st, "device", run_id="run-dev", now_mono=110.0, now_epoch=1010.0
         )
         overlap_both = asc.plan_manual_collect_now(both_running)
-        self.assertEqual("attached_in_progress", overlap_both["state"])
-        self.assertEqual(["device", "link"], overlap_both["reused_categories"])
+        self.assertEqual("blocked", overlap_both["state"])
+        self.assertEqual(["device", "link"], overlap_both["blocking_categories"])
 
         # Stop clears ufm_slow pending queue in BOTH Scheduled (idle) and Running branches
         sched_ufm = asc.apply_schedule_selection(

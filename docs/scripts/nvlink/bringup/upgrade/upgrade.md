@@ -14,6 +14,10 @@
   - 共享入口通过 `_launched_via_nvlink()` 识别 `nvlink` 路径组件，自动绑定 `tools/ibsw_device.py` 中的 **`NvswFamily`（`nvl-sw`）** 与 **`NvswEngine`**（搭载 **`SingleTierRackRelayScheduler`**）；
   - 升级完成后，下游衔接 [`nvlink/bringup/nmx-setup/nmx-setup.py`](../nmx-setup/nmx-setup.md) 收敛机柜级 NMX 控制面，并由 [`monitor/collector-cron.py`](../../../monitor/collector-cron.md) 采集最新 OS/BIOS/CPLD 及 BMC/FPGA/ERoT 版本渲染至 `Switch Status`。
 
+显式路径优先。手工限定范围时，在操作目录放置经总表校验的对应 CSV。缺项从 project-files 读同名分类表。不要删除或覆写项目总表及其兼容链接。分类脚本仅把本网络管理上联在分类副本中标为 eth_jump。管理连接由 P2P 决定，支持别名，NVSwitch 还可使用项目机柜模板。初始化按跳板规则登录，--direct-access 指定直连。常规升级和采集直接连接目标设备。
+
+预检先读取设备状态，按实际升级路线选择所需镜像。可先作只读版本比较。只要部署服务器提供同名 .sha256，目标端在使用复用或新传输镜像前必须校验。缺少校验文件保留原传输检查。校验失败时停止当前设备升级，核实源文件、目标文件和传输记录。指定 --skip-canary 时进度显示 canary=SKIPPED。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题（NVSW 四大专属机制）**：

@@ -1428,6 +1428,12 @@ def _execute_locked_swaps_with_rollback(
                 on_replaced=lambda _id=op_id: replaced_targets.append(_id),
             )
             persisted_targets.append(op_id)
+        if os.geteuid() == 0:
+            for op in swap_plan:
+                if op["id"] in {"ztp/tools/_bounded_process.py", "ztp/tools/_bounded_process_launcher.py"}:
+                    from tools.ssh_key_preparation import prepare_backup_dependencies
+                    prepare_backup_dependencies(Path(str(op["target_path"])).parents[2])
+                    break
     except BaseException as swap_exc:
         rollback_sync_failed: set[str] = set()
         replaced_set = set(replaced_targets)

@@ -384,6 +384,22 @@ class DescriptorBudgetTest(unittest.TestCase):
 
 
 class EngineTest(unittest.TestCase):
+    def test_skip_canary_progress_overrides_prior_success(self):
+        from dataclasses import replace
+        world = World(self, ["s1"])
+        fleet = world.engine
+        for name in ("check", "probe", "os", "fw"):
+            fleet.pools[name] = mock.Mock(size=1)
+            fleet.pools[name].stats.return_value = (0, 0, 0)
+        fleet.phase = "os"
+        for skip, passed, expected in ((False, False, "RUNNING"), (False, True, "PASSED"),
+                                       (True, False, "SKIPPED"), (True, True, "SKIPPED")):
+            fleet.options = replace(world.options, skip_canary=skip)
+            fleet.canaries_passed = passed
+            fleet._print_progress(force=True)
+            header = [line for line in world.out.getvalue().splitlines() if "[PROGRESS OS]" in line][-1]
+            self.assertTrue(header.endswith("canary=" + expected), header)
+
     def test_probe_progress_reports_pool_wait_separately_from_tracker_queues(self):
         """WP-17: the two device queues are not the number of pending probe jobs."""
         world = World(self, [f"s{i}" for i in range(40)], in_flight=64, check_workers=12)

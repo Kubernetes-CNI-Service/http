@@ -78,7 +78,7 @@ MAX_SUMMARY_GZIP_BYTES = 2_048           # 2 KiB
 MAX_SELF_CONTAINED_HTML_BYTES = 8_388_608  # 8.0 MiB
 MAX_CONVERGENCE_RETRIES = 3
 
-BUNDLE_MODEL_VERSION = "v3.1.26-1"
+BUNDLE_MODEL_VERSION = "v3.1.27-1"
 
 CANONICAL_DOMAINS: tuple[str, ...] = (
     "ztp",
@@ -1726,7 +1726,7 @@ def inspect_bundle_generation_parity(monitor_dir: Path) -> dict[str, object]:
 
 STATIC_HTML_ROW_CAP = 200
 HTML_CACHE_SCHEMA_VERSION = "v3.1.26-cache-2"
-LINK_RENDER_VERSION = 2  # Signal tooltips and Celsius labels in cached Link sections.
+LINK_RENDER_VERSION = 3  # High BER includes both warning and problem readings in cached sections.
 CSV_SNAP_PARSER_VERSION = "v3.1.25-csv-1"
 
 TOPOLOGY_FIVE_CATEGORIES: tuple[tuple[str, str], ...] = (
@@ -1912,6 +1912,10 @@ def inject_bundles_into_shell_html(
     gen_id = html_mod.escape(str(summary_doc.get("bundle_generation_id") or ""), quote=True)
     meta_tag = f'<meta name="monitor-bundle-generation" content="{gen_id}">'
     out = shell_html
+    if summary_doc.get("published_at"):
+        generated = html_mod.escape(str(summary_doc["published_at"]))
+        out = re.sub(r'(<span id="monitor-generated" class="meta">Generated: )[^<]*',
+                     lambda m: m[1] + generated, out, count=1)
     if 'name="monitor-bundle-generation"' in out:
         out = _META_GEN_RE.sub(meta_tag, out, count=1)
     elif '<meta charset="UTF-8">' in out:
@@ -3136,6 +3140,7 @@ def render_unified_topology_panel(
         if coll_txt
         else ""
     )
+    coll_html = f'<span id="{panel_name}-collection">{coll_html}</span>'
     if panel_name == "etop":
         batch = html_mod.escape(str(topology.get("eth_device_observed_at") or "Unavailable"))
         coll_html += f'&nbsp;|&nbsp; Device LLDP: <strong id="etop-device-lldp">{batch}</strong>'
@@ -3169,8 +3174,8 @@ def render_unified_topology_panel(
         f'  <div class="topo-summary">\n'
         f'    <span class="topo-source">\n'
         f"      <strong>{html_mod.escape(title)}</strong>\n"
-        f"      &nbsp;|&nbsp; Latest Report: <strong>{html_mod.escape(ascii_fn(topology.get('source', '(No Data)')))}</strong>\n"
-        f"      &nbsp;|&nbsp; Generated: <strong>{html_mod.escape(ascii_fn(topology.get('generated', '-')))}</strong>\n"
+        f"      &nbsp;|&nbsp; Latest Report: <strong id=\"{panel_name}-report\">{html_mod.escape(ascii_fn(topology.get('source', '(No Data)')))}</strong>\n"
+        f"      &nbsp;|&nbsp; Generated: <strong id=\"{panel_name}-generated\">{html_mod.escape(ascii_fn(topology.get('generated', '-')))}</strong>\n"
         f"      {coll_html}{denom_note}\n"
         f"    </span>\n"
         f'    <span class="topo-result {result_cls}">{html_mod.escape(result)}</span>\n'
@@ -3206,7 +3211,7 @@ def render_unified_topology_panel(
         f"    </label>\n"
         f'    <button id="{prefix}-clear" class="topo-clear-btn" type="button" '
         f'onclick="resetTopologyFilters(\'{prefix}\')" disabled>Clear Filters</button>\n'
-        f"    {pf_toggle}{download_html}\n"
+        f"    {pf_toggle}<span id=\"{panel_name}-downloads\">{download_html}</span>\n"
         f'    <span id="{prefix}-row-info" class="row-info"></span>\n'
         f"  </div>\n"
         f'  <div class="topo-content">{tables_html}</div>\n'
@@ -3942,6 +3947,8 @@ def project_status_document_devices_impl(
         elif collected_ok:
             sw = hydrate_snapshot_dict_impl(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm, make_missing_fn=make_missing_fn)  # type: ignore[arg-type]
             sw["availability_state"] = "Online"
+            sw["_device_batch_utc"] = (status_doc.get("source") or {}).get("collected_at_utc")
+            sw["last_success_at"] = last_success_at
             sw["_disposition"] = "ok"
             last_disp = fmt_iso_fn(last_success_at)
             if not sw.get("collect_time") and last_disp:
@@ -5141,6 +5148,7 @@ def build_link_domain_bundle_v1(
         "project": project,
         "scope": scope,
         "model_version": BUNDLE_MODEL_VERSION,
+        "plan_available": bool(m.get("plan_available")),
         "provenance": {
             "verified": bool(inv_match.get("verified", measured_devs > 0)),
             "matched_devices": int(inv_match.get("matched_csv_devices", measured_devs)),  # type: ignore[arg-type]
@@ -5214,6 +5222,52 @@ def build_link_domain_bundle_v1(
         "good": len(good_dev_indices),
     }
     return bundle_obj, domain_metrics
+
+
+def monitor_project_paths(directory: Path) -> dict:
+    """A public monitor must never expose a symlink to the whole active project."""
+    project = (directory.parent / "DAY0-Prepare/activate-project").resolve()
+    if not (project / ".devices-classified.json").is_file():
+        return {}
+    from tools.inventory_subset import network_path, output_path
+    data = {
+        "DEVICES_CSV": output_path(directory, project, "02-devices_config.csv","02-devices_config.csv"),
+        "GLOBAL_FILE": output_path(directory, project, "01-global.yaml","01-global.yaml"),
+        "P2P_OUTPUT_DIR": output_path(directory, project, "99-output-p2p","99-output-p2p"),
+        "P2P_INPUT_LINK": project / "p2p.xlsx",
+        "ACTIVE_AIR_JSON": project / "99-output-p2p/p2p-air.json",
+        "ZTP_STATUS_DIR": output_path(directory, project, "ztp-status","99-output-ztp"),
+    }
+    for prefix, network, basename, files in (
+        ("ETH", "ethernet", "eth", {"ETH_INFO":"eth-info","ETH_STATUS":"eth-status","SPX_LINK":"spx-link"}),
+        ("IB", "infiniband", "ib", {"IB_INFO":"ib-info","IB_STATUS":"ib-status","IBL_LINK":"ib-link",
+                                    "UFM_INFO":"ufm-info","UFM_STATUS":"ufm-status"}),
+        ("NV", "nvlink", "nvsw", {"NV_INFO":"nvsw-info","NV_STATUS":"nvsw-status","NVL_LINK":"nvsw-link"}),
+    ):
+        data[prefix+"_LOG"] = network_path(project, project, basename+".csv")
+        base = output_path(directory, project, network, "99-output-monitor/"+network)
+        data[prefix+"_MON_DIR"] = base
+        collector = directory.parent/network/"monitor"
+        for key, name in files.items():
+            local = collector/name
+            data[key+"_DIR"] = local if local.is_dir() and not local.is_symlink() else base/name
+    data["_DEFAULT_STATUS_DIRS"] = {key:data[name+"_STATUS_DIR"] for key,name in
+                                    (("eth","ETH"),("ib","IB"),("ufm","UFM"),("nvl","NV"))}
+    return data
+
+
+def device_batch_utc(devices: Iterable[dict], parse_iso) -> Optional[str]:
+    """Newest Device archive, with per-device success time for older slices."""
+    latest = None
+    for device in devices:
+        if str(device.get("sw_type") or "").lower() in {"ufm", "server_ufm"}:
+            continue
+        stamp = (parse_iso(device.get("_device_batch_utc"))
+                 or parse_iso(device.get("last_success_at"))
+                 or parse_iso(device.get("collect_time")))
+        if stamp and (latest is None or stamp > latest):
+            latest = stamp
+    return latest.isoformat().replace("+00:00", "Z") if latest else None
 
 
 def build_validation_domain_bundle_v1(
@@ -5303,6 +5357,11 @@ def build_validation_domain_bundle_v1(
         "project": project,
         "scope": scope,
         "model_version": BUNDLE_MODEL_VERSION,
+        "source": str(topology.get("source") or "(No Data)"),
+        "generated": str(topology.get("generated") or "-"),
+        "collection": str(topology.get("collection") or ""),
+        "downloads": list(topology.get("downloads") or (
+            [{"href": topology.get("href"), "label": ""}] if topology.get("href") else [])),
         "result": str(topology.get("result") or "NO DATA"),
         "headers": full_headers,
         "counts": counts,
@@ -5320,6 +5379,7 @@ def build_validation_domain_bundle_v1(
         "plane_faulty": pf_block,
     }
     if domain == "eth_val":
+        extra["report_source"] = (topology.get("sources") or {}).get("production") or topology.get("source")
         bundle_obj["eth_device_observed_at"] = extra["eth_device_observed_at"] = topology.get("eth_device_observed_at")
     metrics: dict[str, object] = {
         "attention": attention_n,
@@ -6726,7 +6786,7 @@ def assemble_and_publish_monitor_snapshot(
             sw_rows_raw, sw_hdrs_raw, switch_device_rollups, project=eff_project, scope=eff_id_scope,
             row_facts=sw_facts or None,
         )
-        obs = spx_obs_at or ibl_obs_at or nvl_obs_at
+        obs = xlsx_payload.get("observed_at")
         return StagedDomainArtifact(
             domain="switch_status",
             state="ready",
@@ -6741,7 +6801,7 @@ def assemble_and_publish_monitor_snapshot(
         "switch_status",
         _lineage(
             "switch_status",
-            "switch-column-alerts-v1",
+            "switch-column-alerts-v1", xlsx_payload.get("observed_at"),
             dev_csv_sha,
             dev_pure_sha,
             link_pure_sha,
@@ -6845,7 +6905,7 @@ def assemble_and_publish_monitor_snapshot(
             extra_fields=dict(m_info["extra_fields"]),  # type: ignore[arg-type]
         )
 
-    _get_or_build("eth_val", _lineage("eth_val", eth_xlsx_sha, p2p_lineage_sha,
+    _get_or_build("eth_val", _lineage("eth_val", eth_xlsx_sha, ethernet_topology.get("source"), ethernet_topology.get("generated"), ethernet_topology.get("downloads"), p2p_lineage_sha,
                                      ethernet_topology.get("eth_device_observed_at")), _build_eth_val)
 
     # 8) ib_val
@@ -6876,7 +6936,7 @@ def assemble_and_publish_monitor_snapshot(
             extra_fields=dict(m_info["extra_fields"]),  # type: ignore[arg-type]
         )
 
-    _get_or_build("ib_val", _lineage("ib_val", ib_xlsx_sha, ufm_pure_sha, p2p_lineage_sha), _build_ib_val)
+    _get_or_build("ib_val", _lineage("ib_val", ib_xlsx_sha, infiniband_topology.get("source"), infiniband_topology.get("generated"), infiniband_topology.get("downloads"), ufm_pure_sha, p2p_lineage_sha), _build_ib_val)
 
     # 9) topology
     anom_hosts = [d.hostname for d in switch_device_rollups if d.verdict in (hc.SEVERITY_PROBLEM, hc.SEVERITY_WARNING)]

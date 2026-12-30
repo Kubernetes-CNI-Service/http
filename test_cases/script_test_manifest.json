@@ -530,6 +530,14 @@
         "test_cases.test_v3124_eth_bf3_strike_and_link_id",
         "test_cases.test_v3124_ib_scout_nicos_and_headers"
       ]
+    },
+    {
+      "id": "inventory-and-operations",
+      "description": "项目分类、管理口识别、免密准备与升级流程",
+      "tests": [
+        "test_cases.test_v3127_inventory",
+        "test_cases.test_v3127_operations"
+      ]
     }
   ],
   "tracked_support": [
@@ -781,6 +789,7 @@
     "DAY0-Prepare/11-load.py": "DAY0-Prepare/11-load.py",
     "DAY0-Prepare/12-ztp-monitor.py": "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py": "DAY0-Prepare/13-unload.py",
+    "DAY0-Prepare/devices-classify.py": "DAY0-Prepare/devices-classify.py",
     "docker/entrypoint.py": "docker/entrypoint.py",
     "docker/healthcheck.py": "docker/healthcheck.py",
     "ethernet/bringup/bringup.py": "infiniband/bringup/bringup.py",
@@ -886,6 +895,7 @@
     "tools/helper-info-collect.py": "tools/helper-info-collect.py",
     "tools/helper-info-collect.sh": "tools/helper-info-collect.sh",
     "tools/helper-nv-verify.py": "tools/helper-nv-verify.py",
+    "tools/helper-prepare-ssh.py": "tools/helper-prepare-ssh.py",
     "tools/hostname_ranges.py": "tools/hostname_ranges.py",
     "tools/hotfix.py": "tools/hotfix.py",
     "tools/http-doctor.py": "tools/http-doctor.py",
@@ -1051,6 +1061,38 @@
     "ztp/tools/ztp_event_timeline.py": "ztp/tools/ztp_event_timeline.py"
   },
   "test_rules": [
+    {
+      "id": "v3127_operations_direct",
+      "paths": [
+        "tools/helper-prepare-ssh.py",
+        "tools/ssh_key_preparation.py",
+        "infra/deps.py",
+        "tools/fleet_engine.py",
+        "tools/ibsw_device.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
+        "ztp/templates/ztp-bootstrap.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3127_operations"
+      ]
+    },
+    {
+      "id": "v3127_inventory_direct",
+      "paths": [
+        "DAY0-Prepare/devices-classify.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/inventory_subset.py",
+        "tools/project_contract.py",
+        "tools/import-from-download.py",
+        "tools/fleet_distribution.py",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+      ],
+      "tests": [
+        "test_cases.test_v3127_inventory"
+      ]
+    },
     {
       "id": "v3126_tools_project_output_direct",
       "paths": [
@@ -4101,6 +4143,38 @@
     }
   ],
   "workflows": [
+    {
+      "id": "v3127_operations_workflow",
+      "members": [
+        "tools/helper-prepare-ssh.py",
+        "tools/ssh_key_preparation.py",
+        "infra/deps.py",
+        "tools/fleet_engine.py",
+        "tools/ibsw_device.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
+        "ztp/templates/ztp-bootstrap.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3127_operations"
+      ]
+    },
+    {
+      "id": "v3127_inventory_workflow",
+      "members": [
+        "DAY0-Prepare/devices-classify.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/inventory_subset.py",
+        "tools/project_contract.py",
+        "tools/import-from-download.py",
+        "tools/fleet_distribution.py",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+      ],
+      "tests": [
+        "test_cases.test_v3127_inventory"
+      ]
+    },
     {
       "id": "v3126_tools_output_project_switch",
       "members": [

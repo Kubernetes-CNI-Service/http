@@ -1,11 +1,11 @@
-# 用户可执行功能脚本详细说明（52 篇总索引）
+# 用户可执行功能脚本详细说明（54 篇总索引）
 
 - 全景架构与数据流图：[以 `11-load.py` 为核心的全链路架构与数据流规范 (`architecture-flow.md`)](../../architecture-flow.md) · [首页可视化架构总览 (`index.html`)](../../index.html)
 - 部署与运维操作手册：[离线完整版用户手册 (`user-manual.html`)](../../user-manual.html) · [第 7 章 CLI 速查索引](../../user-manual.html#sec-cli-reference)
 
 ## 文档定位与统一结构
 
-本目录覆盖 `v3.1.26` 面向操作员开放的全部 **52** 个受支持可执行脚本（横跨 **9** 个模块域，已剔除仅供内部 `import` 的私有公共库与开发期测试脚本）。与侧重场景闭环与命令速查的 [`user-manual.html`](../../user-manual.html) 互补，每篇脚本说明统一按以下 **6 个标准章节** 展开深度技术说明：
+本目录覆盖 `v3.1.27` 面向操作员开放的全部 **54** 个受支持可执行脚本（横跨 **9** 个模块域，已剔除仅供内部 `import` 的私有公共库与开发期测试脚本）。与侧重场景闭环与命令速查的 [`user-manual.html`](../../user-manual.html) 互补，每篇脚本说明统一按以下 **6 个标准章节** 展开深度技术说明：
 
 1. **在整个项目中的位置与上下游关系**（触发方、调用链、互斥锁与共享模块依赖）
 2. **核心职责、运行环境与适用场景**（工作站 / Native 管理机 / Ubuntu 24.04 通用 Docker / 软链入口路由或 `helper-*` 辅助定位）
@@ -59,6 +59,8 @@
 | `tools/os-image-download.py` | 独立脚本 | [`tools/os-image-download.md`](tools/os-image-download.md) | 按站点获准清单只读核查（`--check`）、本地导入（`--import`）或受控获取缺失交换机 OS 镜像（不触发 load/升级）。 |
 | `tools/load-record.py` | 独立脚本 | [`tools/load-record.md`](tools/load-record.md) | 无锁只读查询最近一次 Native `11-load.py` 成功回执与当前活动项目的匹配状态。 |
 | `tools/generation_report.py` | 独立脚本 | [`tools/generation_report.md`](tools/generation_report.md) | 只读输出当前项目发布代次实际注入并对外发布的管理公钥报告。 |
+| `DAY0-Prepare/devices-classify.py` | 独立脚本 | [DAY0-Prepare/devices-classify.md](DAY0-Prepare/devices-classify.md) | 按总表及管理连线生成网络分类表 |
+| `tools/helper-prepare-ssh.py` | 独立脚本 | [tools/helper-prepare-ssh.md](tools/helper-prepare-ssh.md) | 为选中的交换机准备并验证 SSH 公钥登录 |
 | `tools/helper-extract-snmac.py` | 独立脚本 | [`tools/helper-extract-snmac.md`](tools/helper-extract-snmac.md) | 从四网监控 `.info` 归档及备份 CSV 自动提取硬件 `sn`、`eth0_mac`、`eth1_mac` 并安全对账回填 `02-devices_config.csv`。 |
 | `tools/helper-nv-verify.py` | `helper-*` 辅助脚本 | [`tools/helper-nv-verify.md`](tools/helper-nv-verify.md) | 现场交换机只读 NVUE 文本与 `-o json` 双格式对账、车队耗时对比及 `--probe-batch` 批量命令验证工具。 |
 | `tools/helper-info-collect.py` | `helper-*` 辅助脚本 | [`tools/helper-info-collect.md`](tools/helper-info-collect.md) | 按同目录 `.sh` 清单对交换机与服务器执行只读信息批量抓取（支持 NVSW `acp*` 口与 `--full` 预设）。 |

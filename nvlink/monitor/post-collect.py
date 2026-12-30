@@ -35,11 +35,20 @@ HTTP_ROOT = BASE.parent.parent
 if str(HTTP_ROOT) not in sys.path:
     sys.path.insert(0, str(HTTP_ROOT))
 
-OUTPUT_DIR = BASE / "99-output-p2p"
-ARCHIVE_DIR = BASE / "nvsw-info"
-LINK_DIR = BASE / "nvsw-link"
-NVSW_STATUS_LINK = BASE / "nvsw-status"
-STATUS_LINK = BASE / "nvsw-status"
+
+def _managed_path(name: str) -> Path:
+    local = BASE / name
+    pointer = BASE / "project-files"
+    if pointer.is_dir() and (local.is_symlink() or not local.exists()):
+        return pointer / name if name == "99-output-p2p" else pointer / "99-output-monitor/nvlink" / name
+    return local
+
+
+ARCHIVE_DIR = _managed_path("nvsw-info")
+OUTPUT_DIR = _managed_path("99-output-p2p")
+STATUS_LINK = _managed_path("nvsw-status")
+LINK_DIR = _managed_path("nvsw-link")
+NVSW_STATUS_LINK = STATUS_LINK
 LEGACY_STATUS_LINK = BASE / "nvl-status"
 HTML_GENERATOR = HTTP_ROOT / "monitor/generate-monitor-html.py"
 SWITCH_STATUS = HTTP_ROOT / "monitor/issue-tracker/switch-status.py"
@@ -1045,6 +1054,8 @@ def _resolve_project_and_status_dir(
         proj = explicit_project.expanduser().resolve()
         return proj, _resolve_project_nvsw_status_dir(proj)
     resolved_arch = archive.expanduser().resolve() if archive is not None else None
+    if (BASE / "project-files").is_dir() and (resolved_arch is None or resolved_arch.parent == ARCHIVE_DIR.resolve()):
+        return (BASE / "project-files").resolve(), ensure_status_dir(STATUS_LINK.resolve())
     if resolved_arch is not None:
         if (
             len(resolved_arch.parents) >= 4
@@ -1063,7 +1074,7 @@ def _resolve_project_and_status_dir(
             return True
         except ValueError:
             pass
-        nvsw_info_link = Path(__file__).resolve().parent / "nvsw-info"
+        nvsw_info_link = ARCHIVE_DIR
         if nvsw_info_link.is_dir():
             try:
                 resolved_arch.relative_to(nvsw_info_link.resolve())
@@ -1568,7 +1579,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     environment = args.environment
     if args.archive is None:
         try:
-            discovered_archive, inferred_env = discover_newest_nvl_archive(ARCHIVE_DIR, environment)
+            archive_dir = (args.project_dir.expanduser().resolve()/"99-output-monitor/nvlink/nvsw-info"
+                           if args.project_dir else ARCHIVE_DIR)
+            discovered_archive, inferred_env = discover_newest_nvl_archive(archive_dir, environment)
             archive = discovered_archive.resolve()
             environment = environment or inferred_env
         except (OSError, ValueError) as exc:

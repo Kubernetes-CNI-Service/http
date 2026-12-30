@@ -23,6 +23,8 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = SCRIPT_DIR
+if str(TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR.parent))
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 import _package_common as project_contract
@@ -722,12 +724,22 @@ def merge_projects(
             destination.chmod(
                 member_modes.get(f"DAY0-Prepare/{project}", 0o755)
             )
+        master = destination / "02-devices_config.csv"
+        new_master = not os.path.lexists(master)
         for child in sorted(source.iterdir(), key=lambda item: item.name):
             merge_entry(
                 child, destination / child.name, child.name,
                 report["projects"][project], member_modes,
                 f"DAY0-Prepare/{project}/{child.name}",
             )
+        if new_master and master.is_file() and not master.is_symlink():
+            from inventory_subset import refresh_classifications, generated
+            legacy = destination / "ib.csv"
+            if legacy.is_file() and not generated(legacy) and legacy.resolve() != master.resolve():
+                print(f"[WARN] {legacy} 为旧清单，正式 load 前请将手工范围移至操作目录")
+                refresh_classifications(master, ("eth", "nvsw"))
+            else:
+                refresh_classifications(master)
 
 
 def newest_complete_ztp_run(project: Path) -> str | None:

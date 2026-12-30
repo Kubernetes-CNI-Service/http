@@ -541,14 +541,18 @@ class V3124CssAndLinkHighlightingCutoffTests(unittest.TestCase):
             self.assertEqual("0", rows["sw1p2"].attrs["data-has-problem"])
 
             self.assertIn("cell-warn", rows["sw1p3"].find_all("td")[7].classes())
-            self.assertNotIn("ber", rows["sw1p3"].attrs["data-problems"].split())
+            self.assertIn("ber", rows["sw1p3"].attrs["data-problems"].split())
+            self.assertEqual("0", rows["sw1p3"].attrs["data-has-problem"])
+            for port in ("sw1p1", "sw1p2"):
+                self.assertNotIn("ber", rows[port].attrs["data-problems"].split())
 
             self.assertIn("cell-warn", rows["sw1p4"].find_all("td")[7].classes())
-            self.assertNotIn("ber", rows["sw1p4"].attrs["data-problems"].split())
+            self.assertIn("ber", rows["sw1p4"].attrs["data-problems"].split())
 
             self.assertIn("sig-bad", rows["sw1p5"].find_all("td")[7].classes())
             self.assertIn("ber", rows["sw1p5"].attrs["data-problems"].split())
-            self.assertEqual(1, meta_default["problem_counts"]["ber"])
+            self.assertEqual(3, meta_default["problem_counts"]["ber"])
+            self.assertEqual(1, meta_default["problem_union_count"])
 
             # #13: Unused + UP -> state cell highlighted in yellow (.cell-warn); Unused + DOWN -> neither sig-bad nor cell-warn
             self.assertIn("cell-warn", rows["sw1p6"].find_all("td")[5].classes())
@@ -569,7 +573,8 @@ class V3124CssAndLinkHighlightingCutoffTests(unittest.TestCase):
             dom_c = _parse_dom(f"<table><tbody>{tbody_c}</tbody></table>")
             rows_c = {r.attrs["data-port"]: r for r in dom_c.find_all("tr") if r.attrs.get("data-port")}
             self.assertIn("cell-warn", rows_c["sw1p5"].find_all("td")[7].classes())
-            self.assertEqual(0, meta_custom["problem_counts"]["ber"])
+            self.assertEqual(3, meta_custom["problem_counts"]["ber"])
+            self.assertEqual(0, meta_custom["problem_union_count"])
 
     def test_8day_cutoff_240_max_snaps_adaptive_find_closest_and_zero_delta_display(self) -> None:
         self.assertEqual(240, self.page.SPX_MAX_SNAPS)
@@ -737,7 +742,7 @@ function sessionSet(k, v) {{ sessionStore.set(k, String(v)); }}
 function saveCollapseElement() {{}}
 function convertDisplayedTimes() {{}}
 function renderCollectionControls() {{}}
-function renderYamlBackupControl() {{}}
+function renderYamlBackupControl() {{ backupBtn.disabled = false; }}
 function renderContinuousBackupControl() {{}}
 async function refreshYamlBackupControl() {{}}
 async function refreshContinuousBackupControl() {{}}

@@ -328,6 +328,56 @@ class V3125CgiContractAndCasTests(unittest.TestCase):
         self.worker._REQUEST_ACK_CACHE.clear()
         self.worker._ATTEMPT_OUTCOMES.clear()
 
+    def test_live_lane_progress_reaches_cgi_before_exit(self):
+        worker, cgi = self.worker, self.cgi
+        for backup in (False, True):
+            area = "backup" if backup else "ethernet"
+            lane = worker.BACKUP_LANE if backup else worker.COLLECTION_LANE
+            status = self.status_dir / ("yaml-backup.status.json" if backup else "switch-collection.status.json")
+            dest = self.root / ("ztp/backup" if backup else "ethernet/monitor")
+            dest.mkdir(parents=True)
+            log = self.status_dir / "yaml-backup.log" if backup else dest / "cronjob.log"
+            getter = cgi.yaml_backup_status if backup else cgi.collection_status
+            setter = worker.write_yaml_backup_status if backup else worker.write_status
+            network = "eth" if backup else area
+            doc = dict(network=network,phase="collect",planned=8,succeeded=3,failed_count=1)
+            line = "[HTTP_ZTP_PROGRESS] " + json.dumps(doc)
+            marker = "[HTTP_ZTP_TASK_RESULT] {}"
+            script = dest / ("yaml-collect.py" if backup else "cron.sh")
+            script.write_text("import time, pathlib\nprint("+repr(line)+", flush=True)\n"
+                              "for _ in range(70):\n if pathlib.Path('ack').exists():break\n time.sleep(.05)\n"
+                              "print("+repr(marker)+")\n")
+            name = "YAML_BACKUP_STATUS_FILE" if backup else "STATUS_FILE"
+            with mock.patch.object(worker,"STATUS_DIR",self.status_dir), mock.patch.object(worker,name,status), \
+                    mock.patch.object(cgi,name,status), mock.patch.object(worker,"HTTP_ROOT",self.root), \
+                    mock.patch.object(worker,"YAML_BACKUP_SCRIPT",script if backup else self.root/"not-a-backup"):
+                for trigger in ("manual","auto"):
+                    (dest/"ack").unlink(missing_ok=True)
+                    log.unlink(missing_ok=True)
+                    setter("collecting",scope="prod",started_at=worker.timestamp(),progress={
+                        "trigger":trigger,"category":"config" if backup else "device","networks":{}})
+                    args=[sys.executable,str(script)]+([] if backup else ["--worker-context-fd","3"])
+                    t=threading.Thread(target=worker.run_interruptible,args=(args,dest,8),kwargs={"lane":lane})
+                    t.start()
+                    try:
+                        for _ in range(40):
+                            row = getter().get("progress",{}).get("networks",{}).get(network)
+                            if row and row.get("planned")==8 and log.is_file(): break
+                            time.sleep(.05)
+                        self.assertTrue(t.is_alive())
+                        self.assertIn("collect",log.read_text())
+                        self.assertEqual(4,row["remaining"])
+                        unsafe = json.loads(status.read_text())
+                        unsafe["progress"]["networks"][network]["privileged"] = "NotPublic"
+                        self.assertNotIn("NotPublic",json.dumps(cgi.status_with_remaining(unsafe)))
+                        self.assertEqual(str(log),row["log_path"])
+                    finally:
+                        (dest/"ack").touch()
+                        t.join(6)
+                    self.assertEqual(1,log.read_text().count(marker))
+                    setter("partial",started_at=getter()["started_at"],scope="prod")
+                    self.assertEqual(trigger,getter()["progress"]["trigger"])
+
     def _invoke_cgi_with_worker_bridge(
         self,
         *,
@@ -588,6 +638,21 @@ class V3125CgiContractAndCasTests(unittest.TestCase):
             self.assertEqual([], c_sent)
             self.assertEqual(pw_256, self.worker._RAM_PASSWORDS["eth"])
             self.assertIsNone(self.worker._RAM_PASSWORDS["ib"])
+
+    def test_auto_owns_conflicting_manual_action(self) -> None:
+        def post(action, **payload):
+            return self._invoke_cgi_with_worker_bridge(body_bytes=json.dumps(dict(
+                action=action, request_id=f"r27-{action}", expected_project="proj-a",
+                expected_scope="prod", expected_activation_epoch=1, **payload)).encode())
+        result, status, _ = post("auto_schedule_apply", selected_categories=["link", "config"],
+                                 intervals={"link": 60, "config": 12})
+        self.assertEqual("200 OK", status, result)
+        for category, action in (("link", "manual_collect"), ("config", "manual_yaml_backup")):
+            result, status, sent = post(action)
+            self.assertEqual("409 Conflict", status, result)
+            self.assertEqual([category], result["blocking_categories"])
+            self.assertFalse(result["confirmed"])
+            self.assertEqual([], sent)
 
     def test_cross_project_epoch_409_and_stale_schedule_version_409_in_cgi_and_worker(self) -> None:
         # Initial apply on proj-a (epoch=1, schedule_version 1 -> 2):
@@ -882,6 +947,84 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                     self.assertNotIn("next_due_mono", cat_doc)
                     self.assertNotIn("last_actual_started_mono", cat_doc)
 
+    def test_manual_all_does_not_dispatch_ufm_slow_on_scheduler_tick(self):
+        # One click from Paused. Hold the all-category worker at its entry point so
+        # the real scheduler gets two ticks before collection finishes.
+        worker = self.worker
+        with (
+            mock.patch.object(worker, "HTTP_ROOT", self.root),
+            mock.patch.object(worker, "STATUS_DIR", self.status_dir),
+            mock.patch.object(worker, "has_ufm_targets", return_value=True),
+            mock.patch.object(worker, "start_lane_task", return_value=True) as dispatch,
+            mock.patch.object(worker, "ufm_slow_runner", return_value={
+                "returncode": 1, "stdout": "", "stderr": "unexpected second scan",
+            }) as slow,
+        ):
+            _, status = worker.handle_auto_schedule_request(
+                {"action": "manual_collect", "request_id": "one-click"}, "prod",
+            )
+            self.assertEqual(status, "200 OK")
+            dispatch.assert_called_once()
+            self.assertEqual(dispatch.call_args.args[3], "all")
+            for _ in range(2):
+                worker.tick_auto_scheduler("prod", 3600, 600)
+                self.assertTrue(worker.join_ufm_slow_task(timeout=2))
+            slow.assert_not_called()
+            cats = worker._AUTO_SCHEDULE_STATE["categories"]
+            self.assertEqual(cats["link"]["in_flight_run_id"], cats["device"]["in_flight_run_id"])
+            self.assertIsNone(cats["link"]["in_flight_run_id"])
+            self.assertEqual("running", worker._AUTO_SCHEDULE_STATE["manual"]["collect"]["state"])
+            self.assertFalse(cats["link"]["ufm_slow"]["pending"])
+            self.assertEqual(cats["link"]["ufm_slow"]["status"], "idle")
+
+    def test_manual_then_apply_waits_for_free_lane_and_starts_once(self) -> None:
+        w = self.worker
+        with (
+            mock.patch.object(w, "HTTP_ROOT", self.root),
+            mock.patch.object(w, "STATUS_DIR", self.status_dir),
+            mock.patch.object(w, "has_ufm_targets", return_value=True),
+            mock.patch.object(w, "_dispatch_category_execution") as dispatch,
+        ):
+            def request(action, **payload):
+                response, code = w.handle_auto_schedule_request(
+                    dict(action=action, request_id=f"{action}-{cat}-{stop}", **payload),
+                    "prod", now_mono=100, now_epoch=1000, dispatch_async=False)
+                self.assertEqual("200 OK", code, response)
+                return response
+
+            def tick():
+                return w.tick_auto_scheduler("prod", 60, 0, now_mono=105, now_epoch=1005,
+                                             dispatch_async=False)
+
+            for cat, interval in (("link", 60), ("device", 2), ("config", 12)):
+                for stop in (False, True):
+                    with self.subTest(cat=cat, stop=stop):
+                        w._AUTO_SCHEDULE_STATE = w.auto_schedule_contract.create_initial_schedule_state(
+                            project="proj-a", scope="prod", activation_epoch=1)
+                        dispatch.reset_mock()
+                        task = "config" if cat == "config" else "all"
+                        action = "manual_yaml_backup" if cat == "config" else "manual_collect"
+                        self.assertEqual("started", request(action)["state"])
+                        self.assertEqual(task, dispatch.call_args.args[0])
+                        manual_id = dispatch.call_args.args[1]
+                        self.assertNotEqual("running", w._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
+                        request("auto_schedule_apply", selected_categories=[cat], intervals={cat: interval})
+                        self.assertIsNone(tick())
+                        row = w._AUTO_SCHEDULE_STATE["categories"][cat]
+                        self.assertEqual("Scheduled", row["status"])
+                        self.assertIsNone(row["last_actual_started_epoch"])
+                        self.assertEqual(1000, row["next_due_epoch"])
+                        self.assertEqual(1, dispatch.call_count)
+                        if stop:
+                            request("auto_schedule_stop", selected_categories=[cat])
+                        w.complete_auto_category_run(task, manual_id, now_mono=104, now_epoch=1004)
+                        self.assertEqual(None if stop else cat, tick())
+                        self.assertIsNone(tick())
+                        row = w._AUTO_SCHEDULE_STATE["categories"][cat]
+                        self.assertEqual("Paused" if stop else "Running", row["status"])
+                        self.assertEqual(None if stop else 1005, row["last_actual_started_epoch"])
+                        self.assertEqual(1 if stop else 2, dispatch.call_count)
+
     def test_four_scheduler_boundaries_in_worker(self) -> None:
         with (
             mock.patch.object(self.worker, "HTTP_ROOT", self.root),
@@ -1095,21 +1238,20 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 now_epoch=5005.0,
                 dispatch_async=False,
             )
-            self.assertEqual("200 OK", mc_code)
-            self.assertEqual("partial_attached_queued_missing", mc_resp["state"])
-            self.assertEqual(["link"], mc_resp["reused_categories"])
-            self.assertEqual(["device"], mc_resp["queued_categories"])
+            self.assertEqual("409 Conflict", mc_code)
+            self.assertEqual("blocked", mc_resp["state"])
+            self.assertEqual(["link"], mc_resp["blocking_categories"])
+            self.assertEqual([], mc_resp["reused_categories"])
+            self.assertEqual([], mc_resp["queued_categories"])
             self.assertFalse(self.worker._AUTO_SCHEDULE_STATE["categories"]["device"]["enabled"])
 
-            # Finish `link` #1 -> next tick dispatches missing `device` ONCE, then returns `device` to `Paused`!
+            # R27-23: no make-up Device after the running Link finishes.
             self.worker.complete_auto_category_run("link", lnk1_id, now_mono=20.0, now_epoch=5010.0)
             missing_dispatched = self.worker.tick_auto_scheduler(
                 "prod", 60, 0, now_mono=21.0, now_epoch=5011.0,
                 dispatch_async=False, ufm_slow_runner=_b34_ufm_slow_runner,
             )
-            self.assertEqual("device", missing_dispatched)
-            miss_dev_id = str(self.worker._AUTO_SCHEDULE_STATE["categories"]["device"]["in_flight_run_id"])
-            self.worker.complete_auto_category_run("device", miss_dev_id, now_mono=25.0, now_epoch=5015.0)
+            self.assertIsNone(missing_dispatched)
             self.assertEqual("Paused", self.worker._AUTO_SCHEDULE_STATE["categories"]["device"]["status"])
             self.assertEqual("idle", self.worker._AUTO_SCHEDULE_STATE["manual"]["collect"]["state"])
 

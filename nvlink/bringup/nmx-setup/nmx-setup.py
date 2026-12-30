@@ -843,7 +843,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.devices_file:
                 csv_path = Path(args.devices_file).expanduser()
             elif (project_dir / "02-devices_config.csv").is_file():
-                csv_path = project_dir / "02-devices_config.csv"
+                from tools.inventory_subset import network_path
+                csv_path = network_path(Path.cwd(), project_dir, "nvsw.csv")
             else:
                 csv_path = project_dir / "nvsw.csv"
         try:

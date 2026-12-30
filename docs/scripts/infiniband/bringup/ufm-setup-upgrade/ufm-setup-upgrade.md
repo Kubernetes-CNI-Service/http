@@ -13,6 +13,8 @@
   - **共享宿主与路径规则库**：复用 `infra/ubuntu24_host.py`（Ubuntu 24.04 主机基础网络、NTP、DNS、时区收敛逻辑）、`tools/inventory_subset.py`（运行前首先比对 `ib.csv` 与主表 `02-devices_config.csv` 一致性）、`tools/login_path.py`（与 `initial-setup.py` 同源的带外跳板与直连路径规则）以及 `tools/credentials_fd.py`；
   - **监控与全量观测衔接**：UFM HA 与 VIP（如 `192.0.2.250`）就绪后，由 [`monitor/collector-cron.py`](../../../monitor/collector-cron.md) 与 [`monitor/issue-tracker/switch-status.py`](../../../monitor/issue-tracker/switch-status.md) 持续采集双机状态、`ibdiagnet` 及 6 类 UFM REST / Telemetry 快照。
 
+已有 HA 双机使用 ha-upgrade。先只读核对实时主备、VIP、版本和同步状态，再在维护窗口使用 ha-upgrade --apply。先升级备用节点并检查版本及 HA。仅在原主节点仍需升级时执行一次切换。确认接管且 DRBD 同步后升级新的备用节点，结束时不自动切回。状态不明、失去 quorum 或版本未达标时停止。新建集群仍使用先升级后配置 HA 的原流程。 复用或新下载 tar 文件都在解包前检查服务器提供的 .sha256。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

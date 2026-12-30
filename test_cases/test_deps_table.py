@@ -977,6 +977,27 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("--require-hashes -r " + str(ROOT / IBSW_MACOS), dry.stdout)
             self.assertFalse((base / ".venvs").exists())
 
+    def test_prepare_python_keeps_previous_unsupported_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            fake = write_fake_python(root)
+            env = {"HOME": str(home), "FAKE_PY_IDENTITY": LINUX_312}
+            cmd = ["install", "--target", "venv-ibsw-upgrade", "--python", str(fake)]
+            first = run_deps(*cmd, env=env)
+            self.assertEqual(0, first.returncode, first.stderr)
+            venv = home / ".venvs/http/ibsw-upgrade"
+            previous = LINUX_312.replace("3.12", "3.14")
+            (venv / "fake-identity.json").write_text(previous)
+            backup = venv.with_name("ibsw-upgrade.previous-linux-cp314-x86_64")
+            for mode, code in [(["--dry-run"],0), ([],0), ([],0)]:
+                result = run_deps(*cmd, "--prepare-python", *mode, env=env)
+                self.assertEqual(code, result.returncode, result.stderr)
+                self.assertEqual(previous, ((venv if mode else backup) / "fake-identity.json").read_text())
+                if not mode:
+                    self.assertEqual(LINUX_312, (venv / "fake-identity.json").read_text())
+
     def test_install_refuses_an_existing_venv_of_another_platform_or_python(self):
         """An existing venv is reused only when its interpreter is the platform the base selects; otherwise
         install (and its dry run) stops before pip with the directory to remove, and changes nothing."""

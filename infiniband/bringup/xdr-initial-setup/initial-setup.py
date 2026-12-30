@@ -1691,7 +1691,7 @@ def _validate_builtin_sn(raw_value: str) -> str:
     return upper
 
 
-def load_devices(path: Path, *, target_type: str = "ib") -> tuple[dict[str, Device], dict[str, Device]]:
+def load_devices(path: Path, *, target_type: str = "ib", project_dir=None) -> tuple[dict[str, Device], dict[str, Device]]:
     if target_type not in {"ib", "nvl"}:
         raise SetupError(f"unsupported target device type: {target_type!r}")
     paths = _import_tools("tools.login_path")
@@ -1890,6 +1890,11 @@ def load_devices(path: Path, *, target_type: str = "ib") -> tuple[dict[str, Devi
                          "duplicate address with " + jump_addresses[secondary], False))
             device = replace(device, eth1_prefix="", eth1_gateway="")
         ib_devices[key] = replace(device, input_issues=tuple(issues), eth1_hints=tuple(hints))
+    if target_type == "nvl" and project_dir:
+        master = project_dir / "02-devices_config.csv"
+        if master.is_file() and master.resolve() != path.resolve():
+            _, peers = load_devices(master, target_type="nvl")
+            eth_devices = {**peers, **eth_devices}
     return ib_devices, eth_devices
 
 
@@ -1993,6 +1998,58 @@ def _expand_intra_rack_links(raw_links: list[Link], target_devices: dict[str, De
             expanded.append(Link(target.hostname, dev_port, rendered_peer, peer_port))
 
     return expanded
+
+
+def management_links(path, p2p_kw, project):
+    links = parse_p2p(path, **p2p_kw)
+    if not project or not (project / "04-device-aliases.csv").is_file():
+        return links
+    identity = _import_tools("tools.device_identity")
+    aliases = identity.read_device_aliases(project / "04-device-aliases.csv")
+    def canonical(name):
+        return aliases.alias_to_canonical.get(identity.normalize_alias_token(name), name)
+    return [Link(canonical(link.left_device), link.left_port,
+                 canonical(link.right_device), link.right_port)
+            if {link.left_port.casefold(), link.right_port.casefold()} & IB_PORT_ALIASES else link
+            for link in links]
+
+
+def _rack_book(project):
+    if not project or not any(any(d.glob("*intra-rack*.xlsx")) for d in (project, project / "p2p")):
+        return None
+    from ztp.tools.p2p_standardize import discover_latest_intra_rack_workbook
+    return discover_latest_intra_rack_workbook(project)
+
+
+def rack_digest(project):
+    book = _rack_book(project)
+    if not book:
+        return None
+    digest = hashlib.sha256()
+    for source in (book, project / "02-devices_config.csv", project / "04-device-aliases.csv"):
+        if source.is_file():
+            digest.update(_file_sha256(source).encode())
+    return digest.hexdigest()
+
+
+def add_rack_management(links, devices, project):
+    book = _rack_book(project)
+    if not book:
+        return links
+    from ztp.tools.p2p_standardize import inspect_intra_rack_binding
+    names = {normalize_name(device.hostname).split(".")[0] for device in devices.values()}
+    planned = {normalize_name(host).split(".")[0] for link in links
+               for host, port in ((link.left_device, link.left_port), (link.right_device, link.right_port))
+               if clean(port).casefold() in IB_PORT_ALIASES}
+    extra = []
+    for a, pa, b, pb in inspect_intra_rack_binding(book, project_dir=project)["links"]:
+        for host, port in ((a, pa), (b, pb)):
+            if port.casefold() == "eth0" and normalize_name(host).split(".")[0] in names - planned:
+                item = Link(a, pa, b, pb)
+                if item not in extra:
+                    extra.append(item)
+                break
+    return links + extra
 
 
 def parse_p2p(path: Path, *, target_devices: Optional[dict[str, Device]] = None) -> list[Link]:
@@ -2292,7 +2349,7 @@ def _compare_nvl_csv_bytes(subset_raw: bytes, master_raw: bytes) -> list:
             if not r or all(not clean(c) for c in r):
                 continue
             dtype = row_value(r, idx, "type").casefold()
-            if dtype not in {"nvl", "eth_jump"}:
+            if dtype not in {"nvl", "eth_jump", "eth", "eth_spx", "spx"}:
                 continue
             h = row_value(r, idx, "hostname")
             if not h:
@@ -2309,13 +2366,13 @@ def _compare_nvl_csv_bytes(subset_raw: bytes, master_raw: bytes) -> list:
         return out
     sub_m, mas_m = parse_map(subset_raw), parse_map(master_raw)
     diffs = []
-    for k in sorted(set(sub_m) | set(mas_m)):
-        if k not in sub_m:
-            diffs.append(SimpleNamespace(hostname=mas_m[k]["hostname"], column="row", subset_value="MISSING", master_value="PRESENT", kind="missing_in_subset"))
-        elif k not in mas_m:
+    for k in sorted(sub_m):
+        if k not in mas_m:
             diffs.append(SimpleNamespace(hostname=sub_m[k]["hostname"], column="row", subset_value="PRESENT", master_value="MISSING", kind="extra_in_subset"))
         else:
             for col in ("type", "eth0_ip", "netmask", "eth0_gw", "eth0_mac", "sn"):
+                if col == "type" and sub_m[k][col] == "eth_jump" and mas_m[k][col] in {"eth", "eth_spx", "spx"}:
+                    continue
                 if sub_m[k][col] != mas_m[k][col]:
                     diffs.append(SimpleNamespace(hostname=sub_m[k]["hostname"], column=col, subset_value=sub_m[k][col], master_value=mas_m[k][col], kind="value_mismatch"))
     return diffs
@@ -3347,21 +3404,21 @@ def load_target_cache(cache_path: Path, ib_csv: Path,
                       input_snapshot=None,
                       _admission_out=None,
                       public_key_dir: Optional[Path] = None,
-                      target_type: str = "ib",
+                      target_type: str = "ib", rack_project=None,
                       ) -> Optional[tuple[int, list[Target]]]:
     return _load_target_cache(
         cache_path, ib_csv, p2p, public_key_tool=public_key_tool,
         validate_public_keys_with_ssh_keygen=validate_public_keys_with_ssh_keygen,
         allow_baked_missing_global=allow_baked_missing_global, input_snapshot=input_snapshot,
         _admission_out=_admission_out, public_key_dir=public_key_dir,
-        target_type=target_type,
+        target_type=target_type, rack_project=rack_project,
     )
 
 
 def _load_target_cache(cache_path, ib_csv, p2p, *, public_key_tool=None,
                        validate_public_keys_with_ssh_keygen=False, allow_baked_missing_global=False,
                        input_snapshot=None, _admission_out=None, public_key_dir=None,
-                       expected_ib_csv_sha256=None, target_type="ib"):
+                       expected_ib_csv_sha256=None, target_type="ib", rack_project=None):
     if _admission_out is not None and (
         type(_admission_out) is not dict or _admission_out
     ):
@@ -3400,6 +3457,8 @@ def _load_target_cache(cache_path, ib_csv, p2p, *, public_key_tool=None,
         current_global = public_key_tool / "01-global.yaml" if public_key_tool else None
         if captured is not None and current_global is not None:
             captured.read(current_global)  # Required capture, never a live fallback.
+        if rack_project and payload.get("rack_sha256") != rack_digest(rack_project):
+            return None
         if not _valid_cache_authority(payload, ib_csv, p2p, current_global, input_snapshot=captured):
             return None
         if (expected_ib_csv_sha256 is not None
@@ -3484,7 +3543,7 @@ def save_target_cache(cache_path: Path, ib_csv: Path, p2p: Path,
                       global_file: Optional[Path] = None,
                       services: Optional[dict[str, object]] = None,
                       public_keys: Optional[list[dict[str, str]]] = None,
-                      inventory_check: Optional[dict] = None) -> None:
+                      inventory_check: Optional[dict] = None, rack_project=None) -> None:
     if inventory_check is None:
         raise SetupError("target cache requires the caller's actual inventory qualification")
     devices = {device.hostname: device for target in targets
@@ -3496,6 +3555,7 @@ def save_target_cache(cache_path: Path, ib_csv: Path, p2p: Path,
         "p2p": str(p2p),
         "global": str(global_file.resolve()) if global_file is not None else None,
         "cache_authority": _cache_authority(ib_csv, p2p, global_file),
+        **({"rack_sha256": rack_digest(rack_project)} if rack_project else {}),
         "ib_candidate_count": ib_candidate_count,
         "services": services,
         "public_keys": public_keys or [],
@@ -9019,19 +9079,17 @@ def parse_args() -> argparse.Namespace:
                         help="with --apply, do not ask for final confirmation")
     parser.add_argument(
         "--report", type=Path,
-        help=("run report path (default: a new file per run, "
+        help=("run report path (default: use local logs directory if present, else project-files/99-output-ib_nvl/bringup/, "
               "./xdr-initial-setup-logs/initial-setup-report-<YYYYmmdd-HHMMSS>.log, "
               "with -<pid> added when that name exists)"),
     )
     parser.add_argument(
         "--snapshot-dir", type=Path,
-        default=Path("xdr-initial-setup-logs/initial-setup-ethernet-snapshots"),
         help=("Ethernet snapshot directory (default: "
               "./xdr-initial-setup-logs/initial-setup-ethernet-snapshots)"),
     )
     parser.add_argument(
         "--target-cache", type=Path,
-        default=Path("xdr-initial-setup-logs/initial-setup-targets.json"),
         help=("parsed target cache (default: "
               "./xdr-initial-setup-logs/initial-setup-targets.json)"),
     )
@@ -9068,7 +9126,27 @@ def parse_args() -> argparse.Namespace:
                 parser.error("verbose flag -v/--verbose was retired; standard clear output is always enabled")
             if opt == "--generate-json-only":
                 parser.exit(2, f"{parser.prog}: error: unrecognized arguments: --generate-json-only (use --generate-json)\n")
-    return parser.parse_args()
+    args = parser.parse_args()
+    work = Path.cwd()
+    repository = _SELF_SOURCE_PATH.parents[3] if len(_SELF_SOURCE_PATH.parents) > 3 else None
+    if work == repository and not os.path.lexists(work / "project-files"):
+        work = Path(os.path.abspath(sys.argv[0])).parent
+    pointer = work / "project-files"
+    name = "xdr-initial-setup-logs"
+    args.default_logs = Path(name)
+    if os.path.lexists(pointer) and args.project_dir is None:
+        if not pointer.is_symlink() or not pointer.is_dir():
+            raise SetupError(f"invalid project-files link: {pointer}")
+        project = pointer.resolve(strict=True)
+        active = repository / "DAY0-Prepare/activate-project" if repository else None
+        if active and active.is_dir() and active.resolve() != project:
+            raise SetupError(f"project-files is not the active project: {pointer}")
+        args.managed_input_dir = work
+        args.default_logs = _import_tools("tools.inventory_subset").output_path(
+            work, project, name, "99-output-ib_nvl/bringup/" + name)
+    args.snapshot_dir = args.snapshot_dir or args.default_logs / "initial-setup-ethernet-snapshots"
+    args.target_cache = args.target_cache or args.default_logs / "initial-setup-targets.json"
+    return args
 
 
 @dataclass(frozen=True)
@@ -12801,6 +12879,12 @@ def main(*, method_cycle=None) -> int:
     hostname_ranges = _import_tools("tools.hostname_ranges")
     paths = _import_tools("tools.login_path")
     project = None
+    managed_dir = getattr(args, "managed_input_dir", None)
+    if method_cycle is None and managed_dir is not None:
+        args.project_dir = managed_dir / "project-files"
+        local_book = managed_dir / "p2p.xlsx"
+        if args.p2p is None and local_book.exists() and not local_book.is_symlink():
+            args.p2p = local_book
     if (
         args.project_dir is None
         and args.ib_csv is None
@@ -12816,7 +12900,9 @@ def main(*, method_cycle=None) -> int:
             if (sys.argv and sys.argv[0] and Path(os.path.abspath(sys.argv[0])).exists())
             else _RAW_SELF_PATH.parent
         )
-        pf_link = caller_parent / "project-files"
+        pf_link = Path.cwd() / "project-files"
+        if not os.path.lexists(pf_link):
+            pf_link = caller_parent / "project-files"
         if os.path.lexists(pf_link):
             if not pf_link.is_symlink():
                 raise SetupError(f"project-files must be a managed symlink: {pf_link}")
@@ -12828,7 +12914,15 @@ def main(*, method_cycle=None) -> int:
         if method_cycle is None:
             _activate_exec_trace_if_repo(project)
         if args.ib_csv is None:
-            if target_type == "nvl":
+            local = (managed_dir or Path.cwd()) / ("nvsw.csv" if target_type == "nvl" else "ib.csv")
+            if local.exists() and not local.is_symlink() and local.parent.resolve() != project:
+                from tools.inventory_subset import validate_local
+                try:
+                    validate_local(local, project)
+                except (ValueError, OSError, csv.Error) as exc:
+                    raise SetupError(str(exc)) from exc
+                args.ib_csv = local
+            elif target_type == "nvl":
                 args.ib_csv = (project / "nvsw.csv") if (project / "nvsw.csv").exists() else (project / "02-devices_config.csv")
             else:
                 args.ib_csv = project / "ib.csv"  # the project's own IB inventory, never 02 (O8; v3.1.1 AP-c)
@@ -12881,12 +12975,18 @@ def main(*, method_cycle=None) -> int:
     # Module layout selects code authority, not the physical execution role.
     # Resolve auto before any output. A cache supplies only already-qualified
     # source targets here; the original profile admission below still applies.
+    rack_project = Path(args.project_dir).resolve() if target_type == "nvl" and args.project_dir else None
     target_kw = {"target_type": target_type} if target_type != "ib" else {}
+    cache_kw = dict(target_kw)
+    devices_kw = dict(target_kw)
+    if rack_project:
+        devices_kw["project_dir"] = rack_project
+        cache_kw["rack_project"] = rack_project
     family_kw = {"family": target_type} if target_type != "ib" else {}
     leaf = False
     cold_inputs = None
     if args.execution_mode in {"ethernet", "auto"} and not args.generate_json:
-        role_cache = load_target_cache(args.target_cache.resolve(), ib_csv_path, p2p_path, **target_kw)
+        role_cache = load_target_cache(args.target_cache.resolve(), ib_csv_path, p2p_path, **cache_kw)
         if args.execution_mode == "ethernet" and role_cache is None:
             raise SetupError(
                 "target cache is missing or invalid; regenerate version 6 on the management server"
@@ -12895,9 +12995,9 @@ def main(*, method_cycle=None) -> int:
         if role_cache is not None:
             role_targets = role_cache[1]
         else:
-            ib_devices, eth_devices = load_devices(ib_csv_path, **target_kw)
+            ib_devices, eth_devices = load_devices(ib_csv_path, **devices_kw)
             p2p_kw = {"target_devices": ib_devices} if target_type != "ib" else {}
-            links = parse_p2p(p2p_path, **p2p_kw)
+            links = add_rack_management(management_links(p2p_path, p2p_kw, project), ib_devices, rack_project)
             validate_p2p_links(links)
             role_targets = build_targets(links, ib_devices, eth_devices)
             cold_inputs = (ib_devices, role_targets)
@@ -12928,7 +13028,7 @@ def main(*, method_cycle=None) -> int:
             raise SetupError(f"cannot open device CSV {ib_csv_path}: {exc}") from exc
         role_csv_sha256 = hashlib.sha256(role_csv).hexdigest()
         if _load_target_cache(args.target_cache.resolve(), ib_csv_path, p2p_path,
-                              expected_ib_csv_sha256=role_csv_sha256, **target_kw) is None:
+                              expected_ib_csv_sha256=role_csv_sha256, **cache_kw) is None:
             raise SetupError(
                 "target cache is missing or invalid; regenerate version 6 on the management server"
             )
@@ -12947,7 +13047,7 @@ def main(*, method_cycle=None) -> int:
         if not inventory_names:
             raise SetupError(f"device CSV contains no type={target_type} devices: {ib_csv_path}")
     else:
-        inventory_devices = load_devices(ib_csv_path, **target_kw)[0]
+        inventory_devices = load_devices(ib_csv_path, **devices_kw)[0]
         inventory_names = [device.hostname for device in inventory_devices.values()]
     devices_selector = getattr(args, "devices", None)
     try:
@@ -12987,14 +13087,14 @@ def main(*, method_cycle=None) -> int:
     # evidence directory starts with the same timestamp (run_prepared_tasks).  --report is used as given.
     args.run_stamp = time.strftime("%Y%m%d-%H%M%S")
     if args.report is None:
-        args.report = Path("xdr-initial-setup-logs") / f"initial-setup-report-{args.run_stamp}.log"
+        args.report = getattr(args, "default_logs", Path("xdr-initial-setup-logs")) / f"initial-setup-report-{args.run_stamp}.log"
         if args.report.exists():
             args.report = args.report.with_name(f"initial-setup-report-{args.run_stamp}-{os.getpid()}.log")
     if method_cycle is not None:
         # Typed/executor admission must precede report/cache/authority writes.
         method_cycle.admit_paths((ib_csv_path, p2p_path),
                                  (args.target_cache, args.report, args.snapshot_dir))
-        load_devices(ib_csv_path, **target_kw)
+        load_devices(ib_csv_path, **devices_kw)
         with ib_csv_path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream)
             indexes = header_indexes(next(reader))
@@ -13027,9 +13127,9 @@ def main(*, method_cycle=None) -> int:
         key_option, neutral_option = {}, {}
     key_dir = key_option.get("public_key_dir", tool / "publickey")
     if args.generate_json:
-        ib_devices, eth_devices = load_devices(ib_csv_path, **target_kw)
+        ib_devices, eth_devices = load_devices(ib_csv_path, **devices_kw)
         p2p_kw = {"target_devices": ib_devices} if target_type != "ib" else {}
-        links = parse_p2p(p2p_path, **p2p_kw)
+        links = add_rack_management(management_links(p2p_path, p2p_kw, project), ib_devices, rack_project)
         validate_p2p_links(links)
         targets = build_targets(links, ib_devices, eth_devices)
         services = _service_profile(tool, **family_kw, **neutral_option)
@@ -13040,6 +13140,7 @@ def main(*, method_cycle=None) -> int:
             global_file=global_file if global_file.is_file() else None,
             services=services, public_keys=public_keys,
             inventory_check=inventory_check,
+            **({"rack_project": rack_project} if rack_project else {}),
         )
         _runtime_routes(targets, direct, emit=print)
         print(f"Input CSV: {ib_csv_path}")
@@ -13102,7 +13203,7 @@ def main(*, method_cycle=None) -> int:
         public_key_tool=tool if source_inputs_available else None,
         validate_public_keys_with_ssh_keygen=args.execution_mode == "management",
         allow_baked_missing_global=args.execution_mode != "management",
-        **target_kw,
+        **cache_kw,
         **({"_admission_out": cache_admission_out} if cache_observe_profile else {}),
         **key_option, **selection_binding,
     )
@@ -13119,7 +13220,7 @@ def main(*, method_cycle=None) -> int:
                 cache_path, ib_csv_path, p2p_path, public_key_tool=tool,
                 validate_public_keys_with_ssh_keygen=True,
                 allow_baked_missing_global=False,
-                **target_kw,
+                **cache_kw,
                 **({"_admission_out": cache_admission_out} if cache_observe_profile else {}),
                 **key_option, **selection_binding,
             )
@@ -13137,9 +13238,9 @@ def main(*, method_cycle=None) -> int:
         if cold_inputs is not None:
             ib_devices, targets = cold_inputs
         else:
-            ib_devices, eth_devices = load_devices(ib_csv_path, **target_kw)
+            ib_devices, eth_devices = load_devices(ib_csv_path, **devices_kw)
             p2p_kw = {"target_devices": ib_devices} if target_type != "ib" else {}
-            links = parse_p2p(p2p_path, **p2p_kw)
+            links = add_rack_management(management_links(p2p_path, p2p_kw, project), ib_devices, rack_project)
             validate_p2p_links(links)
             targets = build_targets(links, ib_devices, eth_devices)
         ib_candidate_count = len(ib_devices)
@@ -13155,6 +13256,7 @@ def main(*, method_cycle=None) -> int:
             global_file=global_file if global_file.is_file() else None,
             services=services, public_keys=public_keys,
             inventory_check=inventory_check,
+            **({"rack_project": rack_project} if rack_project else {}),
         )
         cache_generated_profile = cache_generated_candidate
         log(f"Target cache: generated {cache_path}")
@@ -13465,7 +13567,7 @@ def main(*, method_cycle=None) -> int:
     records = {}
     # Routing is live evidence, never a cached success or a fabricated P2P link.
     # Read the same hash-pinned CSV even when static P2P target cache is reused.
-    _, transit_inventory = load_devices(ib_csv_path, **target_kw)
+    _, transit_inventory = load_devices(ib_csv_path, **devices_kw)
     spine_inventory = select_spine_inventory(transit_inventory, args.oob_spines)
     cascade_ports = set()
     p2p_cascade_kw = {"target_devices": inventory_devices} if target_type != "ib" else {}

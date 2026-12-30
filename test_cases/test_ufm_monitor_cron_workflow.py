@@ -1079,6 +1079,22 @@ class UfmCronFabricModeAndRetentionTest(UfmCronCase):
         return [call[-1].rsplit("/", 1)[-1] if call[-1].endswith("iblinkinfo") else "ibdiagnet"
                 for call in calls if call[-1].endswith("/iblinkinfo") or "--rail_validation" in call]
 
+    def test_busy_remote_does_not_change_fabric_failures(self):
+        self.state["vip"] = {VIP: "198.51.101.132"}
+        lock = self.mkdir("hosts/198.51.101.132/tmp/ufm-ibdiagnet.lock")
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        self.ibdiag_output.mkdir(exist_ok=True)
+        saved = "failures=2\nsince_probe=0\nnext_timeout=900\n"
+        self.state_file().write_text(saved)
+        result = self.run_cron()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("busy", result.stdout)
+        self.assertEqual(saved, self.state_file().read_text())
+        record = self.run_record()
+        self.assertEqual((record["outcome"], record["analysis"]), ("skipped", "not_run"))
+        self.assertIn("scan_busy", record["reason"])
+        self.assertEqual([], self.kinds_run())
+
     def test_three_ibdiagnet_failures_switch_to_iblinkinfo_and_every_sixth_run_tries_ibdiagnet(self):
         self.state["vip"] = {VIP: "198.51.101.132"}
         for attempt in (1, 2, 3):

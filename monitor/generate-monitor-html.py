@@ -50,7 +50,7 @@ TEMPLATES_DIR = _SCRIPT_PATH.parent / "templates"
 MONITOR_TOOLS_DIR = _SCRIPT_PATH.parent / "tools"
 if str(MONITOR_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(MONITOR_TOOLS_DIR))
-from dot_to_html import convert as convert_dot_to_html
+from dot_to_html import convert as convert_dot_to_html, publish_diagram
 try:
     import link_id_ledger as _link_id_ledger
 except ImportError:
@@ -181,6 +181,8 @@ ETH_LOG      = DEVICES_CSV
 # collectors' alias (by default a link to 02-devices_config.csv, so unsplit projects read the same rows).
 IB_LOG       = BASE_DIR.parent / "infiniband/monitor/ib.csv"
 NV_LOG       = DEVICES_CSV
+if __name__ == "__main__":
+    globals().update(domain_bundle_store.monitor_project_paths(BASE_DIR))
 
 def load_display_timezone(path: Optional[Path] = None):
     """Read the active project's display timezone with a safe local fallback."""
@@ -553,7 +555,7 @@ def load_dynamic_air_inventory(path: Optional[Path] = None) -> list[dict[str, st
     try:
         active_source = None
         try:
-            if path.resolve() == DEVICES_CSV.resolve() and ACTIVE_AIR_JSON.is_file():
+            if path.resolve() in (DEVICES_CSV.resolve(), ETH_LOG.resolve()) and ACTIVE_AIR_JSON.is_file():
                 active_source = ACTIVE_AIR_JSON
         except OSError:
             pass
@@ -1980,15 +1982,10 @@ def ensure_latest_diagram(directory: Path, dot_pattern: str, html_pattern: str, 
         return load_latest_diagram(directory, html_pattern), False
     preferred_dot = directory / f"{preferred_stem}{dot_pattern[1:]}" if preferred_stem and dot_pattern.startswith("*") else None
     dot_path = preferred_dot if preferred_dot is not None and preferred_dot.is_file() else max(dot_files, key=lambda item: (item.stat().st_mtime_ns, item.name))
-    html_path = dot_path.with_suffix(".html")
-    generated = not html_path.is_file() or dot_path.stat().st_mtime_ns > html_path.stat().st_mtime_ns
-    if not generated:
-        with html_path.open("rb") as cached:
-            generated = b'name="monitor-viewer" content="26.1"' not in cached.read(512)
-    if generated:
-        convert_dot_to_html(dot_path, output=html_path)
+    html_path, digest, generated = publish_diagram(dot_path, ethernet=dot_pattern.endswith("-lldpq.dot"))
     modified = datetime.fromtimestamp(html_path.stat().st_mtime, DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    return {"path": html_path, "source": html_path.name, "href": "99-output-p2p/" + quote(html_path.name), "modified": modified}, generated
+    href = f"99-output-p2p/{html_path.name}?v={digest[:16]}"
+    return {"path": html_path, "source": dot_path.with_suffix(".html").name, "href": href, "modified": modified}, generated
 
 
 def preferred_p2p_stem() -> str:
@@ -6604,13 +6601,13 @@ def build_link_content(
                     if emit_tbody_html:
                         diff_tds.append(f'<td class="inc-neg">{disp}</td>')
 
-        # Derive red `row_probs` strictly from `p_cls.reason_bits` so `bool(row_probs) <=> severity == SEVERITY_PROBLEM`:
+        # Filter membership and severity differ: High BER includes yellow and red readings.
         rb = p_cls.reason_bits
         row_probs: list[str] = []
         if "down" in problem_counts and (rb & health_classifier.REASON_DOWN):
             row_probs.append("down")
             problem_counts["down"] += 1
-        if "ber" in problem_counts and (rb & health_classifier.REASON_BER_HIGH):
+        if "ber" in problem_counts and (rb & (health_classifier.REASON_BER_HIGH | health_classifier.REASON_BER_WARN)):
             row_probs.append("ber")
             problem_counts["ber"] += 1
         if "signal" in problem_counts and (rb & (health_classifier.REASON_SIGNAL_BAD | health_classifier.REASON_NATIVE_OPTICAL_ALARM)):
@@ -6926,7 +6923,7 @@ def _render_link_problem_buttons(domain: str, meta: dict[str, object]) -> str:
         *(f'<button id="{domain}-prob-{k}" type="button" class="down-btn prob-btn active" data-prob="{k}" aria-pressed="true" onclick="{domain}.toggleProblem(\'{k}\')">{escape(lbl)} ({int(counts.get(k, 0))})</button>' for k, lbl in LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])),
     ]
     if domain in {"spx", "ibl"}:
-        buttons.append(f'<button id="{domain}-unused-btn" type="button" class="unused-btn" aria-pressed="false" title="Toggle switch ports absent from P2P topology table (hidden by default)" onclick="{domain}.toggleUnused()">Unused ({unused_cnt})</button>')
+        buttons.append(f'<button id="{domain}-unused-btn" type="button" class="unused-btn" aria-pressed="false" title="Toggle switch ports absent from P2P topology table (hidden by default)" onclick="{domain}.toggleUnused()">Unused ({unused_cnt if meta.get("plan_available") else "Unknown"})</button>')
     buttons.append(f'<span id="{domain}-zero-issues-badge" class="link-zero-issues-badge{"" if union_cnt == 0 else " hidden"}">No Problem Ports (0)</span>')
     buttons.append(f'<button id="{domain}-collapse-dev-btn" type="button" class="link-collapse-btn" aria-pressed="false" title="Collapse or expand port rows for all currently visible devices" onclick="{domain}.toggleCollapseDevices()">Collapse Devices</button>')
     return "".join(buttons)
@@ -7172,6 +7169,10 @@ def _verify_paired_status_generation(
         f'Run <code>python3 tools/topology_refresh.py</code> or '
         f'<code>python3 monitor/issue-tracker/switch-status.py --device-type {escape(kind)}</code> to restore coherent state.</div>'
     )
+
+
+def _device_batch_utc(devices: Iterable[dict]) -> Optional[str]:
+    return domain_bundle_store.device_batch_utc(devices, _parse_iso_utc)
 
 
 def _load_status_slice(
@@ -8097,7 +8098,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     pub_outcome, cache_hits, pub_timings = domain_bundle_store.assemble_and_publish_monitor_snapshot(
         monitor_dir=eff_mon_dir, project_dir=eff_proj_dir, project_name=eff_proj_name, scope=scope,
         templates_dir=TEMPLATES_DIR, base_shell_html=html, config_warnings=config_warnings,
-        ztp_status=ztp_status, bringup_progress=bringup_progress, xlsx_payload={**xlsx_for_bundle, "row_facts": row_facts},
+        ztp_status=ztp_status, bringup_progress=bringup_progress, xlsx_payload={**xlsx_for_bundle, "row_facts": row_facts, "observed_at": _device_batch_utc([
+            *(sw for group in eth_devices.values() for sw in group), *ib_switch_infos, *nv_devices,
+        ])},
         switch_device_rollups=sw_rollups, link_meta_bundle=link_meta_bundle,
         spx_obs_at=(spx_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if spx_latest_ts else None),
         ibl_obs_at=(ibl_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if ibl_latest_ts else None),

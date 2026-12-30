@@ -14,6 +14,8 @@
   - 创建并校验 `~/.venvs/http/cabletracker`（供 `monitor/switch-collection-worker.py` / `issue-tracker-sync.py` 使用）、`~/.venvs/http/ibsw-upgrade`（供 `infiniband/bringup/xdr-upgrade/upgrade.py` 使用）及 `fabricstudio` 虚拟环境；
   - 仅依赖 Python 标准库、`tools/cli_args.py` 与按需项目解析 `tools/project_loader.py`。
 
+优先复用目标已有的兼容解释器和带哈希锁的依赖。可显式使用 --prepare-python 查找兼容 Python，必要时通过已安装的 uv 准备用户级解释器。仅对同架构且不受支持的旧环境保留 .previous-平台 后缀备份，安装失败恢复原目录。此过程不改变系统 Python。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

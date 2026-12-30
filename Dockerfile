@@ -22,6 +22,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
         ca-certificates \
         curl \
         git \
+        nodejs \
         graphviz \
         iproute2 \
         iputils-ping \

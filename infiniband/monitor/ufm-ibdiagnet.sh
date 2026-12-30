@@ -72,40 +72,7 @@ else
 fi
 LOCK_DIR="${TMPDIR:-/tmp}/ufm-ibdiagnet.lock"   # one fabric scan at a time, whichever kind
 
-# A lock is stale only when its process is gone, or when it has had no pid for over a minute: right
-# after mkdir the holder has not written its pid yet (owner 2026-10-22).
-lock_age() {
-    local modified
-    modified=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) || modified=0
-    echo $(( $(date +%s) - modified ))
-}
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    running_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-    if { [[ "$running_pid" =~ ^[0-9]+$ ]] && kill -0 "$running_pid" 2>/dev/null; } \
-        || { [[ -z "$running_pid" ]] && (( $(lock_age "$LOCK_DIR") < 60 )); }; then
-        echo "another ufm-ibdiagnet.sh collection is still running (PID ${running_pid:-starting})" >&2
-        exit 1
-    fi
-    rm -f "$LOCK_DIR/pid"
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-    mkdir "$LOCK_DIR" 2>/dev/null || { echo "could not acquire the ibdiagnet lock" >&2; exit 1; }
-fi
-printf '%s\n' "$$" > "$LOCK_DIR/pid"
-trap 'rm -f "$LOCK_DIR/pid"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
-# Owner 2026-10-22: an interrupted run ends here; it never goes on to write a .done marker.
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 mkdir -p "$OUTDIR" || exit 1
-
-# ── Keep the latest runs only (a run is every file with its run-id) ─────────────
-ls -1t "$OUTDIR"/*_*.done 2>/dev/null | tail -n +"$KEEP" | while IFS= read -r done_file; do
-    old=${done_file##*/}
-    old=${old#*_}
-    old=${old%.done}
-    [[ "$old" =~ ^[0-9]{8}-[0-9]{4}-(prod|air)-[0-9a-f]{16}$ ]] || continue
-    rm -f "$OUTDIR"/*_"$old".*
-done
 
 # ── Finish: the .done marker is what cron.sh waits for ──────────────────────────
 finish() {
@@ -123,6 +90,40 @@ finish() {
         fi
     } > "$OUTDIR/${PREFIX}.done.part" && mv "$OUTDIR/${PREFIX}.done.part" "$OUTDIR/${PREFIX}.done"
 }
+
+# A lock is stale only when its process is gone, or when it has had no pid for over a minute: right
+# after mkdir the holder has not written its pid yet (owner 2026-10-22).
+lock_age() {
+    local modified
+    modified=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) || modified=0
+    echo $(( $(date +%s) - modified ))
+}
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    running_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if { [[ "$running_pid" =~ ^[0-9]+$ ]] && kill -0 "$running_pid" 2>/dev/null; } \
+        || { [[ -z "$running_pid" ]] && (( $(lock_age "$LOCK_DIR") < 60 )); }; then
+        [[ -f "$OUTDIR/${PREFIX}.done" ]] || finish skipped "" "scan_busy"
+        echo "another ufm-ibdiagnet.sh collection is still running (PID ${running_pid:-starting})" >&2
+        exit 1
+    fi
+    rm -f "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    mkdir "$LOCK_DIR" 2>/dev/null || { echo "could not acquire the ibdiagnet lock" >&2; exit 1; }
+fi
+printf '%s\n' "$$" > "$LOCK_DIR/pid"
+trap 'rm -f "$LOCK_DIR/pid"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+# Owner 2026-10-22: an interrupted run ends here; it never goes on to write a .done marker.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ── Keep the latest runs only (a run is every file with its run-id) ─────────────
+ls -1t "$OUTDIR"/*_*.done 2>/dev/null | tail -n +"$KEEP" | while IFS= read -r done_file; do
+    old=${done_file##*/}
+    old=${old#*_}
+    old=${old%.done}
+    [[ "$old" =~ ^[0-9]{8}-[0-9]{4}-(prod|air)-[0-9a-f]{16}$ ]] || continue
+    rm -f "$OUTDIR"/*_"$old".*
+done
 
 timeout_reason() {
     (( RUN_RC == 124 || RUN_RC == 137 )) && printf '%s timed out after %ss; ' "$KIND" "$RUN_TIMEOUT"

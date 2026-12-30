@@ -982,8 +982,24 @@ class Fb13LifecycleLoadUnloadContractAndWorkflowTests(unittest.TestCase):
                  mock.patch.object(load_mod, "ZTP_DIR", helper.root / "ztp"):
                 m_lg.return_value = mock.MagicMock(dhcp_enabled=True, versions={"ib": "25.02.1000"})
                 diff_rep = load_mod.run_load_diff(helper.proj, diff_args)
+                no_upgrade_args = load_mod.parse_args([
+                    "-p", str(helper.proj), "--host-role", "management-server",
+                    "--prod", "--no-upgrade", "--diff", "--json",
+                ])
+                with mock.patch.object(load_mod, "runtime_os", return_value="Linux"):
+                    preview = load_mod.run_load_diff(helper.proj, no_upgrade_args)
 
+            suggested = preview["next_apply_command"]
+            flags = shlex.split(suggested)
+            self.assertEqual(1, flags.count("--no-upgrade"))
+            self.assertIn("--prod", flags)
+            self.assertNotIn("--diff", flags)
+            self.assertEqual("management-server", flags[flags.index("--host-role") + 1])
+            self.assertEqual(preview["input_digest_sha256"],
+                             flags[flags.index("--expected-input-digest") + 1])
+            self.assertIn(suggested, load_mod._render_load_diff_human(preview))
             next_tokens = shlex.split(str(diff_rep["next_apply_command"]))
+            self.assertNotIn("--no-upgrade", next_tokens)
             self.assertEqual(["sudo", "python3", "DAY0-Prepare/11-load.py"], next_tokens[:3])
             with mock.patch.object(load_mod, "HTTP_ROOT", helper.root):
                 reparsed = load_mod.parse_args(next_tokens[3:])

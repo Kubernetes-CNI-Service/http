@@ -14,6 +14,8 @@
   - **`tools/tar-for-download.py` & `tools/http-doctor.py`**：备份产物归档于 `<project>/99-output-backup/`（权限收紧保护），由 `storage_budget.py` 按 `(st_dev, st_ino)` 统计占盘并随全景备份包封存；
   - **内部依赖**：`ztp/tools/environment_probe.py`（自动探测当前可达 `prod` / `air` 环境）、`ztp/tools/dynamic_air_inventory.py`（AIR 动态租约与静态过渡地址回退 `static_air_lease_fallbacks`）、`tools/device_identity.py` 与 `tools/devices_csv.py`。
 
+手动 Backup 与周期 Backup 按项目操作员身份使用 SSH 密钥。管理服务器启动 Worker 前核查两个受管进程模块的内容及属主。不要把私钥复制到 root。按当前轮次核对日志、成功数和已发布的 startup.yaml。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

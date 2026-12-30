@@ -165,6 +165,21 @@ for target in "${TARGETS[@]}"; do
         "${USERNAME}@${target}:/var/opt/tms/images/${IMAGE_NAME}" >> "$LOG_FILE" 2>&1; then
         printf 'ERROR: %s image upload failed\n' "$target" >> "$LOG_FILE"; failed=1; continue
     fi
+    if [[ -e "$IMAGE.sha256" || -L "$IMAGE.sha256" ]]; then
+        expected=$(awk -v name="$IMAGE_NAME" '
+            NR!=1 || NF<1 || NF>2 || length($1)!=64 || $1 !~ /^[[:xdigit:]]+$/ {exit 1}
+            NF==2 && $2 != name && $2 != "*"name {exit 1}
+            {print tolower($1)} END {if(!NR)exit 1}' "$IMAGE.sha256") &&
+        [[ "$(sha256sum "$IMAGE" | cut -d' ' -f1)" == "$expected" ]] &&
+        sshpass -e scp "${SSH_OPTIONS[@]}" "$IMAGE.sha256" "${USERNAME}@${target}:/var/opt/tms/images/${IMAGE_NAME}.sha256" &&
+        actual=$(sshpass -e ssh "${SSH_OPTIONS[@]}" "${USERNAME}@${target}" "sha256sum /var/opt/tms/images/${IMAGE_NAME}") &&
+        [[ "${actual%% *}" == "$expected" ]] || {
+            printf 'ERROR: %s SHA256 verification failed %s\n' "$target" "$IMAGE_NAME" >> "$LOG_FILE"; failed=1; continue
+        }
+        printf '%s SHA256 verified %s\n' "$target" "$IMAGE_NAME" >> "$LOG_FILE"
+    else
+        printf '%s SHA256 absent %s\n' "$target" "$IMAGE_NAME" >> "$LOG_FILE"
+    fi
     if ! sshpass -e ssh "${SSH_OPTIONS[@]}" "${USERNAME}@${target}" cli \
         "enable" "configure terminal" "no cli default prefix-modes enable" \
         "image install ${IMAGE_NAME}" "image boot next" "configuration write" \

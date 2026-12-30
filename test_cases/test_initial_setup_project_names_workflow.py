@@ -355,6 +355,27 @@ class InitialSetupProjectNamesWorkflowTests(unittest.TestCase):
         self.assertTrue((run.snapshots / "spine-jump-routes.json").is_file(),
                         "表 8-1: the snapshots are under the current directory")
 
+    def test_default_project_files_output_without_old_links(self):
+        work = self.fresh_cwd()
+        project = self.project(ACTIVE)
+        (work / "project-files").symlink_to(project)
+        run = self.run_main(work)
+        self.assertEqual(0, run.code, run.refusal)
+        logs = project / "99-output-ib_nvl/bringup/xdr-initial-setup-logs"
+        self.assertTrue(any(logs.glob("initial-setup-report*.log")))
+        self.assertTrue((logs / "initial-setup-targets.json").is_file())
+        self.assertFalse((work / logs.name).exists())
+        local = work / "ib.csv"
+        rows = (project / "02-devices_config.csv").read_text().splitlines()
+        local.write_text("\n".join(rows[:3]) + "\n")
+        (work / logs.name).mkdir()
+        run = self.run_main(work)
+        self.assertEqual(0, run.code, run.refusal)
+        self.assertEqual(str(local), run.value("Input CSV: "))
+        self.assertEqual(work / logs.name, run.report_path.parent)
+        self.assertIn(IB_FIRST, run.report_path.read_text())
+        self.assertNotIn(IB_SECOND, run.report_path.read_text())
+
     def test_project_dir_reads_ib_csv_not_02(self):
         other = self.project(OTHER)
         subset, master = other / "ib.csv", other / "02-devices_config.csv"

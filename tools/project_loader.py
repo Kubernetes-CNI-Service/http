@@ -297,6 +297,8 @@ def _verify_ib_csv_alignment(project_dir: Path, master_csv: Path) -> None:
     else:
         import inventory_subset as _inv_subset
 
+    if _inv_subset.generated(ib_csv):
+        return
     # Normalize short rows (omitted trailing empty commas on server_ufm, etc.) in memory
     # before delegating to inventory_subset.compare so short-row convenience works everywhere.
     def _padded_csv_text(src: Path) -> str:

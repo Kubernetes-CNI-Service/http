@@ -46,6 +46,26 @@ INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 app = load_script("initial_setup_v15_base_and_subset", INITIAL)
 
 
+class ManagedOutputTests(unittest.TestCase):
+    def test_initial_output_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            project = work / "project"
+            project.mkdir()
+            (work / "project-files").symlink_to(project)
+            name = "xdr-initial-setup-logs"
+            with patch.object(Path, "cwd", return_value=work), patch.object(app.sys, "argv", ["initial-setup.py"]):
+                args = app.parse_args()
+                expected = project / "99-output-ib_nvl/bringup" / name
+                self.assertEqual(expected, args.snapshot_dir.parent)
+                self.assertEqual(expected, args.target_cache.parent)
+                (work / name).mkdir()
+                app.sys.argv.extend(["--target-cache", "explicit.json"])
+                args = app.parse_args()
+                self.assertEqual(work / name, args.snapshot_dir.parent)
+                self.assertEqual(Path("explicit.json"), args.target_cache)
+
+
 def secret(label: str) -> str:
     return "-".join(("PUBLIC", "wp7", label, "Zq7"))
 

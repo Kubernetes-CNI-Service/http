@@ -587,6 +587,7 @@ def start_category_run(
     row["in_flight_run_id"] = run_id
     row["last_actual_started_mono"] = float(now_mono)
     row["last_actual_started_epoch"] = float(now_epoch)
+    row["last_start_is_auto"] = True
     row["pending_merged"] = False
     row["actual_yield_count"] = 0
     row["starvation_promoted"] = False
@@ -702,36 +703,27 @@ def complete_category_run(
     return nxt
 
 
-def plan_manual_collect_now(state: Mapping[str, object]) -> dict[str, object]:
-    """Plan manual `Collect Now` (`Device + Link` promise) without mutating auto `enabled` or `saved_interval`."""
+def manual_conflicts(state: Mapping[str, object], categories: Sequence[str]) -> list[str]:
+    """A stopped Auto run retains ownership until it finishes."""
     cats: Mapping[str, Mapping[str, object]] = state["categories"]  # type: ignore[assignment]
-    manual_col = ((state.get("manual") or {}).get("collect") or {}) if isinstance(state.get("manual"), Mapping) else {}
-    dev_running = cats["device"].get("in_flight_run_id") is not None
-    link_running = cats["link"].get("in_flight_run_id") is not None
+    return [
+        k for k in categories if cats[k].get("enabled")
+        or cats[k].get("in_flight_run_id")
+        or cats[k].get("status") in {"Running", "Scheduled"}
+    ]
 
-    if manual_col.get("state") in {"running", "started", "attached_in_progress"} or (dev_running and link_running):
-        return {
-            "state": "attached_in_progress",
-            "reused_categories": ["device", "link"],
-            "queued_categories": [],
-        }
-    if link_running and not dev_running:
-        return {
-            "state": "partial_attached_queued_missing",
-            "reused_categories": ["link"],
-            "queued_categories": ["device"],
-        }
-    if dev_running and not link_running:
-        return {
-            "state": "partial_attached_queued_missing",
-            "reused_categories": ["device"],
-            "queued_categories": ["link"],
-        }
-    return {
-        "state": "started",
-        "reused_categories": [],
-        "queued_categories": ["all"],
-    }
+
+def plan_manual_collect_now(state: Mapping[str, object]) -> dict[str, object]:
+    """Collect Now always covers both Device and Link, or neither."""
+    blocked = manual_conflicts(state, ("device", "link"))
+    if blocked:
+        return {"state": "blocked", "blocking_categories": blocked,
+                "reused_categories": [], "queued_categories": []}
+    manual_col = ((state.get("manual") or {}).get("collect") or {}) if isinstance(state.get("manual"), Mapping) else {}
+    if manual_col.get("state") in {"running", "started", "attached_in_progress"}:
+        return {"state": "attached_in_progress", "reused_categories": ["device", "link"],
+                "queued_categories": []}
+    return {"state": "started", "reused_categories": [], "queued_categories": ["all"]}
 
 
 def serialize_schedule_for_disk(state: Mapping[str, object]) -> dict[str, object]:
@@ -762,6 +754,11 @@ def recover_schedule_after_restart(
 ) -> dict[str, object]:
     """Recover UTC-persisted schedule onto fresh process monotonic clock without catching up missed downtime runs."""
     recovered = copy.deepcopy(dict(persisted_doc))
+    # Process-local manual jobs cannot survive a worker restart.
+    recovered["manual"] = {
+        "collect": {"state": "idle", "reused_categories": [], "queued_categories": []},
+        "yaml_backup": {"state": "idle"},
+    }
     cats: dict[str, dict[str, object]] = recovered.get("categories", {})  # type: ignore[assignment]
     enq = int(recovered.get("next_enqueue_seq", 1))  # type: ignore[arg-type]
 
@@ -772,6 +769,9 @@ def recover_schedule_after_restart(
         row["in_flight_run_id"] = None
         row["pending_merged"] = False
         row["last_actual_started_mono"] = None
+        # v3.1.26 mixed manual and Auto starts. Keep next_due_epoch intact.
+        if row.get("last_start_is_auto") is not True:
+            row["last_actual_started_epoch"] = None
         if cat == "link" and isinstance(row.get("ufm_slow"), dict):
             if has_ufm_targets is False or (
                 has_ufm_targets is None and row["ufm_slow"].get("status") == "not_applicable"

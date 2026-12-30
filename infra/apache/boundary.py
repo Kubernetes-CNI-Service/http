@@ -178,8 +178,12 @@ def published_alias_entries(
             ("Alias", f"{pfx}/config/nvos/latest_yaml/", f"{root}/ztp/config/nvos/latest_yaml/"),
             ("Alias", f"{pfx}/image/cumulus/", f"{root}/ztp/image/cumulus/"),
             ("Alias", f"{pfx}/image/nvos/", f"{root}/ztp/image/nvos/"),
+            ("Alias", f"{pfx}/image/", f"{root}/image/"),
+            ("Alias", f"{pfx}/firmware/", f"{root}/firmware/"),
         ))
     entries.extend((
+        ("Alias", "/image/", f"{root}/image/"),
+        ("Alias", "/firmware/", f"{root}/firmware/"),
         ("Alias", "/apps/", f"{root}/apps/"),
         ("Alias", "/monitor/monitor.html", f"{root}/monitor/monitor.html"),
         ("AliasMatch", MONITOR_DATA_URI_REGEX, f"{root}/monitor/data/$1"),
@@ -214,7 +218,9 @@ def render_apache_public_boundary(
         alias_lines.append(f'{directive} "{url_pat}" "{target}"')
     aliases_block = "\n".join(alias_lines)
 
+    download = r"(?:image|firmware)/(?:[A-Za-z0-9_][A-Za-z0-9._+~-]*/)*[A-Za-z0-9_][A-Za-z0-9._+~-]*"
     allowed_uri_regex = (
+
         f"^(?!(?:"
         f"{escaped_prefixes}/(?:"
         r"ztp-bootstrap_oob\.sh|ztp-bootstrap_oobofoob\.sh|"
@@ -223,10 +229,11 @@ def render_apache_public_boundary(
         r"config/publickey/[A-Za-z0-9._-]+\.pub|"
         r"config/cumulus/latest_yaml/[A-Za-z0-9._-]+\.(?:yaml|mode|spx|id)|"
         r"config/nvos/latest_yaml/[A-Za-z0-9._-]+\.(?:yaml|mode|spx|id)|"
-        r"image/(?:cumulus|nvos)/[A-Za-z0-9._+-]+\.(?:bin|img)"
+        f"{download}"
         r")$|"
+        f"/{download}$|"
         r"/apps/ubuntu-(?:22\.04|24\.04|26\.04)/(?:amd64|arm64)/(?:Packages(?:\.gz)?|Release|InRelease|[A-Za-z0-9._+~:-]+\.deb)$|"
-        r"/monitor(?:/|/monitor\.html|/data/(?:summary\.json|[a-z0-9_]+-[0-9a-f]{16}\.bin)|/99-output-p2p/[A-Za-z0-9][A-Za-z0-9._-]*(?:-(?:lldpq|air)\.html|-topology-validation\.xlsx))?$|"
+        r"/monitor(?:/|/monitor\.html|/data/(?:summary\.json|[a-z0-9_]+-[0-9a-f]{16}\.bin)|/99-output-p2p/(?:ethernet-lldpq\.svg|[A-Za-z0-9][A-Za-z0-9._-]*(?:-(?:lldpq|air)\.html|[A-Za-z0-9 ._-]*-topology-validation\.xlsx)))?$|"
         r"/(?:monitor/control/(?:ztp-monitor|switch-collection|manual-ztp)|cgi-bin/(?:ztp-monitor-control|switch-collection-control|manual-ztp-control))(?:/.*)?$"
         r"))"
     )
@@ -309,7 +316,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^[A-Za-z0-9._+-]+\\.(?:bin|img)$">
+    <FilesMatch "^[A-Za-z0-9_][A-Za-z0-9._+~-]*$">
         Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
     </FilesMatch>
 </Directory>
@@ -319,7 +326,32 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^[A-Za-z0-9._+-]+\\.(?:bin|img)$">
+    <FilesMatch "^[A-Za-z0-9_][A-Za-z0-9._+~-]*$">
+        Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
+    </FilesMatch>
+</Directory>
+
+# Project-independent package trees. Only ordinary static downloads are public.
+<Directory "{root}/image">
+    Options -Indexes -FollowSymLinks -Includes
+    AllowOverride None
+    AcceptPathInfo Off
+    Require all denied
+    <FilesMatch "^[A-Za-z0-9_][A-Za-z0-9._+~-]*$">
+        SetHandler default-handler
+        ForceType application/octet-stream
+        Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
+    </FilesMatch>
+</Directory>
+
+<Directory "{root}/firmware">
+    Options -Indexes -FollowSymLinks -Includes
+    AllowOverride None
+    AcceptPathInfo Off
+    Require all denied
+    <FilesMatch "^[A-Za-z0-9_][A-Za-z0-9._+~-]*$">
+        SetHandler default-handler
+        ForceType application/octet-stream
         Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
     </FilesMatch>
 </Directory>
@@ -343,7 +375,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
 </DirectoryMatch>
 
 # Static Monitor dashboard, read-only domain bundles, and authenticated P2P diagrams / topology reports (nvis + read-only admin).
-<LocationMatch "^(?:/monitor/?|/monitor/data/(summary\\.json|[a-z0-9_]+-[0-9a-f]{16}\\.bin))$">
+<LocationMatch "^(?:/monitor/?|/monitor/data/(summary\\.json|[a-z0-9_]+-[0-9a-f]{{16}}\\.bin))$">
     AuthType Basic
     AuthName "{CONTROL_REALM}"
     AuthBasicProvider file
@@ -378,17 +410,18 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^(?:summary\\.json|[a-z0-9_]+-[0-9a-f]{16}\\.bin)$">
+    <FilesMatch "^(?:summary\\.json|[a-z0-9_]+-[0-9a-f]{{16}}\\.bin)$">
         Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
     </FilesMatch>
 </Directory>
 
 <Directory "{root}/monitor/99-output-p2p">
+    Header always set Cache-Control "no-cache"
     Options -Indexes +FollowSymLinks
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^[A-Za-z0-9][A-Za-z0-9._-]*(?:-(?:lldpq|air)\\.html|-topology-validation\\.xlsx)$">
+    <FilesMatch "^(?:ethernet-lldpq\\.svg|[A-Za-z0-9][A-Za-z0-9._-]*-(?:lldpq|air)\\.html|[A-Za-z0-9][A-Za-z0-9 ._-]*-topology-validation\\.xlsx)$">
         AuthType Basic
         AuthName "{CONTROL_REALM}"
         AuthBasicProvider file

@@ -37,6 +37,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -359,6 +361,173 @@ Default Gateway MAC     : 02:00:00:00:00:09
         self.assertEqual(ports["mgmt"]["mac"], "02:00:00:00:00:10")
         self.assertEqual(len(ports), 5)
 
+    def test_network_classification_and_local_collection_subset(self):
+        from tools import inventory_subset
+        from monitor.tools import switch_collection_gate as gate
+        mod = _load_module("v27_classified_cron", COLLECTOR_PY)
+        worker = _load_module("v27_classified_worker", ROOT / "monitor/switch-collection-worker.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "DAY0-Prepare/demo"
+            project.mkdir(parents=True)
+            (project.parent / "activate-project").symlink_to(project)
+            master = project / "02-devices_config.csv"
+            hdr = "hostname,type,template,eth0_ip"
+            row1 = "ib001,ib,leaf,192.0.2.1"
+            row2 = "ib002,ib,leaf,192.0.2.2"
+            master.write_text("\n".join([hdr, row1, row2,
+                "eth001,eth,leaf,192.0.2.3", "ufm01,server_ufm,NA,192.0.2.4"])+"\n")
+            inventory_subset.refresh_classifications(master)
+            base = root / "infiniband/monitor"
+            base.mkdir(parents=True)
+            (base / "project-files").symlink_to(project)
+            entry = base / "cron.sh"
+            output = project / "99-output-monitor/infiniband/ib-info"
+            output.mkdir(parents=True)
+            args = mod.ParsedCollectorArgs(entry_path=str(entry))
+            runner = mod.CollectorRun(args)
+            self.assertTrue(runner.prepare_static_inventory())
+            self.assertEqual(project / "ib.csv", Path(runner.static_inventory_file).resolve())
+            self.assertEqual(output, runner.data_path("ib-info"))
+            self.assertTrue(runner._ufm_project_inventory(project))
+            (base / "ib-info").mkdir()
+            self.assertEqual(base / "ib-info", runner.data_path("ib-info"))
+            with mock.patch.object(worker, "HTTP_ROOT", root):
+                self.assertTrue(worker.has_ufm_targets(project_name="demo"))
+            local = base / "ib.csv"
+            local.write_text(hdr+"\n"+row2+"\n")
+            runner = mod.CollectorRun(args)
+            self.assertTrue(runner.prepare_static_inventory())
+            self.assertEqual(local, Path(runner.static_inventory_file))
+            self.assertFalse(runner._ufm_project_inventory(project))
+            with mock.patch.object(worker, "HTTP_ROOT", root):
+                self.assertFalse(worker.has_ufm_targets(project_name="demo"))
+            binding = {"input_inventory": str(root / "frozen/ib.csv")}
+            with mock.patch.dict(worker.SCRIPTS, {"infiniband":entry}):
+                worker._collection_snapshot_inventory("infiniband/prod", binding)
+                self.assertEqual([hdr,row2], Path(binding["input_inventory"]).read_text().splitlines())
+                local.write_text(hdr+"\n"+row2.replace(".2.2",".2.99")+"\n")
+                self.assertFalse(mod.CollectorRun(args).prepare_static_inventory())
+                with self.assertRaises(ValueError):
+                    worker._collection_snapshot_inventory("infiniband/prod", binding)
+            self.assertEqual({"ib001","ib002","eth001"}, set(gate.project_inventory_targets(str(project),"prod")))
+            (base / "project-files").unlink()
+            (base / "project-files").symlink_to(project / "gone")
+            with self.assertRaises(ValueError):
+                gate.collector_inventory(base, "infiniband")
+
+    def test_progress_counts_only_complete_distinct_targets(self):
+        from unittest.mock import patch
+        mod = _load_module("v27_lane_status", COLLECTOR_PY)
+        runner = mod.CollectorRun(mod.ParsedCollectorArgs(network_override="ethernet"))
+        runner.category = "all"
+        runner.eth_hosts = ["a|192.0.2.1", "b|192.0.2.2", "c|192.0.2.3"]
+        runner.spx_hosts = runner.eth_hosts[:1]
+        with patch.dict(os.environ, HTTP_ZTP_LIVE_PROGRESS="1"), patch("builtins.print") as logged:
+            runner.record_planned_devices()
+            runner.record_device_failure("connect","c|192.0.2.3","auth failed")
+            runner.record_device_failure("link","c|192.0.2.3","unreachable")
+            runner._received_devices = {"a":{"info"}, "b":{"info"}}
+            runner.progress("wait")
+            runner._received_devices["a"].add("link")
+            runner.progress("collect")
+            views=[json.loads(call.args[0].split("] ",1)[1]) for call in logged.call_args_list]
+        self.assertEqual([(3,0,0),(3,1,1),(3,2,1)],[(v["planned"],v["succeeded"],v["failed_count"]) for v in views])
+
+    def test_spx_platform_bounded_parallel_order_and_unknown(self):
+        mod = _load_module("v27_spx_filter", COLLECTOR_PY)
+        runner = mod.CollectorRun(mod.ParsedCollectorArgs(network_override="ethernet"))
+        entries = [f"leaf{i}|192.0.2.{i}" for i in range(1, 5)]
+        logs = []
+        runner.log = logs.append
+        active = peak = 0
+        calls = []
+        first = threading.Event()
+        lock = threading.Lock()
+
+        def read_platform(cmd, **kwargs):
+            nonlocal active, peak
+            host = int(cmd[-2].rsplit(".", 1)[1])
+            self.assertIn("nv show platform", cmd[-1])
+            with lock:
+                calls.append(host)
+                active += 1
+                peak = max(active, peak)
+            if host == 1:
+                first.wait(1)
+            elif host == 2:
+                first.set()
+            with lock:
+                active -= 1
+            return subprocess.CompletedProcess(cmd, int(host == 3), stdout="VX" if host == 2 else "SN5600")
+
+        with mock.patch.dict(os.environ, HTTP_COLLECTOR_MAX_PARALLEL="2"), mock.patch.object(
+                mod, "_run_cmd", side_effect=read_platform):
+            self.assertEqual((True, [entries[0], *entries[2:]]), runner.exclude_vx_from_spx(entries, "cumulus"))
+            self.assertFalse(runner.exclude_vx_from_spx(["bad;name|192.0.2.88"], "cumulus")[0])
+        self.assertEqual(2, peak)
+        self.assertEqual([1,2,3,4], sorted(calls))
+        self.assertIn("[SPX][WARN] leaf3", "\n".join(logs))
+        self.assertRegex("\n".join(logs), r"eligible=3, skipped VX=1.*parallel=2.*elapsed=[0-9.]+s")
+
+    def test_late_duplicate_wait_cannot_undo_ibdiagnet_success(self):
+        mod = _load_module("v26_ib_cron_overlap", COLLECTOR_PY)
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / ".ibdiagnet-state"
+
+            def launch():
+                run = mod.CollectorRun(mod.ParsedCollectorArgs(network_override="infiniband"))
+                run.ufm_ibdiag_state_path = str(state)
+                run.configure_ibdiag_timing()
+                run.ufm_ibdiag_kind = "ibdiagnet"
+                run.ufm_ibdiag_outcome = "pending"
+                return run
+
+            first, late = launch(), launch()
+            first.ufm_ibdiag_rc = 0
+            first.ufm_ibdiag_duration = 124
+            first.ufm_ibdiag_outcome = "ok"
+            first.ufm_ibdiag_record()
+            success = state.read_bytes()
+            late.ufm_ibdiag_record()
+            self.assertEqual(state.read_bytes(), success)
+            fields = late.ufm_ibdiag_state()
+            self.assertEqual([fields[k] for k in ("failures", "last_rc", "last_duration",
+                                                  "last_success_duration", "next_timeout")],
+                             [0, 0, 124, 124, 900])
+            # A separate subsequent request with no completion is still a failure.
+            later = launch()
+            later.ufm_ibdiag_record()
+            self.assertEqual(later.ufm_ibdiag_state()["failures"], 1)
+
+    def test_ufm_duplicate_timeout_and_real_failed_rounds(self):
+        mod = _load_module("v27_scan_count", COLLECTOR_PY)
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / ".ibdiagnet-state"
+
+            def record(cycle, nonce, success):
+                runner = mod.CollectorRun(mod.ParsedCollectorArgs(network_override="infiniband"))
+                runner.context_data = {"identity": {"cycle_id": cycle}}
+                runner.ufm_ibdiag_state_path = str(state)
+                runner.ufm_ibdiag_run_id = f"20261230-0509-prod-{nonce}"
+                runner.ufm_ibdiag_kind = "ibdiagnet"
+                runner.ufm_ibdiag_outcome = "ok" if success else "pending"
+                runner.ufm_ibdiag_duration = 124 if success else None
+                runner.ufm_ibdiag_rc = 0 if success else None
+                runner.ufm_ibdiag_record()
+                return runner.ufm_ibdiag_state()
+
+            record(1, "9ef64391ea6f5484", True)
+            previous = state.read_bytes()
+            saved = record(1, "9cdd926c9e303d99", False)
+            self.assertEqual(previous, state.read_bytes())
+            self.assertEqual([0, 0, 124, 124, 900], [saved[k] for k in (
+                "failures", "last_rc", "last_duration", "last_success_duration", "next_timeout")])
+            for i in range(1, 4):
+                for _ in range(2):
+                    self.assertEqual(i, record(i+1, f"{i:016x}", False)["failures"])
+            self.assertEqual(0, record(5, "0" * 16, True)["failures"])
+
     def test_ufm_adaptive_timeout_state_and_polling(self):
         mod = _load_module("v26_ib_cron_timing", COLLECTOR_PY)
         with tempfile.TemporaryDirectory() as td:
@@ -478,7 +647,18 @@ Default Gateway MAC     : 02:00:00:00:00:09
             )
             self.assertEqual(0, r_eth.returncode, r_eth.stdout + r_eth.stderr)
             self.assertIn("waiting 15s, then checking every 10s", r_eth.stdout)
-            self.assertIn("skipped VX=1", r_eth.stdout)
+            self.assertRegex(r_eth.stdout, r"eligible=1, skipped VX=1, parallel=2, elapsed=[0-9.]+s")
+            # Run both modes within the same minute, each with a fresh output directory.
+            spx = root / "ethernet/monitor/spx-link"
+            spx.rename(base / "first-spx")
+            spx.mkdir()
+            r_link = subprocess.run(
+                [sys.executable, "-B", str(root / "monitor/collector-cron.py"), "--network",
+                 "ethernet", "--scope", "prod", "--category", "link"],
+                cwd=root, env={**env, "HTTP_COLLECTOR_MAX_PARALLEL": "1"},
+                capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(0, r_link.returncode, r_link.stdout + r_link.stderr)
+            self.assertRegex(r_link.stdout, r"eligible=1, skipped VX=1, parallel=1, elapsed=[0-9.]+s")
             self.assertEqual(["15", "15"], sleep_log.read_text(encoding="utf-8").splitlines()[:2])
 
             # 2) IB `--devices ib-sw01,ufm01` subset run via cron.sh MUST NOT trigger issue-tracker-sync!

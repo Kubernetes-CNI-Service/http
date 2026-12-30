@@ -50,9 +50,18 @@ MANAGED_ANALYZER = BASE / "analyze-tool"
 LEGACY_ANALYZER = HTTP_ROOT / "tools/ibdiagnet-analyze-tool/analyze.py"
 ANALYZER = MANAGED_ANALYZER if MANAGED_ANALYZER.is_file() else LEGACY_ANALYZER
 
-ARCHIVE_DIR = BASE / "ufm-ibdiagnet"      # setup link -> 99-output-monitor/infiniband/ufm-ibdiagnet
-OUTPUT_DIR = BASE / "99-output-p2p"       # setup link -> the project's 99-output-p2p (CVT + reports)
-STATUS_LINK = BASE / "ib-status"          # setup link -> 99-output-monitor/infiniband/ib-status
+
+def _managed_path(name: str) -> Path:
+    local = BASE / name
+    pointer = BASE / "project-files"
+    if pointer.is_dir() and (local.is_symlink() or not local.exists()):
+        return pointer / name if name == "99-output-p2p" else pointer / "99-output-monitor/infiniband" / name
+    return local
+
+
+ARCHIVE_DIR = _managed_path("ufm-ibdiagnet")
+OUTPUT_DIR = _managed_path("99-output-p2p")
+STATUS_LINK = _managed_path("ib-status")
 
 # BUG-05: allow `_` in UFM node names (`[A-Za-z0-9][A-Za-z0-9_-]*`)
 ARCHIVE_NAME = re.compile(
@@ -1204,6 +1213,8 @@ def _resolve_project_and_status_dir(
     if explicit_project is not None:
         proj = explicit_project.expanduser().resolve()
         return proj, ensure_status_dir(proj / "99-output-monitor/infiniband/ib-status")
+    if (BASE / "project-files").is_dir() and output_dir == OUTPUT_DIR:
+        return (BASE / "project-files").resolve(), ensure_status_dir(STATUS_LINK.resolve())
     resolved_out = output_dir.resolve()
     if resolved_out.name == "99-output-p2p":
         proj = resolved_out.parent
@@ -1834,8 +1845,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     analyzer = resolve_analyzer_path()
     eff_output_dir = OUTPUT_DIR
     if (
-        eff_output_dir == BASE / "99-output-p2p"
-        and args.project_dir is not None
+        args.project_dir is not None
         and (args.project_dir.expanduser().resolve() / "99-output-p2p").is_dir()
     ):
         eff_output_dir = args.project_dir.expanduser().resolve() / "99-output-p2p"
@@ -1886,7 +1896,9 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     if args.archive is None:
         try:
-            args.archive = newest_archive(ARCHIVE_DIR)
+            archive_dir = (args.project_dir.expanduser().resolve()/"99-output-monitor/infiniband/ufm-ibdiagnet"
+                           if args.project_dir else ARCHIVE_DIR)
+            args.archive = newest_archive(archive_dir)
         except (OSError, ValueError) as exc:
             log(f"ERROR: {exc}")
             return 2

@@ -4806,6 +4806,8 @@ def run_replace_device(
                             if pre_cutover_hook is not None:
                                 pre_cutover_hook(txn_pre)
                             _atomic_write_bytes(project_dir / "02-devices_config.csv", candidate_csv_bytes, mode=0o644)
+                            from tools.inventory_subset import refresh_classifications
+                            refresh_classifications(project_dir / "02-devices_config.csv")
                             if not any(p.needs_5step for p in plans):
                                 txn_pre["status"] = "completed"
                                 txn_pre["completed_at"] = eff_iso

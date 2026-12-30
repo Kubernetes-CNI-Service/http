@@ -1120,6 +1120,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         target_out.parent.mkdir(parents=True, exist_ok=True)
         fs_atomic.atomic_write_bytes(target_out, payload, mode=mode)
+        if target_out.name == "02-devices_config.csv":
+            from tools.inventory_subset import refresh_classifications
+            refresh_classifications(target_out)
         wrote_file = True
 
     if args.json:

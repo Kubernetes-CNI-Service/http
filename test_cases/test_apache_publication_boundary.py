@@ -206,6 +206,20 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(any(pattern.search(path) for pattern in patterns))
 
+    def test_fixed_diagram_and_download_aliases(self):
+        conf = rendered_boundary("/srv/http-ztp", ztp_url_prefix="/nested/custom")
+        patterns = location_patterns(conf)
+        for path in ("/image/os.bin.sha256", "/firmware/ib/fw.bin", "/nested/custom/firmware/nvos/fw.tgz.sha256",
+                     "/ztp/image/custom.img", "/monitor/99-output-p2p/ethernet-lldpq.svg",
+                     "/monitor/data/ibl-0123456789abcdef.bin"):
+            self.assertFalse(any(p.search(path) for p in patterns), path)
+        self.assertIn('Alias "/firmware/" "/srv/http-ztp/firmware/"', conf)
+        self.assertIn('Alias "/image/" "/srv/http-ztp/image/"', conf)
+        self.assertNotIn('[0-9a-f]16', conf)
+        self.assertGreaterEqual(conf.count('[0-9a-f]{16}'),4)
+        for path in ('/image/.env', '/firmware/../other', '/monitor/99-output-p2p/site.svg'):
+            self.assertTrue(any(p.search(path) for p in patterns), path)
+
     def test_generated_config_keeps_required_public_paths_reachable(self) -> None:
         config = rendered_boundary("/srv/http-ztp", ztp_url_prefix="/nested/custom")
         patterns = location_patterns(config)

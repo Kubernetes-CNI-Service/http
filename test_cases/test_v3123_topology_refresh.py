@@ -793,6 +793,31 @@ class Fb10K2ConfinedCleanupAdversarialTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name).resolve()
 
+    def test_three_real_post_collect_entries_without_old_links(self):
+        project = self.base / "DAY0-Prepare/example"
+        (project/"99-output-p2p").mkdir(parents=True)
+        (project.parent/"activate-project").symlink_to(project.name)
+        for network, incoming, status in (("infiniband","ufm-ibdiagnet","ib-status"),
+                                          ("nvlink","nvsw-info","nvsw-status"),
+                                          ("ethernet","eth-info","eth-status")):
+            with self.subTest(network=network):
+                here = self.base / network / "monitor"
+                here.mkdir(parents=True)
+                (here/"project-files").symlink_to("../../DAY0-Prepare/activate-project")
+                path = here / "post-collect.py"
+                shutil.copy2(ROOT/network/"monitor/post-collect.py",path)
+                expected = project / "99-output-monitor" / network
+                (expected/incoming).mkdir(parents=True)
+                mod = _load_script_module("v27_post_"+network,path)
+                self.assertEqual(expected/incoming,mod.ARCHIVE_DIR.resolve())
+                output = mod.resolve_output_dir() if network=="ethernet" else mod.OUTPUT_DIR
+                self.assertEqual(project/"99-output-p2p",output.resolve())
+                args = () if network=="nvlink" else (output,)
+                self.assertEqual((project,expected/status),mod._resolve_project_and_status_dir(*args))
+                (here/incoming).mkdir()
+                mod = _load_script_module("v27_post_local_"+network,path)
+                self.assertEqual(here/incoming,mod.ARCHIVE_DIR)
+
     def _make_eth_arch(self, name: str) -> Path:
         return _make_tar_gz(
             self.base / "eth-info" / name,

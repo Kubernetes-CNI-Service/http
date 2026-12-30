@@ -14,6 +14,19 @@ from test_cases.ibsw_upgrade_runtime_fixture import OwnedWorkflow
 
 
 class UpgradeProjectInventoryWorkflowTests(unittest.TestCase):
+    def test_explicit_skip_reports_skipped_throughout_os_upgrade(self):
+        import fleet_engine
+        fixture = OwnedWorkflow(self)
+        # Force output on each simulated tick without sleeping for a real progress interval.
+        original = fleet_engine.Engine._print_progress
+        with mock.patch.object(fleet_engine.Engine, "_print_progress",
+                               lambda engine, force=False: original(engine, force=True)):
+            self.assertEqual(fixture.run(["--upgrade", "-y", "--skip-canary"]), 0)
+        progress = [line for line in fixture.out.getvalue().splitlines() if "[PROGRESS OS]" in line]
+        self.assertGreater(len(progress), 1)
+        self.assertTrue(all(line.endswith("canary=SKIPPED") for line in progress), progress[:2])
+        self.assertEqual({row["category"] for row in fixture.reports()[0]["devices"]}, {"UPGRADED"})
+
     def test_real_pointer_failure_stops_before_ops_or_evidence(self):
         fixture = OwnedWorkflow(self)
         pointer = fixture.project.parent / 'activate-project'

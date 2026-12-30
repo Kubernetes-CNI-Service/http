@@ -29,6 +29,7 @@
         "curl",
         "git",
         "graphviz",
+        "nodejs",
         "iproute2",
         "iputils-ping",
         "isc-dhcp-server",
@@ -79,6 +80,7 @@
         "python3-openpyxl",
         "python3-pandas",
         "python3-xlsxwriter",
+        "nodejs",
         "openssh-client",
         "curl",
         "whois"

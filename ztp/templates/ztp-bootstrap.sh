@@ -268,6 +268,27 @@ ztp_net_exec() {
     ip vrf exec "${ZTP_VRF}" "$@"
 }
 
+ztp_verify_install_image() {
+    local status expected name image side
+    name="${USE_IMG_URL##*/}"
+    side="$TMP_DIR/selected.sha256"
+    image="$TMP_DIR/$name"
+    status=$(ztp_curl -sS --connect-timeout 5 --max-time 30 -o "$side" -w '%{http_code}' "${USE_IMG_URL}.sha256") || return 1
+    case "$status" in
+        404) log "[ZTP] SHA256 absent $name"; return 0 ;;
+        200) ;;
+        *) log "[ZTP] SHA256 HTTP $status $name"; return 1 ;;
+    esac
+    expected=$(awk -v name="$name" '
+        NR!=1 || NF<1 || NF>2 || length($1)!=64 || $1 !~ /^[[:xdigit:]]+$/ { exit 1 }
+        NF==2 && $2!=name && $2!="*"name { exit 1 }
+        { print tolower($1) } END { if(!NR)exit 1 }' "$side") || return 1
+    ztp_curl -fsS -o "$image" "$USE_IMG_URL" || return 1
+    [[ "$(sha256sum "$image" | cut -d' ' -f1)" == "$expected" ]] || return 1
+    log "[ZTP] SHA256 verified $name"
+    USE_IMG_URL="$image"
+}
+
 ztp_curl() {
     ztp_net_exec curl "$@"
 }
@@ -2434,11 +2455,12 @@ if [[ "${PROD_NAME}" == ${EthSW} || "${PROD_NAME}" == MSN* || "${PROD_NAME}" == 
                 USE_IMG_URL="${LEGACY_VX_IMG_URL}"
             fi
         fi
+        ztp_verify_install_image || { log "[ZTP] SHA256 check failed ${USE_IMG_URL}"; exit 1; }
         if ! begin_applied_config_attempt; then
             exit 1
         fi
         log "[ZTP] Version mismatch, install image:${USE_IMG_URL}"
-        ztp_net_exec onie-install -fa -i "${USE_IMG_URL}"
+        ztp_net_exec onie-install -fa -i "${USE_IMG_URL}" || exit 1
         log "[ZTP] Reboot into ONIE installation"
         reboot
     else

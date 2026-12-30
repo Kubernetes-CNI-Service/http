@@ -165,7 +165,7 @@ function convertDisplayedTimes(root = document.body) {
       const val = node.nodeValue || '';
       if (val.length < 15 || (!val.includes('-') && !val.includes('/'))) return NodeFilter.FILTER_REJECT;
       const parent = node.parentElement;
-      if (!parent || ['SCRIPT', 'STYLE', 'TEXTAREA'].includes(parent.tagName))
+      if (!parent || parent.dataset?.localTime === '1' || ['SCRIPT', 'STYLE', 'TEXTAREA'].includes(parent.tagName))
         return NodeFilter.FILTER_REJECT;
       pattern.lastIndex = 0;
       const matched = pattern.test(val);
@@ -351,6 +351,7 @@ function reloadActiveTab() {
     window.history.replaceState(null, '', window.location.pathname + window.location.search + target);
   if (window.location.protocol === 'file:') return;
   if (!forceReload && typeof RefreshCoordinator !== 'undefined' && RefreshCoordinator.isManagedOnline()) {
+    if (tab === 'eth') refreshAutoScheduleControl();
     RefreshCoordinator.pollSummaryNow()
       .then(ok => {
         _lastAutoRefreshCheckFailed = !ok;
@@ -600,7 +601,7 @@ async function toggleZtpMonitor() {
 
 async function requestSwitchCollection() {
   const button = document.getElementById('switch-collect-button');
-  if (!button || continuousCollectionEnabled || switchCollectionCooling
+  if (!button || button.disabled || continuousCollectionEnabled || switchCollectionCooling
       || ['queued', 'collecting', 'stopped'].includes(switchCollectionState)) return;
   const action = 'collect';
   button.disabled = true;
@@ -715,7 +716,32 @@ function failedDeviceSummary(payload) {
   return `${count} failed: ${shown.join(', ')}${more > 0 ? ` (+${more} more)` : ''}`;
 }
 
+function renderTaskProgress(id, payload) {
+  const box=document.getElementById(id);
+  if(!box)return;
+  const progress=payload?.progress;
+  box.hidden=!progress;
+  if(!progress)return;
+  const rows=Object.entries(progress.networks||{}), files=new Set(), parts=[];
+  const label=progress.category==='config'?'Backup':progress.category;
+  const summary=document.createElement('summary');
+  const text=[progress.trigger,label,payload.state,payload.started_at,payload.reason].filter(Boolean).join(' | ');
+  for(const [net,row] of rows){
+    parts.push(net+' | '+row.phase+' | planned '+row.planned+' | OK '+row.succeeded+' | failed '+row.failed_count+
+      ' | remaining '+row.remaining+' | '+row.elapsed_seconds+'s | updated '+row.updated_at);
+    if(row.log_path)files.add(row.log_path);
+  }
+  const labelCount=Number.isInteger(payload.planned)?(' | '+payload.succeeded+'/'+payload.planned+' OK, '+payload.failed_count+' failed'):'';
+  summary.textContent=text+labelCount+' | '+(rows.length?'Progress and server logs':'Counts unknown');
+  const body=document.createElement('pre');
+  if(files.size)parts.push('View live logs on the deployment server:');
+  for(const file of files)parts.push('sudo tail -F '+(/^[A-Za-z0-9_./-]+$/.test(file)?file:"'"+file.replaceAll("'","'\\''")+"'"));
+  body.textContent=parts.join('\n');
+  box.replaceChildren(summary,body);
+}
+
 function renderSwitchCollectionControl(payload) {
+  renderTaskProgress('switch-task-progress',payload);
   const button = document.getElementById('switch-collect-button');
   const label = document.getElementById('switch-collect-state');
   if (!button || !label) return;
@@ -896,7 +922,7 @@ async function requestYamlBackup(password, platformPws = null) {
   const extraPws = platformPws || _pendingYamlBackupPlatformPws;
   _pendingYamlBackupPlatformPws = null;
   const button = document.getElementById('yaml-backup-button');
-  if (!button || yamlBackupCooling
+  if (!button || button.disabled || yamlBackupCooling
       || ['queued', 'collecting'].includes(yamlBackupState)) return;
   button.disabled = true;
   button.textContent = 'Submitting...';
@@ -924,6 +950,7 @@ async function requestYamlBackup(password, platformPws = null) {
 }
 
 function renderYamlBackupControl(payload) {
+  renderTaskProgress('backup-task-progress',payload);
   const button = document.getElementById('yaml-backup-button');
   const label = document.getElementById('yaml-backup-state');
   if (!button || !label) return;
@@ -1056,6 +1083,12 @@ function renderContinuousBackupControl(payload) {
   convertDisplayedTimes(label);
 }
 
+function autoOwnsJob(category) {
+  const job = _autoScheduleSnapshot?.categories?.[category];
+  return job?.enabled === true || job?.status === 'Running' || job?.status === 'Scheduled'
+    || Boolean(job?.in_flight_run_id);
+}
+
 function renderCollectionControls() {
   const isOfflineFile = window.location?.protocol === 'file:';
   const collectButton = document.getElementById('switch-collect-button');
@@ -1067,12 +1100,20 @@ function renderCollectionControls() {
   const backupInterval = document.getElementById('continuous-backup-interval');
   const collectionBusy = ['queued', 'collecting', 'stopping'].includes(switchCollectionState);
   const backupBusy = ['queued', 'collecting'].includes(yamlBackupState);
+  const pending = !_autoScheduleSnapshot?.categories || _autoScheduleProcessAlive === false;
+  const managed = ['device', 'link'].filter(autoOwnsJob).map(k => k === 'link' ? 'Link' : 'Device');
   if (collectButton) {
-    collectButton.disabled = isOfflineFile || collectionBusy
+    collectButton.disabled = isOfflineFile || pending || collectionBusy || managed.length > 0
       || switchCollectionCooling || switchCollectionState === 'stopped';
+    collectButton.title = pending ? 'Waiting for Auto status' :
+      (managed.length ? 'Pause Auto ' + managed.join(' and ') + ' and wait for completion' : '');
   }
-  if (backupButton) backupButton.disabled = isOfflineFile
-    || yamlBackupCooling || backupBusy || yamlBackupState === 'stopped';
+  if (backupButton) {
+    backupButton.disabled = isOfflineFile || pending || autoOwnsJob('config')
+      || yamlBackupCooling || backupBusy || yamlBackupState === 'stopped';
+    backupButton.title = pending ? 'Waiting for Auto status' :
+      (autoOwnsJob('config') ? 'Pause Auto Backup and wait for completion' : '');
+  }
   if (autoButton) {
     autoButton.disabled = isOfflineFile || _autoScheduleProcessAlive === false;
   }
@@ -1403,12 +1444,35 @@ function renderAutoScheduleControl(payload) {
       stateLabel.textContent = 'Auto: Stopped';
     } else {
       const cats = _autoScheduleSnapshot?.categories || {};
-      const parts = AUTO_SCHEDULE_CATEGORIES.map(c => {
-        const st = cats[c]?.status || 'Paused';
-        const nm = c === 'device' ? 'Dev' : (c === 'link' ? 'Link' : 'Cfg');
-        return `${nm}:${st}`;
-      });
-      stateLabel.textContent = 'Auto ' + parts.join(' | ');
+      const table = document.createElement('table');
+      const addRow = (values, tag) => {
+        const row = document.createElement('tr');
+        values.forEach(value => {
+          const cell = document.createElement(tag);
+          cell.textContent = value;
+          row.appendChild(cell);
+        });
+        table.appendChild(row);
+        return row;
+      };
+      addRow(['Cronjob', 'Status', 'Last-Run'], 'th');
+      for (const [key, label] of [['device', 'Device'], ['link', 'Link'], ['config', 'Backup']]) {
+        const job = cats[key] || {};
+        const epoch = job.last_actual_started_epoch;
+        const started = Number.isFinite(epoch) ? localTimeText(new Date(epoch * 1000)).slice(0, 19) : '\u2014';
+        const row = addRow([label, job.status || 'Paused', started], 'td');
+        row.children[2].dataset.localTime = '1';
+        if(job.enabled && Number.isFinite(job.next_due_epoch)) {
+          row.children[1].title = 'Next due: ' + localTimeText(new Date(job.next_due_epoch*1000));
+        }
+      }
+      stateLabel.replaceChildren(table);
+      const scan=cats.link?.ufm_slow;
+      if(scan?.status && !['not_applicable','idle'].includes(scan.status)){
+        const badge=document.createElement("small");
+        badge.textContent='UFM ibdiagnet: '+scan.status;
+        stateLabel.appendChild(badge);
+      }
     }
   }
   renderCollectionControls();
@@ -5689,10 +5753,12 @@ function _buildPortCellsFromBundle(bObj, pIdx) {
   return { hn, frontCells, displayCells, exportCells };
 }
 
+// BER_HIGH and BER_WARN both require a valid reading above 15E-255.
+const LINK_BER_MASK = (1 << 1) | (1 << 8);
 function _portReasonChipTags(rb, ufmUnh) {
   const tags = [];
   if (rb & 1) tags.push('down');
-  if (rb & ((1 << 1) | (1 << 8) | (1 << 13) | (1 << 16))) tags.push('ber');
+  if (rb & LINK_BER_MASK) tags.push('ber');
   if (rb & (1 << 2)) tags.push('flap');
   if (rb & ((1 << 3) | (1 << 6) | (1 << 12))) tags.push('signal');
   if (rb & (1 << 4)) tags.push('temp');
@@ -5711,6 +5777,7 @@ function deriveDisplayPlan(bObj, spec) {
   const activeProbs = spec.activeProbs || new Set();
   const allProbs = spec.allProbs || [];
   const isDefaultProbs = activeProbs.size === allProbs.length;
+  const onlyBer = activeProbs.size === 1 && activeProbs.has('ber');
   const showUnused = Boolean(spec.showUnused);
   const showGoodDevices = Boolean(spec.showGoodDevices);
   const showMode = spec.showMode || 'problems';
@@ -5766,6 +5833,7 @@ function deriveDisplayPlan(bObj, spec) {
   const orderedEntities = [];
   let hiddenGoodDevs = 0;
   let hiddenAttentionCount = 0;
+  let highBerCount = 0;
 
   for (const dev of devOrder) {
     if (dev.isUnverified) {
@@ -5783,6 +5851,7 @@ function deriveDisplayPlan(bObj, spec) {
       const portName = s(ports.port_s[pIdx]);
       const sev = ports.severity[pIdx];
       const rb = ports.reason_bits[pIdx];
+      if (rb & LINK_BER_MASK) highBerCount++;
       const isUnused = ports.is_unused[pIdx] === 1;
       const isNew = ports.is_new[pIdx] === 1;
       const ufmUnh = ports.ufm_unhealthy[pIdx] === 1;
@@ -5819,7 +5888,7 @@ function deriveDisplayPlan(bObj, spec) {
             passProb = showUnused || chipTags.some(t => activeProbs.has(t));
           } else if (chipTags.length > 0) {
             passProb = chipTags.some(t => activeProbs.has(t));
-          } else if (nonChipWarn) {
+          } else if (nonChipWarn && !onlyBer) {
             passProb = activeProbs.size > 0;
           }
         }
@@ -5904,6 +5973,7 @@ function deriveDisplayPlan(bObj, spec) {
     orderedEntities,
     hiddenGoodHitCount: hiddenGoodDevs,
     hiddenAttentionCount,
+    highBerCount,
     totalPorts: ports.count,
   };
 }
@@ -5977,6 +6047,13 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
   if (typeof syncGoodBtnFn === 'function') {
     syncGoodBtnFn(Number(bObj.summary?.good_devices || 0), bObj.devices.count);
   }
+  const unusedBtn = document.getElementById(pfx + '-unused-btn');
+  if (unusedBtn && pfx !== 'nvl') {
+    const count = bObj.plan_available ? bObj.ports.is_unused.reduce((n,bit) => n + Number(bit === 1), 0) : 'Unknown';
+    unusedBtn.textContent = 'Unused (' + count + ')';
+  }
+  const berBtn = document.getElementById(`${pfx}-prob-ber`);
+  if (berBtn) berBtn.textContent = `High BER (${plan.highBerCount})`;
 
   const customBanner = _ensurePanelBanner(panel, pfx + '-custom-filter-banner', 'custom-filter-banner');
   if (customBanner) {
@@ -6372,6 +6449,32 @@ function _filterTopologyWithBundleV25(prefix) {
   const panel = document.getElementById('panel-' + prefix.split('-')[0]);
   if (!panel) return false;
 
+  const tab = prefix.split('-')[0];
+  const report = document.getElementById(tab + '-report');
+  const generated = document.getElementById(tab + '-generated');
+  const collection = document.getElementById(tab + '-collection');
+  const downloads = document.getElementById(tab + '-downloads');
+  if (report) report.textContent = bObj.source || '(No Data)';
+  if (generated) {
+    generated.textContent = bObj.generated || '-';
+    convertDisplayedTimes(generated);
+  }
+  if (collection) {
+    collection.textContent = bObj.collection ? ' | Collection: ' + bObj.collection : '';
+    convertDisplayedTimes(collection);
+  }
+  if (downloads) {
+    downloads.replaceChildren();
+    for (const file of bObj.downloads || []) {
+      if (!/^99-output-p2p\/[^/]+\.xlsx$/i.test(file.href)) continue;
+      const link = document.createElement('a');
+      link.className = 'dl-btn topo-download';
+      link.setAttribute('href', file.href);
+      link.setAttribute('download','');
+      link.textContent = 'Download ' + (file.label ? file.label + ' ' : '') + 'XLSX';
+      downloads.appendChild(link);
+    }
+  }
   const batch = dom === 'eth_val' && document.getElementById('etop-device-lldp');
   if (batch) {
     batch.textContent = bObj.eth_device_observed_at || 'Unavailable';
@@ -6857,6 +6960,23 @@ const RefreshCoordinator = (() => {
   }
 
   function _updateObservedMetaInPlace(sumDoc) {
+    const active = _TAB_TO_BUNDLE_DOMAIN[activeTabName()];
+    const adopted = sumDoc?.domains?.[active];
+    if (adopted?.content_sha256 && domainShaMap.get(active) === adopted.content_sha256 &&
+        !staleDomains.has(active) && decodedBundles.has(active)) {
+      const header = document.getElementById('monitor-generated');
+      if (header && sumDoc.published_at) {
+        header.textContent = 'Generated: ' + sumDoc.published_at;
+        convertDisplayedTimes(header);
+      }
+      if (active === 'eth_val' || active === 'ib_val') {
+        const stamp = document.getElementById(activeTabName() + '-generated');
+        if (stamp && adopted.observed_at) {
+          stamp.textContent = adopted.observed_at;
+          convertDisplayedTimes(stamp);
+        }
+      }
+    }
     for (const dom of ['spx', 'ibl', 'nvl']) {
       const info = sumDoc?.domains?.[dom];
       if (!info?.observed_at || domainShaMap.get(dom) !== info.content_sha256 || staleDomains.has(dom)) continue;
@@ -6913,8 +7033,8 @@ const RefreshCoordinator = (() => {
       searchCache.clear();
       exportCache.clear();
       syncExportControls(dom, true);
-      _updateObservedMetaInPlace(currentSummary);
       if (_TAB_TO_BUNDLE_DOMAIN[activeTabName()] === dom) _remountActivePanelTable(activeTabName());
+      _updateObservedMetaInPlace(currentSummary);
       return true;
     } catch (_err) {
       return false;
@@ -6928,6 +7048,7 @@ const RefreshCoordinator = (() => {
     if (!dom || isDomainEmptyOrNa(dom)) return false;
     if (_hydrateFromEmbeddedSync(dom)) {
       _remountActivePanelTable(tab);
+      _updateObservedMetaInPlace(currentSummary);
       return true;
     }
     const info = currentSummary?.domains?.[dom];
@@ -6994,8 +7115,8 @@ const RefreshCoordinator = (() => {
     }
     staleDomains.add(activeDom);
     if (_hydrateFromEmbeddedSync(activeDom)) {
-      _updateObservedMetaInPlace(nextSum);
       _remountActivePanelTable(activeTabName());
+      _updateObservedMetaInPlace(nextSum);
       _setMonitorRefreshBanner('', false);
       return true;
     }

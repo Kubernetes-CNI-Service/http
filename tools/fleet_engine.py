@@ -117,6 +117,7 @@ class PackageInfo:
     size: int
     sha256: str
     identity: tuple
+    sidecar: bytes | None = None
 
     @classmethod
     def read(cls, package):
@@ -125,11 +126,24 @@ class PackageInfo:
         with open(package.path, "rb") as handle:
             for block in iter(lambda: handle.read(4 * 1024 * 1024), b""):
                 digest.update(block)
-        return cls(package.file, package.path, package.url, item.st_size, digest.hexdigest(), _identity(item))
+        side = Path(str(package.path) + ".sha256")
+        checksum = None
+        if os.path.lexists(side):
+            if not side.is_file() or side.stat().st_size > 4096:
+                raise ValueError(f"invalid SHA256 file {side}")
+            checksum = side.read_bytes()
+            fields = checksum.decode("ascii").strip().split(maxsplit=1)
+            if (not fields or fields[0].lower() != digest.hexdigest() or
+                    len(fields) == 2 and fields[1].removeprefix("*") != package.file):
+                raise ValueError(f"SHA256 mismatch {side}")
+        return cls(package.file, package.path, package.url, item.st_size, digest.hexdigest(),
+                   _identity(item), checksum)
 
     def unchanged(self):
         try:
-            return _identity(os.stat(self.path)) == self.identity
+            side = Path(str(self.path) + ".sha256")
+            return (_identity(os.stat(self.path)) == self.identity and
+                    (side.read_bytes() if os.path.lexists(side) else None) == self.sidecar)
         except OSError:
             return False
 
@@ -556,9 +570,13 @@ class Engine:
             self.pools[component] = Pool(component, self.options.upgrade_workers, self.events)
         try:
             self.routes.read()
-            self._load_packages()
-            if self.packages_ready is not None:
-                self.packages_ready(frozenset(self.packages))
+            if hasattr(self.family, "required_packages") and hasattr(self.ops, "resolve_packages"):
+                self.package_lock = threading.Lock()
+                self.ops.resolve_packages = self._resolve_packages
+            else:
+                self._load_packages()
+                if self.packages_ready is not None:
+                    self.packages_ready(frozenset(self.packages))
             for dev in self.devs.values():
                 if dev.host in self.review_inputs:     # e.g. U7: the entry's identity check already failed
                     self._final(dev, "REVIEW_REQUIRED", self.review_inputs[dev.host])
@@ -566,6 +584,11 @@ class Engine:
                 self._set(dev, "PRECHECKING")
                 self._submit("check", dev, "precheck", self._precheck_task(dev), priority=2)
             self._pump(lambda: self.outstanding == 0 and not self.timers)   # G9: a recheck may wait on a timer
+            if hasattr(self, "package_lock"):
+                self.evidence.write("packages.json", {path: dict(file=info.file, size=info.size, sha256=info.sha256)
+                                                      for path, info in self.packages.items()})
+                if self.packages_ready is not None:
+                    self.packages_ready(frozenset(self.packages))
             self._print_progress(force=True)
             if plan_only or not self.options.upgrade:
                 for component in self.options.selected:
@@ -634,6 +657,18 @@ class Engine:
         except (ValueError, OSError):
             pass
 
+    def _resolve_packages(self, plan):
+        needed = self.family.required_packages(plan)
+        result = []
+        with self.package_lock:
+            for package in needed:
+                if package.path not in self.packages:
+                    info = PackageInfo.read(package)
+                    self.packages[package.path] = info
+                    self.say(f"[SHA256] {package.file}: " + ("verified source" if info.sidecar else "no sidecar"))
+                result.append(self.packages[package.path])
+        return result
+
     def _load_packages(self):
         optional = self.family.optional_package_paths(self.options.selected)
         for package in self.family.packages(self.options.selected):
@@ -677,6 +712,8 @@ class Engine:
 
     # ------------------------------------------------------------ precheck
     def _staged_names(self):
+        if hasattr(self, "package_lock"):
+            return sorted({p.file for p in self.family.packages(self.options.selected)})
         return sorted({info.file for info in self.packages.values()})
 
     def _precheck_task(self, dev):
@@ -735,8 +772,11 @@ class Engine:
             guard=list(result["guard"]), staged={k: list(v) for k, v in dev.facts.staged.items()},
             free_bytes=dev.facts.free_bytes, capability_missing=list(dev.facts.capability_missing),
             key_rejected=result["key_rejected"], queued_seconds=round(event.waited, 3), ssd=dev.ssd_preflight,
-            **({"space_needed": self.family.space_needed(dev.plan, self.packages)} if self.options.method == "push"
+            **({"space_needed": self.family.space_needed(dev.plan, self.packages)} if self.options.method == "push" and not result.get("package_error")
                else {})))
+        if result.get("package_error"):
+            self.say(f"[PACKAGE] {dev.host} {result['package_error']}")
+            return self._final(dev, "REVIEW_REQUIRED", result["package_error"])
         if result["ping"] != "reply":
             return self._final(dev, "FAILED", "PING_UNREACHABLE")
         if dev.plan.issues:
@@ -1016,6 +1056,10 @@ class Engine:
         dev = self.devs[self.canary_queue[0]]
         if dev.state != "NEED_STAGE" or dev.category is not None or not self._route_ready(dev):
             return False
+        if dev.step_index == 0 and dev.current.packages and all(
+                dev.facts.staged.get(p.file) == (p.size, p.sha256) for p in dev.current.packages):
+            self._staged(dev, "PRE_STAGED")
+            return False
         if not self.gate.available(now):
             return True
         self.gate.start(now)
@@ -1114,7 +1158,7 @@ class Engine:
         self.evidence.journal(dev.host)(f"distribution-{dev.current.component}-{dev.step_index}.json", dict(
             source=source, ok=ok, results=results, failure=failure, queued_seconds=round(event.waited, 3),
             seconds=round(event.seconds, 3)))
-        if ok:
+        if ok and not all(r.get("reused") for r in results):
             self.received["server" if source == dist.SERVER else "switches"].add(dev.host)
         if session is None:                              # canary pull
             self.gate.finish()
@@ -1445,8 +1489,12 @@ class Engine:
             else:
                 states[dev.state] = states.get(dev.state, 0) + 1
         title = "[PREFLIGHT PROGRESS]" if self.phase == "precheck" else f"[PROGRESS {self.phase.upper()}]"
-        canary = "" if self.phase == "precheck" else (" canary=PASSED" if getattr(self, "canaries_passed", False)
-                                                      else " canary=RUNNING")
+        if self.phase == "precheck":
+            canary = ""
+        elif self.options.skip_canary:
+            canary = " canary=SKIPPED"
+        else:
+            canary = " canary=PASSED" if getattr(self, "canaries_passed", False) else " canary=RUNNING"
         lines = [f"{title} {clock} link={speed} {link.mode}{canary}",
                  "  devices  " + (" · ".join(f"{k.lower()} {v}" for k, v in sorted(categories.items())) or "none final")
                  + f" · active {sum(states.values())}",

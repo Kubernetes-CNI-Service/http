@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import html
+import hashlib
+import subprocess
 import json
 import math
 import os
@@ -190,6 +192,94 @@ def build_html(dot_path: Path, nodes: list[dict[str, object]], edges: list[dict[
     return _TOPOLOGY_PLACEHOLDER_RE.sub(lambda match: replacements[match.group(0)], template)
 
 
+# Run the same layout and SVG drawing code as the interactive viewer.  The
+# graph is untrusted data passed on stdin, never part of the Node program.
+_SVG_DOM = """
+const innerWidth=1600,innerHeight=900,window={},location={search:'',pathname:''};
+const entities={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'};
+const escapeXML=v=>String(v).replace(/[&<>"]/g,c=>entities[c]);
+class Shape {
+  constructor(tag){this.tag=tag;this.attrs={};this.style={};this.children=[];this.textContent='';}
+  setAttribute(k,v){this.attrs[k]=v;}
+  getAttribute(k){return this.attrs[k];}
+  addEventListener(){}
+  append(...children){this.children.push(...children);}
+  appendChild(c){this.append(c);}
+  replaceChildren(...children){this.children=children;this.textContent='';}
+  toString(){
+    if(this.style.fontSize)this.attrs['font-size']=this.style.fontSize;
+    const attrs=Object.entries(this.attrs).map(([key,val])=>' '+key+'="'+escapeXML(val)+'"').join('');
+    return '<'+this.tag+attrs+'>'+escapeXML(this.textContent)+this.children.join('')+'</'+this.tag+'>';
+  }
+}
+const ids=new Map();
+const document={createElementNS:(_,tag)=>new Shape(tag),getElementById(id){
+  if(!ids.has(id))ids.set(id,new Shape('g'));
+  return ids.get(id);
+}};
+"""
+_SVG_RESULT = """
+initialPositions(); draw();
+const {zoneGeometry,zoneGuides,zoneSlots,...common}=layout;
+const plan={
+  layout:common,geometry:[...zoneGeometry],
+  guides:[...zoneGuides].map(([zone,{bases,split}])=>[zone,{bases,split}]),
+  positions:graph.nodes.map(({x,y,role,zones,zone})=>({x,y,role,zones,zone})),
+  groups:serverGroups.map(({id,label,members,zones,bounds})=>({id,label,members:members.map(m=>m.id),zones,bounds}))
+};
+const layers={};
+for(const id of ['guides','serverGroups','links','portLabels','nodes'])layers[id]=ids.get(id).children.join('');
+process.stdout.write(JSON.stringify({plan,layers}));
+"""
+
+
+def _render_svg(document: str, graph: dict) -> tuple[str, str]:
+    template = _load_topology_template()
+    js = template.split("<script>",1)[1].split("</script>",1)[0]
+    js = js.split("svg.addEventListener('pointermove'",1)[0]
+    restore = template[template.index("function restoreFocus()"):template.index("function clearSelection()")]
+    program = _SVG_DOM + js.replace("__TOPOLOGY_GRAPH_PAYLOAD__", "JSON.parse(require('fs').readFileSync(0,'utf8'))") + restore + _SVG_RESULT
+    result = subprocess.run(["node","-e",program],input=json.dumps(graph),text=True,
+                            capture_output=True, timeout=120, check=False)
+    if result.returncode:
+        raise ValueError(f"SVG renderer failed: {result.stderr[-500:]}")
+    rendered = json.loads(result.stdout)
+    before, _, body = document.partition('<svg id="canvas"')
+    block, _, after = body.partition('</svg>')
+    svg = '<svg id="canvas"' + block + '</svg>'
+    for layer, content in rendered["layers"].items():
+        svg = svg.replace(f'<g id="{layer}"></g>',f'<g id="{layer}">{content}</g>')
+    plan = json.dumps(rendered["plan"],separators=(",",":")).replace("<","\\u003c")
+    after = after.replace("const publishedPlan=null;", "const publishedPlan="+plan+";")
+    style = template.partition("<style>")[2].partition("</style>")[0]
+    layout = rendered["plan"]["layout"]
+    standalone = svg.replace('id="canvas"', f'id="canvas" viewBox="0 0 {layout["totalWidth"]} {layout["totalHeight"]}"')
+    standalone = standalone.replace('<g id="viewport">', '<style><![CDATA['+style+']]></style><g id="viewport">')
+    return before+svg+after, standalone
+
+
+def publish_diagram(dot: Path, *, ethernet: bool) -> tuple[Path, str, bool]:
+    """Use stable public filenames while preserving the original display name."""
+    fingerprint = hashlib.sha256(str(dot.resolve()).encode()+dot.read_bytes()+_load_topology_template().encode()).hexdigest()
+    target = dot.with_name("ethernet-lldpq.html" if ethernet else "topology-air.html")
+    svg_path = target.with_suffix(".svg")
+    marker = f"<!-- monitor diagram {fingerprint} -->"
+    if target.is_file() and (not ethernet or svg_path.is_file()):
+        with target.open("rb") as f:
+            if marker.encode() in f.read(512):
+                return target, fingerprint, False
+    nodes, edges = parse_dot(dot)
+    document = build_html(dot, nodes, edges)
+    if ethernet:
+        document, svg = _render_svg(document, {"nodes":nodes, "edges":edges})
+        _atomic_document(svg_path, svg)
+    document = document.replace("<head>", "<head>"+marker,1)
+    if dot.with_suffix(".html") != target:
+        _atomic_document(dot.with_suffix(".html"), document)
+    _atomic_document(target, document)
+    return target, fingerprint, True
+
+
 def convert(
     path: Path,
     include: tuple[str, ...] = (),
@@ -207,6 +297,13 @@ def convert(
         output = path.with_name(path.stem + ("--" + "--".join(suffixes) if suffixes else "") + ".html")
     output.parent.mkdir(parents=True, exist_ok=True)
     document = build_html(path, nodes, edges)
+    _atomic_document(output, document)
+    physical = sum(int(edge["count"]) for edge in edges)
+    print(f"Created: {output} ({len(nodes)} devices, {len(edges)} device links, {physical} physical links)")
+    return output
+
+
+def _atomic_document(output: Path, document: str) -> None:
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -224,9 +321,6 @@ def convert(
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
-    physical = sum(int(edge["count"]) for edge in edges)
-    print(f"Created: {output} ({len(nodes)} devices, {len(edges)} device links, {physical} physical links)")
-    return output
 
 
 def find_inputs(value: Path) -> list[Path]:

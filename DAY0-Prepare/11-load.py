@@ -159,6 +159,7 @@ from _package_common import (
     select_upload_p2p,
 )
 from deployment_lock import (
+    LOCK_FD_ENV,
     DeploymentLockError,
     _require_darwin_witnessed_current_exclusive,
     acquire_lock_path_descriptor,
@@ -12275,6 +12276,12 @@ def start_switch_collection_worker(
         print(f"[DRY] 后台启动独立 Switch 收集 worker：{display}")
         print(f"[DRY] PID: {pid_file}；日志: {log_file}；请求: {request_file}")
         return
+    if os.geteuid() == 0 and isinstance(backend, SystemdRuntimeBackend):
+        try:
+            ssh_keys.prepare_backup_dependencies(HTTP_ROOT)
+            run([sys.executable, "-B", str(HTTP_ROOT / "ztp/backup/yaml-collect.py"), "--help"])
+        except (OSError, ValueError) as exc:
+            raise LoadError(f"备份依赖校验失败 {exc}") from exc
     for source, label in (
         (SWITCH_COLLECTION_WORKER, "Switch 收集 worker"),
         (SWITCH_COLLECTION_CONTROL_SOURCE, "Switch 收集控制脚本"),
@@ -15532,6 +15539,14 @@ def _diff_inputs_unchanged_for_project(
     return True
 
 
+def _diff_render_env(sandbox: Path) -> dict[str, str]:
+    """Keep the copied renderers' normal lock inside the private preview tree."""
+    env = os.environ.copy()
+    env.pop(LOCK_FD_ENV, None)
+    env[operator_identity.DEPLOYMENT_LOCK_ENV] = str(sandbox / ".deployment.lock")
+    return env
+
+
 def _render_candidate_yamls_readonly(
     project: Path,
     *,
@@ -15548,6 +15563,7 @@ def _render_candidate_yamls_readonly(
     os.chmod(sbx_dir, 0o700)
     rendered_files: dict[str, Path] = {}
     try:
+        render_env = _diff_render_env(sbx_dir)
         sbx_proj = sbx_dir / "DAY0-Prepare" / project.name
         _copy_project_inputs_into_diff_sandbox(project, sbx_proj, p2p_file=p2p_file)
         (sbx_dir / "DAY0-Prepare/activate-project").symlink_to(project.name)
@@ -15649,7 +15665,8 @@ def _render_candidate_yamls_readonly(
                 if settings.versions.get("eth"):
                     p2p_cmd.extend(["--os-version", str(settings.versions["eth"])])
                 res_p2p = _run_subprocess(
-                    p2p_cmd, cwd=cumulus_p2p_sbx, capture_output=True, text=True, check=False,
+                    p2p_cmd, cwd=cumulus_p2p_sbx, env=render_env,
+                    capture_output=True, text=True, check=False,
                 )
                 if res_p2p.returncode != 0:
                     raise LoadError(f"--diff 预渲染 P2P 失败：{(res_p2p.stderr or res_p2p.stdout).strip()}")
@@ -15660,6 +15677,7 @@ def _render_candidate_yamls_readonly(
                     "--presentation-context", "load-parent", *scope_args, *sw_args,
                 ],
                 cwd=cumulus_tpl_sbx,
+                env=render_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -15684,6 +15702,7 @@ def _render_candidate_yamls_readonly(
                     "--presentation-context", "load-parent", *scope_args, *sw_args,
                 ],
                 cwd=cumulus_tpl_sbx,
+                env=render_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -15822,6 +15841,8 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
     if getattr(args, "host_role", None):
         common_tail_flags.extend(["--host-role", shlex_quote(str(args.host_role))])
     common_tail_flags.extend(preserved_scope_flags)
+    if getattr(args, "no_upgrade", False):
+        common_tail_flags.append("--no-upgrade")
     explicit_sw = getattr(args, "switch_scope", None)
     if explicit_sw in {"eth", "ib", "nvl"} or (
         switch_scope in {"eth", "ib", "nvl"}

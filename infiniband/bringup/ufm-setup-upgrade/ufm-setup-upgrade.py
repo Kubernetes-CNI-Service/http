@@ -859,9 +859,35 @@ def _read_project_or_legacy_public_keys(input_dir: Path) -> tuple:
     return names, lines, errors, warnings
 
 
+def _managed_project(input_dir: Path) -> Optional[Path]:
+    link = input_dir / "project-files"
+    if not os.path.lexists(link):
+        return None
+    if not link.is_symlink() or not link.is_dir():
+        raise UfmError(f"无效的项目链接: {link}")
+    project = link.resolve(strict=True)
+    active = REPO_DIR / "DAY0-Prepare/activate-project"
+    if active.is_dir() and active.resolve() != project:
+        raise UfmError(f"项目链接不属于活动项目: {link}")
+    return project
+
+
+def _input_path(input_dir: Path, name: str) -> Path:
+    local = input_dir / name
+    project = _managed_project(input_dir)
+    if project is None:
+        return local
+    if name == "ib.csv":
+        try:
+            return inventory_subset.network_path(input_dir, project, name)
+        except (ValueError, OSError, csv.Error) as exc:
+            raise UfmError(str(exc)) from exc
+    return local if local.exists() and not local.is_symlink() else project / name
+
+
 def build_plan(input_dir: Path) -> Plan:
     plan = Plan(input_dir)
-    global_path, csv_path = input_dir / "01-global.yaml", input_dir / "ib.csv"
+    global_path, csv_path = _input_path(input_dir, "01-global.yaml"), _input_path(input_dir, "ib.csv")
     policy_parts = {}
     document = None
     for path in (global_path, csv_path):
@@ -887,7 +913,7 @@ def build_plan(input_dir: Path) -> Plan:
     assign_roles(plan)
     if policy_parts and plan.source_ufm_count in (1, 2):
         check_addresses(plan, policy_parts)
-    p2p_path = input_dir / "p2p.xlsx"
+    p2p_path = _input_path(input_dir, "p2p.xlsx")
     if not p2p_path.is_file():
         plan.warnings.append("缺少 p2p.xlsx；全部 UFM 直接登录（没有跳板）")
     elif plan.nodes and plan.mgmt_device:
@@ -1082,6 +1108,12 @@ class Reporter:
 
 def print_plan(plan: Plan, say: Callable[[str], None]) -> None:
     say(f"输入目录: {plan.input_dir}")
+    project = _managed_project(plan.input_dir)
+    if project is not None:
+        for name in ("01-global.yaml", "ib.csv", "p2p.xlsx"):
+            say(f"{name}: {_input_path(plan.input_dir, name)}")
+        logs = inventory_subset.output_path(plan.input_dir, project, LOGS_NAME, "99-output-ib_nvl/bringup/" + LOGS_NAME)
+        say(f"UFM 目标 {len(plan.nodes)} 台，日志目录: {logs}")
     say(f"版本: {plan.version or '未声明（跳过升级）'}    VIP: {plan.vip or '-'}")
     say("接口: " + (", ".join(f"{name} -> {device}" + ("（推断）" if name in plan.inferred else "")
                              for name, device in sorted(plan.logical.items())) or "?"))
@@ -1855,6 +1887,29 @@ def image_name(version: str) -> str:
     return f"ufm-appliance-{version}-omu.x86_64.tar"
 
 
+def image_checksum_script(image: str, url: str) -> str:
+    """Only an explicit HTTP 404 means no optional digest was published."""
+    return "image=" + shlex.quote(image) + "\nside_url=" + shlex.quote(url + ".sha256") + "\n" + r"""
+expected=""
+if headers=$(wget --timeout=15 --tries=1 --spider -S "$side_url" 2>&1); then
+    side=$(mktemp)
+    trap 'rm -f "$side"' EXIT
+    wget -q --timeout=15 --tries=1 -O "$side" "$side_url" || { echo "SHA256 download failed $image"; exit 8; }
+    expected=$(awk -v name="$image" '
+        NR != 1 || NF < 1 || NF > 2 || length($1)!=64 || $1 !~ /^[[:xdigit:]]+$/ {exit 1}
+        NF == 2 && $2 != name && $2 != "*"name {exit 1}
+        {print tolower($1)} END {if(!NR)exit 1}' "$side") || { echo "invalid SHA256 $image"; exit 8; }
+elif [ "$(printf '%s\n' "$headers" | awk '/HTTP\//{status=$2} END{print status}')" = 404 ]; then
+    echo "SHA256 absent $image"
+else
+    echo "SHA256 probe failed $image"; exit 8
+fi
+check_image() {
+    [ -z "$expected" ] || [ "$(sha256sum -- "/root/$image" | cut -d' ' -f1)" = "$expected" ]
+}
+"""
+
+
 def upgrade_start_script(version: str, url: str) -> str:
     """As in ufm-manual.log: wget, tar, stop ufm-enterprise, then ufm-os-upgrade.sh (it reboots).
 
@@ -1880,13 +1935,12 @@ def upgrade_start_script(version: str, url: str) -> str:
               '*) echo "result=in_progress";; esac\n'
               "  exit 0\n"
               "fi\n"
-            # No checksum (owner), but a file left by an interrupted or older download must not be
-            # reused: keep it only when its size equals the server's Content-Length.
+            + image_checksum_script(image, url) +
             f"remote_size=$(wget -q --spider -S {shlex.quote(url)} 2>&1 | awk 'tolower($1) == \"content-length:\" "
             "{print $2}' | tail -n 1 | tr -d '\\r' || true)\n"
             f"local_size=$(wc -c 2>/dev/null < /root/{image} | tr -d ' ' || true)\n"
             'printf "remote_size=%s\\nlocal_size=%s\\n" "$remote_size" "$local_size"\n'
-            f'if [ -s /root/{image} ] && [ -n "$remote_size" ] && [ "$local_size" = "$remote_size" ]; then\n'
+            f'if [ -s /root/{image} ] && [ -n "$remote_size" ] && [ "$local_size" = "$remote_size" ] && check_image; then\n'
             '  echo "image=reused"\n'
             "else\n"
             f"  rm -f /root/{image}.part\n"
@@ -1894,6 +1948,8 @@ def upgrade_start_script(version: str, url: str) -> str:
             f"  mv /root/{image}.part /root/{image}\n"
             '  echo "image=downloaded"\n'
             "fi\n"
+            'check_image || { echo "SHA256 mismatch $image"; exit 8; }\n'
+            '[ -z "$expected" ] || echo "SHA256 verified $image"\n'
             # always (re-)extract so an interrupted earlier extraction cannot leave a partial tree
             f"tar -C /root/ -xf /root/{image}\n"
             f'[ -f /root/{folder}/ufm-os-upgrade.sh ] || {{ echo "result=missing_upgrade_script"; exit 6; }}\n'
@@ -3113,6 +3169,16 @@ def parse_facts(text: str) -> dict:
         if sep and key in {"hostname", "mac", "ipv4", "os", "route"}:
             facts[key] = value.strip()
     return facts
+
+
+def rolling_steps(primary, standby, target):
+    def key(value):
+        if not re.fullmatch(r"[0-9]+(?:[._+-][0-9]+)+", value):
+            raise UfmError(f"无法比较 UFM 版本 {value!r}")
+        return tuple(map(int, re.split(r"[._+-]", value)))
+    if max(key(primary),key(standby)) > key(target):
+        raise UfmError("禁止降级 HA 节点")
+    return (["standby"] if standby != target else []) + (["failover","primary"] if primary != target else [])
 
 
 class Session:
@@ -4747,6 +4813,74 @@ class Session:
         result.facts["ha_status"] = {key: status[key] for key in ("online", "offline", "masters", "slaves", "drbd")}
         return status
 
+    def rolling_roles(self, nodes, results, expected=None):
+        found, defaults = self.ha_clusters(nodes, results)
+        if defaults or len(found) != 2:
+            raise UfmError("ha-upgrade 要求两台均已配置同一 HA 集群")
+        master = expected
+        for node, status in found:
+            problems = ha_status_problems(status, nodes, self.plan.vip, master)
+            if ha_cluster_kind(status, nodes, self.plan.vip)[0] != "ours" or status["quorum"] is not True:
+                problems.append("cluster identity or quorum")
+            if problems:
+                raise UfmError(f"{node.hostname} HA: {', '.join(problems)}")
+            master = ha_member(status["masters"][0], nodes)
+            if len(status["slaves"]) != 1 or ha_member(status["slaves"][0],nodes) is not next(n for n in nodes if n is not master):
+                raise UfmError(f"{node.hostname} standby 未确认")
+        return master, next(n for n in nodes if n is not master)
+
+    def rolling_version(self, node, result):
+        if not self.plan.image_server:
+            raise UfmError("global 缺少 common.mgmt.http")
+        url = f"{self.plan.image_server}/image/{image_name(self.plan.version)}"
+        info = parse_ufm_kv(self.run_script(node, result, "ha-version", upgrade_probe_script(url)))
+        if info.get("units") or info.get("block") not in ("complete", "none"):
+            raise UfmError(f"{node.hostname} 升级进行中或状态未确认")
+        return info.get("before", "")
+
+    def ha_upgrade(self, nodes):
+        """Upgrade only the active cluster's standby, then hand over once if needed."""
+        results = {node.hostname: NodeResult(node.hostname, self.plan.role_of(node)) for node in nodes}
+        stage = "preflight"
+        try:
+            if len(nodes) != 2 or not self.plan.version or not self.plan.vip:
+                raise UfmError("ha-upgrade 需要两台 UFM、VIP 和目标版本")
+            for node in nodes:
+                self.connect(node, results[node.hostname])
+            master, standby = self.rolling_roles(nodes, results)
+            current = {n.hostname: self.rolling_version(n,results[n.hostname]) for n in nodes}
+            steps = rolling_steps(current[master.hostname],current[standby.hostname],self.plan.version)
+            self.say(f"Primary {master.hostname} {current[master.hostname]} | Standby {standby.hostname} "
+                     f"{current[standby.hostname]} | Target {self.plan.version} | "
+                     f"Plan {' -> '.join(steps) or 'up to date'}")
+            for result in results.values():
+                result.facts.update(ha_upgrade_plan=steps, upgrade_before=current[result.hostname])
+            if self.apply:
+                for step in steps:
+                    stage = f"{step} {master.hostname if step=='failover' else standby.hostname}"
+                    self.rolling_roles(nodes, results, master)
+                    if step == "failover":
+                        self.authorize(master, f"ufm_ha_cluster failover -> {standby.hostname}")
+                        self.run_script(master, results[master.hostname], "ha-failover",
+                                        ha_logged_script(["ufm_ha_cluster", "failover"],
+                                                         self.ha_log("ha-failover"), "failover"))
+                        master, standby = standby, master
+                    else:
+                        if self.step_upgrade(standby, results[standby.hostname]) not in ("UPGRADED","UNCHANGED"):
+                            raise UfmError("升级未完成")
+                    self.wait_ha_status(master, nodes, results[master.hostname])
+                    self.rolling_roles(nodes, results, master)
+                    updated = master if step == "failover" else standby
+                    if self.rolling_version(updated, results[updated.hostname]) != self.plan.version:
+                        raise UfmError(f"{updated.hostname} 升级版本复核失败")
+            for result in results.values():
+                result.status = "HA_UPGRADE_OK" if self.apply or not steps else "HA_UPGRADE_PLAN"
+        except (UfmError, host.HostConfigError) as exc:
+            for result in results.values():
+                result.status, result.detail = "HA_NOT_READY", f"{stage}: {exc}"
+            self.say(f"[STOP] {stage}: {exc}")
+        return list(results.values())
+
     def ha_setup(self, nodes: list) -> list:
         """ha-setup --apply (step 4, owner 2026-10-20/22). First `ufm_ha_cluster status` on both nodes: when
         either shows an HA cluster (any state, any nodes or VIP), nothing is set up (HA_EXISTS) and the run ends
@@ -5122,7 +5256,7 @@ class Session:
         self.say(f"  ha-post-config：{POST_CONFIG_PLAN}")
         try:
             # ib.csv is checked once, before any login or change (问题文档 18.4 第 1、4 条)
-            names = ib_switch_names(self.plan.input_dir / "ib.csv")
+            names = ib_switch_names(_input_path(self.plan.input_dir, "ib.csv"))
             roots = root_plan(names)
             if roots.conflicts:
                 raise UfmError("ib.csv 里这些主机名形状既像 spine 又像 leaf，不能判断 root："
@@ -5347,7 +5481,7 @@ class Session:
         directory on the host just confirmed to hold the VIP, also when nothing changed."""
         if not roots.kind:
             return
-        text = root_script_text(roots, csv_sha256=hashlib.sha256((self.plan.input_dir / "ib.csv").read_bytes()).hexdigest(),
+        text = root_script_text(roots, csv_sha256=hashlib.sha256(_input_path(self.plan.input_dir, "ib.csv").read_bytes()).hexdigest(),
                                 run_name=self.run_dir.name, generated=time.strftime("%Y-%m-%d %H:%M:%S %z"),
                                 settle=self.failover_settle, interval=self.ha_wait[2], limit=self.ha_wait[3])
         self.run_script(vip_node, mine, "post-ha-root-script",
@@ -5831,6 +5965,14 @@ OUTCOME_HELP = {
 def logs_dir(input_dir: Path) -> Path:
     """<input_dir>/ufm-setup-upgrade-logs, made when missing; setup's link to the project's
     99-output-ib_nvl/bringup/ufm-setup-upgrade-logs gets only its last level made."""
+    project = _managed_project(input_dir)
+    if project is not None:
+        logs = inventory_subset.output_path(input_dir, project, LOGS_NAME, "99-output-ib_nvl/bringup/" + LOGS_NAME)
+        try:
+            logs.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise UfmError(f"无法建立日志目录 {logs}: {exc}") from exc
+        return logs
     logs = input_dir / LOGS_NAME
     if logs.is_symlink() and not logs.exists():
         target = Path(os.readlink(logs))
@@ -5975,7 +6117,13 @@ def master_inventory(args: argparse.Namespace) -> Path:
 def check_inventory(args: argparse.Namespace) -> int:
     """需求文档 R-016 (:970-977): ib.csv must be 02 or a subset of it, also in read-only mode, before any prompt,
     run directory or login. 0 when consistent; 2 (B0-O12, :975) on a difference or when 02 cannot be read."""
-    subset, master = args.input_dir / "ib.csv", master_inventory(args)
+    try:
+        project = _managed_project(args.input_dir)
+        subset = _input_path(args.input_dir, "ib.csv")
+        master = project / MASTER_INVENTORY if project else master_inventory(args)
+    except UfmError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if args.inventory_checked or not subset.exists():   # bringup has compared; no ib.csv is an input error later
         return 0
     try:
@@ -6026,7 +6174,7 @@ def cmd_inputs(args: argparse.Namespace) -> int:
 def input_digests(input_dir: Path) -> dict:
     result = {}
     for name in ("01-global.yaml", "ib.csv", "p2p.xlsx"):
-        path = input_dir / name
+        path = _input_path(input_dir, name)
         if path.is_file():
             result[name] = hashlib.sha256(path.read_bytes()).hexdigest()
     return result
@@ -6035,12 +6183,12 @@ def input_digests(input_dir: Path) -> dict:
 # Owner 2026-10-20: three flows. check is read-only (and the default); config-upgrade and ha-setup
 # only run with --apply.
 FIRST_LOGIN_COMMANDS = {"check", "config-upgrade"}   # may use the factory password
-PAIR_COMMANDS = {"ha-setup", "ha-post-config"}       # always both nodes
-WRITE_COMMANDS = ("config-upgrade", "ha-setup", "ha-post-config")
+PAIR_COMMANDS = {"ha-upgrade", "ha-setup", "ha-post-config"}       # always both nodes
+WRITE_COMMANDS = ("ha-upgrade", "config-upgrade", "ha-setup", "ha-post-config")
 # ha-setup (owner 2026-10-22): only HA_CONFIGURED (configured and started by this run) is done. An existing
 # HA configuration is HA_EXISTS: nothing is set up and the user clears it first. HA_READY (only the
 # preconditions met) is no longer an end state.
-DONE_STATUSES = {"check": {"COMPLIANT"}, "config-upgrade": {"UPGRADED", "UP_TO_DATE", "CONFIGURED"},
+DONE_STATUSES = {"ha-upgrade": {"HA_UPGRADE_OK", "HA_UPGRADE_PLAN"}, "check": {"COMPLIANT"}, "config-upgrade": {"UPGRADED", "UP_TO_DATE", "CONFIGURED"},
                  # owner 11-03: without a target version there is no HA, which is not a failure (R-012 设计 :253)
                  "ha-setup": {"HA_CONFIGURED", "HA_SKIPPED_NO_VERSION"},
                  # ha-post-config (owner 2026-10-22): changed and failed over, or already as wanted
@@ -6058,6 +6206,8 @@ PENDING_STATUSES = {"NEEDS_CONFIGURATION", "NEW_DEVICE", "FACTORY_PASSWORD"}
 
 
 def mode_line(args: argparse.Namespace) -> str:
+    if args.command == "ha-upgrade" and not args.apply:
+        return "模式: 只读 HA 升级计划"
     if args.command not in WRITE_COMMANDS:
         return "模式: 只读（check 从不改动设备：不改密码、不做任何配置；执行过的检查脚本保留在 /root/.setup/）"
     return ("模式: APPLY --yes（不再确认，直接改动设备）" if args.yes
@@ -6189,6 +6339,8 @@ def cmd_nodes(args: argparse.Namespace) -> int:
                           confirm_new_password=confirm_interactive_root_password if fd is None else None)
         if args.command == "check":
             results = session.check(nodes)
+        elif args.command == "ha-upgrade":
+            results = session.ha_upgrade(nodes)
         elif args.command == "ha-setup":
             results = session.ha_setup(nodes)
         elif args.command == "ha-post-config":
@@ -6336,7 +6488,9 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     desc = (
         "UFM 部署：check（默认，只读）→ config-upgrade --apply → ha-setup --apply"
         "（新做 HA 后自动 ha-post-config；已有 HA 时可单独 ha-post-config --apply）。"
-        "输入默认取脚本所在目录的 01-global.yaml、ib.csv、p2p.xlsx、publickey/。"
+        "默认从当前受管目录或脚本目录逐项选用独立的 01-global.yaml、ib.csv、p2p.xlsx，"
+        "缺项读取 project-files/。日志优先使用现有的本地 ufm-setup-upgrade-logs，"
+        "否则写入 project-files/99-output-ib_nvl/bringup/ 下的同名目录。"
     )
     epilog_text = "不带子命令时执行 check。config-upgrade、ha-setup、ha-post-config 必须带 --apply 才执行。"
     if cli_args is not None:
@@ -6352,11 +6506,11 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     dir_group = parser.add_mutually_exclusive_group()
     dir_group.add_argument(
         "--project-dir", type=Path, default=None,
-        help="显式指定读取输入的 DAY0 项目目录路径。取值格式：已存在目录路径。默认取脚本所在目录。约束：独立运行免 setup，与 --input-dir 互斥。",
+        help="显式指定读取输入的 DAY0 项目目录路径。取值格式：已存在目录路径。默认取当前受管目录或脚本目录。约束：独立运行免 setup，与 --input-dir 互斥。",
     )
     dir_group.add_argument(
         "--input-dir", type=Path, default=None,
-        help="指定独立输入目录路径（兼容参数）。取值格式：目录路径。默认取脚本所在目录。约束：与 --project-dir 互斥。",
+        help="指定独立输入目录路径（兼容参数）。取值格式：目录路径。默认取当前受管目录或脚本目录。约束：与 --project-dir 互斥。",
     )
     sub = parser.add_subparsers(dest="command")
     if cli_args is None:
@@ -6369,12 +6523,13 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                                          "基本配置、版本、互信与 HA）")
     config_upgrade = sub.add_parser("config-upgrade", help="部署基本配置（改密、netplan、公钥、hostname、IPMI、"
                                                            "DNS/NTP/时区），然后把 UFM 升级到 global 的 version")
+    ha_upgrade = sub.add_parser("ha-upgrade", help="已有 HA 双机按实时主备滚动升级，默认只读计划")
     ha_setup = sub.add_parser("ha-setup", help="已有 HA 配置时不做任何事并提示；否则检查 HA 条件，做互信和 HA 部署，"
                                                "完成后自动执行 ha-post-config")
     ha_post = sub.add_parser("ha-post-config", help="在已有且正常的 HA 上经 VIP 配置 license、gv.cfg、root port group"
                                                     "（opensm.conf、策略文件、root_guid.conf），有改动就 failover 并核对；"
                                                     "判出 root 时在 VIP 所在主机留一个 root 核对脚本")
-    for command in (check, config_upgrade, ha_setup, ha_post):
+    for command in (check, config_upgrade, ha_setup, ha_post, ha_upgrade):
         dev_group = command.add_mutually_exclusive_group()
         dev_group.add_argument(
             "--devices", dest="devices", metavar="EXPR",
@@ -6397,14 +6552,14 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                              help="显式授权在确认 UFM 已重置后刷新本机 known_hosts 对应记录。取值格式：主机名范围表达式（禁 all）。默认不刷新。约束：仅在 --apply 时删除。")
         command.add_argument("--inventory-checked", action="store_true", help=argparse.SUPPRESS)
     check.add_argument("--inputs-only", action="store_true", help="只检查本地输入文件与路由计划，不登录任何设备。取值格式：布尔开关。默认关闭。约束：禁配 --credentials-fd。")
-    for command in (check, config_upgrade, ha_setup, ha_post):
+    for command in (check, config_upgrade, ha_setup, ha_post, ha_upgrade):
         credentials_source = command.add_mutually_exclusive_group()
         credentials_source.add_argument("--credentials-fd", metavar="FD", type=int,
                                         help="从继承文件描述符读取 UFM 凭据 JSON。取值格式：非负整数 FD。默认无。约束：与 --inputs-only 互斥。")
         if command in (check, config_upgrade):
             credentials_source.add_argument("--ask-factory-password", action="store_true",
                                             help="首次登录时交互提示输入出厂密码。取值格式：布尔开关。默认直接尝试出厂默认密码。约束：5 秒无输入回退默认值。")
-    for command in (config_upgrade, ha_setup, ha_post):
+    for command in (config_upgrade, ha_setup, ha_post, ha_upgrade):
         command.add_argument("--apply", action="store_true", help="确认执行远端配置或升级改动。取值格式：布尔开关。写子命令必传。约束：非交互需同传 -y/--yes。")
         command.add_argument("-y", "--yes", action="store_true", help="自动确认首次设备改动提示。取值格式：布尔开关。默认交互确认。约束：仅允许配合 --apply 使用。")
     check.set_defaults(apply=False, yes=False)
@@ -6464,13 +6619,14 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     args._used_node_alias = used_legacy_node
     eff_dir = args.project_dir if args.project_dir is not None else args.input_dir
     args.explicit_input_dir = eff_dir is not None
-    args.input_dir = (eff_dir or TOOL_DIR).expanduser().absolute()
+    default_dir = Path.cwd() if os.path.lexists(Path.cwd() / "project-files") else TOOL_DIR
+    args.input_dir = (eff_dir or default_dir).expanduser().absolute()
     if args.credentials_fd is not None:
         if args.credentials_fd < 0:
             parser.error("--credentials-fd 必须是非负文件描述符")
         if getattr(args, "inputs_only", False):
             parser.error("--credentials-fd 不可与 --inputs-only 同用")
-    if args.command in WRITE_COMMANDS and not args.apply:
+    if args.command in WRITE_COMMANDS and args.command != "ha-upgrade" and not args.apply:
         parser.error(f"{args.command} 必须带 --apply 才执行；只查看状态请运行 check（不带子命令即可）")
     if args.yes and not args.apply:
         parser.error("--yes 只能与 --apply 一起使用")
@@ -6514,9 +6670,9 @@ def _install_trace_quiet(args: argparse.Namespace, argv: Optional[list]) -> None
                 and cand.relative_to(repo_root).parts[0] == "DAY0-Prepare"
             ):
                 trace_proj = cand
-        elif (TOOL_DIR / "project-files").is_symlink():
+        elif (args.input_dir / "project-files").is_symlink():
             try:
-                trace_proj = (TOOL_DIR / "project-files").resolve(strict=True)
+                trace_proj = (args.input_dir / "project-files").resolve(strict=True)
             except OSError:
                 trace_proj = None
 

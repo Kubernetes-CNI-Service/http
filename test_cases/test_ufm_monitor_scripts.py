@@ -760,6 +760,11 @@ class UfmIbdiagnetTest(unittest.TestCase):
         result = self.run_ibdiagnet(RUN_ID)
         self.assertEqual(result.returncode, 1)
         self.assertIn("still running", result.stderr)
+        marker = (self.out / f"ibdiagnet2_{RUN_ID}.done").read_text()
+        self.assertIn("result=skipped", marker)
+        self.assertIn("reason=scan_busy", marker)
+        self.assertIn(f"run_id={RUN_ID}", marker)
+        self.assertTrue(lock.is_dir())
         self.assertFalse(self.docker_log.exists())
 
     def test_the_collector_only_reads_the_fabric(self):

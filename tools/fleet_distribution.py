@@ -53,10 +53,14 @@ def _p2p_module():
     return module
 
 
-def oob_groups(p2p_path, hostnames, *, module=None):
+def oob_groups(p2p_path, hostnames, *, module=None, project=None):
     """{hostname: OOB leaf} from the management links in P2P; unmatched hosts get UNKNOWN_GROUP."""
     setup = module or _p2p_module()
     links = setup.parse_p2p(Path(p2p_path))
+    from tools.device_identity import read_device_aliases, normalize_alias_token
+    aliases = read_device_aliases((project or Path(p2p_path).parent) / "04-device-aliases.csv")
+    def canonical(name):
+        return aliases.alias_to_canonical.get(normalize_alias_token(name), name)
     wanted = {setup.normalize_name(name): name for name in hostnames}
     found, conflicts, warnings = {}, set(), []
     for link in links:
@@ -65,14 +69,14 @@ def oob_groups(p2p_path, hostnames, *, module=None):
             if setup.clean(ib_port).casefold() not in setup.IB_PORT_ALIASES:
                 continue
             # I-007 rule 4: the CSV host with this short name; upgrade.py refused duplicate short names first
-            host = resolve(ib_name, hostnames)
+            host = resolve(ib_name, hostnames) or resolve(canonical(ib_name), hostnames)
             if host is None:   # H10a-O1: the "-" suffix rule stays the fallback (WP-1 census: this class is not 0)
                 key = setup.normalize_name(ib_name)
                 matches = [name for normalized, name in wanted.items() if setup.names_match(normalized, key)]
                 host = matches[0] if len(matches) == 1 else None
             if host is None:
                 continue
-            leaf = setup.normalize_name(peer)
+            leaf = setup.normalize_name(canonical(peer))
             if host in found and found[host] != leaf:
                 conflicts.add(host)
             found.setdefault(host, leaf)

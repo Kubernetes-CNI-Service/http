@@ -584,3 +584,27 @@ def prepare_project_public_key(
                 pass
         if directory_fd >= 0:
             os.close(directory_fd)
+
+
+def prepare_backup_dependencies(root: Path) -> None:
+    """Verify the two pinned Worker helpers before changing only their ownership."""
+    pins = {
+        "_bounded_process.py": "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
+        "_bounded_process_launcher.py": "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
+    }
+    for name, expected in pins.items():
+        path = root / "ztp/tools" / name
+        info = path.lstat()
+        detail = f"{path} owner={info.st_uid} euid={os.geteuid()}"
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
+            raise ValueError(f"{detail}: unsafe file type, links or permissions")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError(f"{detail}: source changed")
+            payload = stream.read(65537)
+            if hashlib.sha256(payload).hexdigest() != expected:
+                raise ValueError(f"{detail}: SHA-256 mismatch")
+            compile(payload, str(path), "exec")
+            if os.geteuid() == 0:
+                os.fchown(stream.fileno(), 0, 0)
+                os.fchmod(stream.fileno(), 0o644)

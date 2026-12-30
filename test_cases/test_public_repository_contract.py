@@ -429,6 +429,15 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         self.assert_rejected(result, "password-hash")
         self.assertNotIn(password_hash, result.stdout + result.stderr)
 
+    def test_only_exact_generic_intra_rack_template_is_publishable(self):
+        path = "DAY0-Prepare/template/intra-rack.xlsx"
+        template = (ROOT / path).read_bytes()
+        self.write(path, template)
+        result = self.audit()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.write(path, template[:-1] + bytes([template[-1] ^ 1]))
+        self.assert_rejected(self.audit(), "binary-artifact")
+
     def test_images_and_unknown_binary_content_fail_closed(self):
         self.write("src/screenshot.png", b"\x89PNG\r\n\x1a\nsynthetic")
         self.assert_rejected(self.audit(), "binary-artifact")

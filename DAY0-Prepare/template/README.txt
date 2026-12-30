@@ -44,7 +44,7 @@ setup 不从模板复制 laptop.pub。所有密码值
 DAY0-Prepare/activate-project 是唯一随项目变化的链接，原文是项目的一级名字（例如
 activate-project -> 2026-09-example）。树里所有用到项目文件的链接都经过它，原文固定为
 relpath("DAY0-Prepare/activate-project/<固定名>", 链接所在目录)，例如
-ethernet/eth.csv 的原文是 ../DAY0-Prepare/activate-project/02-devices_config.csv；
+ethernet/eth.csv 的原文是 ../DAY0-Prepare/activate-project/eth.csv；
 4 个公钥目录里逐把公钥的链接也一样。切换项目只换这一个指针，别的链接都不动。
 下文「可能创建的连接」箭头右边写的是链接最终到达的项目文件。
 
@@ -235,10 +235,10 @@ NVOS 镜像精确支持 `nvos-amd64-<A.B.C>.bin` 和
     ethernet/02-devices_config.csv -----> DAY0-Prepare/<项目>/02-devices_config.csv
     infiniband/02-devices_config.csv -----> DAY0-Prepare/<项目>/02-devices_config.csv
     nvlink/02-devices_config.csv -----> DAY0-Prepare/<项目>/02-devices_config.csv
-    ethernet/eth.csv -----> DAY0-Prepare/<项目>/02-devices_config.csv
-    nvlink/nvsw.csv -----> DAY0-Prepare/<项目>/02-devices_config.csv
-    ethernet/monitor/eth.csv -----> ../eth.csv
-    nvlink/monitor/nvsw.csv -----> ../nvsw.csv
+    ethernet/eth.csv -----> DAY0-Prepare/<项目>/eth.csv
+    nvlink/nvsw.csv -----> DAY0-Prepare/<项目>/nvsw.csv
+    ethernet/monitor/eth.csv -----> DAY0-Prepare/<项目>/eth.csv
+    nvlink/monitor/nvsw.csv -----> DAY0-Prepare/<项目>/nvsw.csv
   p2p-to-validation.py 用 P2P 目录下这份清单的设备名选出 P2P 的名称列（端点名都取该列）。
   v3.1.6 起清单不是 CVT provenance 的校验项：改清单（含 ib.csv）后不用重生成 CVT，IB 闭环照常
   分析；provenance 的 advisory 只记生成时清单的 sha256 和选中的名称列，仅供参考、不参与校验。
@@ -255,24 +255,18 @@ ib.csv
         bringup 工具目录下的 ib.csv（xdr-initial-setup、xdr-upgrade、ufm-setup-upgrade）。
         load 和配置生成读取总清单 02-devices_config.csv。读它的 xdr-upgrade v1 升级库已于
         v3.1.9 退役。
-  默认：模板里的 ib.csv 是指向同目录 02-devices_config.csv 的链接。项目里没有 ib.csv 时，
-        setup 和 load 补齐模板会复制这个默认链接。在默认链接下，修改 ib.csv 就是修改总清单，
-        需重新 load；使用独立 ib.csv 的项目不适用这条链接说明。
-  换成自己的：IB 需要单独清单时（例如 ETH 走 ZTP、IB 走 bringup），把 ib.csv 换成自己的
-        普通文件，或指向项目外文件的链接（见下文「用户链接输入」）。换过以后 setup 不再改动它。
-        自己的 ib.csv 必须是 02-devices_config.csv 的子集：表头相同；每一行在总清单里都有同一
-        hostname 的行，各列的值相同；唯一允许的不同是总清单里的以太网设备（例如 oob-leaf）在
-        ib.csv 里的 type 写成 eth_jump；总清单多出的行不管（需求文档 R-016，owner 2026-11-05）。
-        这条规则以后由 bringup 系列脚本在开始时比对，不一致就整次退出（随各自版本接入，本版
-        还不比对）。
+  只编辑 02-devices_config.csv，保存后从仓库根执行 python3 DAY0-Prepare/devices-classify.py。
+  正式 load 自动生成 eth.csv、ib.csv、nvsw.csv。eth_jump 同时保留于 IB 和 NVSwitch 清单。
+  操作范围放在启动目录的同名普通文件中。清单各行必须与总表对应，删除后回到项目范围。
+  首次迁移时已有手工清单需要移到操作目录。不得通过修改项目网络表限制升级范围。
   打包与同步：tar-for-upload、sync-code 把 ib.csv 作为普通文件带走（是链接时带链接指向的内容）；
         它不是必需输入，项目里没有时照常打包。
   可能创建的连接：
     infiniband/ib.csv -----> DAY0-Prepare/<项目>/ib.csv
-    infiniband/monitor/ib.csv -----> ../ib.csv
-    infiniband/bringup/xdr-upgrade/ib.csv -----> ../../ib.csv
-    infiniband/bringup/xdr-initial-setup/ib.csv -----> ../../ib.csv
-    infiniband/bringup/ufm-setup-upgrade/ib.csv -----> ../../ib.csv
+    infiniband/monitor/ib.csv -----> DAY0-Prepare/<项目>/ib.csv
+    infiniband/bringup/xdr-upgrade/ib.csv -----> DAY0-Prepare/<项目>/ib.csv
+    infiniband/bringup/xdr-initial-setup/ib.csv -----> DAY0-Prepare/<项目>/ib.csv
+    infiniband/bringup/ufm-setup-upgrade/ib.csv -----> DAY0-Prepare/<项目>/ib.csv
 
 02-dhcp-subnet_config.csv
   作用：ISC DHCP 的 shared-network、subnet、地址池、网关，以及每个网段的 ZTP 声明。

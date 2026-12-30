@@ -13,6 +13,8 @@
 - **下游衔接流向**：
   - 完成管理口 `eth0` IPv4 纳管与公钥注入后，下游依次衔接 [`nvlink/bringup/upgrade/upgrade.py`](../upgrade/upgrade.md)（执行 NVOS 系统镜像、BIOS 与 `CPLD1` 升级）→ [`nvlink/bringup/nmx-setup/nmx-setup.py`](../nmx-setup/nmx-setup.md)（机柜级 NMX-Controller / NMX-Telemetry 单主收敛）→ [`monitor/collector-cron.py`](../../../monitor/collector-cron.md)（`--network nvlink` 常态化液冷、光模块与链路监控采集）。
 
+显式路径优先。手工限定范围时，在操作目录放置经总表校验的对应 CSV。缺项从 project-files 读同名分类表。不要删除或覆写项目总表及其兼容链接。分类脚本仅把本网络管理上联在分类副本中标为 eth_jump。管理连接由 P2P 决定，支持别名，NVSwitch 还可使用项目机柜模板。初始化按跳板规则登录，--direct-access 指定直连。常规升级和采集直接连接目标设备。
+
 ## 2. 核心职责、运行环境与适用场景
 
 - **解决的核心工程问题**：

@@ -25,6 +25,95 @@ class PageContracts(unittest.TestCase):
         return ui._run_node_json(self.prelude + "\n" + actions +
                                  "\nconsole.log(JSON.stringify(result)); process.exit(0);")
 
+    def test_task_progress_and_logs(self):
+        data=self.run_page(r"""
+const line={phase:'collect',planned:54,succeeded:32,failed_count:1,remaining:21,elapsed_seconds:7,updated_at:'2026-12-30T12:41:09Z',log_path:'/srv/http-ztp/ethernet/monitor/cronjob.log'};
+renderSwitchCollectionControl({process_alive:true,state:'collecting',progress:{trigger:'auto',category:'link',networks:{ethernet:line}}});
+renderYamlBackupControl({process_alive:true,state:'failed',reason:'source rejected',progress:{trigger:'manual',category:'config',networks:{eth:{...line,log_path:'/srv/http-ztp/monitor/status/yaml-backup.log'}}}});
+const result=['switch-task-progress','backup-task-progress'].map(id=>document.getElementById(id).textContent);
+""")
+        self.assertIn("21",data[0])
+        self.assertIn("tail -F /srv/http-ztp/ethernet/monitor/cronjob.log",data[0])
+        self.assertIn("source rejected",data[1])
+        self.assertIn("tail -F /srv/http-ztp/monitor/status/yaml-backup.log",data[1])
+
+    def test_auto_jobs_show_independent_status_and_actual_start(self):
+        result = self.run_page(r"""
+process.env.TZ = 'Asia/Shanghai';
+window.location.protocol = "http:";
+const cats = {
+  device:{enabled:true, status:"Running", last_actual_started_epoch:Date.parse("2026-12-30T12:41:09Z")/1000},
+  link:{enabled:true, status:"Scheduled", last_actual_started_epoch:Date.parse("2026-12-30T12:33:34Z")/1000},
+  config:{enabled:false, status:"Paused", last_actual_started_epoch:null}
+};
+const summary = document.getElementById("auto-schedule-state");
+const draw = () => {
+  renderAutoScheduleControl({process_alive:true, categories:cats});
+  convertDisplayedTimes();
+  return Array.from(summary.querySelectorAll("tr"), row=>Array.from(row.children, c=>c.textContent));
+};
+const result = {first: draw()};
+Object.values(cats).forEach(c=>{ c.enabled=true; c.status="Scheduled"; });
+cats.config.last_actual_started_epoch=Date.parse("2026-12-30T10:44:01Z")/1000;
+result.second = draw();
+cats.device.enabled=false; cats.device.status="Paused"; cats.device.next_due_epoch=1900000000;
+result.paused=draw();
+renderAutoScheduleControl({process_alive:false, categories:cats});
+result.stopped=summary.textContent;
+result.legacy=HTML_DOC.includes("Device / Link / Config schedules");
+""")
+        self.assertEqual(result["first"], [
+            ["Cronjob", "Status", "Last-Run"],
+            ["Device", "Running", "2026-12-30 20:41:09"],
+            ["Link", "Scheduled", "2026-12-30 20:33:34"],
+            ["Backup", "Paused", "—"],
+        ])
+        self.assertEqual([r[1] for r in result["second"][1:]], ["Scheduled"] * 3)
+        self.assertEqual(result["second"][3][2], "2026-12-30 18:44:01")
+        self.assertEqual(result["paused"][1], ["Device", "Paused", "2026-12-30 20:41:09"])
+        self.assertEqual(result["paused"][2:], result["second"][2:])
+        self.assertIn("Stopped", result["stopped"])
+        self.assertFalse(result["legacy"])
+
+    def test_auto_owns_only_the_corresponding_manual_action(self):
+        result = self.run_page(r"""
+window.location.protocol = "http:";
+switchCollectionState = yamlBackupState = "idle";
+const buttons = () => ["switch-collect-button","yaml-backup-button","auto-schedule-button"]
+    .map(id => !!document.getElementById(id).disabled);
+const state = categories => {
+  renderAutoScheduleControl({process_alive:true, categories});
+  return buttons();
+};
+const scheduled = {enabled:true,status:"Scheduled"};
+const running = {enabled:true,status:"Running"};
+const draining = {enabled:false,status:"Paused",in_flight_run_id:"still-active"};
+_autoScheduleSnapshot=null; renderCollectionControls();
+const result = {pending:buttons(), device:state({device:scheduled}), link:state({link:scheduled}),
+    hint:document.getElementById('switch-collect-button').title,
+    config:state({config:scheduled}), both:state({device:running,config:running}),
+    stopping:state({device:draining}), backupStopping:state({config:draining}),
+    ready:state({device:{enabled:false,status:"Paused"}})};
+const calls = [];
+globalThis.fetch=(_url,options)=>{calls.push(options.body);return new Promise(()=>{});};
+state({device:scheduled,config:scheduled}); requestYamlBackup(""); requestSwitchCollection();
+result.blocked=calls.length;
+state({}); requestYamlBackup(""); requestSwitchCollection();
+result.submitted=calls;
+switchCollectionCooling=true; result.cooldown=state({});
+switchCollectionCooling=false; yamlBackupState="collecting"; result.busy=state({});
+""")
+        self.assertEqual(result["pending"][:2], [True, True])
+        self.assertIn("Link", result["hint"])
+        self.assertEqual(result["blocked"], 0)
+        self.assertEqual(result["submitted"], ["action=yaml_backup&password=", "action=collect"])
+        for name in ("device", "link", "stopping", "cooldown"):
+            self.assertEqual(result[name], [True, False, False], name)
+        for name in ("config", "backupStopping", "busy"):
+            self.assertEqual(result[name], [False, True, False], name)
+        self.assertEqual(result["both"], [True, True, False])
+        self.assertEqual(result["ready"], [False, False, False])
+
     def test_undefined_uses_only_unique_endpoints_in_the_same_report(self):
         page = ui.PAGE_MOD
         store = page.domain_bundle_store
@@ -159,6 +248,7 @@ const result=[apply(data,'a'),apply(data.slice(0,1),'b')];
                 ascii_fn=page._ascii_ui)
             self.assertEqual(bundle['eth_device_observed_at'], expected)
             self.assertEqual(meta['extra_fields']['eth_device_observed_at'], expected)
+            self.assertEqual('report.xlsx',meta['extra_fields']['report_source'])
             # The bridge snapshot and the LLDP archive have different timestamps.
             for batch in ("20261222-0919-fdb-20261229-063016-prod.tar.gz",
                           "20261222-0919-fdb-20261229-063016-sim18-prod.tar.gz"):
@@ -174,19 +264,61 @@ const result=[apply(data,'a'),apply(data.slice(0,1),'b')];
             self.assertIsNone(missing['eth_device_observed_at'])
             self.assertIn('Unavailable', page.render_topology_panel(missing, 'etop', 'Ethernet'))
 
+    def test_ethernet_server_generated_svg_and_fixed_publication(self):
+        from xml.etree import ElementTree as ET
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            dot = folder / "Sharon AI P2P-lldpq.dot"
+            dot.write_text('graph "probe" { "spine":"swp1" -- "leaf":"swp1" }')
+            def publish():
+                return ui.PAGE_MOD.ensure_latest_diagram(folder, '*-lldpq.dot', '*-lldpq.html')
+            first, built = publish()
+            self.assertTrue(built)
+            self.assertEqual('Sharon AI P2P-lldpq.html',first["source"])
+            self.assertTrue(first['href'].startswith('99-output-p2p/ethernet-lldpq.html?'))
+            svg = folder / 'ethernet-lldpq.svg'
+            xml = ET.parse(svg).getroot()
+            self.assertEqual(len(xml.findall(".//*[@class='node']")), 2)
+            self.assertEqual(len(xml.findall(".//*[@class='port-label']")), 2)
+            self.assertIn('class="port-label"', (folder/'ethernet-lldpq.html').read_text())
+            stamp = svg.stat().st_mtime_ns
+            self.assertFalse(publish()[1])
+            self.assertEqual(stamp, svg.stat().st_mtime_ns)
+            dot.write_text(dot.read_text().replace("swp1","swp3"))
+            second, built = publish()
+            self.assertTrue(built)
+            self.assertNotEqual(first['href'],second['href'])
+            self.assertIn('swp3',svg.read_text())
+
     def test_earlier_viewer_newer_than_dot_does_not_hide_overlay_or_export(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             dot = folder / "probe-air.dot"
             dot.write_text('graph "probe" {\n "spine":"swp1" -- "leaf":"swp1"\n}\n')
             html = dot.with_suffix(".html")
-            html.write_text('<html><script>const graph = {};</script></html>')
+            html.write_text('<html><meta name="monitor-viewer" content="26.1"><script>const graph = {};</script></html>')
             _, built = ui.PAGE_MOD.ensure_latest_diagram(folder, '*-air.dot', '*-air.html')
             self.assertTrue(built)
             self.assertIn('applyMonitorTopologyAnomalies', html.read_text())
             self.assertIn('id="exportSvg"', html.read_text())
             _, built = ui.PAGE_MOD.ensure_latest_diagram(folder, '*-air.dot', '*-air.html')
             self.assertFalse(built)
+
+    def test_diagram_port_label_spacing_across_cells_and_wide_labels(self):
+        viewer = (Path(__file__).resolve().parents[1] / 'monitor/templates/topology_viewer.html').read_text()
+        layout = viewer[viewer.index('function positionPortLabels('):viewer.index('function endpointBoundary(')]
+        positions = ui._run_node_json(layout + r"""
+const actual=[];
+const points=[[120,31,34],[159,32,34],[227,32,34],[320,80,290],[465,80,34]];
+const labels=points.map(([x,y,labelWidth],i)=>({
+  label:{setAttribute:(name,v)=>actual[i]=v},x,y,labelWidth,baseDistance:0,
+  segmentLength:200+i,ux:1,uy:0
+}));
+positionPortLabels(labels);
+console.log(JSON.stringify(actual));
+""")
+        self.assertEqual(positions, ['translate(120 31)', 'translate(187 32)', 'translate(227 32)',
+                                     'translate(320 80)', 'translate(493 80)'])
 
     def test_ztp_default_shows_pending_and_failed_but_not_completed(self):
         result = self.run_page(r"""
@@ -632,6 +764,81 @@ const result = signalCells();
 """)
         self.assertEqual([[x, x, True, True] for x in ("H", "L", "H/L")], result)
 
+    def test_unused_unknown_and_recovery(self):
+        for domain in ("spx", "ibl"):
+            for available, count, label in ((False, 0, "Unknown"), (True, 0, "0"), (True, 2, "2")):
+                meta = ui.PAGE_MOD._build_missing_only_link_meta(domain, ["switch"])
+                meta.update(plan_available=available, unused_count=count)
+                self.assertIn(f"Unused ({label})", ui.PAGE_MOD._render_link_problem_buttons(domain, meta))
+                bundle, _ = ui.dbs.build_link_domain_bundle_v1(domain, meta, project="demo", scope="prod")
+                self.assertEqual(available, bundle["plan_available"])
+            link = ui._build_40col_link_bundle(12, domain=domain)
+            result = self.run_page("const b=" + json.dumps(link) + r""";
+const result=[];
+for(const [available,count,sha] of [[false,0,'a'],[true,0,'b'],[true,1,'c']]){
+    b.plan_available=available;
+    b.ports.is_unused.fill(0); b.ports.is_unused[0]=count;
+    RefreshCoordinator.injectDecodedBundleForTest(b.domain,sha.repeat(64),b);
+    switchTab(b.domain);
+    (b.domain==='spx'?spx:ibl).onShowSelectChange('all');
+    result.push(document.getElementById(b.domain+'-unused-btn').textContent);
+}
+""")
+            self.assertEqual(["Unused (Unknown)", "Unused (0)", "Unused (1)"], result)
+
+    def test_device_batch_time_ignores_link_and_ufm(self):
+        rows = [{"_device_batch_utc":"2026-12-30T20:41:00+08:00","last_success_at":"2026-12-31T01:00:00Z"},
+                {"last_success_at":"2026-12-30T12:39:00Z"},
+                {"sw_type":"ufm","collect_time":"2026-12-31 10:00:00"},
+                {"_device_batch_utc":"invalid","last_success_at":"2026-12-30T12:40:00Z"}]
+        self.assertEqual("2026-12-30T12:41:00Z", ui.PAGE_MOD._device_batch_utc(rows))
+        self.assertIsNone(ui.PAGE_MOD._device_batch_utc([{},rows[2]]))
+
+    def test_refresh_header_only_after_adoption(self):
+        result=ui._run_node_json(self.prelude + r"""
+(async () => {
+ switchTab("etop");
+ const current=RefreshCoordinator.getBundle("eth_val");
+ const doc=JSON.parse(JSON.stringify(SUMMARY_DOC));
+ doc.published_at="2026-12-30T11:11:01Z";
+ doc.domains.eth_val.observed_at="2026-12-29T13:00:00Z";
+ window.location.protocol="http:";
+ global.fetch = async url=> ({ok:String(url).includes("summary.json"),status:200,
+    headers:{get:()=>null},json:async()=>doc});
+ const header=()=>document.getElementById("monitor-generated").textContent;
+ const read=()=>document.getElementById("etop-generated").textContent;
+ const first=await RefreshCoordinator.pollSummaryNow();
+ const accepted=[header(),read()];
+ doc.published_at="2026-12-31T23:11:00Z";
+ doc.domains.eth_val.content_sha256="f".repeat(64);
+ doc.domains.eth_val.observed_at="2026-12-31T22:00:00Z";
+ const second=await RefreshCoordinator.pollSummaryNow();
+ console.log(JSON.stringify([first,second,...accepted,header(),read()]));
+ process.exit(0);
+})().catch(e=>{console.error(e);process.exit(1);});
+""")
+        self.assertEqual([True,False], result[:2])
+        self.assertIn("2026-12-30",result[2])
+        self.assertIn("2026-12-29",result[3])
+        self.assertEqual(result[2:4], result[4:])
+
+    def test_validation_metadata_and_refresh_follow_adopted_content(self):
+        bundles, _, _, _, _ = ui._build_full_9domain_artifacts()
+        for tab, domain in (("etop", "eth_val"), ("itop", "ib_val")):
+            bundle = bundles[domain]
+            bundle.update(source="validation-latest.xlsx", generated="2026-12-30T12:45:09Z",
+                          downloads=[{"href":"99-output-p2p/new.xlsx", "label":"Production"}])
+            out = self.run_page("const b="+json.dumps(bundle)+";const tab="+json.dumps(tab)+r""";
+RefreshCoordinator.injectDecodedBundleForTest(b.domain,'c'.repeat(64),b);
+switchTab(tab);
+const read = id=>document.getElementById(tab+'-'+id);
+const result = [read("report").textContent,read("generated").textContent,
+                read("downloads").querySelector("a").getAttribute("href")];
+""")
+            self.assertEqual("validation-latest.xlsx", out[0])
+            self.assertIn("2026-12-30", out[1])
+            self.assertEqual("99-output-p2p/new.xlsx", out[2])
+
     def test_unused_badge_follows_interface_without_changing_names_or_csv_values(self):
         link = ui._build_40col_link_bundle(12, domain="spx")
         ports = link["ports"]
@@ -726,6 +933,25 @@ nvl.toggleGoodDevices();
 result.push(healthy().length);
 """)
         self.assertEqual(result, [0, 1, True, True, 1, True, 0, 1, 0])
+
+    def test_high_ber_counts_yellow_and_red_only_across_link_tabs(self):
+        for domain in ("spx", "ibl", "nvl"):
+            with self.subTest(domain=domain):
+                link = ui._build_40col_link_bundle(12, domain=domain)
+                bits = [ui.hc.REASON_BER_WARN, ui.hc.REASON_BER_HIGH, ui.hc.REASON_INVALID_BER,
+                        ui.hc.REASON_BER_MISSING_ONLINE, ui.hc.REASON_ERR_NONZERO]
+                link["ports"]["reason_bits"] = bits + [0] * 7
+                link["ports"]["severity"] = [1, 2, 1, 1, 1] + [0] * 7
+                result = self.run_page("const b=" + json.dumps(link) + r""";
+const dom=b.domain;
+RefreshCoordinator.injectDecodedBundleForTest(dom, 'a'.repeat(64), b);
+switchTab(dom);
+const btn=document.getElementById(dom+'-prob-ber');
+const spec={showMode:'problems',activeProbs:new Set(['ber']),allProbs:['down','ber']};
+const plan=deriveDisplayPlan(b,spec);
+const result=[btn.textContent,plan.matchedPorts.map(r=>r.pIdx).sort(),plan.hiddenAttentionCount];
+""")
+                self.assertEqual(["High BER (2)", [0, 1], 3], result)
 
     def test_change_and_new_are_independent_of_problem_chips(self):
         link = ui._build_40col_link_bundle(60, domain="nvl")

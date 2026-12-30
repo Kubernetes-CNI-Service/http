@@ -890,7 +890,7 @@ function mountRenderedHtmlSkeleton(htmlText) {
   }
   const topbar = new MiniElement('DIV', 'topbar');
   topbar.appendChild(new MiniElement('H1'));
-  topbar.appendChild(new MiniElement('SPAN', '', ['meta']));
+  topbar.appendChild(new MiniElement('SPAN', 'monitor-generated', ['meta']));
   topbar.appendChild(new MiniElement('SPAN', 'monitor-refresh-banner', ['monitor-refresh-banner', 'hidden']));
   bodyEl.appendChild(topbar);
 
@@ -937,6 +937,9 @@ function mountRenderedHtmlSkeleton(htmlText) {
   lv.appendChild(lstTbl);
   pEth.appendChild(lv);
 
+  for (const id of ['switch-task-progress','backup-task-progress']) {
+    if (htmlText.includes('id="'+id+'"')) pEth.appendChild(new MiniElement('DETAILS',id));
+  }
   const ybDlg = new MiniElement('DIALOG', 'yaml-backup-dialog', ['yaml-backup-dialog']);
   ybDlg.appendChild(new MiniElement('STRONG', 'yaml-backup-dialog-title'));
   ['yaml-backup-password', 'yaml-backup-pw-eth', 'yaml-backup-pw-ib', 'yaml-backup-pw-nvl'].forEach(id => {
@@ -1028,6 +1031,9 @@ function mountRenderedHtmlSkeleton(htmlText) {
     const p = new MiniElement('DIV', 'panel-' + pname, ['panel', 'topo-panel']);
     const pfx = pname + '-topo';
     const sum = new MiniElement('DIV', '', ['topo-summary']);
+    for (const key of ['report','generated','collection','downloads']) {
+      sum.appendChild(new MiniElement('SPAN', pname+'-'+key));
+    }
     sum.appendChild(new MiniElement('SPAN', '', ['topo-count', 'topo-matching'], { 'data-total': 'matching' }));
     sum.appendChild(new MiniElement('SPAN', '', ['topo-count', 'topo-loose-chip'], { 'data-total': 'loose_matching' }));
     p.appendChild(sum);

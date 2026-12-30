@@ -52,6 +52,7 @@ from monitor.tools.switch_collection_gate import (
     active_project_identity,
     capture_dispatched_device_identities,
     collection_keys_for_scope,
+    collector_inventory,
     filter_unchanged_dispatched_devices,
     project_inventory_targets,
 )
@@ -1138,15 +1139,129 @@ def _active_cooldown_fields(path: Path) -> dict:
             os.close(descriptor)
 
 
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS_PREFIX = "[HTTP_ZTP_PROGRESS] "
+
+
+def _task_progress(lane: str, category: str) -> dict:
+    automatic = _LANE_TASK_ORIGINS.get(lane) == "continuous"
+    return {"category": category, "trigger": "auto" if automatic else "manual", "networks": {}}
+
+
+def _retain_progress(path: Path, state: str, status: dict) -> None:
+    if state not in {"failed", "success", "partial"} or "started_at" not in status:
+        return
+    try:
+        prior = json.loads(path.read_text())
+        if prior.get("started_at") == status["started_at"] and prior.get("progress"):
+            status["progress"] = prior["progress"]
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _publish_progress(backup: bool, updates: dict, log_path: Path, elapsed: int | None) -> None:
+    path = YAML_BACKUP_STATUS_FILE if backup else STATUS_FILE
+    with _PROGRESS_LOCK:
+        try:
+            status = json.loads(path.read_text())
+            if status.get("state") != "collecting" or not isinstance(status.get("progress"), dict):
+                return
+            networks = status["progress"]["networks"]
+            for network, event in updates.items():
+                row = networks.setdefault(network, {})
+                row.update(event, updated_at=timestamp())
+                if elapsed is not None:
+                    row.update(log_path=str(log_path), elapsed_seconds=elapsed)
+                else:
+                    row.setdefault("log_path", str(log_path))
+                if "planned" in row:
+                    row["remaining"] = row["planned"] - row["succeeded"] - row["failed_count"]
+            status.pop("updated_at", None)
+            _write_status_file(path, ".task-progress.", **status)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            print(f"[WARN] cannot update task progress: {exc}",file=sys.stderr,flush=True)
+
+
+class _TaskOutput:
+    """Tail completed lines via pread, without changing the child's file offset or evidence."""
+    def __init__(self, directory: Path, *, backup: bool = False, ufm: bool = False):
+        self.directory = directory
+        self.backup = backup
+        self.ufm = ufm
+        self.area = directory.parent.name
+        self.log_path = STATUS_DIR / "yaml-backup.log" if backup else directory / "cronjob.log"
+        if not backup and not self.log_path.exists() and (directory / "project-files").is_dir():
+            self.log_path = directory / "project-files/99-output-monitor" / self.area / "cronjob.log"
+        self.offsets = [0,0]
+        self.started = time.monotonic()
+        self.last_progress = -1
+        self.networks = set()
+        self.phase_starts = {}
+
+    def pump(self, stdout_file, stderr_file, final=False):
+        lines, updates = [], {}
+        elapsed = int(time.monotonic() - self.started)
+        for i, stream in enumerate((stdout_file,stderr_file)):
+            fd = stream.fileno()
+            fresh = os.pread(fd, max(0,os.fstat(fd).st_size-self.offsets[i]), self.offsets[i])
+            if not final:
+                fresh = fresh[:fresh.rfind(b"\n")+1]
+            self.offsets[i] += len(fresh)
+            for line in fresh.decode("utf-8","replace").splitlines():
+                prefix = "[stderr] " if i else ""
+                if self.ufm:
+                    prefix += "[UFM] "
+                lines.append(f"[{timestamp()}] {prefix}{line}")
+                if not i and line.startswith(_PROGRESS_PREFIX):
+                    try:
+                        event = json.loads(line[len(_PROGRESS_PREFIX):])
+                        network = event["network"]
+                        if network not in (("eth","spx","ib","nvl") if self.backup else (self.area,)):
+                            continue
+                        fields = {k:event[k] for k in ("planned","succeeded","failed_count")}
+                        if any(type(n) is not int or n < 0 for n in fields.values()):
+                            continue
+                        if fields["planned"] < fields["succeeded"]+fields["failed_count"]:
+                            continue
+                        if event["phase"] not in {"ssh","collect","read startup.yaml","save","publish","parse","validate","refresh","complete","wait"}:
+                            continue
+                        prior, begin = self.phase_starts.get(network, (None,0))
+                        if prior != event["phase"]:
+                            lines.append(f"[{timestamp()}] {network} phase={event['phase']} previous={prior} duration={elapsed-begin}s")
+                            self.phase_starts[network] = event["phase"], elapsed
+                        updates[network] = dict(fields, phase=event["phase"])
+                        self.networks.add(network)
+                    except (KeyError,ValueError,TypeError):
+                        continue
+        if lines:
+            if not self.backup:
+                _append_lane_cron_log(self.directory,self.area,"",stream_lines=lines)
+            else:
+                try:
+                    fd = os.open(self.log_path, os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
+                    with os.fdopen(fd,"a",encoding="utf-8") as stream:
+                        stream.write("\n".join(lines)+"\n")
+                    rotate_log_file(self.log_path)
+                except OSError as exc:
+                    print(f"[WARN] cannot append backup log: {exc}",file=sys.stderr,flush=True)
+        if not self.ufm and self.networks and (updates or final or elapsed-self.last_progress >= 5):
+            for net in self.networks:
+                updates.setdefault(net,{})
+            _publish_progress(self.backup,updates,self.log_path,elapsed)
+            self.last_progress = elapsed
+
+
 def write_status(state: str, **extra) -> None:
     retained = _active_cooldown_fields(STATUS_FILE)
     retained.update(extra)
+    _retain_progress(STATUS_FILE, state, retained)
     _write_status_file(STATUS_FILE, ".switch-collection.", state, **retained)
 
 
 def write_yaml_backup_status(state: str, **extra) -> None:
     retained = _active_cooldown_fields(YAML_BACKUP_STATUS_FILE)
     retained.update(extra)
+    _retain_progress(YAML_BACKUP_STATUS_FILE, state, retained)
     _write_status_file(YAML_BACKUP_STATUS_FILE, ".yaml-backup.", state, **retained)
 
 
@@ -1865,6 +1980,11 @@ def run_interruptible(
                 "returncode": 128 + int(_SHUTDOWN_SIGNAL),
                 "stdout": "", "stderr": "worker shutdown requested",
             }, True
+        backup = lane == BACKUP_LANE and str(YAML_BACKUP_SCRIPT) in command
+        collect = "--worker-context-fd" in command and "--emit-target-plan-fd" not in command
+        live = _TaskOutput(Path(cwd), backup=backup) if backup or collect else None
+        if live:
+            env = {**(os.environ if env is None else env), "PYTHONUNBUFFERED":"1", "HTTP_ZTP_LIVE_PROGRESS":"1"}
         process = subprocess.Popen(
             command, cwd=cwd, text=True, stdout=stdout_file, stderr=stderr_file,
             stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds, env=env,
@@ -1880,6 +2000,8 @@ def run_interruptible(
         cleanup_succeeded = True
         try:
             while process.poll() is None:
+                if live:
+                    live.pump(stdout_file,stderr_file)
                 if _shutdown_requested() or lane_cancelled(lane):
                     cancelled = True
                     cleanup_succeeded = terminate_collector_process(process)
@@ -1918,6 +2040,8 @@ def run_interruptible(
                 f"collector process group {process.pid} did not stop after escalation"
             )
         process.wait()
+        if live:
+            live.pump(stdout_file,stderr_file,final=True)
         stdout_file.seek(0)
         stderr_file.seek(0)
         stdout = stdout_file.read()
@@ -2828,9 +2952,14 @@ def _collection_validate_artifact_roles(
         if eff_category == "all" and area == "ethernet" and not link_selected and index in (1, 2):
             return False
         relative = role["relative_path"]
-        expected_prefix = f"{area}/monitor/{prefix[index]}/"
-        if not isinstance(relative, str) or not relative.startswith(expected_prefix):
+        if not isinstance(relative, str):
             return False
+        parent = root / Path(relative).parent
+        if parent != root / area / "monitor" / prefix[index]:
+            active = active_project_dir(root)
+            if (active is None or collection_cycle_project_key(str(active)) != child.get("project_key")
+                    or parent != active / "99-output-monitor" / area / prefix[index]):
+                return False
         path = _collection_artifact_path(root, relative)
         suffix = ".csv" if index == 2 else ".tar.gz"
         if not re.fullmatch(r"[0-9]{8}-[0-9]{4}(?:-(?:air|prod))?" + re.escape(suffix), path.name):
@@ -3076,13 +3205,19 @@ def _selected_collector_inventory(area: str, source: Path):
         raise
 
 
+def _collection_inventory_payload(directory: Path, area: str):
+    source, master = collector_inventory(directory, area)
+    selected = _selected_collector_inventory(area, master or source)
+    content = selected.effective_payload if selected is not None else source.read_bytes()
+    if master is not None and selected is not None:
+        from tools.inventory_subset import restrict_payload
+        content = restrict_payload(content, source)
+    return selected, content
+
+
 def _collection_snapshot_inventory(slot: str, bindings: dict) -> bytes:
     area = slot.split("/", 1)[0]
-    source_name = {"ethernet": "eth.csv", "infiniband": "ib.csv",
-                   "nvlink": "nvsw.csv"}[area]
-    source = SCRIPTS[area].parent / source_name
-    selected = _selected_collector_inventory(area, source)
-    content = selected.effective_payload if selected is not None else source.read_bytes()
+    selected, content = _collection_inventory_payload(SCRIPTS[area].parent, area)
     destination = Path(bindings["input_inventory"])
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent,
@@ -3624,7 +3759,7 @@ def _collection_snapshot_runtime(slot: str, bindings: dict) -> dict:
             "runtime_input_hashes": hashes}
 
 
-def _append_lane_cron_log(lane: Path, area: str, head: str, result: dict | None = None) -> None:
+def _append_lane_cron_log(lane: Path, area: str, head: str, result: dict | None = None, *, stream_lines=None) -> None:
     """I-053: append one cron.sh run (or one skipped slot) to the lane's cronjob.log, then rotate it.
 
     Called only while this worker holds the lane's cron.lock, in the format of
@@ -3636,13 +3771,20 @@ def _append_lane_cron_log(lane: Path, area: str, head: str, result: dict | None 
     tools/log_rotation with its defaults, 10 MB and 7 copies as cron.sh.
     """
     stamp = timestamp()
-    lines = [f"[{stamp}] [SWITCH-COLLECTION]{head}"]
+    lines = stream_lines or [f"[{stamp}] [SWITCH-COLLECTION]{head}"]
     if result is not None:
         lines.extend(f"[{stamp}] {line}" for line in result["stdout"].splitlines())
         lines.extend(f"[{stamp}] [stderr] {line}" for line in result["stderr"].splitlines())
         lines.append(f"[{timestamp()}] [SWITCH-COLLECTION][EXIT] {result['returncode']}")
     log_file = lane / "cronjob.log"
     try:
+        if not log_file.exists() and (lane / "project-files").is_dir():
+            project = active_project_dir(HTTP_ROOT)
+            if project is None or project != (lane / "project-files").resolve():
+                raise ValueError("unexpected project-files pointer")
+            log_file = project / "99-output-monitor" / area / "cronjob.log"
+            if log_file.parent.is_symlink() or log_file.parent.parent.is_symlink():
+                raise ValueError("invalid log directory")
         if log_file.is_symlink():
             if os.readlink(log_file) != pointer_link_target(
                 f"{area}/monitor/cronjob.log", f"99-output-monitor/{area}/cronjob.log"
@@ -3869,11 +4011,7 @@ def run_collection_slots(
                         raise ValueError("activity has no selected project")
                 elif collection_cycle_project_key(str(current_project)) != validated_identity["project_key"]:
                     raise ValueError("activity selected project differs from the cycle project")
-            source_name = {"ethernet": "eth.csv", "infiniband": "ib.csv",
-                           "nvlink": "nvsw.csv"}[area]
-            inventory_available = (
-                SCRIPTS[area].parent / source_name
-            ).is_file()
+            inventory_available = collector_inventory(SCRIPTS[area].parent, area)[0].is_file()
             if script != HTTP_ROOT and script.is_file() and inventory_available:
                 cron_lock_fd = os.open(
                     cwd / "cron.lock",
@@ -4047,17 +4185,15 @@ def run_collection_slots(
                         slot_collect_invoking[slot_idx - 1].wait()
                         slot_done[slot_idx - 1].wait(timeout=0.25)
                     slot_collect_invoking[slot_idx].set()
+                    _append_lane_cron_log(cwd, area,
+                        f"[RUN] slot={slot} cycle={validated_identity['sequence']} phase=collect "
+                        f"{shlex.join(managed_command)}")
                     process_result, cancelled = run_interruptible(
                         managed_command, cwd, timeout,
                         pass_fds=(context_file.fileno(), cron_lock_fd), lane=COLLECTION_LANE,
                         env=dict(collector_env),
                     )
-                    _append_lane_cron_log(
-                        cwd, area,
-                        f"[RUN] slot={slot} cycle={validated_identity['sequence']} phase=collect "
-                        f"{shlex.join(managed_command)}",
-                        process_result,
-                    )
+                    _append_lane_cron_log(cwd, area, f"[EXIT] {process_result['returncode']}")
             else:
                 # No input inventory means this cannot be an A4 evidence run.
                 # Preserve the existing operational/legacy collector path so
@@ -4135,10 +4271,7 @@ def run_collection_slots(
         # N20-01: Pre-create the shared cycle artifact directory & .publish.lock in parent before parallel fan-out
         has_managed_slot = any(
             any(isinstance(arg, str) and arg.endswith("/cron.sh") and Path(arg).is_file() for arg in cmd)
-            and (
-                SCRIPTS[slot.split("/", 1)[0]].parent
-                / {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}[slot.split("/", 1)[0]]
-            ).is_file()
+            and collector_inventory(SCRIPTS[slot.split("/", 1)[0]].parent, slot.split("/", 1)[0])[0].is_file()
             for slot, cmd in zip(slots, commands)
         )
         if has_managed_slot:
@@ -4627,7 +4760,8 @@ def run_yaml_backup(
 ) -> bool:
     """Run the existing YAML collector with a shared or per-platform password on an anonymous FD."""
     started_at = timestamp()
-    write_yaml_backup_status("collecting", scope=scope, started_at=started_at)
+    write_yaml_backup_status("collecting", scope=scope, started_at=started_at,
+                             progress=_task_progress(BACKUP_LANE, "config"))
     op_ctx = None
     try:
         project = active_project_identity(HTTP_ROOT)
@@ -4737,6 +4871,23 @@ def run_yaml_backup(
                     end="" if result["stderr"].endswith("\n") else "\n",
                     file=sys.stderr, flush=True,
                 )
+            if result["returncode"] and not any(
+                line.startswith(TASK_RESULT_PREFIX) for line in result["stdout"].splitlines()
+            ):
+                # Expose only our fixed diagnostic, never a traceback or raw device output.
+                matched = re.search(
+                    r"unsafe fixed bounded-process source: [^\n]*/ztp/tools/"
+                    r"(_bounded_process(?:_launcher)?\.py owner=\d+ euid=\d+ reason=[a-z-]+)$",
+                    result["stderr"], flags=re.MULTILINE,
+                )
+                detail = ("unsafe source ztp/tools/" + matched.group(1)
+                          if matched else "process exited before reporting a result")
+                write_yaml_backup_status(
+                    "failed", scope=scope, started_at=started_at, finished_at=timestamp(),
+                    reason=f"yaml-collect.py exit={result['returncode']}: {detail}. "
+                           "See monitor/status/switch-collection.log",
+                )
+                return False
             task_result = parse_task_result(
                 result["stdout"], "yaml_backup",
                 permitted_operations=YAML_BACKUP_FAILED_DEVICE_OPERATIONS,
@@ -5245,7 +5396,8 @@ def collect(
     enforce_cooldown: bool = True,
 ) -> bool:
     started_at = timestamp()
-    write_status("collecting", scope=scope, started_at=started_at)
+    write_status("collecting", scope=scope, started_at=started_at,
+                 progress=_task_progress(COLLECTION_LANE, category))
     try:
         project = active_project_identity(HTTP_ROOT)
         targets = project_inventory_targets(project, scope)
@@ -5309,6 +5461,11 @@ def collect(
                     )
                 elif outcome["outcome"] == "accepted":
                     child = outcome["child_result"]
+                    area = outcome["source_slot"].split("/",1)[0]
+                    counts = {k: child[k] for k in ("planned","succeeded","failed_count")}
+                    if area in SCRIPTS:
+                        _publish_progress(False, {area:dict(counts, phase=child.get("state","complete"))},
+                                          SCRIPTS[area].parent / "cronjob.log", None)
                     task_results.append(child)
                     if child.get("publication_status") == "failed":
                         pub_err = child.get("publication_error") or "v2 evidence publication failed"
@@ -5858,6 +6015,13 @@ def has_ufm_targets(scope: str = "prod", *, project_name: str | None = None) -> 
             except Exception:
                 pass
 
+    directory = HTTP_ROOT / "infiniband/monitor"
+    if os.path.lexists(directory / "project-files"):
+        try:
+            _, payload = _collection_inventory_payload(directory, "infiniband")
+            return _csv_bytes_has_valid_server_ufm(payload)
+        except (ValueError, OSError):
+            return False
     candidates: list[Path] = []
     if proj_dir is not None:
         candidates.append(proj_dir / "99-output-ztp/current/inputs/devices")
@@ -6049,6 +6213,7 @@ def _default_ufm_slow_runner(
                 "stdout": "",
                 "stderr": "ufm_slow cancelled before start",
             }
+        live = _TaskOutput(Path(cwd), ufm=True)
         process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -6065,6 +6230,7 @@ def _default_ufm_slow_runner(
         timed_out = False
         try:
             while process.poll() is None:
+                live.pump(stdout_file,stderr_file)
                 if _shutdown_requested() or _UFM_SLOW_CANCEL.is_set():
                     terminate_collector_process(process)
                     break
@@ -6078,6 +6244,7 @@ def _default_ufm_slow_runner(
             with _UFM_SLOW_PROC_LOCK:
                 if _UFM_SLOW_PROCESS is process:
                     _UFM_SLOW_PROCESS = None
+        live.pump(stdout_file,stderr_file,final=True)
         stdout_file.seek(0)
         stderr_file.seek(0)
         out_txt = stdout_file.read()
@@ -6506,7 +6673,7 @@ def complete_auto_category_run(
     now_mono: float | None = None,
     now_epoch: float | None = None,
 ) -> dict[str, object]:
-    """Complete one `device|link|config|all` run and reconcile `manual` attachment state."""
+    """Finish the matching manual or Auto run without changing the other schedule."""
     global _AUTO_SCHEDULE_STATE
     asc = _require_auto_schedule_contract()
     eff_mono = time.monotonic() if now_mono is None else float(now_mono)
@@ -6517,31 +6684,15 @@ def complete_auto_category_run(
             return {}
         state = _AUTO_SCHEDULE_STATE
         cats: dict[str, dict[str, object]] = state["categories"]  # type: ignore[assignment]
-        target_cats = ("device", "link") if category == "all" else (category,)
-        for cat in target_cats:
-            if cat in cats and cats[cat].get("in_flight_run_id") in {run_id, None}:
-                state = asc.complete_category_run(
-                    state, cat, now_mono=eff_mono, now_epoch=eff_epoch,
-                )
-        cats = state["categories"]  # type: ignore[assignment]
-        manual = state.get("manual")
-        if isinstance(manual, dict):
-            if category in {"device", "link", "all"} and isinstance(manual.get("collect"), dict):
-                mc = manual["collect"]
-                m_state = mc.get("state")
-                queued = list(mc.get("queued_categories") or [])
-                dev_busy = cats["device"].get("in_flight_run_id") is not None
-                link_busy = cats["link"].get("in_flight_run_id") is not None
-                if category == "all" or (m_state == "attached_in_progress" and not dev_busy and not link_busy):
-                    mc["state"] = "idle"
-                    mc["reused_categories"] = []
-                    mc["queued_categories"] = []
-                elif m_state == "running_queued_missing" and category in queued and not dev_busy and not link_busy:
-                    mc["state"] = "idle"
-                    mc["reused_categories"] = []
-                    mc["queued_categories"] = []
-            elif category == "config" and isinstance(manual.get("yaml_backup"), dict):
-                manual["yaml_backup"]["state"] = "idle"
+        manual_key = "collect" if category == "all" else "yaml_backup"
+        manual = state["manual"][manual_key]  # type: ignore[index]
+        if manual.get("run_id") == run_id:
+            manual.pop("run_id")
+            manual["state"] = "idle"
+        elif category in cats and cats[category].get("in_flight_run_id") == run_id:
+            state = asc.complete_category_run(
+                state, category, now_mono=eff_mono, now_epoch=eff_epoch,
+            )
         _sync_credentials_metadata_to_state(state, live=True)
         _AUTO_SCHEDULE_STATE = state
         write_auto_schedule_status(state, live=True)
@@ -6616,10 +6767,6 @@ def _run_scheduled_or_manual_category_worker(
         return col_ok
     finally:
         complete_auto_category_run(category, run_id)
-        if category == "all":
-            with _AUTO_SCHEDULE_LOCK:
-                if _UFM_SLOW_THREAD is None or not _UFM_SLOW_THREAD.is_alive():
-                    _complete_ufm_slow_attempt_locked(succeeded=col_ok)
 
 
 def _dispatch_category_execution(
@@ -6664,7 +6811,7 @@ def handle_auto_schedule_request(
     ufm_slow_runner: Callable[..., object] | None = None,
 ) -> tuple[dict[str, object], str]:
     """Process one v3.1.25 `Auto` or `manual_*` IPC message with secondary CAS & 256-entry ack cache."""
-    global _AUTO_SCHEDULE_STATE, _LINK_RUN_SEQ
+    global _AUTO_SCHEDULE_STATE
     asc = _require_auto_schedule_contract()
     eff_mono = time.monotonic() if now_mono is None else float(now_mono)
     eff_epoch = time.time() if now_epoch is None else float(now_epoch)
@@ -6760,6 +6907,19 @@ def handle_auto_schedule_request(
             _write_auto_schedule_acks_locked()
             return cas_err, http_st
 
+        if action in {"manual_collect", "manual_yaml_backup"}:
+            categories = ("device", "link") if action == "manual_collect" else ("config",)
+            blocked = asc.manual_conflicts(state, categories)
+            if blocked:
+                conflict = {
+                    "error": "Pause Auto " + ", ".join(blocked) + " and wait for completion",
+                    "confirmed": False, "state": "blocked", "blocking_categories": blocked,
+                    "reused_categories": [], "queued_categories": [],
+                }
+                _record_attempt_outcome_locked(attempt_nonce, "409 Conflict", conflict, now_epoch=eff_epoch)
+                _write_auto_schedule_acks_locked()
+                return conflict, "409 Conflict"
+
         # 4) Pure transition & atomic validation BEFORE mutating RAM passwords or disk:
         try:
             validated_pws = asc.validate_password_batch(raw_pws)
@@ -6784,59 +6944,23 @@ def handle_auto_schedule_request(
                 )
             elif action == "auto_schedule_clear_passwords":
                 next_state["schedule_version"] = cur_ver + 1
-            elif action == "manual_collect":
-                plan = asc.plan_manual_collect_now(next_state)
-                next_state["manual"]["collect"] = copy.deepcopy(plan)  # type: ignore[index]
-                result_info["manual_collect"] = copy.deepcopy(plan)
-                result_info["state"] = plan["state"]
-                result_info["reused_categories"] = list(plan["reused_categories"])  # type: ignore[arg-type]
-                result_info["queued_categories"] = list(plan["queued_categories"])  # type: ignore[arg-type]
-                if plan["state"] == "started":
-                    run_id = f"manual-all-{uuid.uuid4().hex[:12]}"
-                    _LINK_RUN_SEQ += 1
-                    eff_has_ufm = has_ufm_targets(cur_scope, project_name=cur_proj)
-                    next_state = asc.start_category_run(
-                        next_state, "device", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch,
-                    )
-                    next_state = asc.start_category_run(
-                        next_state,
-                        "link",
-                        run_id=run_id,
-                        now_mono=eff_mono,
-                        now_epoch=eff_epoch,
-                        link_seq=_LINK_RUN_SEQ,
-                        has_ufm_targets=eff_has_ufm,
-                    )
-                    next_state["manual"]["collect"]["state"] = "running"  # type: ignore[index]
-                    pending_dispatch = ("all", run_id, "manual", None)
-            elif action == "manual_yaml_backup":
-                cfg_row = next_state["categories"]["config"]  # type: ignore[index]
-                man_bak = next_state["manual"]["yaml_backup"]  # type: ignore[index]
-                if cfg_row.get("in_flight_run_id") is not None or man_bak.get("state") in {
-                    "running", "started", "attached_in_progress",
-                }:
-                    man_plan = {
-                        "state": "attached_in_progress",
-                        "reused_categories": ["config"],
-                        "queued_categories": [],
-                    }
-                    man_bak["state"] = "attached_in_progress"
+            elif action in {"manual_collect", "manual_yaml_backup"}:
+                collect = action == "manual_collect"
+                manual = next_state["manual"]["collect" if collect else "yaml_backup"]  # type: ignore[index]
+                category = "all" if collect else "config"
+                if collect:
+                    plan = asc.plan_manual_collect_now(next_state)
+                elif manual.get("state") == "running":
+                    plan = {"state": "attached_in_progress", "reused_categories": ["config"], "queued_categories": []}
                 else:
-                    run_id = f"manual-cfg-{uuid.uuid4().hex[:12]}"
-                    next_state = asc.start_category_run(
-                        next_state, "config", run_id=run_id, now_mono=eff_mono, now_epoch=eff_epoch,
-                    )
-                    next_state["manual"]["yaml_backup"]["state"] = "running"  # type: ignore[index]
-                    man_plan = {
-                        "state": "started",
-                        "reused_categories": [],
-                        "queued_categories": ["config"],
-                    }
-                    pending_dispatch = ("config", run_id, "manual", dict(validated_pws))
-                result_info["manual_yaml_backup"] = man_plan
-                result_info["state"] = man_plan["state"]
-                result_info["reused_categories"] = man_plan["reused_categories"]
-                result_info["queued_categories"] = man_plan["queued_categories"]
+                    plan = {"state": "started", "reused_categories": [], "queued_categories": ["config"]}
+                result_info[action] = plan
+                result_info.update(plan)
+                if plan["state"] == "started":
+                    # Manual runs occupy a lane, never advance Auto clocks or queue UFM slow.
+                    run_id = f"manual-{category}-{uuid.uuid4().hex[:12]}"
+                    manual.update(state="running", run_id=run_id)
+                    pending_dispatch = (category, run_id, "manual", None if collect else dict(validated_pws))
             else:
                 raise asc.ScheduleValidationError(f"unsupported action {action!r}")
         except (asc.ScheduleValidationError, ValueError) as exc:
@@ -6938,14 +7062,6 @@ def handle_auto_schedule_request(
             override_passwords=disp_pws,
             dispatch_async=dispatch_async,
         )
-        if disp_cat == "link":
-            _maybe_start_ufm_slow_worker(
-                cur_scope,
-                timeout,
-                lock_wait,
-                dispatch_async=dispatch_async,
-                ufm_slow_runner_override=ufm_slow_runner,
-            )
 
     return ok_payload, "200 OK"
 
@@ -7000,7 +7116,8 @@ def tick_auto_scheduler(
             cats[cat].get("in_flight_run_id") is not None for cat in asc.AUTO_CATEGORIES
         )
         lanes_running = (lane_busy(COLLECTION_LANE) or lane_busy(BACKUP_LANE)) if dispatch_async else False
-        resource_busy = any_auto_in_flight or lanes_running
+        manual_running = any(row.get("state") == "running" for row in state["manual"].values())
+        resource_busy = any_auto_in_flight or lanes_running or manual_running
 
         if resource_busy:
             asc.select_next_due_category(
@@ -7020,71 +7137,41 @@ def tick_auto_scheduler(
             )
             return None
 
-        # Priority 0: Complete queued missing manual `Collect Now` category (`partial_attached_queued_missing`) once!
-        man_col = (state.get("manual") or {}).get("collect")  # type: ignore[union-attr]
-        if (
-            isinstance(man_col, dict)
-            and man_col.get("state") == "partial_attached_queued_missing"
-            and man_col.get("queued_categories")
-        ):
-            missing_cat = str(man_col["queued_categories"][0])  # type: ignore[index]
-            if missing_cat in {"device", "link"}:
-                run_id = f"manual-missing-{missing_cat}-{uuid.uuid4().hex[:12]}"
-                link_seq = None
-                if missing_cat == "link":
-                    _LINK_RUN_SEQ += 1
-                    link_seq = _LINK_RUN_SEQ
-                state = asc.start_category_run(
-                    state,
-                    missing_cat,
-                    run_id=run_id,
-                    now_mono=eff_mono,
-                    now_epoch=eff_epoch,
-                    link_seq=link_seq,
-                    has_ufm_targets=eff_has_ufm,
-                )
-                state["manual"]["collect"]["state"] = "running_queued_missing"  # type: ignore[index]
-                _sync_credentials_metadata_to_state(state, live=True)
-                _AUTO_SCHEDULE_STATE = state
+        winner = asc.select_next_due_category(
+            state,
+            now_mono=eff_mono,
+            resource_busy=False,
+            has_ufm_targets=eff_has_ufm,
+        )
+        if winner is None:
+            if merged_changed:
                 write_auto_schedule_status(state, live=True)
-                pending_dispatch = (missing_cat, run_id, "manual")
-
-        if pending_dispatch is None:
-            winner = asc.select_next_due_category(
-                state,
-                now_mono=eff_mono,
-                resource_busy=False,
-                has_ufm_targets=eff_has_ufm,
+            _maybe_start_ufm_slow_worker(
+                cur_scope,
+                timeout,
+                lock_wait,
+                dispatch_async=dispatch_async,
+                ufm_slow_runner_override=ufm_slow_runner,
             )
-            if winner is None:
-                if merged_changed:
-                    write_auto_schedule_status(state, live=True)
-                _maybe_start_ufm_slow_worker(
-                    cur_scope,
-                    timeout,
-                    lock_wait,
-                    dispatch_async=dispatch_async,
-                    ufm_slow_runner_override=ufm_slow_runner,
-                )
-                return None
-            run_id = f"auto-{winner}-{uuid.uuid4().hex[:12]}"
-            link_seq = None
-            if winner == "link":
-                _LINK_RUN_SEQ += 1
-                link_seq = _LINK_RUN_SEQ
-            state = asc.start_category_run(
-                state,
-                winner,
-                run_id=run_id,
-                now_mono=eff_mono,
-                now_epoch=eff_epoch,
-                link_seq=link_seq,
-                has_ufm_targets=eff_has_ufm,
-            )
-            _sync_credentials_metadata_to_state(state, live=True)
-            _AUTO_SCHEDULE_STATE = state
-            write_auto_schedule_status(state, live=True)
-            pending_dispatch = (winner, run_id, "continuous")
+            return None
+        run_id = f"auto-{winner}-{uuid.uuid4().hex[:12]}"
+        link_seq = None
+        if winner == "link":
+            _LINK_RUN_SEQ += 1
+            link_seq = _LINK_RUN_SEQ
+        state = asc.start_category_run(
+            state,
+            winner,
+            run_id=run_id,
+            now_mono=eff_mono,
+            now_epoch=eff_epoch,
+            link_seq=link_seq,
+            has_ufm_targets=eff_has_ufm,
+        )
+        _sync_credentials_metadata_to_state(state, live=True)
+        _AUTO_SCHEDULE_STATE = state
+        write_auto_schedule_status(state, live=True)
+        pending_dispatch = (winner, run_id, "continuous")
 
     disp_cat, disp_run_id, disp_origin = pending_dispatch
     _dispatch_category_execution(
@@ -7113,14 +7200,10 @@ def handle_memory_request(message: dict, scope: str, timeout: int, lock_wait: in
         handle_auto_schedule_request(message, scope, timeout, lock_wait)
         return
     if action == "yaml_backup":
-        # v3.1.25 R25-21: `Paused / Scheduled` allows manual YAML backup!
         with _AUTO_SCHEDULE_LOCK:
-            if _AUTO_SCHEDULE_STATE is not None:
-                cfg_in_flight = (
-                    ((_AUTO_SCHEDULE_STATE.get("categories") or {}).get("config") or {}).get("in_flight_run_id")  # type: ignore[union-attr]
-                )
-                if cfg_in_flight is not None:
-                    return
+            if (_AUTO_SCHEDULE_STATE is not None
+                    and _require_auto_schedule_contract().manual_conflicts(_AUTO_SCHEDULE_STATE, ("config",))):
+                return
         write_yaml_backup_status("queued", scope=scope, queued_at=timestamp())
         backup_args: tuple[object, ...] = (
             (message["password"], scope, timeout, lock_wait, dict(message["passwords"]))

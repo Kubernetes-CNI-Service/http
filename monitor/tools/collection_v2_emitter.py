@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from project_contract import (  # noqa: E402
     _validate_collection_cycle_legacy_result,
+    active_project_dir, collection_cycle_project_key,
     setup_collection_link_hop,
     validate_collection_cycle_identity,
     validate_collection_cycle_result,
@@ -61,12 +62,16 @@ def digest(content: bytes) -> dict[str, object]:
     return {"sha256": hashlib.sha256(content).hexdigest(), "size_bytes": len(content)}
 
 
-def regular_member(path: Path, area: str, stem: str, suffix: str) -> tuple[str, bytes]:
+def regular_member(path: Path, area: str, stem: str, suffix: str, *, project_key: str | None = None) -> tuple[str, bytes]:
     relative = path.relative_to(ROOT).as_posix()
     pure = PurePosixPath(relative)
+    if path.parent != ROOT / area / "monitor" / stem:
+        project = active_project_dir(ROOT)
+        if (project is None or project_key != collection_cycle_project_key(str(project))
+                or path.parent != project / "99-output-monitor" / area / stem):
+            raise ValueError("collection artifact does not belong to the active cycle project")
     if (pure.is_absolute() or str(pure) != relative
             or any(part in {"", ".", ".."} for part in relative.split("/"))
-            or not relative.startswith(f"{area}/monitor/{stem}/")
             or not re.fullmatch(r"[0-9]{8}-[0-9]{4}(?:-(?:air|prod))?" + re.escape(suffix), path.name)):
         raise ValueError("collection artifact location is invalid")
     current = ROOT
@@ -393,7 +398,7 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
             raise ValueError("required archive or CSV is missing")
         suffix = ".csv" if index == 2 else ".tar.gz"
         relative, content = regular_member(
-            supplied[index], area, SOURCE[area][index], suffix,
+            supplied[index], area, SOURCE[area][index], suffix, project_key=identity["project_key"],
         )
         raw_role_contents[index] = content
         base_roles.append({"role": role, "state": "present", "relative_path": relative,

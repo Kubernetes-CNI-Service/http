@@ -6339,3 +6339,20 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
 
 
+
+## TC-REAL-27-01 — 管理机、设备分类、监控和真实 Apache
+
+**OPEN / NOT RUN / REAL_ENV REQUIRED**。R27-01、02、04～12、18～24。由获授权人员使用隔离的 Ubuntu 管理机及测试交换机执行。生产验证限只读。使用原生 Apache、实际浏览器、两轮时间明确的设备归档、P2P、独立机柜模板和有权限读取 startup.yaml 的操作员密钥。先留存当前版本、备份目录、分类表、调度状态、Apache 配置与系统解释器路径。测试帐号和设备须与生产隔离。
+
+1. 普通操作员执行带 --no-upgrade 的 --diff，检查下一步命令。确认只读操作不修改部署。核对专用 venv 及 Doctor 的平台选择。经批准运行测试项目 setup/load 后核对本轮 P2P 和 IB、NVSwitch 管理端点。局部升级计划只出现所选设备，普通采集仍用完整项目。单机验证 SSH 公钥准备、初始化跳板和指定直连，勿对生产重置。
+2. 在真实 Apache 下登录，检查 Ethernet Diagram 内嵌和新窗口的 HTML 与 SVG 首次 GET 均返回 200，搜索、缩放、拖动、导出可用。记录响应类型和耗时。确认项目清单、私钥、目录索引不可读取。检查新拓扑与局部刷新同步生效，规划缺失时显示 Unknown。
+3. 验证手动和周期 Device、Link、Backup 的进度、日志、Last-Run 和按钮互斥。用测试账号核对 root Worker 下的操作员身份。检查同一轮 ibdiagnet 只运行一次，成功后失败计数清零。对照 SPX 并发耗时、ETH 异步写入和浏览器 Collection，保留同一轮的脱敏状态、时间和请求回执。不得记录密码。
+4. 失败或超时保留上一轮有效报告。停止测试调度，确认任务退出，恢复测试清单和服务配置，清除临时授权与隔离输出，核对无生产变更。离线覆盖见 test_v3127_inventory、test_v3125_auto_scheduler_and_ram_auth、test_v3126_monitor_page_workflow 及 test_apache_publication_boundary。
+
+## TC-REAL-27-02 — 镜像完整性和已有 HA 双机升级
+
+**OPEN / NOT RUN / REAL_ENV REQUIRED**。R27-13～17。仅获授权人员在隔离设备维护窗口执行。存在业务切换、重启和数据不可用风险。准备已核准的升级包、恢复镜像、控制台、配置备份、两台同步的 HA 测试节点与明确回退方案。先确认版本、健康、VIP、quorum 和 DRBD。
+
+1. 只读检查无安装包的设备版本、按别名识别的管理分组和 canary 显示。分别在 XDR、NVLink、NDR、UFM、ZTP 测试可用的复用和新传方式。核对缺少 .sha256 时原检查保留，存在时使用实际镜像对应的文件。隔离环境注入不匹配后确认未安装、未解包、未重启，清除测试副本并复测。
+2. 新部署按原流程。已有集群先运行 ha-upgrade 计划，核对在线主备，再按批准方案执行。记录各节点版本与 HA 状态、切换次数、VIP 归属。备用达标且健康后才允许切换，确认服务恢复再处理原主节点。任一状态不明立即停止，按现场恢复方案处理。重跑计划不得重复升级达标节点。
+3. 保存脱敏日志与镜像摘要，移除临时文件，复核服务和副本同步，不自动切回。模拟验证见 test_v3127_operations、test_ufm_setup_upgrade 和 test_fleet_engine。

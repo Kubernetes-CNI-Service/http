@@ -2062,6 +2062,15 @@ def _monitor_dir_requires_sudo(mon_dir: Path) -> bool:
     return False
 
 
+def _project_monitor_inventories(project: Path) -> tuple[Path, Path, Path]:
+    if (project / ".devices-classified.json").is_file():
+        from tools.inventory_subset import network_path
+        return tuple(network_path(project, project, name) for name in ("eth.csv","ib.csv","nvsw.csv"))
+    master = project / "02-devices_config.csv"
+    ib = project / "ib.csv"
+    return master, ib if ib.is_file() else master, master
+
+
 def _refresh_monitor_html(
     *,
     ctx: project_loader.ProjectContext,
@@ -2161,15 +2170,15 @@ def _refresh_monitor_html(
         else nvl_mon / "nvl-status"
     )
     dev_csv = project_dir / "02-devices_config.csv"
-    ib_csv = (project_dir / "ib.csv") if (project_dir / "ib.csv").is_file() else dev_csv
+    eth_csv, ib_csv, nv_csv = _project_monitor_inventories(project_dir)
     global_yaml = project_dir / "01-global.yaml"
     overrides: dict[str, object] = {
         "BASE_DIR": mon_out_root,
         "GLOBAL_FILE": global_yaml,
         "DEVICES_CSV": dev_csv,
-        "ETH_LOG": dev_csv,
+        "ETH_LOG": eth_csv,
         "IB_LOG": ib_csv,
-        "NV_LOG": dev_csv,
+        "NV_LOG": nv_csv,
         "ACTIVE_AIR_JSON": project_dir / "99-output-p2p/p2p-air.json",
         "P2P_OUTPUT_DIR": project_dir / "99-output-p2p",
         "P2P_INPUT_LINK": project_dir / "p2p.xlsx",

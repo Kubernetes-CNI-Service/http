@@ -55,8 +55,16 @@ _DEFAULT_OUTPUT_DIR = BASE / "99-output-p2p"
 LEGACY_OUTPUT_DIR = HTTP_ROOT / "tools/lldp-analyze-tool/99-output-p2p"
 OUTPUT_DIR = _DEFAULT_OUTPUT_DIR
 
-ARCHIVE_DIR = BASE / "eth-info"
-STATUS_LINK = BASE / "eth-status"
+def _managed_path(name: str, relative: str) -> Path:
+    project = BASE / "project-files"
+    local = BASE / name
+    if project.is_dir() and (local.is_symlink() or not local.exists()):
+        return project / relative
+    return local
+
+
+ARCHIVE_DIR = _managed_path("eth-info", "99-output-monitor/ethernet/eth-info")
+STATUS_LINK = _managed_path("eth-status", "99-output-monitor/ethernet/eth-status")
 HTML_GENERATOR = HTTP_ROOT / "monitor/generate-monitor-html.py"
 SWITCH_STATUS = HTTP_ROOT / "monitor/issue-tracker/switch-status.py"
 ISSUE_TRACKER_SYNC = HTTP_ROOT / "monitor/issue-tracker/issue-tracker-sync.py"
@@ -114,6 +122,8 @@ def resolve_output_dir() -> Path:
     """Resolve setup-managed `99-output-p2p` with legacy test-layout fallback."""
     if OUTPUT_DIR != _DEFAULT_OUTPUT_DIR:
         return OUTPUT_DIR
+    if (BASE / "project-files").is_dir():
+        return _managed_path("99-output-p2p", "99-output-p2p")
     if LEGACY_OUTPUT_DIR.is_dir() and (
         not _DEFAULT_OUTPUT_DIR.is_dir()
         or (
@@ -1372,6 +1382,8 @@ def _resolve_project_and_status_dir(
     if explicit_project is not None:
         proj = explicit_project.expanduser().resolve()
         return proj, ensure_status_dir(proj / "99-output-monitor/ethernet/eth-status")
+    if (BASE / "project-files").is_dir() and output_dir == resolve_output_dir():
+        return (BASE / "project-files").resolve(), ensure_status_dir(STATUS_LINK.resolve())
     resolved_out = output_dir.resolve()
     if resolved_out.name == "99-output-p2p":
         candidate_proj = resolved_out.parent
@@ -2378,9 +2390,19 @@ def _maybe_sync_bcm_host_interfaces(project: Optional[Path], *, topology_only: b
         )
 
 
-def _refresh_html(environment: str, *, no_p2p_convert: bool, topology_only: bool = False) -> int:
-    if topology_only or os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1":
+def _refresh_html(environment: str, *, no_p2p_convert: bool, topology_only: bool = False,
+                  background_report: Optional[str] = None) -> int:
+    if topology_only or (not background_report and os.environ.get("HTTP_TOPOLOGY_REFRESH_DEFER_HTML") == "1"):
         return 0
+    if background_report:
+        try:
+            summary = json.loads((HTML_GENERATOR.parent / "data/summary.json").read_text())
+            if summary["domains"]["eth_val"]["report_source"] == background_report:
+                log(f"already published validation: {background_report}")
+                return 0
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        log(f"publishing background validation: {background_report}")
     scope_flag = "--scope" if _script_mentions(HTML_GENERATOR, "--scope") else "--type"
     html_command = [
         sys.executable,
@@ -2420,6 +2442,7 @@ def _execute_eth_round(
     expected_plan_record_sha256: Optional[str] = None,
     expect_plan: bool = False,
     is_background_drain: bool = False,
+    device_status_published: bool = False,
     topology_only: bool = False,
 ) -> int:
     global _ACTIVE_LOG_FILE
@@ -2482,7 +2505,7 @@ def _execute_eth_round(
                 if qualified_archive and "source_slot" not in str(exc):
                     _run_optional_switch_status(
                         project, archive, environment, verified_planned_list, planned_file,
-                        topology_only=topology_only,
+                        topology_only=topology_only or device_status_published,
                     )
                 log(f"ERROR: {exc}")
                 return 2
@@ -2583,7 +2606,7 @@ def _execute_eth_round(
                 return 2
             sw_info = _run_optional_switch_status(
                 project, archive, environment, verified_planned_list, planned_file,
-                topology_only=topology_only,
+                topology_only=topology_only or device_status_published,
             )
             if worker_context_fd is not None:
                 log(f"ERROR: {dot_missing_reason or archive_reason}")
@@ -2754,7 +2777,7 @@ def _execute_eth_round(
                 return 2
             sw_info = _run_optional_switch_status(
                 project, archive, environment, verified_planned_list, planned_file,
-                topology_only=topology_only,
+                topology_only=topology_only or device_status_published,
             )
             if worker_context_fd is not None:
                 return 2
@@ -2792,7 +2815,7 @@ def _execute_eth_round(
 
         sw_info = _run_optional_switch_status(
             project, archive, environment, verified_planned_list, planned_file,
-            topology_only=topology_only,
+            topology_only=topology_only or device_status_published,
         )
         if status_dir is not None and project is not None:
             _publish_eth_point_b(
@@ -2817,7 +2840,9 @@ def _execute_eth_round(
                 topology_only=topology_only,
             )
 
-        rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert, topology_only=topology_only)
+        publish_report = is_background_drain and bool(plan_meta.get("full_network_complete", True))
+        rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert or publish_report,
+                           topology_only=topology_only, background_report=report.name if publish_report else None)
         if rc != 0:
             return rc
         if (
@@ -2994,6 +3019,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                     expect_plan=bool(item.get("expect_plan")),
                     is_background_drain=True,
                     topology_only=bool(item.get("topology_only")),
+                    device_status_published=bool(item.get("device_status_published")),
                 ),
             )
 
@@ -3007,7 +3033,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     environment = args.environment
     if args.archive is None:
         try:
-            discovered_archive, inferred_env = discover_newest_eth_archive(ARCHIVE_DIR, environment)
+            archive_dir = (args.project_dir.expanduser().resolve()/"99-output-monitor/ethernet/eth-info"
+                           if args.project_dir else ARCHIVE_DIR)
+            discovered_archive, inferred_env = discover_newest_eth_archive(archive_dir, environment)
             archive = discovered_archive.resolve()
             environment = environment or inferred_env
         except (OSError, ValueError) as exc:
@@ -3074,6 +3102,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         output_dir, args.project_dir, args.status_dir
     )
 
+    device_status_published = False
     handoff_bg = bool(
         args.enqueue
         or (
@@ -3108,9 +3137,25 @@ def main(argv: Iterable[str] | None = None) -> int:
             log(f"ERROR: {p_err}")
             return 2
 
+        if (qual and environment == "prod" and not args.topology_only and project is not None
+                and SWITCH_STATUS.is_file() and (project / "99-output-monitor").is_dir()):
+            status = _run_optional_switch_status(project, archive, environment, _pmeta.get("planned_devices"), planned_path)
+            try:
+                if not status:
+                    raise ValueError("switch-status failed")
+                doc = json.loads((status_dir / "eth-device-status.json").read_text(encoding="utf-8"))
+                if doc["source"]["archive"] != archive.name:
+                    raise ValueError("Device status still references an older archive")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                log(f"ERROR: {archive.name}: ETH device status not updated: {exc}")
+                return 2
+            log(f"[SWITCH-STATUS] ETH device status ready: {archive.name}")
+            device_status_published = True
+
     m_stamp = ARCHIVE_STAMP_RE.match(archive.name)
     round_key = m_stamp.group("minute") if m_stamp else archive_stem(archive)
     round_payload = {
+        "device_status_published": device_status_published,
         "round_key": round_key,
         "archive": str(archive),
         "environment": environment,
@@ -3172,6 +3217,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 expected_plan_record_sha256=item.get("plan_record_sha256"),
                 expect_plan=bool(item.get("expect_plan")),
                 topology_only=bool(item.get("topology_only")),
+                device_status_published=bool(item.get("device_status_published")),
             )
 
         return drain_pending_rounds(

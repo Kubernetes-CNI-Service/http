@@ -85,6 +85,8 @@ INTERNAL_PRIVATE_LIBRARIES = (
 )
 
 REQUIRED_OPERATOR_CLIS = (
+    "DAY0-Prepare/devices-classify.py",
+    "tools/helper-prepare-ssh.py",
     "DAY0-Prepare/01-a-setup.py",
     "DAY0-Prepare/02-unsetup.py",
     "DAY0-Prepare/11-load.py",
@@ -236,7 +238,7 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
         self.assertIn("**/project-files", runtime_patterns)
 
     def test_all_active_operator_clis_and_real_cli_args_are_documented(self) -> None:
-        self.assertEqual(52, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(54, len(REQUIRED_OPERATOR_CLIS))
         self.assertEqual(set(REQUIRED_OPERATOR_CLIS), set(self.cards))
         self.assertIn('href="docs/scripts/README.md"', self.manual_text)
         for cli_path in REQUIRED_OPERATOR_CLIS:
@@ -256,6 +258,8 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             return m.group(1)
 
         expected_flags = {
+            "DAY0-Prepare/devices-classify.py": ("--input-file", "--output-types"),
+            "tools/helper-prepare-ssh.py": ("--devices-file", "--device-type", "--devices", "--jobs", "--per-device"),
             "host-tools/deploy.sh": ("--project-dir", "--deployment-scope", "--stop-services", "--json"),
             "tools/exec_trace.py": ("on", "off", "status", "report", "export", "--mode", "--anonymize", "-p", "--project", "--json"),
             "tools/topology_refresh.py": ("-p", "--project", "--scope", "--json"),
@@ -305,7 +309,7 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
 
         plain = html.unescape(self.manual_text)
         required_v3123_topics = (
-            "v3.1.26",
+            "v3.1.27",
             "Current Filter",
             "Transceiver Temp",
             "PN",
@@ -736,7 +740,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "docs/scripts/README.md",
             *(_script_to_doc_relpath(cli) for cli in REQUIRED_OPERATOR_CLIS),
         ])
-        self.assertEqual(53, len(expected_docs))
+        self.assertEqual(55, len(expected_docs))
         self.assertEqual(
             expected_docs,
             [p.relative_to(ROOT).as_posix() for p in md_files],
@@ -760,7 +764,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "test_cases/REAL_ENVIRONMENT.md",
             *expected_docs,
         ])
-        self.assertEqual(62, len(expected_all_md))
+        self.assertEqual(64, len(expected_all_md))
         self.assertEqual(expected_all_md, all_repo_md)
         self.assertFalse((ROOT / "examples").exists())
 

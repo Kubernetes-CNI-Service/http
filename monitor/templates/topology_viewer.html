@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta name="monitor-viewer" content="26.1">
+<meta name="monitor-viewer" content="26.2">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{TOPOLOGY_TITLE}} - Network Topology</title>
@@ -513,7 +513,34 @@ function portLabelPlacement(label,x,y,slot,ux,uy,segmentLength) {
   return {label,x,y,ux,uy,labelWidth,segmentLength,baseDistance};
 }
 function positionPortLabels(placements) {
-  const occupied=[],overlaps=(a,b)=>a.left<b.right+6&&a.right+6>b.left&&a.top<b.bottom+6&&a.bottom+6>b.top;
+  // Index each label in every cell it touches, including the six-pixel clearance.
+  // Use the same exact overlap test and placement order as the original layout.
+  const grid=new Map(), gap=6;
+  function occupied(box, insert=false) {
+    const x0=Math.floor(box.left/128), x1=Math.floor((box.right+gap)/128);
+    const y0=Math.floor(box.top/32), y1=Math.floor((box.bottom+gap)/32);
+    for(let y=y0;y<=y1;y++){
+      let row=grid.get(y);
+      if(!row){
+        if(!insert)continue;
+        row=new Map();
+        grid.set(y,row);
+      }
+      for(let x=x0;x<=x1;x++){
+        const cell=row.get(x);
+        if(insert){
+          if(cell)cell.push(box);
+          else row.set(x,[box]);
+        }else if(cell){
+          for(const other of cell){
+            if(box.left<other.right+gap && box.right+gap>other.left &&
+               box.top<other.bottom+gap && box.bottom+gap>other.top)return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
   placements.sort((a,b)=>a.segmentLength-b.segmentLength||a.labelWidth-b.labelWidth);
   for(const p of placements){
     const maxDistance=Math.max(p.baseDistance,p.segmentLength*.45),distances=[];
@@ -521,11 +548,11 @@ function positionPortLabels(placements) {
     if(distances.at(-1)<maxDistance-1)distances.push(maxDistance);
     let chosen=null;
     for(const perpendicular of [0,-24,24,-48,48]){
-      for(const distance of distances){const x=p.x+p.ux*distance-p.uy*perpendicular,y=p.y+p.uy*distance+p.ux*perpendicular,box={left:x-p.labelWidth/2,right:x+p.labelWidth/2,top:y-10,bottom:y+10};if(!occupied.some(other=>overlaps(box,other))){chosen={x,y,box};break;}}
+      for(const distance of distances){const x=p.x+p.ux*distance-p.uy*perpendicular,y=p.y+p.uy*distance+p.ux*perpendicular,box={left:x-p.labelWidth/2,right:x+p.labelWidth/2,top:y-10,bottom:y+10};if(!occupied(box)){chosen={x,y,box};break;}}
       if(chosen)break;
     }
     if(!chosen){const distance=p.baseDistance,x=p.x+p.ux*distance,y=p.y+p.uy*distance;chosen={x,y,box:{left:x-p.labelWidth/2,right:x+p.labelWidth/2,top:y-10,bottom:y+10}};}
-    occupied.push(chosen.box);p.label.setAttribute('transform',`translate(${chosen.x} ${chosen.y})`);
+    occupied(chosen.box,true);p.label.setAttribute('transform',`translate(${chosen.x} ${chosen.y})`);
   }
 }
 function endpointBoundary(n,ux,uy,useGroup,slotKey) {
@@ -543,7 +570,6 @@ function draw() {
   restoreFocus();drawGuides();drawServerGroups();linksGroup.replaceChildren(); portsGroup.replaceChildren(); nodesGroup.replaceChildren();
   graph.edges.forEach(e=>{e.el=e.aLabel=e.bLabel=null;});const visibleEdges=graph.edges.filter(shouldRenderEdge);
   updateServerGroupBounds();
-  prepareEndpointSlots(visibleEdges);
   const degree=new Map(graph.nodes.map(n=>[n.id,0])),incident=new Map(graph.nodes.map(n=>[n.id,0]));
   visibleEdges.forEach(e=>{degree.set(e.source,degree.get(e.source)+1);degree.set(e.target,degree.get(e.target)+1);});
   for(const e of visibleEdges) {
@@ -683,7 +709,50 @@ const legend=document.getElementById('legend');document.getElementById('legendBu
 const welcome=document.getElementById('welcome');function closeWelcome(persist=false){welcome.hidden=true;if(persist)try{localStorage.setItem(welcomeKey,'1');}catch(_){}}
 document.getElementById('helpButton').onclick=()=>{welcome.hidden=false;};document.getElementById('welcomeClose').onclick=()=>closeWelcome(false);document.getElementById('welcomeDismiss').onclick=()=>closeWelcome(true);
 addEventListener('resize',()=>{width=innerWidth;height=innerHeight;});
-initialPositions();draw();fitView();
+// A generated page binds the normal interactions to the already drawn SVG.
+// Saved layouts and Reset continue to use the editable renderer.
+function bindPublishedDiagram(plan) {
+  Object.assign(layout,plan.layout);
+  layout.zoneGeometry = new Map(plan.geometry);
+  graph.nodes.forEach((n,index)=>{
+    Object.assign(n,plan.positions[index]);
+    n.el=nodesGroup.children[index];
+    n.el.addEventListener('pointerdown',ev=>startDrag(ev,n));
+    n.el.addEventListener('click',ev=>{ev.stopPropagation();selectNode(n);});
+    n.el.addEventListener('dblclick',ev=>{ev.stopPropagation();n.serverGroup?selectServerGroup(n.serverGroup):selectNode(n);});
+  });
+  serverGroups=plan.groups.map((group,index)=>{
+    group.members=group.members.map(id=>nodeMap.get(id));
+    group.members.forEach(n=>{n.serverGroup=group;});
+    group.el=serverGroupsGroup.children[index];
+    [group.box,group.title]=group.el.children;
+    group.el.addEventListener('pointerdown',ev=>startGroupDrag(ev,group));
+    group.el.addEventListener('click',ev=>{ev.stopPropagation();selectServerGroup(group);});
+    return group;
+  });
+  analyzeServerGroupPatterns();
+  let offset=0;
+  for (const [zone,meta] of plan.guides) {
+    const parts=Array.from({length:meta.bases.length},()=>guidesGroup.children[offset++]);
+    const guide={...meta,parts,title:guidesGroup.children[offset++]};
+    layout.zoneGuides.set(zone,guide);
+    for(const part of [...parts,guide.title])part.addEventListener('click',ev=>{ev.stopPropagation();selectZone(zone,guide);});
+  }
+  graph.edges.filter(shouldRenderEdge).forEach((e,index)=>{
+    e.el=linksGroup.children[index];
+    e.aLabel=portsGroup.children[2*index];
+    e.bLabel=portsGroup.children[2*index+1];
+    e.zoneClass=edgeZone(e);e.network=edgeNetwork(e);
+    for (const label of [e.aLabel,e.bLabel])label.labelWidth=Number(label.firstElementChild.getAttribute('width'));
+    for (const el of [e.el,e.aLabel,e.bLabel])el.addEventListener('click',ev=>{ev.stopPropagation();selectEdge(e);});
+  });
+}
+const publishedPlan=null;
+let usePublishedPlan=!!publishedPlan;
+try{if(localStorage.getItem(savedKey))usePublishedPlan=false;}catch(_){}
+if(usePublishedPlan)bindPublishedDiagram(publishedPlan);
+else{initialPositions();draw();}
+fitView();
 document.getElementById('stats').textContent=graph.nodes.length?`${graph.nodes.length} devices | ${graph.edges.filter(e=>e.el).length} displayed links | ${graph.edges.reduce((s,e)=>s+(e._base?.count??e.count),0)} physical links`:'No P2P topology nodes planned';
 updateHideButton();
 let _anomalyOverlay={anomalySet:new Set(),unverifiedSet:new Set(),enabled:true};
