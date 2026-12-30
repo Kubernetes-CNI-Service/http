@@ -52,6 +52,7 @@ class Req19InfraLogContractTests(unittest.TestCase):
                 "common:\n  mgmt:\n    dhcp-server: {status: disabled}\n"
                 "    ztp: {status: disabled}\n", encoding="utf-8",
             )
+            (project / "02-devices_config.csv").write_text("hostname,type,eth0_ip\nleaf01,eth,192.0.2.1\n")
             (project / "02-dhcp-subnet_config.csv").write_text(
                 "shared_network,subnet,netmask,range_start,range_end,routers,"
                 "ztp_service_ip,cumulus_profile,nvos_ztp\n", encoding="utf-8",

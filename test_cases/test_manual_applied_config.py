@@ -119,6 +119,10 @@ class BootstrapPublicationDurabilityWorkflowTests(unittest.TestCase):
                         prior_applied=b"- set:\n    system:\n      hostname: leaf01\n",
                         upgrade_enabled=True, template_source=source,
                     )
+                    # R27-13: the optional sidecar is probed once before any install or hold mutation.
+                    probes = [event for event in events if event.startswith("curl:") and event.endswith(".sha256")]
+                    self.assertEqual(1, len(probes), events)
+                    self.assertIn("SHA256 absent", result.stdout)
                     if foreign_hold:
                         self.assertNotEqual(0, result.returncode)
                         self.assertFalse(any(event.startswith(("onie-install:", "reboot:", "nv:")) for event in events))

@@ -160,6 +160,12 @@ def _run_bootstrap_scenario(
             exit 22
         fi
         case "$url" in
+            */image/*.sha256)
+                # Image check uses curl -sS (without -f), so an absent digest
+                # returns HTTP 404 with successful transport.
+                [ -z "$write_out" ] || printf '404'
+                exit 0
+                ;;
             *.pub)
                 printf 'ssh-ed25519 AAAATEST ztp-sn-test\\n' > "$output"
                 [ -z "$write_out" ] || printf '200'

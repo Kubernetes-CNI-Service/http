@@ -118,6 +118,11 @@ def run_cumulus_mode_bootstrap(
         done
         printf 'curl:%s\\n' "$url" >> "$EVENTS"
         case "$url" in
+            *.sha256)
+                # A missing optional image checksum is a completed HTTP 404 probe, not a transport error.
+                [ "$write_out" = '%{http_code}' ] || exit 64
+                printf '404'
+                ;;
             */release.id)
                 printf '{"generation":"g1","schema_version":1}\\n' > "$output"
                 [ -z "$write_out" ] || printf '200'

@@ -245,7 +245,8 @@ LOAD_COMPONENT_COMMON = (("power-cycle", ("ipmitool",)), ("password-ssh", ("sshp
                          ("docker", ("docker.io",)), ("nfs", ("nfs-common",)))
 LOAD_COMPONENT_ZTP_BASE = ("python3", "python3-yaml", "openssh-client", "curl")
 LOAD_COMPONENT_ZTP = (("render-eth", ("python3-jinja2",)), ("validate-xlsx", ("python3-openpyxl",)),
-                      ("analysis", ("python3-pandas", "python3-xlsxwriter")), ("password-hash", ("whois",)))
+                      ("analysis", ("python3-pandas", "python3-xlsxwriter")), ("password-hash", ("whois",)),
+                      ("http", ("nodejs",)))
 EXIT_PENDING = 3  # check mode found changes; 2 stays the usage error (same name as ufm-setup-upgrade)
 SUMMARY_FILES = (RESOLVED_CONF, TIMESYNCD_CONF, LLDPCLI_CONF, APACHE_SERVERNAME_CONF, APACHE_PORTS_CONF,
                  APACHE_LISTENER_CONF, APACHE_PUBLIC_BOUNDARY_CONF, APACHE_DEFAULT_SITE)

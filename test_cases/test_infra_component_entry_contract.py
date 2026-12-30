@@ -46,8 +46,8 @@ BAD_PACKETS = (
 SETUP_FLAGS = ("--mgmt", "--defer-services", "--install-apache", "--skip-doca")
 FULL_COMMON = ["ipmitool", "sshpass", "docker.io", "unzip", "nfs-common", "arping", "jq"]
 FULL_ZTP = ["python3", "python3-yaml", "python3-jinja2", "python3-openpyxl", "python3-pandas",
-            "python3-xlsxwriter", "openssh-client", "curl", "whois"]
-SELECTED_ZTP = ["python3", "python3-yaml", "openssh-client", "curl", "python3-openpyxl"]
+            "python3-xlsxwriter", "nodejs", "openssh-client", "curl", "whois"]
+SELECTED_ZTP = ["python3", "python3-yaml", "openssh-client", "curl", "python3-openpyxl", "nodejs"]
 INVALID = "ERROR: invalid LOAD component packet\n"
 POLICY = "ERROR: LOAD components require default management deferred policy\n"
 MISMATCH = "ERROR: LOAD component/action mismatch\n"
@@ -81,7 +81,9 @@ class InfraSetupPacketFunctions(unittest.TestCase):
             (("docker",), ["docker.io"], base),
             (("nfs",), ["nfs-common"], base),
             (("power-cycle",), ["ipmitool"], base),
-            (("http", "dhcp", "ztp-runtime", "doca"), [], base),
+            (("dhcp", "ztp-runtime", "doca"), [], base),
+            (("http", "dhcp", "ztp-runtime", "doca"), [], base + ["nodejs"]),
+            (("http",), [], base + ["nodejs"]),
         )
         for extra, common, ztp in cases:
             with self.subTest(extra=extra):
@@ -90,7 +92,7 @@ class InfraSetupPacketFunctions(unittest.TestCase):
         everything = SETUP.load_component_packages(tuple(FULL_WIRE.split(",")))
         self.assertEqual(["ipmitool", "sshpass", "docker.io", "nfs-common"], list(everything[0]))
         self.assertEqual(base + ["python3-jinja2", "python3-openpyxl", "python3-pandas", "python3-xlsxwriter",
-                                 "whois"], list(everything[1]))
+                                 "whois", "nodejs"], list(everything[1]))
 
     def test_legacy_package_tuples_are_untouched(self):
         self.assertEqual(FULL_COMMON, list(SETUP.COMMON_PACKAGES))
@@ -179,7 +181,7 @@ class InfraSetupPacketCommandLine(unittest.TestCase):
         self.assertEqual([line for line in legacy if line not in narrowed],
                          [line for line in selected if line != "WOULD APPLY: install " + " ".join(SELECTED_ZTP)])
         self.assertTrue(any(line.startswith("WOULD APPLY: refresh APT indexes and cache the offline package "
-                                            "closure (23 packages)") for line in selected), selected)
+                                            "closure (24 packages)") for line in selected), selected)
 
 
 class DeployInfraPacketCommandLine(unittest.TestCase):

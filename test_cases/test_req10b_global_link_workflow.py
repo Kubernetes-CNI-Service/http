@@ -31,7 +31,7 @@ SUBNET_BYTES = (
     b"shared_network,subnet,netmask,range_start,range_end,routers,"
     b"ztp_service_ip,cumulus_profile,nvos_ztp\n"
 )
-DEVICES_BYTES = b"hostname,ip\nleaf-01,192.0.2.10\n"
+DEVICES_BYTES = b"hostname,type,eth0_ip\nleaf-01,eth,192.0.2.10\n"
 EXPECTED_WORKSPACE_LINKS = (
     ("infra/01-global.yaml", "01-global.yaml", GLOBAL_BYTES),
     ("infra/02-devices_config.csv", "02-devices_config.csv", DEVICES_BYTES),

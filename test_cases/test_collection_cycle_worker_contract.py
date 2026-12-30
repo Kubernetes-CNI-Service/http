@@ -1445,7 +1445,7 @@ print('owned-fd-custody-ok')
         return {"returncode": 0, "stdout": f"collect out {area}\n" + marker(legacy()),
                 "stderr": f"collect note {area}\n"}
 
-    def _run_lane_log_slots(self, root: Path, *, plan=None, commands=None):
+    def _run_lane_log_slots(self, root: Path, *, plan=None, commands=None, stream_collect=False):
         """Run the real prod slot loop over ``root``; cron.sh itself is a stub.
 
         Returns (outcomes by slot, worker stderr, [(lane area, command)] the stub received).
@@ -1455,6 +1455,8 @@ print('owned-fd-custody-ok')
             "eth": [], "spx": [], "ib": [], "nv": [], "dynamic_identities": [], "ufm": [],
         })
 
+        run_child = WORKER.run_interruptible
+
         def interruptible(command, cwd, timeout, **kwargs):
             area = Path(cwd).parent.name
             received.append((area, list(command)))
@@ -1463,6 +1465,9 @@ print('owned-fd-custody-ok')
                 if result["returncode"] == 0:
                     os.write(int(command[command.index("--emit-target-plan-fd") + 1]), plan_raw)
                 return dict(result), False
+            if stream_collect:
+                # R27-08 writes stdout/stderr as the real subprocess runs, not from its returned dict.
+                return run_child(command, cwd, timeout, **kwargs)
             return self._lane_collect_ok(area), False
 
         scripts = {area: root / area / "monitor" / "cron.sh" for area in self.LANE_ROWS}
@@ -1532,7 +1537,14 @@ print('owned-fd-custody-ok')
             root = self._lane_log_tree(directory)
             previous = "[2026-11-01T00:00:00+00:00] earlier cron.sh output\n"
             (root / "ethernet/monitor/cronjob.log").write_text(previous, encoding="utf-8")
-            outcomes, _stderr, received = self._run_lane_log_slots(root)
+            for area in self.LANE_ROWS:
+                script = root / area / "monitor/cron.sh"
+                script.write_text(
+                    "#!/bin/bash\n"
+                    '[[ "$HTTP_ZTP_LIVE_PROGRESS" == 1 ]] || exit 99\n'
+                    f"printf '%s' {shlex.quote('collect out ' + area + chr(10) + marker(legacy()))}\n"
+                    f"echo 'collect note {area}' >&2\n", encoding="utf-8")
+            outcomes, _stderr, received = self._run_lane_log_slots(root, stream_collect=True)
             logs = {area: (root / area / "monitor/cronjob.log").read_text(encoding="utf-8")
                     if (root / area / "monitor/cronjob.log").is_file() else ""
                     for area in self.LANE_ROWS}

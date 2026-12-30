@@ -5682,9 +5682,9 @@ class CommandLineTest(unittest.TestCase):
             self.assertEqual((args.command, args.node, args.apply, args.inputs_only), ("check", None, False, False))
             self.assertEqual(args.input_dir, ufm.TOOL_DIR)
         # Owner 2026-10-22: HA is split into ha-setup and ha-post-config.
-        self.assertEqual(set(ufm.DONE_STATUSES), {"check", "config-upgrade", "ha-setup", "ha-post-config"})
+        self.assertEqual(set(ufm.DONE_STATUSES), {"ha-upgrade", "check", "config-upgrade", "ha-setup", "ha-post-config"})
         self.assertEqual(ufm.FIRST_LOGIN_COMMANDS, {"check", "config-upgrade"})
-        self.assertEqual(ufm.PAIR_COMMANDS, {"ha-setup", "ha-post-config"})
+        self.assertEqual(ufm.PAIR_COMMANDS, {"ha-upgrade", "ha-setup", "ha-post-config"})
         self.assertEqual(ufm.DONE_STATUSES["ha-post-config"], {"HA_POST_CONFIGURED", "HA_POST_UP_TO_DATE"})
         args = ufm.parse_args(["config-upgrade", "--apply", "--node", "ufm01"])
         self.assertEqual((args.node, args.wait_initial, args.wait_interval, args.wait_max), ("ufm01", 600, 30, 2400))

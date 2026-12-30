@@ -301,6 +301,19 @@ class Req10BServicesKeysContractTests(unittest.TestCase):
             args = self.initial.parse_args()
         self.assertTrue(args.force)
 
+    def test_rack_template_reader_is_bound_to_repository_and_denied_on_leaf(self) -> None:
+        name = "ztp.tools.p2p_standardize"
+        self.assertIn(name, self.initial._REPOSITORY_ONLY_TOOLS)
+        self.assertEqual(ROOT / "ztp/tools/p2p_standardize.py",
+                         Path(self.initial._import_tools(name).__file__).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            leaf = Path(tmp) / "initial-setup.py"
+            leaf.write_bytes(SCRIPT.read_bytes())
+            (leaf.parent / "tools").mkdir()
+            app = load_script("req10b_leaf_rejects_rack_reader", leaf)
+            with self.assertRaisesRegex(app.SetupError, "not used from a Leaf"):
+                app._import_tools(name)
+
     def test_leaf_program_imports_only_fixed_tools_modules_inside_functions(self) -> None:
         # v3.1.3 guide WP-13 :1249-1254 (O5 default (d), guide :258; the import form is WP-5's
         # O5 section :656-674).  Renamed from test_leaf_program_remains_single_file_and_stdlib_only,
@@ -357,7 +370,8 @@ class Req10BServicesKeysContractTests(unittest.TestCase):
                     continue
                 with self.subTest(line=node.lineno, name=name):
                     self.assertIsInstance(node, ast.Import)
-                    if name in h4_repository_only:
+                    # R27-24: a separate fixed rack reader is repository-only, never installed on the Leaf.
+                    if name in h4_repository_only or name == "ztp.tools.p2p_standardize":
                         self.assertIn(node, loader_nodes)
                     else:
                         self.assertIn(name, allowed_tools)

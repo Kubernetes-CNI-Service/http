@@ -493,12 +493,14 @@ class FeedbackSingleBackupDirectoryTests(unittest.TestCase):
             out_csv = base / "converted.csv"
             res = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "ztp/optimize/feedback.py"), str(backup_dir), "-o", str(out_csv)],
+                env={**os.environ, "HTTP_ZTP_DEPLOYMENT_LOCK": str(base / ".deployment.lock")},
                 capture_output=True,
                 text=True,
                 timeout=60,
                 check=False,
             )
             self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            self.assertTrue((base / ".deployment.lock").is_file())
             self.assertTrue(out_csv.is_file())
             with out_csv.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle))

@@ -246,7 +246,9 @@ class D01RetireVerboseFlagsTests(unittest.TestCase):
                     self.assertEqual([], list(self.workdir.iterdir()))
 
     def test_zero_of_50_operator_scripts_accept_v_or_verbose(self) -> None:
-        self.assertEqual(52, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(54, len(REQUIRED_OPERATOR_CLIS))
+        self.assertIn("DAY0-Prepare/devices-classify.py", REQUIRED_OPERATOR_CLIS)
+        self.assertIn("tools/helper-prepare-ssh.py", REQUIRED_OPERATOR_CLIS)
 
         def _probe_one(idx_rel: tuple[int, str]) -> list[str]:
             idx, rel = idx_rel
@@ -530,7 +532,7 @@ class D03ExecTraceCliWiringTests(unittest.TestCase):
             and not Path(rel).name.startswith("helper-")
             and rel != "tools/exec_trace.py"
         ]
-        self.assertEqual(43, len(py_operator_entries))
+        self.assertEqual(44, len(py_operator_entries))
 
         for rel in (*py_operator_entries, *NEWLY_WIRED_TRACE_SCRIPTS):
             resolved = (ROOT / rel).resolve()

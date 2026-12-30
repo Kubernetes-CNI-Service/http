@@ -5,7 +5,7 @@ Covers:
 1. REQ25 + REQ24: `tools/devices_csv.py` (`REGISTERED_EXTENSION_COLUMNS`, SN normalization &
    uniqueness, `parse_device_csv_layout` integration, short-row padding, `source_metadata`
    delimiter-shift guard, `read_columns`, and `python3 -m tools.devices_csv` CLI).
-2. REQ19 / ARCH-A2: `tools/project_loader.py` (`PROJECT_FILES_LINK_DIRS` 13-dir Apache
+2. REQ19 / ARCH-A2: `tools/project_loader.py` (`PROJECT_FILES_LINK_DIRS` 15-dir Apache
    non-overlap proof, 3-tier `resolve_project_dir` with cross-project mismatch fence,
    read-only `load_project_context`, `.gitignore` & `_package_common.py` `**/project-files`).
 3. REQ23: `tools/cli_args.py` (pure stdlib single-source parameter dictionary, `create_parser`
@@ -309,7 +309,7 @@ class DevicesCsvAndSnContractTests(unittest.TestCase):
 class ProjectLoaderAndBoundaryTests(unittest.TestCase):
     """REQ19 / ARCH-A2: tools/project_loader.py, Apache non-overlap, .gitignore & _package_common.py."""
 
-    EXPECTED_13_DIRS = (
+    EXPECTED_15_DIRS = (
         "tools",
         "infra",
         "monitor/issue-tracker",
@@ -321,6 +321,8 @@ class ProjectLoaderAndBoundaryTests(unittest.TestCase):
         "infiniband/bringup/xdr-upgrade",
         "infiniband/bringup/ufm-setup-upgrade",
         "nvlink/bringup",
+        "nvlink/bringup/initial-setup",
+        "nvlink/bringup/upgrade",
         "nvlink/bringup/nmx-setup",
         "ztp/backup",
     )
@@ -330,13 +332,13 @@ class ProjectLoaderAndBoundaryTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
 
-    def test_project_files_link_dirs_exact_13_and_disjoint_from_apache_aliases(self) -> None:
+    def test_project_files_link_dirs_exact_15_and_disjoint_from_apache_aliases(self) -> None:
         from infra.apache import boundary
         from tools import project_contract, project_loader
 
-        self.assertEqual(self.EXPECTED_13_DIRS, project_loader.PROJECT_FILES_LINK_DIRS)
-        self.assertEqual(self.EXPECTED_13_DIRS, project_contract.PROJECT_FILES_LINK_DIRS)
-        self.assertEqual(13, len(project_loader.PROJECT_FILES_LINK_DIRS))
+        self.assertEqual(self.EXPECTED_15_DIRS, project_loader.PROJECT_FILES_LINK_DIRS)
+        self.assertEqual(self.EXPECTED_15_DIRS, project_contract.PROJECT_FILES_LINK_DIRS)
+        self.assertEqual(15, len(project_loader.PROJECT_FILES_LINK_DIRS))
 
         fake_http_root = "/srv/http-ztp"
         for ztp_prefix in ("/ztp", "/custom/ztp-pub"):

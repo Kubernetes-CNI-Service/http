@@ -299,6 +299,11 @@ class Fb8Fb9ReviewHardeningTests(unittest.TestCase):
                 eeprom_sn="MT2401SN0003", run_ver="5.15.0", target_ver="5.16.4", upgrade_enabled=True,
             )
             self.assertEqual(0, ok_res.returncode, ok_res.stdout + ok_res.stderr)
+            self.assertEqual(
+                ["curl:http://127.0.0.1/ztp/image/cumulus/cumulus-linux-5.16.4-mlx-amd64.bin.sha256"],
+                [e for e in ok_ev if e.endswith(".sha256")],
+            )
+            self.assertIn("SHA256 absent", ok_res.stdout + ok_res.stderr)
             self.assertTrue(any(e.startswith("onie-install:") for e in ok_ev))
 
             for case_name, override in (
@@ -316,6 +321,7 @@ class Fb8Fb9ReviewHardeningTests(unittest.TestCase):
                     )
                     self.assertEqual(1, res.returncode, res.stdout + res.stderr)
                     self.assertIn("IDENTITY_MISMATCH", res.stdout + res.stderr)
+                    self.assertFalse(any(e.endswith(".sha256") for e in ev))
                     self.assertEqual([], [e for e in ev if e.startswith(("onie-install:", "reboot:", "nv:"))])
                     self.assertEqual({}, rcpt)
 

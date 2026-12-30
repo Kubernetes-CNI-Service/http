@@ -3,7 +3,7 @@
 激活一个 DAY0 项目：让 DAY0-Prepare/activate-project 指向它，并核对树里经这个指针的固定链接。
 
 树里所有用到项目文件的链接都经过同一个指针（R-016 §2），例如
-ethernet/eth.csv → ../DAY0-Prepare/activate-project/02-devices_config.csv；切换项目只换指针这一个链接。
+ethernet/eth.csv → ../DAY0-Prepare/activate-project/eth.csv；切换项目只换指针这一个链接。
 
 用法：
   python3 01-a-setup.py <项目名>                 # 只接受 DAY0-Prepare 的直接子目录（真实目录，不是 template）
@@ -286,7 +286,7 @@ def _reconcile_links(links):
         shown = os.path.relpath(link_path, HTTP_BASE)
         current = os.readlink(link_path) if os.path.islink(link_path) else None
         if current is None and name in {"ib.csv", "eth.csv", "nvsw.csv"} and os.path.isfile(link_path):
-            print(f"  [LOCAL] {shown}")
+            print(f"  [LOCAL] {link_path}")
             results.append("skipped")
             continue
         if _DRY_RUN:
@@ -956,7 +956,7 @@ _NET_CSV_LINKS = [(os.path.join(HTTP_BASE, name), target)
 
 def _monitor_inventory_link_pairs():
     """Return fixed collector aliases pointing at the active network CSV links."""
-    return [(os.path.join(HTTP_BASE, name), os.path.join(HTTP_BASE, target))
+    return [(os.path.join(HTTP_BASE, name), os.path.join(HTTP_BASE, "DAY0-Prepare", "activate-project", target))
             for name, target in NETWORK_INVENTORY_LINKS]
 
 

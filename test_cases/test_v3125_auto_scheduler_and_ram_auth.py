@@ -1366,6 +1366,34 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             )
         self.assertEqual("borrowed_previous_artifact", ctx.exception.code)
 
+    def _join_collection_lane(self) -> None:
+        # The fake UFM is independent. Wait for the real three-network worker
+        # and its on-disk publications, not just the UFM result.
+        self.worker.join_lane_tasks(timeout=15.0)
+        self.assertFalse(self.worker.lane_busy(self.worker.COLLECTION_LANE))
+
+    @contextlib.contextmanager
+    def _isolated_link_worker(self, scripts, child, ufm_runner, *release_events):
+        with (
+            mock.patch.object(self.worker, "HTTP_ROOT", self.root),
+            mock.patch.object(self.worker, "HTML_SCRIPT", self.root / "monitor/generate-monitor-html.py"),
+            mock.patch.object(self.worker, "STATUS_DIR", self.status_dir),
+            mock.patch.object(self.worker, "STATUS_FILE", self.status_dir / "switch-collection.status.json"),
+            mock.patch.object(self.worker, "SCRIPTS", scripts),
+            mock.patch.object(self.worker.subprocess, "Popen", side_effect=child),
+            mock.patch.object(self.worker, "ufm_slow_runner", side_effect=ufm_runner),
+        ):
+            try:
+                yield
+            finally:
+                # Even assertion failures must drain real workers before restoring
+                # the checkout's global paths or subprocess.Popen.
+                for event in release_events:
+                    event.set()
+                self.worker.stop_ufm_slow_task(timeout=5.0)
+                self._join_collection_lane()
+                self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
+
     def test_real_worker_async_ufm_slow_two_round_continuation_stop_and_no_ufm_not_applicable(self) -> None:
         """Codex R27 §三.3 & R28 §六: Drive real `dispatch_async=True` Worker across 2 `Auto Link` rounds without manual completion."""
         proj_a = self.root / "DAY0-Prepare/proj-a"
@@ -1538,13 +1566,8 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 return {"returncode": 1, "stdout": "", "stderr": "ibdiagnet failed on VIP"}
             raise subprocess.TimeoutExpired(cmd, 5)
 
-        with (
-            mock.patch.object(self.worker, "HTTP_ROOT", self.root),
-            mock.patch.object(self.worker, "STATUS_DIR", self.status_dir),
-            mock.patch.object(self.worker, "STATUS_FILE", self.status_dir / "switch-collection.status.json"),
-            mock.patch.object(self.worker, "SCRIPTS", fake_scripts),
-            mock.patch.object(self.worker.subprocess, "Popen", side_effect=_LowLevelChildStandIn),
-            mock.patch.object(self.worker, "ufm_slow_runner", side_effect=_low_level_ufm_slow),
+        with self._isolated_link_worker(
+            fake_scripts, _LowLevelChildStandIn, _low_level_ufm_slow, r1_release, r2_release,
         ):
             # 1) Two consecutive real `Auto Link` rounds: Round 1 slow in-flight -> Round 2 queues `pending(2)`
             #    -> Round 1 exits -> auto-completes `published_seq=1` & auto-launches `bound_link_seq=2` -> `published_seq=2, status=='idle'`!
@@ -1565,7 +1588,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=10000.0, dispatch_async=True),
             )
             self.assertTrue(r1_started.wait(timeout=5.0))
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertEqual("Scheduled", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["status"])
             self.assertEqual("running", self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
             self.assertEqual(1, self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["bound_link_seq"])
@@ -1576,7 +1599,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 "link",
                 self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=1220.0, now_epoch=11210.0, dispatch_async=True),
             )
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             ufm_mid = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("running", ufm_mid["status"])
             self.assertTrue(ufm_mid["pending"])
@@ -1598,7 +1621,8 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             self.assertEqual(2, disk_sched["categories"]["link"]["ufm_slow"]["published_seq"])
             self.assertEqual(2, disk_sched["categories"]["link"]["ufm_slow"]["bound_link_seq"])
             self.assertEqual("idle", disk_sched["categories"]["link"]["ufm_slow"]["status"])
-            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+            busy = asc.inspect_auto_worker_busy_and_credentials(self.status_dir)
+            self.assertFalse(busy.busy, busy.busy_reasons)
             for _bseq, argv_cmd in slow_invocations:
                 self.assertIn("--category", argv_cmd)
                 self.assertEqual("ufm_slow", argv_cmd[argv_cmd.index("--category") + 1])
@@ -1608,23 +1632,25 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 "link",
                 self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=2500.0, now_epoch=12490.0, dispatch_async=True),
             )
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
             ufm_after_rc1 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("failed", ufm_after_rc1["status"])
             self.assertEqual(2, ufm_after_rc1["published_seq"])
-            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+            busy = asc.inspect_auto_worker_busy_and_credentials(self.status_dir)
+            self.assertFalse(busy.busy, busy.busy_reasons)
 
             self.assertEqual(
                 "link",
                 self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=3800.0, now_epoch=13790.0, dispatch_async=True),
             )
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
             ufm_after_timeout = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("failed", ufm_after_timeout["status"])
             self.assertEqual(2, ufm_after_timeout["published_seq"])
-            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+            busy = asc.inspect_auto_worker_busy_and_credentials(self.status_dir)
+            self.assertFalse(busy.busy, busy.busy_reasons)
 
             # 3) Project WITHOUT `server_ufm` targets keeps `ufm_slow.status == 'not_applicable'` with ZERO fake `running`:
             proj_b = self.root / "DAY0-Prepare/proj-b"
@@ -1657,12 +1683,13 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
                 "link",
                 self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=5000.0, now_epoch=15000.0, dispatch_async=True),
             )
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             ufm_no_target = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("not_applicable", ufm_no_target["status"])
             self.assertEqual(0, ufm_no_target["attempt_seq"])
             self.assertEqual(prev_slow_count, len(slow_invocations), "no ufm_slow process may spawn when project has 0 server_ufm")
-            self.assertFalse(asc.inspect_auto_worker_busy_and_credentials(self.status_dir).busy)
+            busy = asc.inspect_auto_worker_busy_and_credentials(self.status_dir)
+            self.assertFalse(busy.busy, busy.busy_reasons)
 
     def test_r29_06_ufm_slow_rc0_empty_stdout_truncated_json_not_applicable_and_valid_receipt_gates(self) -> None:
         """Codex R29-06: `rc=0` empty stdout, truncated JSON, `not_applicable (planned=0)`, and full valid receipt."""
@@ -1869,13 +1896,8 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
             out_s = receipt_queue.pop(0)
             return {"returncode": 0, "stdout": out_s, "stderr": ""}
 
-        with (
-            mock.patch.object(self.worker, "HTTP_ROOT", self.root),
-            mock.patch.object(self.worker, "STATUS_DIR", self.status_dir),
-            mock.patch.object(self.worker, "STATUS_FILE", self.status_dir / "switch-collection.status.json"),
-            mock.patch.object(self.worker, "SCRIPTS", fake_scripts),
-            mock.patch.object(self.worker.subprocess, "Popen", side_effect=_FastLinkChildStandIn),
-            mock.patch.object(self.worker, "ufm_slow_runner", side_effect=_queued_runner),
+        with self._isolated_link_worker(
+            fake_scripts, _FastLinkChildStandIn, _queued_runner,
         ):
             self.worker.handle_auto_schedule_request(
                 {
@@ -1892,7 +1914,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
 
             # Case ①: `rc=0` empty stdout -> `status == "failed"`, `published_seq == 0`
             self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=10.0, now_epoch=20000.0, dispatch_async=True))
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
             ufm_s1 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("failed", ufm_s1["status"])
@@ -1900,7 +1922,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
 
             # Case ②: `rc=0` truncated JSON -> `status == "failed"`, `published_seq == 0`
             self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=1215.0, now_epoch=21205.0, dispatch_async=True))
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
             ufm_s2 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("failed", ufm_s2["status"])
@@ -1908,7 +1930,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
 
             # Case ③: `rc=0` `not_applicable (planned=0)` -> `status == "not_applicable"`, `published_seq == 0`
             self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=2420.0, now_epoch=22410.0, dispatch_async=True))
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
             ufm_s3 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("not_applicable", ufm_s3["status"])
@@ -1916,7 +1938,7 @@ class V3125SchedulerBoundariesAndMigrationTests(unittest.TestCase):
 
             # Case ④: `rc=0` complete valid receipt -> `status == "idle"`, `published_seq == 4`
             self.assertEqual("link", self.worker.tick_auto_scheduler("prod", 60, 0, now_mono=3625.0, now_epoch=23615.0, dispatch_async=True))
-            self.worker.join_lane_tasks(timeout=5.0)
+            self._join_collection_lane()
             self.assertTrue(self.worker.join_ufm_slow_task(timeout=5.0))
             ufm_s4 = self.worker._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]
             self.assertEqual("idle", ufm_s4["status"])

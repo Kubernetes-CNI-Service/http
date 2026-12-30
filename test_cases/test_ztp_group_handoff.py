@@ -1537,10 +1537,13 @@ class CollectionGateScopeTests(unittest.TestCase):
                     return_value={
                         "identity": {},
                         "outcomes": [{
-                            "source_slot": "ethernet_prod",
+                            "source_slot": "ethernet/prod",
                             "outcome": "accepted",
                             "child_result": {
                                 "schema_version": 1,
+                                "task": "switch_collection",
+                                "state": "success",
+                                "failed_count": 0,
                                 "planned": 1,
                                 "succeeded": 1,
                                 "failed_devices": [],
@@ -1549,9 +1552,15 @@ class CollectionGateScopeTests(unittest.TestCase):
                         "summary": None,
                     },
                 ), \
+                mock.patch.object(WORKER, "_publish_progress") as progress, \
                 mock.patch.object(WORKER, "write_status"), \
                 mock.patch.object(WORKER.subprocess, "run", return_value=completed):
             self.assertTrue(WORKER.collect("all", 60, 37))
+        progress.assert_called_once_with(
+            False,
+            {"ethernet": {"planned": 1, "succeeded": 1, "failed_count": 0, "phase": "success"}},
+            WORKER.SCRIPTS["ethernet"].parent / "cronjob.log", None,
+        )
         self.assertEqual("all", captured["scope"])
         self.assertEqual(
             GATE.collection_keys_for_scope("all"), captured["collection_keys"],

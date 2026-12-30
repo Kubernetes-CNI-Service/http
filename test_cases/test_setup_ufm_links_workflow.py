@@ -32,7 +32,7 @@ PROJECT = "site-a"
 TOOL = "infiniband/bringup/ufm-setup-upgrade"
 # link -> (exact link text, what it must resolve to: project-relative path, or "/image" for http/image)
 EXPECTED_LINKS = {
-    f"{TOOL}/ib.csv": ("../../ib.csv", "02-devices_config.csv"),
+    f"{TOOL}/ib.csv": (f"../../../DAY0-Prepare/{PROJECT}/ib.csv", "ib.csv"),
     f"{TOOL}/p2p.xlsx": ("../../p2p.xlsx", "p2p.xlsx"),
     f"{TOOL}/ufm-setup-upgrade-logs": (
         f"../../../DAY0-Prepare/{PROJECT}/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs",

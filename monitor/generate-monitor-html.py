@@ -6858,6 +6858,7 @@ def build_link_content(
         "problem_port_count": problem_union_count,
         "warning_port_count": warning_port_count,
         "attention_port_count": problem_union_count + warning_port_count,
+        "plan_available": bool(plan_exact),
         "unused_count": unused_count,
         "good_device_count": good_device_count,
         "unverified_device_count": len(unverified_devices),

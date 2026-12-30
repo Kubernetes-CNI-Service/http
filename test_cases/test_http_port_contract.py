@@ -336,7 +336,9 @@ class HttpPortDirectTests(unittest.TestCase):
         self.assertIn('ZTP_SERVER="http://192.0.2.10:8080"', output)
         self.assertIn('ZTP_SERVER_HOST="192.0.2.10"', output)
         self.assertEqual(0, output.count("${ZTP_SERVER##*/}"))
-        self.assertEqual(18, output.count("##*/"))
+        # R27-13 adds one basename consumer, exclusively for the selected image sidecar.
+        self.assertEqual(1, output.count('name="${USE_IMG_URL##*/}"'))
+        self.assertEqual(18, output.replace('name="${USE_IMG_URL##*/}"', '').count("##*/"))
         expected_host_consumers = (
             'route=$(ip -4 route get "${ZTP_SERVER_HOST}" 2>/dev/null | head -n 1 || true)',
             'route=$(ip -4 route get "${ZTP_SERVER_HOST}" vrf "${ZTP_VRF}" 2>/dev/null | head -n 1 || true)',

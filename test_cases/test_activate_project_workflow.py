@@ -190,7 +190,9 @@ class ActivateProjectWorkflowTests(unittest.TestCase):
                     self.assertEqual(CONTRACT.pointer_link_target(row.path, row.target), links_with_second[row.path])
                     self.assertEqual(links_with_first[row.path], links_with_second[row.path])
         inventory = space.http / "ethernet/eth.csv"
-        self.assertEqual((space.project(SECOND) / "02-devices_config.csv").resolve(), inventory.resolve(strict=True))
+        self.assertEqual((space.project(SECOND) / "eth.csv").resolve(), inventory.resolve(strict=True))
+        self.assertFalse((space.project(SECOND) / "eth.csv").is_symlink())
+        self.assertNotEqual((space.project(SECOND) / "02-devices_config.csv").resolve(), inventory.resolve())
 
     def test_a_target_that_fails_validation_leaves_the_active_project_and_load_planning_alone(self):
         space = self.workspace()
@@ -441,6 +443,7 @@ class DirectLayoutMigrationTests(unittest.TestCase):
         (operator_directory / "note.txt").write_bytes(b"an operator's own status note\n")
         first = space.setup(FIRST)
         self.assertEqual(1, first.returncode, first.stdout)
+        self.assertIn("[LOCAL]", first.stdout)
         for path in (operator_file, operator_directory):
             self.assertIn(str(path), first.stdout)
         self.assertEqual(b"an operator's own inventory copy\n", operator_file.read_bytes())

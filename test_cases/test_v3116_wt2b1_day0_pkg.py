@@ -98,7 +98,10 @@ class TemplateCleanupAndNoEmptyBinTests(unittest.TestCase):
             "README.txt",
         ):
             self.assertTrue((template / kept).is_file(), kept)
-        self.assertTrue((template / "ib.csv").is_symlink())
+        for network in ("eth.csv", "ib.csv", "nvsw.csv"):
+            self.assertFalse((template / network).is_symlink())
+            self.assertFalse((template / network).exists())
+            self.assertIs(SETUP.check_template()["prepared"][network], False)
 
     def test_check_template_succeeds_with_p2p_xlsx_classified_as_prepared(self):
         report = SETUP.check_template()

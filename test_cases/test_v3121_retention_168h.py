@@ -1154,6 +1154,15 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             self.assertEqual(0, r2.returncode, r2.stdout + r2.stderr)
             self.assertNotIn("上一轮采集仍在运行", r2.stderr)
 
+            # R27-21 publishes device status before the slow analyzer drains.
+            status_dir = self.project / "99-output-monitor/ethernet/eth-status"
+            r2_hist = json.loads((status_dir / "eth-device-status.json").read_text(encoding="utf-8"))
+            self.assertEqual("20261218-0200-prod.tar.gz", r2_hist["source"]["archive"])
+            r2_by_h = {d["hostname"]: d for d in r2_hist["devices"]}
+            self.assertEqual("Online", r2_by_h["leaf01"]["status"])
+            self.assertEqual("Offline", r2_by_h["leaf02"]["status"])
+            self.assertEqual("2026-12-18T02:00:00Z", r2_by_h["leaf02"]["current_attempt"]["timestamp"])
+
             # Round 3 (03:00Z, subset `--devices leaf01` via worker `--preheld-lock-fd`!) runs while Round 1 is STILL blocked!
             preheld_fd = os.open(self.root / "ethernet/monitor/cron.lock", os.O_RDWR)
             try:
@@ -1222,7 +1231,7 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
         )
         self.assertLessEqual(events[1]["ts"], events[2]["ts"], "Analyzer runs must never overlap")
 
-        # 3) Verify single-publisher ETH switch status: ONLY 2 eth calls (Round 1 & Round 3, zero duplicate calls from cron.sh)!
+        # 3) Verify single-publisher ETH switch status: one call per completed round, no duplicate from the analyzer.
         sw_calls = [
             json.loads(line)
             for line in (self.base / "switch-status-calls.jsonl").read_text(encoding="utf-8").splitlines()
@@ -1233,9 +1242,12 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             if ("--device-type" in c and c[c.index("--device-type") + 1] == "eth")
             or ("--type" in c and c[c.index("--type") + 1] == "eth")
         ]
-        self.assertEqual(2, len(eth_sw_calls), eth_sw_calls)
+        self.assertEqual(
+            ["20261218-0100-prod.tar.gz", "20261218-0200-prod.tar.gz", "20261218-0300-prod.tar.gz"],
+            [Path(c[c.index("--archive") + 1]).name for c in eth_sw_calls],
+        )
 
-        # 4) Verify final device status: leaf01 Online @ 03:00Z, unselected leaf02 preserved Online @ 01:00Z, 0 problem rows!
+        # 4) Verify final device status: leaf01 Online @ 03:00Z, unselected leaf02 preserves its last attempt (Offline @ 02:00Z).
         status_dir = self.project / "99-output-monitor/ethernet/eth-status"
         hist = json.loads((status_dir / "eth-device-status.json").read_text(encoding="utf-8"))
         issue_doc = json.loads(
@@ -1244,10 +1256,10 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
         by_h = {d["hostname"]: d for d in hist["devices"]}
         self.assertEqual("Online", by_h["leaf01"]["status"])
         self.assertEqual("2026-12-18T03:00:00Z", by_h["leaf01"]["last_success_at"])
-        self.assertEqual("Online", by_h["leaf02"]["status"])
+        self.assertEqual("Offline", by_h["leaf02"]["status"])
         self.assertEqual("2026-12-18T01:00:00Z", by_h["leaf02"]["last_success_at"])
-        self.assertEqual("2026-12-18T01:00:00Z", by_h["leaf02"]["current_attempt"]["timestamp"])
-        self.assertEqual([], issue_doc["rows"])
+        self.assertEqual("2026-12-18T02:00:00Z", by_h["leaf02"]["current_attempt"]["timestamp"])
+        self.assertEqual(["leaf02"], [row["Host Name"] for row in issue_doc["rows"]])
 
         # 5) Verify R3: official `latest-b.json` STILL points to Round 1's full 2/2 archive, while Round 3 wrote `latest-diag-b.json`!
         latest_b = json.loads((status_dir / "latest-b.json").read_text(encoding="utf-8"))
@@ -1307,7 +1319,8 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
         by_h4 = {d["hostname"]: d for d in hist_r4["devices"]}
         self.assertEqual("Offline", by_h4["leaf01"]["status"])
         self.assertEqual("2026-12-18T03:00:00Z", by_h4["leaf01"]["last_success_at"])
-        self.assertEqual("Online", by_h4["leaf02"]["status"], "Unselected leaf02 must stay Online on all-failed subset run!")
+        self.assertEqual("Offline", by_h4["leaf02"]["status"])
+        self.assertEqual("2026-12-18T02:00:00Z", by_h4["leaf02"]["current_attempt"]["timestamp"])
         self.assertEqual("2026-12-18T01:00:00Z", by_h4["leaf02"]["last_success_at"])
 
     def test_tampered_or_missing_plan_fails_closed_and_subset_only_project_sync_rejects(self) -> None:

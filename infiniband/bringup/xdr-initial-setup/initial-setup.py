@@ -2017,8 +2017,7 @@ def management_links(path, p2p_kw, project):
 def _rack_book(project):
     if not project or not any(any(d.glob("*intra-rack*.xlsx")) for d in (project, project / "p2p")):
         return None
-    from ztp.tools.p2p_standardize import discover_latest_intra_rack_workbook
-    return discover_latest_intra_rack_workbook(project)
+    return _import_tools("ztp.tools.p2p_standardize").discover_latest_intra_rack_workbook(project)
 
 
 def rack_digest(project):
@@ -2036,7 +2035,7 @@ def add_rack_management(links, devices, project):
     book = _rack_book(project)
     if not book:
         return links
-    from ztp.tools.p2p_standardize import inspect_intra_rack_binding
+    inspect_intra_rack_binding = _import_tools("ztp.tools.p2p_standardize").inspect_intra_rack_binding
     names = {normalize_name(device.hostname).split(".")[0] for device in devices.values()}
     planned = {normalize_name(host).split(".")[0] for link in links
                for host, port in ((link.left_device, link.left_port), (link.right_device, link.right_port))
@@ -8824,10 +8823,12 @@ def run_key_stage(target: Target, neighbor: Neighbor, eth_user: str,
 # repository (they bring the project tree and PyYAML).
 _H4_REPOSITORY_TOOLS = frozenset({"tools.etc_hosts", "tools.h4_host_role", "tools.ztp_service_runtime"})
 _TOOLS_MODULES = frozenset({
-    "tools.operator_identity", "tools.project_contract", "tools.device_identity",
+    "ztp.tools.p2p_standardize", "tools.operator_identity", "tools.project_contract", "tools.device_identity",
     "tools.credentials_fd", "tools.inventory_subset", "tools.hostname_ranges", "tools.login_path",
 }) | _H4_REPOSITORY_TOOLS
-_REPOSITORY_ONLY_TOOLS = frozenset({"tools.operator_identity", "tools.project_contract"}) | _H4_REPOSITORY_TOOLS
+_REPOSITORY_ONLY_TOOLS = frozenset({
+    "tools.operator_identity", "tools.project_contract", "ztp.tools.p2p_standardize",
+}) | _H4_REPOSITORY_TOOLS
 _TOOLS_ROOT = None
 
 
@@ -8858,14 +8859,16 @@ def _import_tools(name: str):
     root, layout = layouts[0]
     if layout == "leaf" and name in _REPOSITORY_ONLY_TOOLS:
         raise SetupError(f"{name} is not used from a Leaf directory")
-    source = root / "tools" / (name.split(".", 1)[1] + ".py")
+    source = root.joinpath(*name.split(".")).with_suffix(".py")
     if not source.is_file():
         raise SetupError(f"{name} is missing: {source}")
     if _TOOLS_ROOT is None:
         if root not in {Path(entry or ".").resolve() for entry in sys.path}:
             sys.path.insert(0, str(root))
         _TOOLS_ROOT = root
-    if name == "tools.credentials_fd":
+    if name == "ztp.tools.p2p_standardize":
+        import ztp.tools.p2p_standardize
+    elif name == "tools.credentials_fd":
         import tools.credentials_fd
     elif name == "tools.etc_hosts":
         import tools.etc_hosts
@@ -8888,8 +8891,8 @@ def _import_tools(name: str):
     module = sys.modules[name]
     # tools is a namespace package: an unrelated "tools" earlier on sys.path would shadow it.
     actual = Path(module.__file__).resolve()
-    if actual.parent != root / "tools" or (name in _H4_REPOSITORY_TOOLS and actual != source):
-        raise SetupError(f"{name} was not loaded from {root / 'tools'}")
+    if actual.parent != source.parent or (name in _REPOSITORY_ONLY_TOOLS and actual != source):
+        raise SetupError(f"{name} was not loaded from {source.parent}")
     return module
 
 
@@ -12916,9 +12919,8 @@ def main(*, method_cycle=None) -> int:
         if args.ib_csv is None:
             local = (managed_dir or Path.cwd()) / ("nvsw.csv" if target_type == "nvl" else "ib.csv")
             if local.exists() and not local.is_symlink() and local.parent.resolve() != project:
-                from tools.inventory_subset import validate_local
                 try:
-                    validate_local(local, project)
+                    _import_tools("tools.inventory_subset").validate_local(local, project)
                 except (ValueError, OSError, csv.Error) as exc:
                     raise SetupError(str(exc)) from exc
                 args.ib_csv = local

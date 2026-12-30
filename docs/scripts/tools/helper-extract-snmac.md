@@ -43,7 +43,7 @@
 1. **参数解析与项目定位**：`--help` 在任何文件读取前零副作用返回；未传 `--csv` 时通过 `-p/--project` 或 `DAY0-Prepare/activate-project` 自动定位 `<project>/02-devices_config.csv`。
 2. **自动发现最新采集源**：未显式传 `--info` 时，自动选取项目四类 `*-info` 目录下最新的合格 `.tar.gz` 归档及最新备份批次 `devices_config.csv`。
 3. **流式解析与字段对账**：逐成员提取 `sn`、`eth0_mac`、`eth1_mac`，对比目标 CSV 对应列，分类统计 `to_fill`（原为空待填入）、`already_matching`（原值与实机一致）与 `conflicts`（原值与实机不符）。
-4. **按需原子写回**：`--check` 模式仅打印差异并返回校验码；默认写模式下若存在冲突且未加 `--overwrite-conflicts` 则拒绝写盘返回 `1`；无变更时零磁盘写入保持原文件 `inode`/`mtime` 不变；有更新时通过 `fs_atomic` 原子替换 CSV，随后提醒操作员运行 `11-load.py` 生效。
+4. **按需原子写回**：`--check` 模式仅打印差异并返回校验码；默认写模式下有冲突且未加 `--overwrite-conflicts` 时保留冲突字段并返回 `1`，其他空字段仍可写入。总表变更后自动刷新分类表；无变更时零磁盘写入保持原文件 `inode`/`mtime` 不变；有更新时通过 `fs_atomic` 原子替换 CSV，随后提醒操作员运行 `11-load.py` 生效。
 
 ## 5. 命令行参数、输入源与输出产物契约
 

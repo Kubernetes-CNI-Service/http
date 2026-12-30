@@ -7413,8 +7413,12 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         )
         _reject_relevant_unresolved_imports(unrelated, {})
 
+        # R27-11: setup also hands the governed inventory to the classifier.
+        with self.assertRaisesRegex(AssertionError, r"WDISC_UNRESOLVED:.*tools\.inventory_subset\.refresh_classifications"):
+            _reject_relevant_unresolved_imports(setup, {"project_contract": contract})
         _reject_relevant_unresolved_imports(setup, {
             "project_contract": contract,
+            "tools.inventory_subset": ast.parse((ROOT / "tools/inventory_subset.py").read_text(encoding="utf-8")),
         })
         _reject_relevant_unresolved_imports(feedback, {})
 

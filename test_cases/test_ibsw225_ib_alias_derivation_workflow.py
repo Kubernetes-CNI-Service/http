@@ -26,21 +26,21 @@ OLD_WORKSPACE = {
     ("infiniband/01-global.yaml", "01-global.yaml", "file"),
 }
 NETWORK_CSV = (
-    ("ethernet/eth.csv", "02-devices_config.csv"),
+    ("ethernet/eth.csv", "eth.csv"),
     # R-016 §10.2 decision E (owner 2026-11-04「按照默认处理」; v3.1.1 WP-12, O4 左列): the project's ib.csv.
     ("infiniband/ib.csv", "ib.csv"),
-    ("nvlink/nvsw.csv", "02-devices_config.csv"),
+    ("nvlink/nvsw.csv", "nvsw.csv"),
 )
 INVENTORY_LINKS = (
-    ("ethernet/monitor/eth.csv", "ethernet/eth.csv"),
-    ("infiniband/monitor/ib.csv", "infiniband/ib.csv"),
-    ("nvlink/monitor/nvsw.csv", "nvlink/nvsw.csv"),
-    (CSV_NAME, "infiniband/ib.csv"),
+    ("ethernet/monitor/eth.csv", "eth.csv"),
+    ("infiniband/monitor/ib.csv", "ib.csv"),
+    ("nvlink/monitor/nvsw.csv", "nvsw.csv"),
+    (CSV_NAME, "ib.csv"),
 )
 # R-016 §2 (O4 左列): project links name DAY0-Prepare/activate-project; aliases keep their text.
 GLOBAL_TARGET = "../../../DAY0-Prepare/activate-project/01-global.yaml"
 TOP_CSV_TARGET = "../DAY0-Prepare/activate-project/ib.csv"  # decision E (owner 2026-11-04), WP-12
-LOCAL_CSV_TARGET = "../../ib.csv"
+LOCAL_CSV_TARGET = "../../../DAY0-Prepare/activate-project/ib.csv"
 
 
 class IbAliasProducerDerivationTests(unittest.TestCase):
@@ -59,7 +59,7 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
         self.assertIn("infiniband/bringup", contract.IMAGE_HOST_STATE_SUBTREES)
         published = {name: (target, source)
                      for name, target, source in contract.published_runtime_link_specs()}
-        self.assertEqual(published.get(CSV_NAME), (LOCAL_CSV_TARGET, "ib.csv"))
+        self.assertEqual(published.get(CSV_NAME), ("../../../DAY0-Prepare/{project}/ib.csv", "ib.csv"))
         self.assertNotIn(GLOBAL_NAME, published, "nonmonitor workspace global is NOT implicitly published")
         tree = ast.parse((ROOT / "tools/project_contract.py").read_text())
         positions = {}
@@ -83,9 +83,13 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
             global_bytes = b"schema_version: 2\nproject: synthetic-alias-only\n"
             csv_bytes = b"hostname,type\nsynthetic-ib,ib\n"
             (project / "01-global.yaml").write_bytes(global_bytes)
-            (project / "02-devices_config.csv").write_bytes(csv_bytes)
-            # The template's default ib.csv -> 02-devices_config.csv (R-016 §3.3, decision E).
-            (project / "ib.csv").symlink_to("02-devices_config.csv")
+            master = csv_bytes + b"synthetic-eth,eth\nsynthetic-nvl,nvl\n"
+            classified = {"ib.csv": csv_bytes, "eth.csv": b"hostname,type\nsynthetic-eth,eth\n",
+                          "nvsw.csv": b"hostname,type\nsynthetic-nvl,nvl\n"}
+            (project / "02-devices_config.csv").write_bytes(master)
+            # R27-11: the classified project inventory is a regular file.
+            for inventory, content in classified.items():
+                (project / inventory).write_bytes(content)
             # Setup's switch step selects the project; these producers only write the links (R-016 §4.2).
             (workspace / "DAY0-Prepare/activate-project").symlink_to("site-a")
             # Relocate actual fixed producer names, not producer results.
@@ -113,7 +117,7 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
             self.assertEqual((workspace / GLOBAL_NAME).read_bytes(), global_bytes)
             self.assertEqual((workspace / CSV_NAME).read_bytes(), csv_bytes)
             self.assertEqual((project / "01-global.yaml").read_bytes(), global_bytes)
-            self.assertEqual((project / "02-devices_config.csv").read_bytes(), csv_bytes)
+            self.assertEqual((project / "02-devices_config.csv").read_bytes(), master)
             runtime = dict(contract.pointer_link_specs())
             self.assertEqual(runtime.get(GLOBAL_NAME), GLOBAL_TARGET)
             self.assertEqual(runtime.get(CSV_NAME), LOCAL_CSV_TARGET)
@@ -123,7 +127,7 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
             self.assertTrue(contract.is_image_host_state_path(CSV_NAME))
             published = {str(name): (target, str(source))
                          for name, target, source in contract.published_runtime_link_specs()}
-            self.assertEqual(published.get(CSV_NAME), (LOCAL_CSV_TARGET, "ib.csv"))
+            self.assertEqual(published.get(CSV_NAME), ("../../../DAY0-Prepare/{project}/ib.csv", "ib.csv"))
             self.assertNotIn(GLOBAL_NAME, published)
             entrypoint = load_script(
                 "ibsw_alias_actual_entrypoint_consumer", ROOT / "docker/entrypoint.py",
@@ -134,7 +138,7 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
             )
             for name, target in INVENTORY_LINKS[:3]:
                 self.assertTrue((workspace / name).is_symlink())
-                self.assertEqual((workspace / name).read_bytes(), csv_bytes)
+                self.assertEqual((workspace / name).read_bytes(), classified[target])
 
     def test_unsetup_fallback_literal_inventory_keeps_both_upgrade_aliases(self):
         # Direct path inventory only: no public unsetup/cron/PID or cleanup claim.

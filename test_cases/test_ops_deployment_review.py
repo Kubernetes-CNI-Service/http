@@ -957,7 +957,10 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
             "infiniband/ib.csv": inventory,
             "nvlink/nvsw.csv": inventory,
         }
+        (project.parent / "activate-project").symlink_to(project.name)
         for relative, target in sources.items():
+            target = project / Path(relative).name
+            target.write_bytes(inventory.read_bytes())
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.symlink_to(os.path.relpath(target, path.parent))
@@ -967,9 +970,9 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
         self,
     ):
         expected = {
-            "ethernet/monitor/eth.csv": "../eth.csv",
-            "infiniband/monitor/ib.csv": "../ib.csv",
-            "nvlink/monitor/nvsw.csv": "../nvsw.csv",
+            "ethernet/monitor/eth.csv": "../../DAY0-Prepare/activate-project/eth.csv",
+            "infiniband/monitor/ib.csv": "../../DAY0-Prepare/activate-project/ib.csv",
+            "nvlink/monitor/nvsw.csv": "../../DAY0-Prepare/activate-project/nvsw.csv",
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -992,15 +995,16 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
                     alias = root / relative
                     self.assertTrue(alias.is_symlink(), relative)
                     self.assertEqual(target, os.readlink(alias))
-                    self.assertEqual(inventory.resolve(), alias.resolve(strict=True))
+                    self.assertEqual((project / alias.name).resolve(), alias.resolve(strict=True))
+                    self.assertNotEqual(inventory.resolve(), alias.resolve())
 
     def test_upload_omits_monitor_aliases_and_setup_recreates_them_before_collection(
         self,
     ):
         expected = {
-            "ethernet/monitor/eth.csv": "../eth.csv",
-            "infiniband/monitor/ib.csv": "../ib.csv",
-            "nvlink/monitor/nvsw.csv": "../nvsw.csv",
+            "ethernet/monitor/eth.csv": "../../DAY0-Prepare/activate-project/eth.csv",
+            "infiniband/monitor/ib.csv": "../../DAY0-Prepare/activate-project/ib.csv",
+            "nvlink/monitor/nvsw.csv": "../../DAY0-Prepare/activate-project/nvsw.csv",
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1043,7 +1047,8 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
                     alias = root / relative
                     self.assertTrue(alias.is_symlink(), relative)
                     self.assertEqual(target, os.readlink(alias))
-                    self.assertEqual(inventory.resolve(), alias.resolve(strict=True))
+                    self.assertEqual((project / alias.name).resolve(), alias.resolve(strict=True))
+                    self.assertNotEqual(inventory.resolve(), alias.resolve())
 
     def test_setup_makes_monitor_aliases_that_dangle_without_network_inventory(
         self,
