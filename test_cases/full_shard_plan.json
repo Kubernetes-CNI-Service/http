@@ -17,6 +17,7 @@
     "v3122_close_rederivation": "v3.1.22 Close (#28 WT-22-4B): removed 21 retired legacy Docker/upload-sync/finish-project test modules (20 from phase_a, 1 test_docker_management_ssh_key from phase_b wq), preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, and water-filled 18 new test_v3122_* modules across phase_a w0..w7 based on v3.1.21 measured lane wall-clock weights.",
     "v3124_close_rederivation": "v3.1.24 Close (t1039u + t1047u): preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, all 6 split-case parent modules, and frozen phase_b wq quiet list; rebalanced 17 phase_a modules from heavy lanes (w3=2743.9s, w2=2678.7s, w0=2586.3s, w7=2579.3s) and water-filled 9 new test_v3124_* modules (108.7s) across w0..w7 using v3.1.23 measured per-unit wall-clock weights so predicted w0..w7 lanes converge to 2455.0s..2456.1s (spread 1.15s).",
     "v3125_close_rederivation": "v3.1.25 Close: distributed 8 new phase_a test_v3125_* modules evenly (1 per lane across w0..w7), preserving test_ufm_setup_upgrade#0/7..#6/7 7-way slicing and frozen phase_b wq quiet list.",
+    "v3127_close_rederivation": "Move the bounded bootstrap fetch module to the existing serial lane after repeated concurrent timeouts. Keep every prior quiet unit, all eight lanes, deadlines and coverage.",
     "v3126_close_rederivation": "v3.1.26 extends existing test modules in their assigned lanes. No new module, phase B selection, timeout or skip changes."
   },
   "lane_deadline_seconds": 9000,
@@ -43,7 +44,6 @@
         "test_cases.test_backup_dialog_clear",
         "test_cases.test_backup_permission_convergence_workflow",
         "test_cases.test_backup_zero_target_contract",
-        "test_cases.test_bootstrap_config_fetch_contract",
         "test_cases.test_bootstrap_config_fetch_workflow",
         "test_cases.test_change_aware_test_runner",
         "test_cases.test_collection_archive",
@@ -492,6 +492,7 @@
     "lane": "wq",
     "units": [
       "test_cases.test_backup_bounded_process_workflow",
+      "test_cases.test_bootstrap_config_fetch_contract",
       "test_cases.test_bootstrap_config_fetch_workflow::test_cases.test_bootstrap_config_fetch_workflow.RenderedBootstrapFetchWorkflowTests.test_both_rendered_entrypoints_retry_transient_fetch_then_apply_dedicated",
       "test_cases.test_collection_cycle_handoff_workflow",
       "test_cases.test_collector_retrieval",
@@ -553,6 +554,7 @@
   },
   "same_lane": [],
   "phase_b_reasons": {
+    "test_cases.test_bootstrap_config_fetch_contract": "R27: two consecutive parallel runs exceeded the real 15 s shell deadline on different retry and authentication responses. Keep the entire curl contract together and retain all timing and retry assertions.",
     "test_cases.test_eth_activity_cycle_handoff_workflow": "RV31-142历史：原正式全量ETH workflow触发测试内10秒期限，owner选择whole quiet；该原失败/决定及L证明保留。R611后继继续whole且不重复，实际persisted内层测试等待改30另按批准包落地；非persisted/sigkill、生产及accepted/negative/marker/清理断言不变，30不冒同层三倍已证，缺phase实测仍UNKNOWN，不保证quiet必绿。",
     "test_cases.test_backup_bounded_process_workflow": "DEV 普查：真实 Python 子进程在 1.0 s 产品预算下运行，超时会改变预期退出码；另有 assertLess(elapsed, 1.5)（:409-421）",
     "test_cases.test_bootstrap_config_fetch_workflow::test_cases.test_bootstrap_config_fetch_workflow.RenderedBootstrapFetchWorkflowTests.test_both_rendered_entrypoints_retry_transient_fetch_then_apply_dedicated": "BOOT：沿用 TEST（V14r b1 超时）；DEV 仍是真实 15 s bash 超时（test_bootstrap_config_fetch_contract.py:226-228）",

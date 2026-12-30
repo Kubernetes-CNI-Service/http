@@ -3343,6 +3343,8 @@ class ValidationTimingDiagnosticTests(unittest.TestCase):
 # lost its failing case and runs in parallel; DEV adds the host-wide runtime-guard users and the DEV
 # timing hazards found by the census.
 FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
+    # R27: real shell timeouts reproduced under parallel load with both 500 and 502.
+    "bootstrap_config_fetch_contract",
     "backup_bounded_process_workflow", "collection_cycle_handoff_workflow",
     "collector_retrieval", "config_sync_authority",
     "config_sync_authority_workflow",

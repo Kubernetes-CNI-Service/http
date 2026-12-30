@@ -546,6 +546,11 @@ class D03ExecTraceCliWiringTests(unittest.TestCase):
     def test_newly_wired_scripts_record_trace_when_enabled_and_stay_silent_on_help_or_disabled(self) -> None:
         # Build an isolated miniature workspace with DAY0-Prepare/<proj> so active-project
         # resolution works cleanly without mutating the real repository!
+        # Run every real CLI against the per-test lock, including feedback and dry-run commands.
+        lock = (self.workdir / ".deployment.lock").resolve()
+        isolated_lock = mock.patch.dict(os.environ, HTTP_ZTP_DEPLOYMENT_LOCK=str(lock))
+        isolated_lock.start()
+        self.addCleanup(isolated_lock.stop)
         sbx_repo = self.workdir / "sbx-repo"
         day0 = sbx_repo / "DAY0-Prepare"
         proj_on = _write_trace_enabled_project(day0, "proj-enabled")
