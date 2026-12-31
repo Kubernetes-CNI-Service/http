@@ -71,6 +71,25 @@ class FamilyFullTests(unittest.TestCase):
         patches.start()
         self.addCleanup(patches.stop)
 
+    def test_explicit_mini_equivalent_to_legacy_na_and_empty(self):
+        original = self.csv.read_text()
+        outputs = []
+        for template in ("mini", "NA", ""):
+            self.csv.write_text(original.replace(",ib,,", f",ib,{template},").replace(",nvl,,", f",nvl,{template},"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(2, GEN._generate_all_ib())
+            files = [(self.out / family / (family + "01.yaml")).read_bytes() for family in ("ib", "nvl")]
+            for family, data in zip(("ib", "nvl"), files):
+                block = yaml.safe_load(data)[0]["set"]
+                self.assertEqual(family + "01", block["system"]["hostname"])
+                self.assertIn(self.by_family[family], block["system"]["ntp"]["server"])
+                self.assertEqual(family == "nvl", "eth1" in block["interface"])
+                self.assertIn("acl-default-loopback-ipv6", block["interface"]["lo"]["acl"])
+                self.assertNotIn("router", block)
+            outputs.append(files)
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], outputs[2])
+
     def test_both_device_files_match_their_own_published_minimum_and_keep_interfaces(self):
         neutral, global_bytes = self.neutral.read_bytes(), self.site.read_bytes()
         self.assertTrue(Path(GEN._GLOBAL_FILE).samefile(self.service / "template/01-global.yaml"))

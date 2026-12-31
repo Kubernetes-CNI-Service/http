@@ -4633,7 +4633,7 @@ def _validate_cumulus_template_and_lo_ip_for_validate(proj_dir, global_data, *, 
                 f"  行{dev.lineno} [{dev.hostname}] (type={dev.type}) 必须显式指定 template，不允许 NA 或空值"
             )
             continue
-        if dev.type == "air":
+        if dev.type == "air" or tmpl_val == "mini":
             continue
         fam_key = "spx" if dev.type == "spx" else "eth"
         if yaml_sources.get(fam_key, "built-in") == "built-in":

@@ -56,9 +56,7 @@ HOST_INTERFACES_FILENAME = project_contract.HOST_INTERFACES_FILENAME
 CSV_HEADERS_8 = ("source", "hostname", "sn", "interface", "mac", "ip", "bond_master", "timestamp")
 CSV_HEADERS_9 = (*CSV_HEADERS_8, "guid")
 CSV_HEADERS = CSV_HEADERS_8
-TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 SIM_SOURCES = frozenset({"oem_lom_sim"})
-VALID_SOURCES = TRUSTED_SOURCES
 _SIM_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
 
 
@@ -211,14 +209,13 @@ def _validate_and_normalize_row(
 ) -> Optional[HostInterfaceRow]:
     src = str(source or "").strip().casefold()
     eff_allow_sim = _effective_allow_sim_sources(allow_sim_sources)
-    if src not in VALID_SOURCES and not (eff_allow_sim and _is_sim_source(src)):
-        allowed_disp = ", ".join(sorted(VALID_SOURCES | (SIM_SOURCES if eff_allow_sim else frozenset())))
-        if _is_sim_source(src) or src.endswith("_sim"):
-            raise BcmSyncError(
-                f"source 列值非法：{source!r}（生产默认禁止仿真来源 oem_lom_sim / *_sim；仅支持 {allowed_disp}，"
-                f"需显式传入 --allow-sim-sources 或 HTTP_ALLOW_SIM_SOURCES=1）"
-            )
-        raise BcmSyncError(f"source 列值非法：{source!r}（仅支持 {allowed_disp}）")
+    if not src:
+        raise BcmSyncError("source 列不能为空")
+    if src.endswith("_sim") and not (eff_allow_sim and _is_sim_source(src)):
+        raise BcmSyncError(
+            f"source 列值非法：{source!r}（生产默认禁止仿真来源 oem_lom_sim / *_sim，"
+            "需显式传入 --allow-sim-sources 或 HTTP_ALLOW_SIM_SOURCES=1）"
+        )
     host = str(hostname or "").strip()
     iface = str(interface or "").strip()
     if not host or not iface:

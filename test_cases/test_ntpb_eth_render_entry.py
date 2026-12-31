@@ -83,6 +83,39 @@ class EthRenderEntryTests(unittest.TestCase):
             system=yaml.safe_load((self.output/(n+".yaml")).read_bytes())[0]["set"]["system"]
             self.assertEqual(system["config"],{"public-neutral-marker":"versioned"})
             self.assertEqual(system["ntp"]["server"],{"site.example.test":{"iburst":"enabled","state":"enabled"}})
+    def test_csv_to_mini_and_explicit_full_template_same_batch(self):
+        csv_file = self.site.with_name("02-devices_config.csv")
+        header = ("hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,lo_ip,"
+                  "vrf_default,vlan_id,svi_ip,netmask,vrr_ip,vrr_mac,vlan_ports,"
+                  "bgp_asn,bgp_ports,bond_ports,bond_type,bond_mac,peerlink_ports,vrl,"
+                  "evpn_vrf,evpn_l3vni,evpn_l3vlan,dhcp_relay,evpn_l2vni,evpn_l2vlan,svi_ip,netmask,vrr_ip,vrr_mac,vlan_ports")
+        lines = [header]
+        for idx, (name, family, template) in enumerate((
+            ("leaf01", "eth", "mini"), ("leaf02", "eth_spx", "mini"),
+            ("leaf03", "spx", "mini"), ("leaf04", "eth", "public")), 11):
+            fields = [name, family, template, f"192.0.2.{idx}", "24", "192.0.2.1", f"02:00:00:00:00:{idx}"]
+            lines.append(",".join(fields + [""] * (len(header.split(",")) - len(fields))))
+        csv_file.write_text("\n".join(lines) + "\n")
+        self.site.write_text(yaml.safe_dump({"schema_version": 1, "switches": [
+            {"eth": {"version": "5.16.5", "system": {"ntp": {"server": ["eth.example.test"]}, "dns": {"domain": "eth-only.invalid"}}}},
+            {"spx": {"version": "5.19.0", "system": {"ntp": {"server": ["spx.example.test"]}}}}]}))
+        with mock.patch.object(GEN, "_CSV_FILE", str(csv_file)):
+            GEN._generate_devices_yaml()
+            GEN.generate_all()
+        for i in range(1, 5):
+            name = f"leaf0{i}"
+            doc = yaml.safe_load((self.output / (name + ".yaml")).read_bytes())[0]["set"]
+            self.assertEqual(name, doc["system"]["hostname"])
+            self.assertEqual("fallback" if i == 3 else "versioned", doc["system"]["config"]["public-neutral-marker"])
+            self.assertIn("spx.example.test" if i == 3 else "eth.example.test", doc["system"]["ntp"]["server"])
+            if i == 3:
+                self.assertNotIn("eth-only.invalid", str(doc))
+            if i < 4:
+                self.assertEqual({"eth0"}, set(doc["interface"]))
+                self.assertEqual({f"192.0.2.{10+i}/24": {}}, doc["interface"]["eth0"]["ipv4"]["address"])
+            else:
+                self.assertNotIn("interface", doc)
+
     def test_source_only_can_publish_without_any_minimal_or_role_template(self):
         GEN._publish_devices_yaml({},{"source":self.receipt()})
         self.site.unlink();self.template.unlink()

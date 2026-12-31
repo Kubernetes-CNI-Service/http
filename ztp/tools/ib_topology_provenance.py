@@ -53,7 +53,6 @@ PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _GUID_COLON8_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7}$")
 _GUID_COLON4_RE = re.compile(r"^[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4}){3}$")
 _GUID_HEX_RE = re.compile(r"^(?:0[xX]([0-9a-fA-F]{1,16})|([0-9a-fA-F]{16}))$")
-TRUSTED_HOST_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 SIM_HOST_SOURCES = frozenset({"oem_lom_sim"})
 _SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
 
@@ -919,7 +918,7 @@ def capture_host_interfaces_guid_summary(
                     if _is_sim_host_source(s_val):
                         if not eff_sim or not _is_valid_sim_host_source(s_val):
                             continue
-                    elif s_val not in TRUSTED_HOST_SOURCES:
+                    elif not s_val:
                         continue
                 g_raw = row[guid_idx] if guid_idx < len(row) else ""
                 g_tok = _normalize_guid_digest_token(g_raw)

@@ -110,7 +110,6 @@ HOST_INTERFACES_HEADERS = (
     "source", "hostname", "sn", "interface", "mac", "ip", "bond_master", "timestamp",
 )
 HOST_INTERFACES_HEADERS_9 = (*HOST_INTERFACES_HEADERS, "guid")
-HOST_INTERFACES_TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 HOST_INTERFACES_SIM_SOURCES = frozenset({"oem_lom_sim"})
 _SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
 
@@ -313,18 +312,34 @@ def normalize_lldp_identity(value: str) -> str:
     return value.strip().rstrip(".").casefold()
 
 
+def project_aliases(aliases, planned):
+    """Include the entire plan when deciding whether a short LLDP name is unique."""
+    result = dict(aliases)
+    explicit = _get_alias_index(aliases)
+    for device in planned:
+        name = normalize_lldp_identity(device)
+        if not name or name in explicit.owner_by_name:
+            continue
+        owner = explicit.actual_owner(name) if "." not in name else None
+        if owner:
+            result[owner] = result[owner] | {name}
+        else:
+            result.setdefault(name, frozenset())
+    return result
+
+
 class _AliasLookupIndex:
     """O(1) exact and short-name alias owner index for one `aliases` mapping."""
 
-    __slots__ = ("owner_by_name", "short_owner_by_name")
+    __slots__ = ("owner_by_name", "short_owner_by_name", "ambiguous")
 
     def __init__(self, aliases: Mapping[str, frozenset[str]] | None) -> None:
         owner_by_name: dict[str, str] = {}
         short_owner_by_name: dict[str, str] = {}
+        self.ambiguous: set[str] = set()
         if aliases:
             canon_short_owners: dict[str, set[str]] = {}
             alt_short_owners: dict[str, set[str]] = {}
-            dotted_alt_shorts: set[str] = set()
             for canonical, alternate_names in aliases.items():
                 owner_by_name.setdefault(canonical, canonical)
                 norm_canon = normalize_lldp_identity(canonical)
@@ -345,28 +360,26 @@ class _AliasLookupIndex:
                         alt_short = norm_alt.split(".", 1)[0]
                         if alt_short:
                             alt_short_owners.setdefault(alt_short, set()).add(canonical)
-                            if "." in norm_alt:
-                                dotted_alt_shorts.add(alt_short)
                     if "." not in alt:
                         short_owner_by_name.setdefault(alt, canonical)
                         if norm_alt and "." not in norm_alt:
                             short_owner_by_name.setdefault(norm_alt, canonical)
-            for alt_short in dotted_alt_shorts:
-                owners = alt_short_owners.get(alt_short, set())
+            for short in canon_short_owners.keys() | alt_short_owners.keys():
+                owners = canon_short_owners.get(short, set()) | alt_short_owners.get(short, set())
                 if len(owners) == 1:
-                    only_canon = next(iter(owners))
-                    if not (canon_short_owners.get(alt_short, set()) - {only_canon}):
-                        short_owner_by_name.setdefault(alt_short, only_canon)
+                    short_owner_by_name[short] = next(iter(owners))
+                else:
+                    self.ambiguous.add(short)
+                    short_owner_by_name.pop(short, None)
         self.owner_by_name = owner_by_name
         self.short_owner_by_name = short_owner_by_name
 
     def actual_owner(self, norm_actual: str) -> str | None:
         owner = self.owner_by_name.get(norm_actual)
         if owner is None:
-            if "." in norm_actual:
-                owner = self.short_owner_by_name.get(norm_actual.split(".", 1)[0])
-            else:
-                owner = self.short_owner_by_name.get(norm_actual)
+            short = norm_actual.split(".", 1)[0]
+            if "." not in norm_actual or short in self.owner_by_name:
+                owner = self.short_owner_by_name.get(short)
         return owner
 
 
@@ -422,7 +435,7 @@ class _SnapshotLookupIndex:
             if hit not in seen:
                 seen.add(hit)
                 candidates.append(hit)
-        if "." not in expected_name:
+        if "." not in expected_name and expected_name not in self.alias_idx.ambiguous:
             for hit in self.by_fqdn_short.get(expected_name, ()):
                 if hit not in seen:
                     seen.add(hit)
@@ -474,7 +487,7 @@ class _SwitchSetIndex:
             return False
         if expected_name in self.exact_names:
             return True
-        if "." not in expected_name and expected_name in self.fqdn_short_names:
+        if expected_name in self.fqdn_short_names and expected_name not in self.alias_idx.ambiguous:
             return True
         if self.alias_owners:
             eo = self.alias_idx.owner_by_name.get(expected_name)
@@ -538,7 +551,8 @@ class _ExpectedEndpointsIndex:
             return False
         if actual_name in devs_on_if:
             return True
-        if "." in actual_name and actual_name.split(".", 1)[0] in devs_on_if:
+        if ("." in actual_name and actual_name.split(".", 1)[0] in devs_on_if
+                and actual_name.split(".", 1)[0] not in self.alias_idx.ambiguous):
             return True
         ao = self.alias_idx.actual_owner(actual_name)
         if ao and norm_if in self.ifs_by_owner.get(ao, ()):
@@ -593,20 +607,17 @@ def device_names_match(
         return False
     if actual_name == expected_name:
         return True
-    # LLDP commonly advertises a domain-qualified local hostname while the
-    # planning workbook uses that same host's exact short name.  The inverse
-    # is deliberately not inferred.
-    if "." in actual_name and "." not in expected_name:
-        if actual_name.split(".", 1)[0] == expected_name:
+    idx = _get_alias_index(aliases)
+    if ("." in actual_name and "." in expected_name
+            and actual_name.split(".", 1)[0] == expected_name.split(".", 1)[0]):
+        # A shared first label alone cannot equate distinct DNS names.
+        actual_owner = idx.owner_by_name.get(actual_name)
+        return actual_owner is not None and actual_owner == idx.owner_by_name.get(expected_name)
+    if "." in actual_name and actual_name.split(".", 1)[0] == expected_name:
+        if expected_name not in idx.ambiguous:
             return True
-    if not aliases:
-        return False
-    alias_idx = _get_alias_index(aliases)
-    actual_owner = alias_idx.actual_owner(actual_name)
-    if actual_owner is None:
-        return False
-    expected_owner = alias_idx.owner_by_name.get(expected_name)
-    return actual_owner == expected_owner
+    actual_owner = idx.actual_owner(actual_name)
+    return actual_owner is not None and actual_owner == idx.actual_owner(expected_name)
 
 
 def natural_key(value: str) -> tuple[tuple[int, object], ...]:
@@ -2227,7 +2238,7 @@ def load_host_interfaces_index(
             if not _is_valid_sim_host_source(src) or not host or not iface:
                 warnings.append(f"{path.name}:{lineno} [invalid_row] skipped malformed host row")
                 continue
-        elif src not in HOST_INTERFACES_TRUSTED_SOURCES or not host or not iface:
+        elif not src or not host or not iface:
             warnings.append(f"{path.name}:{lineno} [invalid_row] skipped malformed host row")
             continue
 
@@ -3047,6 +3058,7 @@ def _evaluate_sw_other_without_lldp(
     peer: Endpoint,
     *,
     snapshot_key: str,
+    allow_extra_unknown: bool = False,
     aliases: Mapping[str, frozenset[str]] | None,
     peer_role: str,
     port_mapping_rules: Mapping[str, Mapping[str, str]] | None,
@@ -3158,11 +3170,19 @@ def _evaluate_sw_other_without_lldp(
             and len(host_index.by_mac.get(entry.mac, ())) == 1
         ]
         source = f"{bond_name}, group only"
-    if matches and not ambiguous and not unknown:
+    extra = ""
+    if (allow_extra_unknown and unknown and not ambiguous and confidence == "per_port"
+            and (not bond or len(members) == 1) and len(matches) == 1):
+        hit = matches[0]
+        if (hit.norm_interface == exp_norm_port and hit.mac in macs
+                and len(host_index.by_mac.get(hit.mac, ())) == 1
+                and not host_index.excluded_macs.intersection(macs)):
+            extra = f" FDB={','.join(sorted(set(macs)))} matched={hit.mac};"
+    if matches and not ambiguous and (not unknown or extra):
         matched = matches[0]
         return (
             "CONFIRMED_HOST_MAC",
-            f"{local.device}:{local.interface} has no LLDP neighbor (local FDB on {source}); "
+            f"{local.device}:{local.interface} has no LLDP neighbor (local FDB on {source});{extra} "
             f"Loose match verified via 04-host-interfaces MAC -> {matched.hostname}:{matched.interface}",
             matched.hostname,
             matched.interface,
@@ -3377,6 +3397,7 @@ def analyze_link(
                 if status == "SW_LLDP_PRESENT":
                     fb_status, fb_detail, fb_host, fb_port, evidence_confidence = _evaluate_sw_other_without_lldp(
                         local, peer, snapshot_key=_sk, aliases=aliases, peer_role=peer_role,
+                        allow_extra_unknown=same_name and unnamed_port,
                         port_mapping_rules=port_mapping_rules, host_index=host_index,
                         switch_l2_states=switch_l2_states, arp_mac_map=arp_mac_map,
                         bond_expected_peers=bond_expected_peers,
@@ -5052,7 +5073,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             else:
                 alias_snapshot = initial_alias_snapshot
 
-            base_aliases = dict(alias_snapshot.canonical_to_aliases)
+            base_aliases = project_aliases(alias_snapshot.canonical_to_aliases, dot_canonicals)
             snapshots, display_names, warnings = archive_snapshots(consumed_archive)
             switch_l2_states = _get_cached_l2_states(consumed_archive)
             for diag in alias_snapshot.diagnostics:

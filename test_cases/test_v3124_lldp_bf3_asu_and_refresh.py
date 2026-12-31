@@ -676,6 +676,34 @@ class AnalyzeLldpBf3ShortAliasAndSummaryTests(unittest.TestCase):
         self.assertIn("swp6", miswired)
         self.assertEqual("SW_LLDP_PRESENT", miswired["swp6"]["status"])
 
+    def test_single_member_bond_keeps_exact_fdb_match_with_extra_unknown_mac(self):
+        a = self.analyzer
+        expected_mac = "02:00:00:00:00:11"
+        unknown = "02:00:00:00:00:12"
+        other = "02:00:00:00:00:13"
+        csv_path = self.workdir / "04-host-interfaces.csv"
+        csv_path.write_text("source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+                            f"data,vast01,,eth0,{expected_mac},,,,\n"
+                            f"data,vast02,,eth0,{other},,,,\n")
+        host_index, warnings = a.load_host_interfaces_index(csv_path)
+        self.assertFalse(warnings)
+        link = a.ExpectedLink(a.Endpoint("leaf", "swp1"), a.Endpoint("vast01", "eth0"), 1)
+        def check(macs, *, members=1, port=unknown):
+            state = a.InterfaceState("swp1", "up", "up", "100G", "swp", "vast01", port)
+            l2 = a.SwitchL2State(port_to_bond={"swp1": "bond1"},
+                                 bond_to_slaves={"bond1": ["swp1", "swp2"][:members]},
+                                 fdb_by_ifname={"bond1": [a.FdbRecord(m, "bond1") for m in macs]})
+            return a.analyze_link(link, {"leaf": {"swp1": state}}, {"leaf"}, {},
+                                  host_index=host_index, switch_l2_states={"leaf": l2})
+        result = check([unknown, expected_mac])
+        self.assertEqual("CONFIRMED_HOST_MAC", result.status)
+        self.assertIn(expected_mac, result.detail)
+        self.assertIn(unknown, result.detail)
+        self.assertNotEqual("CONFIRMED_HOST_MAC", check([unknown]).status)
+        self.assertNotEqual("CONFIRMED_HOST_MAC", check([unknown, expected_mac], members=2).status)
+        self.assertEqual("WRONG_HOST_MAC", check([expected_mac, other]).status)
+        self.assertNotEqual("CONFIRMED_HOST_MAC", check([expected_mac, unknown], port="eth9").status)
+
     def test_mac_port_without_registered_evidence_cannot_confirm_a_peer(self) -> None:
         aliases = {"gpu-01": frozenset({"su03-601.cm.example.invalid"})}
         eth_names = {"leaf01", "leaf02"}

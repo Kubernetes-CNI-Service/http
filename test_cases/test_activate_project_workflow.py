@@ -166,6 +166,26 @@ class ActivateProjectWorkflowTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         return Workspace(Path(directory.name).resolve())
 
+    def test_mini_setup_and_load_preview_need_only_management_fields(self):
+        space = self.workspace()
+        project = space.project(FIRST)
+        inventory = project / "02-devices_config.csv"
+        header, device = inventory.read_text().splitlines()
+        row = device.split(",")
+        row[2] = "mini"
+        row[11:] = ["NA"] * (len(row) - 11)
+        inventory.write_text(header + "\n" + ",".join(row) + "\n")
+        before = inventory.read_bytes()
+        setup = space.setup(FIRST, "-y")
+        self.assertEqual(0, setup.returncode, setup.stdout)
+        load = space.load_dry_run(FIRST)
+        self.assertEqual(0, load.returncode, load.stdout)
+        self.assertIn("[mini] eth version=", load.stdout)
+        self.assertIn("count=1 target=management only", load.stdout)
+        self.assertNotIn("safe-value", load.stdout)
+        self.assertFalse((project / "99-output-ztp/mini").exists())
+        self.assertEqual(before, inventory.read_bytes())
+
     def test_setup_p_load_dry_run_setup_q_and_the_reader_sees_q(self):
         space = self.workspace()
         first = space.setup(FIRST, "-y")

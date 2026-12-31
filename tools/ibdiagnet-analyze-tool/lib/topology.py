@@ -547,7 +547,6 @@ _EMPTY_HOST_GUID_REGISTRY = HostGuidRegistry(
 )
 
 
-HOST_INTERFACES_TRUSTED_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 HOST_INTERFACES_SIM_SOURCES = frozenset({"oem_lom_sim"})
 _SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
 
@@ -719,7 +718,7 @@ def load_host_interface_guids(
                 if not _is_valid_sim_host_source(s_cf):
                     diagnostics.append(f"L{lineno}: invalid source {s_raw!r}")
                     continue
-            elif s_cf not in HOST_INTERFACES_TRUSTED_SOURCES:
+            elif not s_cf:
                 diagnostics.append(f"L{lineno}: invalid source {s_raw!r}")
                 continue
         if not g_raw or g_raw.casefold() in {"na", "n/a", "none", "null", "-"}:

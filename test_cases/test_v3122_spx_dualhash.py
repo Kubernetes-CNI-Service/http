@@ -314,6 +314,37 @@ class FabricStudioZeroModAndIntegrationTests(unittest.TestCase):
             self.assertIn("192.0.2.202", leaf_doc["vrf"]["default"]["router"]["bgp"]["neighbor"])
             self.assertIn("192.0.2.201", spine_doc["vrf"]["default"]["router"]["bgp"]["neighbor"])
 
+
+            # Mini and full business output must agree on the selected network's system.
+            spx_hash = spx_integration.pure_sha512_crypt("SpareNetwork#1", "AnotherSalt01234")
+            global_doc["switches"][1]["spx"]["system"] = {
+                "aaa": {"user": {"cumulus": {"hashed-password": spx_hash}}},
+                "ntp": {"server": ["203.0.113.123"]},
+            }
+            for row in expected_devices.values():
+                row["template"] = "mini"
+                row["has_eth1"] = bool(row.get("eth1_ip_cidr"))
+            minis = {name: doc for _, name, doc in
+                     LOAD._mini_documents(PUB, global_doc, expected_devices.values())}
+            def generate():
+                return spx_integration.generate_fabricstudio_candidates(
+                    project_dir=proj, family="spx", yaml_file_policy=policy, global_data=global_doc,
+                    expected_devices=expected_devices, aliases=aliases, target_version="5.19.0",
+                    mini_by_host=minis)
+            candidate = generate()
+            body = yaml.safe_load(candidate["SITE-SPX-LEAF01.yaml"])[0]["set"]
+            self.assertNotIn("mgmt.example.invalid", str(body["system"]))
+            self.assertEqual(spx_hash, body["system"]["aaa"]["user"]["cumulus"]["hashed-password"])
+            self.assertEqual({"203.0.113.123"}, set(body["system"]["ntp"]["server"]))
+            self.assertIn("snippet", body["system"]["config"])
+            self.assertEqual(leaf_doc["router"], body["router"])
+            self.assertEqual(leaf_doc["interface"]["eth1"], body["interface"]["eth1"])
+            in_file.unlink()
+            with self.assertRaises(spx_integration.SpxIntegrationError):
+                generate()
+            in_file.write_bytes(in_bytes)
+            self.assertEqual(candidate, generate())
+
     def test_eth_site_network_compile_and_render_with_y22_2_swap_safety(self):
         pw_hash = spx_integration.pure_sha512_crypt("EthValid#2026!", "SaltBeta87654321")
         global_doc = _sample_global_doc(pw_hash)
@@ -577,6 +608,190 @@ class FabricStudioZeroModAndIntegrationTests(unittest.TestCase):
             self.assertTrue((fake_ztp / "ztp-bootstrap_spx_oob.sh").is_file())
             self.assertIn('TARGET_CL_VER="5.16.4"', (fake_ztp / "ztp-bootstrap_oob.sh").read_text(encoding="utf-8"))
             self.assertIn('TARGET_CL_VER="5.19.0"', (fake_ztp / "ztp-bootstrap_spx_oob.sh").read_text(encoding="utf-8"))
+
+
+class MiniConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = Path(temp.name) / "project"
+        self.external = self.project / "import-configs/eth/20261219_060000/leaf01.yaml"
+        self.external.parent.mkdir(parents=True)
+        self.inventory = self.project / "02-devices_config.csv"
+        self.pw = spx_integration.pure_sha512_crypt("MiniValid#2026!", "GlobalSalt000001")
+        self.global_doc = _sample_global_doc(self.pw)
+        self.header = "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,lo_ip\n"
+        self.inventory.write_text(self.header + "leaf01,eth,mini,192.0.2.11,24,192.0.2.1,02:00:00:00:00:11,NA,NA,NA,NA,NA\n")
+        self.business = {
+            "system": {"hostname": "leaf01", "aaa": {"user": {"cumulus": {"hashed-password": self.pw}}},
+                       "config": {"snippet": {"test": "keep"}}},
+            "interface": {"swp1": {"type": "swp"}},
+            "router": {"bgp": {"autonomous-system": 65001}},
+        }
+
+    def assert_mgmt(self, result):
+        self.assertEqual("leaf01", result["system"]["hostname"])
+        self.assertEqual(self.pw, result["system"]["aaa"]["user"]["cumulus"]["hashed-password"])
+        self.assertIn("192.0.2.123", str(result["system"]["ntp"]))
+        self.assertIn("192.0.2.53", str(result["system"]["dns"]))
+        self.assertNotIn("eth1", result["interface"])
+        ipv4 = result["interface"]["eth0"]["ipv4"]
+        self.assertEqual({"192.0.2.11/24": {}}, ipv4["address"])
+        self.assertEqual({"192.0.2.1": {}}, ipv4["gateway"])
+
+    def test_explicit_builtin_without_business_template(self):
+        for family in ("eth", "eth_spx", "spx"):
+            errors = []
+            self.assertEqual("mini", C2._resolve_device_csv_template("leaf01", family, "mini", None, errors))
+            self.assertFalse(errors)
+            self.assertIsNone(C2._resolve_device_csv_template("leaf01", family, "minii", None, errors))
+            self.assertTrue(errors)
+        text = C2.render(None, {"version": "5.16.4", "system": PUB._global_system(self.global_doc, "eth")},
+                         "leaf01", {"template": "mini", "eth0_ip": "192.0.2.11/24", "eth0_gw": "192.0.2.1"})
+        result = yaml.safe_load(text)[0]["set"]
+        self.assert_mgmt(result)
+        self.assertEqual({"eth0"}, set(result["interface"]))
+        self.assertNotIn("router", result)
+
+    def test_private_batch_and_preview_five_types(self):
+        self.inventory.write_text(self.header + "".join(
+            f"sw{n},{kind},mini,192.0.2.{n},24,192.0.2.1,02:00:00:00:00:{n},NA,NA,NA,NA,NA\n"
+            for n, kind in enumerate(("eth", "eth_spx", "spx", "ib", "nvl"), 11)))
+        def prepare(preview):
+            return LOAD.prepare_mini_configs(self.project, self.global_doc, switch_scope="all", preview=preview)
+        self.assertIsNone(prepare(True))
+        self.assertFalse((self.project / "99-output-ztp").exists())
+        batch = prepare(False)
+        self.assertEqual(self.project / "99-output-ztp/mini", batch.parent)
+        self.assertEqual(0o700, batch.stat().st_mode & 0o777)
+        self.assertEqual(5, len(list(batch.glob("*/*.yaml"))))
+        for n, family in enumerate(("eth", "eth", "spx", "ib", "nvl"), 11):
+            path = batch / family / f"sw{n}.yaml"
+            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+            self.assertEqual(0o700, path.parent.stat().st_mode & 0o777)
+            body = yaml.safe_load(path.read_bytes())[0]["set"]
+            self.assertEqual(f"sw{n}", body["system"]["hostname"])
+            self.assertIn("192.0.2.123", str(body["system"]["ntp"]))
+            self.assertIn("192.0.2.53", str(body["system"]["dns"]))
+            self.assertIn("aaa", body["system"])
+            self.assertNotIn("router", body)
+            ports = body["interface"]
+            self.assertEqual({f"192.0.2.{n}/24": {}}, ports["eth0"]["ipv4"]["address"])
+            if family in {"ib", "nvl"}:
+                self.assertIn("acl-default-loopback", ports["lo"]["acl"])
+                self.assertNotIn("vrf", ports["eth0"])
+                self.assertEqual("enabled", body["system"]["ztp"]["config-save"])
+            else:
+                self.assertEqual({"eth0"}, set(ports))
+                self.assertEqual("mgmt", ports["eth0"]["vrf"])
+
+    def test_legacy_import_selects_eth_only(self):
+        with self.inventory.open("a") as stream:
+            stream.write("spx01,spx,mini,192.0.2.12,24,192.0.2.1,02:00:00:00:00:12,NA,NA,NA,NA,NA\n")
+        self.assert_mgmt(self.imported())
+
+    def test_bad_credentials_not_erased_by_mini(self):
+        self.business["system"]["aaa"]["user"]["cumulus"]["hashed-password"] = (
+            spx_integration.pure_sha512_crypt("Different#2026!", "GlobalSalt000001"))
+        with mock.patch("sys.stdin.isatty", return_value=False), self.assertRaises(LOAD.LoadError):
+            self.imported()
+
+    def test_mini_common_system_plus_own_family_only(self):
+        cfg = self.global_doc
+        spx = cfg["switches"][1]["spx"]
+        spx["system"] = {"ntp": {"server": ["203.0.113.10"]},
+                         "aaa": {"user": {"cumulus": {"hashed-password": "*"}}}}
+        system = LOAD._mini_system(PUB, cfg, "spx")
+        self.assertNotIn("domain", system["dns"])
+        self.assertIn("192.0.2.53", system["dns"]["server"])
+        self.assertEqual({"203.0.113.10"}, set(system["ntp"]["server"]))
+        self.assertEqual("Asia/Shanghai", system["date-time"]["timezone"])
+        self.assertNotIn(self.pw, str(system))
+        self.assertEqual("mgmt.example.invalid", LOAD._mini_system(PUB, cfg, "eth")["dns"]["domain"])
+        cfg["switches"] = [row for row in cfg["switches"] if "eth" not in row]
+        self.assertEqual(system, LOAD._mini_system(PUB, cfg, "spx"))
+
+    def test_global_template_has_opt_in_spx_and_minerva(self):
+        raw = (ROOT / "DAY0-Prepare/template/01-global.yaml").read_text()
+        doc = yaml.safe_load(raw)
+        eth = next(row["eth"] for row in doc["switches"] if "eth" in row)
+        # This public template is also the starting point for a mini-only project.
+        C2._normalize_vrl_config(eth)
+        self.assertNotIn("minerva", doc["common"]["mgmt"])
+        self.assertFalse(any("spx" in s for s in doc["switches"]))
+        pieces = raw.splitlines()
+        def example(prefix):
+            start = pieces.index(prefix)
+            lines = []
+            for line in pieces[start:]:
+                if not line.strip():
+                    break
+                lines.append(line.lstrip().removeprefix("# "))
+            return yaml.safe_load("\n".join(lines))
+        spx = example("# - spx:")[0]["spx"]
+        self.assertEqual("5.19.0", spx["version"])
+        self.assertEqual("built-in", spx["yaml-file"]["source"])
+        self.assertIn("cumulus", spx["system"]["aaa"]["user"])
+        minerva = example("    # minerva:")["minerva"]
+        self.assertEqual({"status": "disabled", "endpoint": "https://198.51.100.10:443",
+                          "cert": "minerva.pem", "key": "minerva.key", "verify_tls": False}, minerva)
+
+    def test_one_network_override_preserves_mini_and_last_release_on_failure(self):
+        global_doc = self.global_doc
+        plan = {"eth": {"source": "external"}}
+        current = self.project / "99-output-ztp/current"
+        current.mkdir(parents=True)
+        marker = current / "leaf01.yaml"
+        marker.write_bytes(b"previous business config")
+        batch = LOAD.prepare_mini_configs(self.project, global_doc, switch_scope="eth", preview=False, policies=plan)
+        private = batch / "eth/leaf01.yaml"
+        before = private.read_bytes()
+        self.assert_mgmt(yaml.safe_load(before)[0]["set"])
+        with self.assertRaises(LOAD.LoadError):
+            LOAD.preview_mini_sources(self.project, global_doc, "eth", plan)
+        self.assertEqual(b"previous business config", marker.read_bytes())
+        self.assertEqual(before, private.read_bytes())
+        self.assertEqual({}, LOAD.preview_mini_sources(self.project, global_doc, "eth", {"eth": {"source": "built-in"}}))
+        self.external.write_text(yaml.safe_dump([{"set": self.business}]))
+        files = LOAD.preview_mini_sources(self.project, global_doc, "eth", plan)
+        self.assertEqual({"leaf01"}, set(files))
+        self.assert_mgmt(files["leaf01"][1][0]["set"])
+        self.assertEqual(self.business["router"], files["leaf01"][1][0]["set"]["router"])
+        self.assertEqual(before, private.read_bytes())
+        self.assertEqual(b"previous business config", marker.read_bytes())
+
+    def imported(self):
+        raw = yaml.safe_dump([{"set": self.business}]).encode()
+        self.external.write_bytes(raw)
+        with LOAD.select_import_config_set(self.project, "", network="eth") as selection:
+            snapshot = LOAD.preflight_import_configs(selection, self.inventory, network="eth", global_data=self.global_doc)
+        self.assertEqual(raw, self.external.read_bytes())
+        return yaml.safe_load(snapshot.files[0][1])[0]["set"]
+
+    def test_external_management_override_only_on_copy(self):
+        for existing in (False, True):
+            if existing:
+                self.business["interface"]["eth0"] = {"ipv4": {"address": {"192.0.2.20/25": {}},
+                                                               "gateway": {"192.0.2.2": {}}}}
+            result = self.imported()
+            self.assert_mgmt(result)
+            self.assertEqual(self.business["router"], result["router"])
+            self.assertEqual({"test": "keep"}, result["system"]["config"]["snippet"])
+            self.assertEqual({"type": "swp"}, result["interface"]["swp1"])
+            self.business = result
+            self.assertEqual(result, self.imported())
+
+    def test_external_identity_and_full_template_remain_strict(self):
+        self.business["interface"]["eth0"] = {"ipv4": {"address": {"192.0.2.11/24": {}},
+                                                       "gateway": {"192.0.2.1": {}}}}
+        self.business["system"]["hostname"] = "other"
+        with self.assertRaisesRegex(LOAD.LoadError, "hostname"):
+            self.imported()
+        self.business["system"]["hostname"] = "leaf01"
+        self.inventory.write_text(self.inventory.read_text().replace(",mini,", ",tan-leaf,"))
+        self.business["interface"].pop("eth0")
+        with self.assertRaisesRegex(LOAD.LoadError, "address differs"):
+            self.imported()
 
 
 if __name__ == "__main__":

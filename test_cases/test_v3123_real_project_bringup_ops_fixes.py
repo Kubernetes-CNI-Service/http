@@ -910,6 +910,9 @@ class InitialSetupWorkerExitSigtermSafetyTests(unittest.TestCase):
             ethernet_password="eth-secret-placeholder",
         )
         args = SimpleNamespace(verbose=False)
+        # This entry normally runs in a child. Restore its module binding here
+        # so the in-process test releases the Event's macOS semaphore handles.
+        self.addCleanup(setattr, init_mod, "_WORKER_STOP", init_mod._WORKER_STOP)
         stop_event = multiprocessing.Event()
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         prev_sigint = signal.getsignal(signal.SIGINT)

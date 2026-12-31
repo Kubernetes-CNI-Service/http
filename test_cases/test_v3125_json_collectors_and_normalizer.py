@@ -1556,8 +1556,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
         lldp_mod = _load_script_module("v3125_analyze_lldp_sim", ROOT / "tools/lldp-analyze-tool/analyze_lldp.py")
         bcm_mod = _load_script_module("v3125_bcm_sync_sim", ROOT / "tools/bcm-device-sync.py")
 
-        # --- Part A: `bcm-device-sync.py` default `VALID_SOURCES` rejects `oem_lom_sim` / `*_sim` unless explicitly enabled ---
-        self.assertEqual(frozenset({"bcm", "manual", "oem", "redfish", "ufm"}), bcm_mod.VALID_SOURCES)
+        # Ordinary sources are open-ended. Simulated sources still require opt-in.
         sim_csv_text = (
             "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
             "bcm,gpu-trusted-01,SN01,eth0,02:00:00:aa:00:01,192.0.2.11,,2026-12-27T00:00:00Z,0x4813890300111111\n"
@@ -1806,6 +1805,34 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
             self.assertEqual(1, wb_ib2["Loose_Matching_Links"].max_row)
         finally:
             wb_ib2.close()
+
+        # R28-04: repeat the same positive FDB and PortGUID fixtures as ordinary
+        # registered sources. Neither workflow may require the simulation flag.
+        for source in ("data", "site-import"):
+            with self.subTest(source=source):
+                registered = sim_csv_text.replace("oem_lom_sim,", source + ",").replace("redfish_sim,", "site,")
+                eth_host_csv.write_text(registered, encoding="utf-8")
+                eth_run = subprocess.run(r_eth_prod1.args, cwd=ROOT, capture_output=True, text=True, timeout=60)
+                self.assertIn(eth_run.returncode, (0, 1), eth_run.stderr)
+                workbook = openpyxl.load_workbook(eth_xlsx, read_only=True)
+                try:
+                    self.assertEqual(2, workbook["Loose_Matching_Links"].max_row)
+                finally:
+                    workbook.close()
+                ib_csv = ib_proj / "04-host-interfaces.csv"
+                ib_csv.write_text(registered, encoding="utf-8")
+                ib_run = subprocess.run(ib_r_prod2.args, cwd=ROOT, capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, ib_run.returncode, ib_run.stderr)
+                workbook = openpyxl.load_workbook(ib_report, read_only=True)
+                try:
+                    self.assertEqual(2, workbook["Loose_Matching_Links"].max_row)
+                finally:
+                    workbook.close()
+                before = ib_topology_provenance.capture_host_interfaces_guid_summary(host_interfaces=ib_csv)
+                self.assertEqual(2, before["guid_count"])
+                ib_csv.write_text(registered.replace("0x4813890300222222", "0x4813890300333333"))
+                after = ib_topology_provenance.capture_host_interfaces_guid_summary(host_interfaces=ib_csv)
+                self.assertNotEqual(before["guid_sha256"], after["guid_sha256"])
 
 
 class V3125IssueTrackerSyncCompatibilityAndAsuTests(unittest.TestCase):
@@ -2497,8 +2524,26 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
         with self.assertRaisesRegex(self.topo_mod.TopologyRefreshError, "PortGUID"):
             self.topo_mod._validate_host_interfaces_precheck(path)
 
+    def test_custom_source_survives_full_bcm_sync_and_topology_precheck(self):
+        bcm = _load_script_module("v3128_bcm_sources", ROOT / "tools/bcm-device-sync.py")
+        path = self.workdir / "04-host-interfaces.csv"
+        header = "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
+        for source in ("bcm", "manual", "oem", "ufm", "redfish", "data", "site-import", "rogue_source"):
+            with self.subTest(source=source):
+                text = header + f" {source.upper()} ,gpu01,S01,eth0,02:00:00:00:01:01,,,,\n"
+                path.write_text(text)
+                self.assertEqual(1, self.topo_mod._validate_host_interfaces_precheck(path)["row_count"])
+                rows = bcm.parse_host_interfaces_csv_text(text)
+                self.assertEqual(source, rows[0].source)
+                if source != "bcm":
+                    kept, _ = bcm.reconcile_host_interfaces(rows, [], full_bcm_snapshot=True,
+                                                            now_iso="2026-12-31T00:00:00Z")
+                    self.assertEqual(rows, kept)
+        with self.assertRaises(bcm.BcmSyncError):
+            bcm.parse_host_interfaces_csv_text(header + " ,gpu01,S01,eth0,02:00:00:00:01:01,,,,\n")
+
     def test_topology_refresh_host_interfaces_strict_precheck_and_allow_sim_forwarding(self) -> None:
-        """Codex R27 §五.2–3: `_validate_host_interfaces_precheck` blocks unauthorized source, bad MAC/GUID & cross-source owner conflicts and duplicate GUIDs with exact line numbers."""
+        """Codex R27 §五.2–3: `_validate_host_interfaces_precheck` blocks empty or unauthorized simulated sources, bad MAC/GUID & cross-source owner conflicts and duplicate GUIDs with exact line numbers."""
         from contextlib import redirect_stderr, redirect_stdout
 
         repo, proj = self._create_mini_project()
@@ -2524,9 +2569,9 @@ class V3125TopologyRefreshParallelAndGuardsTests(unittest.TestCase):
                 3,
             ),
             (
-                "unauthorized_source",
+                "empty_source",
                 "source,hostname,sn,interface,mac,ip,bond_master,timestamp,guid\n"
-                "rogue_source,gpu01,SN01,eth0,02:00:00:00:01:01,,,2026-12-27T00:00:00Z,\n",
+                "  ,gpu01,SN01,eth0,02:00:00:00:01:01,,,2026-12-27T00:00:00Z,\n",
                 2,
             ),
             (

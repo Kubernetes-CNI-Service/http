@@ -616,6 +616,15 @@ def _deep_merge_dict(base: Mapping[str, object], override: Mapping[str, object])
     return merged
 
 
+def _remove_unsupported_docker_state(sys_target, cumulus_version):
+    # Cumulus >= 5.17 removes system.docker.state (BUG-07)
+    ver_nums = tuple(int(x) for x in re.findall(r"\d+", str(cumulus_version or "")))
+    if len(ver_nums) >= 2 and ver_nums[:2] >= (5, 17) and isinstance(sys_target.get("docker"), dict):
+        sys_target["docker"].pop("state", None)
+        if not sys_target["docker"]:
+            sys_target.pop("docker", None)
+
+
 def merge_cumulus_managed_base(
     document: object,
     *,
@@ -694,12 +703,7 @@ def merge_cumulus_managed_base(
             eff_global_sys["config"],  # type: ignore[arg-type]
         )
 
-    # Cumulus >= 5.17 removes system.docker.state (BUG-07)
-    ver_nums = tuple(int(x) for x in re.findall(r"\d+", str(cumulus_version or "")))
-    if len(ver_nums) >= 2 and ver_nums[:2] >= (5, 17) and isinstance(sys_target.get("docker"), dict):
-        sys_target["docker"].pop("state", None)
-        if not sys_target["docker"]:
-            sys_target.pop("docker", None)
+    _remove_unsupported_docker_state(sys_target, cumulus_version)
 
     # CSV eth0 / eth1 authoritative management interfaces
     iface_target = set_block.setdefault("interface", {})
@@ -765,6 +769,7 @@ def generate_fabricstudio_candidates(
     expected_devices: Mapping[str, Mapping[str, object]],
     aliases: Optional[device_identity.DeviceAliasSnapshot] = None,
     target_version: Optional[str] = None,
+    mini_by_host: Optional[Mapping[str, object]] = None,
 ) -> dict[str, bytes]:
     """Run unmodified `spx_config` inside an isolated `TemporaryDirectory` and merge base fields."""
     fam = str(family or "").strip().casefold()
@@ -901,14 +906,24 @@ def generate_fabricstudio_candidates(
 
     rendered_bytes: dict[str, bytes] = {}
     for host, _orig_doc, row in paired_seq:
-        merged_doc = merge_cumulus_managed_base(
-            lo_remapped[host],
-            hostname=host,
-            family=fam,
-            global_data=global_data,
-            csv_row=row,
-            cumulus_version=target_version,
-        )
+        if mini_by_host and host in mini_by_host:
+            from tools.ntpb_eth_merge import merge_device_management
+            # Generator names have already been resolved to the unique CSV identity.
+            candidate = copy.deepcopy(lo_remapped[host])
+            base = candidate[0] if isinstance(candidate, list) else candidate
+            system = base["set"].setdefault("system", {})
+            system["hostname"] = host
+            _remove_unsupported_docker_state(system, target_version)
+            merged_doc = merge_device_management(candidate, mini_by_host[host])
+        else:
+            merged_doc = merge_cumulus_managed_base(
+                lo_remapped[host],
+                hostname=host,
+                family=fam,
+                global_data=global_data,
+                csv_row=row,
+                cumulus_version=target_version,
+            )
         text = yaml.safe_dump(
             merged_doc, sort_keys=False, allow_unicode=True, default_flow_style=False, width=120,
         )

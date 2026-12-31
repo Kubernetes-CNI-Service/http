@@ -95,6 +95,14 @@ common:
     #   key: bcm-admin.key                    # 项目目录下的客户端私钥文件名（默认 bcm-admin.key，严禁提交 Git）
     #   verify_tls: false                     # BCM 自签证书默认免校 CA，可填项目内 CA 证书文件名开启双向校验
 
+    # [v3.1.28] Minerva 只读 REST 示例。按项目替换地址，SSH 采集与此开关独立。
+    # minerva:
+    #   status: disabled                     # disabled | enabled
+    #   endpoint: 'https://198.51.100.10:443'
+    #   cert: minerva.pem                    # 项目内客户端证书
+    #   key: minerva.key                     # 项目内客户端私钥，严禁提交 Git
+    #   verify_tls: false                    # false | true | 项目内 CA 证书文件名
+
     # -------------------------------------------------------------------------
     # 6) [已支持·可选·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
     # -------------------------------------------------------------------------
@@ -138,7 +146,7 @@ common:
 
 switches:
 # =============================================================================
-# 1) 以太网交换机（Cumulus Linux：涵盖 eth / eth_spx / air，未单独声明 spx 段时亦含 spx）
+# 1) 以太网交换机（Cumulus Linux：涵盖 eth / eth_spx / air）
 # =============================================================================
 # [LOAD 规则：修改后必须重跑 11-load.py] 以太网交换机配置段（其中 version 在纯监控态免重跑 11-load）
 - eth:
@@ -227,20 +235,31 @@ switches:
       oob:
       - oobnet: 198.51.100.0/24
         max-prefix-len: 29
-        min-prefix-len: 20
+        min-prefix-len: 24
 
 # =============================================================================
-# 2) [已支持·可选·v3.1.22 P1] 独立计算网以太网交换机（type=spx 与 eth 使用不同 Cumulus 版本时启用）
+# 2) 独立 SPX 计算网。使用 spx 设备时取消本段注释，独立填写目标版本和系统设置。
 # =============================================================================
 # [LOAD 规则：修改后必须重跑 11-load.py] 独立计算网 SPX 交换机配置段（其中 version 在纯监控态免重跑 11-load）
 # - spx:
 #     # [LOAD 规则：ZTP 与 DHCP 均为 disabled 时免重跑 11-load；任一 enabled 时修改须重跑 11-load]（纯监控态免重跑 11-load）
 #     version: 5.19.0
+#     # mini 使用 common.switch.system 与本段 system，管理口和 hostname 来自 CSV。
+#     system:
+#       aaa:
+#         user:
+#           cumulus:
+#             full-name: cumulus,,,
+#             hashed-password: "'*'"          # 部署前替换为 SPX 用户的密码哈希
+#       dns:
+#         vrf: mgmt
+#       ntp:
+#         vrf: mgmt
 #     # [LOAD 规则：修改后必须重跑 11-load.py] SPX 配置来源与网络渲染参数
 #     yaml-file:
-#       source: fabricstudio                  # built-in | fabricstudio | external
+#       source: built-in                      # built-in + mini 仅生成管理配置，可改用 fabricstudio 或 external
 #       # --- (A) 当 source: fabricstudio（SPX Two-tier 计算网子引擎）时的可选参数 ---
-#       input: fabricstudio/spx-two-tier.yaml # SPX 规模规划 .yaml 或可回导 LLD_Import.xlsx（未填默认查找 fabricstudio/spx.yaml）
+#       # input: fabricstudio/spx-two-tier.yaml # SPX 规模规划 .yaml 或可回导 LLD_Import.xlsx（未填默认查找 fabricstudio/spx.yaml）
 #       # planes: [0, 1]                      # 可选：仅建模导出指定 Plane 列表（未填默认导出全部 Plane）
 #       # --- (B) 当 source: external 时的可选参数 ---
 #       # dir: import-configs/spx             # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/spx 下最新 YYYYMMDD_HHMMSS 批次）

@@ -255,6 +255,40 @@ class LldpIdentityDirectTests(unittest.TestCase):
             )
         )
 
+    def test_project_short_name_requires_one_owner_in_both_directions(self):
+        plan = LLDP.project_aliases({}, {"gpu01.r1.site", "leaf01.site"})
+        self.assertTrue(LLDP.device_names_match("gpu01", "gpu01.r1.site", plan))
+        self.assertTrue(LLDP.device_names_match("gpu01.r1.site", "gpu01", plan))
+        self.assertFalse(LLDP.device_names_match("gpu01.r2.site", "gpu01.r1.site", plan))
+        self.assertIsNone(LLDP.matching_snapshot_key({"leaf01.other": {}}, "leaf01.site", plan))
+        self.assertEqual("leaf01", LLDP.matching_snapshot_key({"leaf01": {}}, "leaf01.site", plan))
+        ambiguous = LLDP.project_aliases({}, {"gpu01.r1.site", "gpu01.r2.site"})
+        for domain in ("r1", "r2"):
+            name = f"gpu01.{domain}.site"
+            self.assertFalse(LLDP.device_names_match("gpu01", name, ambiguous))
+            self.assertFalse(LLDP.device_names_match(name, "gpu01", ambiguous))
+            self.assertTrue(LLDP.device_names_match(name, name, ambiguous))
+        explicit = LLDP.project_aliases({"gpu01.r1.site": frozenset({"rack-a"})},
+                                        {"gpu01.r1.site", "gpu01.r2.site"})
+        self.assertTrue(LLDP.device_names_match("rack-a", "gpu01.r1.site", explicit))
+
+    def test_project_alias_accepts_a_qualified_bcm_short_and_planned_short_switch(self):
+        plan = LLDP.project_aliases(
+            {"gpu01.r1.site": frozenset({"node01"}), "leaf01.site": frozenset({"rack-a"})},
+            {"gpu01.r1.site", "leaf01"})
+        self.assertTrue(LLDP.device_names_match("node01.cm.cluster", "gpu01.r1.site", plan))
+        self.assertTrue(LLDP.device_names_match("leaf01.site", "leaf01", plan))
+        self.assertTrue(LLDP.device_names_match("rack-a", "leaf01", plan))
+        self.assertFalse(LLDP.device_names_match("gpu01.r2.site", "gpu01.r1.site", plan))
+
+    def test_short_observed_name_still_requires_the_planned_port(self):
+        link = LLDP.ExpectedLink(LLDP.Endpoint("leaf01.site", "swp1"), LLDP.Endpoint("gpu01.site", "eth0"), 7)
+        plan = LLDP.project_aliases({}, {"leaf01.site", "gpu01.site"})
+        for interface, expected in (("eth0", "CONFIRMED_SW_SIDE"), ("eth1", "SW_LLDP_PRESENT")):
+            state = LLDP.InterfaceState("swp1", "up", "up", "100G", "eth", "gpu01", interface)
+            observed = LLDP.analyze_link(link, {"leaf01": {"swp1": state}}, {"leaf01.site"}, plan)
+            self.assertEqual(expected, observed.status)
+
     def test_alias_schema_fails_closed(self):
         invalid_payloads = (
             [],

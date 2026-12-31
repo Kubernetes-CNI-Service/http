@@ -592,12 +592,176 @@ def _import_member_owner(metadata: os.stat_result) -> tuple[int, ...]:
 _ACTIVE_IMPORT_CREDENTIALS_MAP: Mapping[str, str] | None = None
 
 
+def _mini_system(publisher, global_data, family):
+    """Select the same neutral file and project system as the platform generator."""
+    sections = [entry[family] for entry in global_data.get("switches", [])
+                if isinstance(entry, dict) and family in entry]
+    if len(sections) != 1 or not sections[0].get("version"):
+        raise LoadError(f"mini requires switches.{family}.version")
+    version = str(sections[0]["version"])
+    system = publisher._global_system(global_data, family)
+    if family in {"eth", "spx"}:
+        selected, _ = publisher._effective_cumulus_default(
+            str(ZTP_DIR / "config/cumulus"), version=version)
+        section = "eth"
+    else:
+        selected = ZTP_DIR / "config/nvos/default.yaml"
+        section = family
+    with open(selected, encoding="utf-8") as stream:
+        neutral = publisher._strict_yaml_load(stream)
+    minimum = publisher._default_document_with_global(neutral, system, section=section)
+    return minimum[0]["set"]["system"]
+
+
+def _mini_documents(publisher, global_data, devices):
+    if str(HTTP_ROOT) not in sys.path:
+        sys.path.insert(0, str(HTTP_ROOT))
+    from tools.ntpb_eth_merge import management_document
+    systems = {}
+    for device in devices:
+        if device["template"].strip() != "mini":
+            continue
+        family = device["dev_type"]
+        if family == "eth_spx":
+            family = "eth"
+        if family not in SWITCH_CONFIG_FAMILIES:
+            continue
+        if global_data is None:
+            raise LoadError("mini requires 01-global.yaml")
+        if family not in systems:
+            systems[family] = _mini_system(publisher, global_data, family)
+        name = device["hostname"]
+        yield family, name, management_document(
+            name, device, systems[family], nvos=family in {"ib", "nvl"})
+
+
+def _uses_mini(inventory, switch_scope):
+    if not inventory.is_file():
+        return False
+    with inventory.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.DictReader(stream)
+        return any((row.get("template") or "").strip() == "mini"
+                   and (row.get("type") or "").strip() in SWITCH_SCOPE_TYPES[switch_scope]
+                   for row in rows)
+
+
+def prepare_mini_configs(project, global_data, *, switch_scope, preview, policies=None):
+    """Keep a private recovery copy before reading vendor inputs. Never change current."""
+    publisher = _import_publisher_module()
+    try:
+        devices = publisher.load_csv(str(project / "02-devices_config.csv"), switch_scope=switch_scope)
+        documents = list(_mini_documents(publisher, global_data, devices.values()))
+        if not documents:
+            return None
+        counts = {}
+        for family, name, doc in documents:
+            if not name or Path(name).name != name:
+                raise LoadError("invalid mini hostname")
+            _check_import_management(publisher, doc, name, devices[name.casefold()], family)
+            counts[family] = counts.get(family, 0) + 1
+        for family, count in counts.items():
+            source = ((policies or {}).get(family) or {}).get("source", "built-in")
+            version = next(s[family]["version"] for s in global_data["switches"] if family in s)
+            kind = "management only" if source == "built-in" else "management + business"
+            print(f"[mini] {family} version={version} source={source} count={count} target={kind}")
+        if preview:
+            return None
+        parent = project / "99-output-ztp"
+        owner = project.stat()
+        def private(path):
+            if os.geteuid() == 0:
+                os.chown(path, owner.st_uid, owner.st_gid, follow_symlinks=False)
+        if not parent.exists():
+            parent.mkdir(mode=0o700)
+            private(parent)
+        base = parent / "mini"
+        if parent.is_symlink() or base.is_symlink():
+            raise LoadError("mini output directory cannot be a symlink")
+        base.mkdir(mode=0o700, exist_ok=True)
+        base.chmod(0o700)
+        private(base)
+        batch = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d_%H%M%S-"), dir=base))
+        for family in counts:
+            (batch / family).mkdir(mode=0o700)
+        for family, name, doc in documents:
+            path = batch / family / (name + ".yaml")
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+                yaml.safe_dump(doc, stream, sort_keys=False)
+            private(path)
+        for family in counts:
+            private(batch / family)
+        private(batch)
+        print(f"[mini] 已保存独立管理配置 {batch}")
+        return batch
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise LoadError(f"mini generation failed: {exc}") from exc
+
+
+def _vendor_candidates(project, inventory, global_doc, devices, family, policy, credentials=None):
+    """Read the same approved vendor inputs for preview and publication."""
+    if policy["source"] == "external":
+        selector = str(policy.get("cli_selector") or "")
+        configured = str(policy.get("dir") or "") if not selector else None
+        with select_import_config_set(project, selector, network=family, configured_dir=configured) as selection:
+            snapshot = preflight_import_configs(selection, inventory, network=family,
+                                                global_data=global_doc, credentials_map=credentials)
+            return dict(snapshot.files)
+    if policy["source"] != "fabricstudio":
+        raise LoadError(f"unsupported vendor source for {family}")
+    aliases = device_identity.read_device_aliases(
+        project / device_identity.DEVICE_ALIASES_FILENAME, allow_missing=True,
+        known_canonicals=[d["hostname"] for d in devices.values()], strict_header=True)
+    members = {"eth", "eth_spx"} if family == "eth" else {family}
+    family_devices = {k: v for k, v in devices.items() if v["dev_type"] in members}
+    target = next((it[family].get("version") for it in global_doc["switches"] if family in it), None)
+    if not target:
+        raise LoadError(f"missing switches.{family}.version")
+    spx_mod = _spx_integration()
+    publisher = _import_publisher_module()
+    try:
+        return spx_mod.generate_fabricstudio_candidates(
+            project_dir=project, family=family, yaml_file_policy=policy, global_data=global_doc,
+            expected_devices=family_devices, aliases=aliases, target_version=str(target),
+            mini_by_host={name: doc for _, name, doc in
+                          _mini_documents(publisher, global_doc, family_devices.values())})
+    except spx_mod.SpxIntegrationError as exc:
+        raise LoadError(str(exc)) from exc
+
+
+def preview_mini_sources(project, global_doc, switch_scope, policies, credentials=None):
+    """Return parsed business candidates in the same shape as read-only diff."""
+    inventory = project / "02-devices_config.csv"
+    publisher = _import_publisher_module()
+    devices = publisher.load_csv(str(inventory), switch_scope=switch_scope)
+    families = {"eth" if d["dev_type"] == "eth_spx" else d["dev_type"]
+                for d in devices.values() if d["template"].strip() == "mini"}
+    result = {}
+    for family in sorted(families & set(SWITCH_CONFIG_FAMILIES)):
+        policy = (policies or {}).get(family, {})
+        if policy.get("source", "built-in") == "built-in":
+            continue
+        files = _vendor_candidates(project, inventory, global_doc, devices, family, policy, credentials)
+        for name, data in files.items():
+            text = data.decode("utf-8")
+            result[Path(name).stem.casefold()] = (text, publisher._strict_yaml_load(text))
+    return result
+
+
+def _check_import_management(publisher, document, name, device, family_label):
+    checks = [("eth0", device["eth0_ip_cidr"], device["eth0_gw"])]
+    if device["eth1_mac"]:
+        checks.append(("eth1", device["eth1_ip_cidr"], device["eth1_gw"]))
+    for iface, cidr, gateway in checks:
+        if not publisher._check_iface(document, name, iface, cidr, gateway):
+            raise LoadError(f"imported {family_label} YAML address differs from CSV: {name!r} {iface}")
+
+
 def preflight_import_configs(
     selected: ImportConfigSelection,
     devices_file: Path,
     *,
     network: str = "eth",
-    separate_spx: bool = False,
+    separate_spx: bool = True,
     global_data: Mapping[str, object] | None = None,
     credentials_map: Mapping[str, str] | None = None,
 ) -> ImportedConfigSnapshot:
@@ -682,12 +846,8 @@ def preflight_import_configs(
             except (UnicodeError, yaml.YAMLError) as exc:
                 raise LoadError(f"invalid imported {family_label} YAML {name!r}: {exc}") from exc
             _reject_import_yaml_nulls(document)
-            checks = [("eth0", device["eth0_ip_cidr"], device["eth0_gw"])]
-            if device["eth1_mac"]:
-                checks.append(("eth1", device["eth1_ip_cidr"], device["eth1_gw"]))
-            for iface, cidr, gateway in checks:
-                if not publisher._check_iface(document, name, iface, cidr, gateway):
-                    raise LoadError(f"imported {family_label} YAML address differs from CSV: {name!r} {iface}")
+            if device["template"].strip() != "mini":
+                _check_import_management(publisher, document, name, device, family_label)
             copied.append((name, data))
             parsed_docs.append((name, document))
             identities.append(identity)
@@ -711,14 +871,32 @@ def preflight_import_configs(
             spx_mod = _spx_integration()
             eff_creds = credentials_map if credentials_map is not None else _ACTIVE_IMPORT_CREDENTIALS_MAP
             try:
+                check_global = eff_global_data
+                if any(device["template"].strip() == "mini" for device in expected_devices.values()):
+                    # The password check must use the same network system as the output.
+                    check_global = {"switches": [{net: {"system": publisher._global_system(eff_global_data, net)}}]}
                 spx_mod.verify_external_yaml_credentials(
                     family=net,
-                    global_data=eff_global_data,
+                    global_data=check_global,
                     parsed_documents=parsed_docs,
                     credentials_map=eff_creds,
                 )
             except spx_mod.SpxIntegrationError as exc:
                 raise LoadError(str(exc)) from exc
+        # Keep the digest bound to original bytes, including overwritten addresses.
+        original_files = copied
+        minis = {host + ".yaml": doc for _, host, doc in
+                 _mini_documents(publisher, eff_global_data, expected_devices.values())}
+        if minis:
+            from tools.ntpb_eth_merge import merge_device_management
+            copied = []
+            for (name, data), (_, document) in zip(original_files, parsed_docs):
+                if name in minis:
+                    merged = merge_device_management(document, minis[name])
+                    _check_import_management(publisher, merged, name,
+                                             expected_devices[name[:-5].casefold()], family_label)
+                    data = yaml.safe_dump(merged, sort_keys=False).encode("utf-8")
+                copied.append((name, data))
         # Parsing is an input read boundary, not authority to keep using an
         # earlier list or a detached directory. Qualify the complete original
         # set again after the last parser/checker has returned.
@@ -735,7 +913,7 @@ def preflight_import_configs(
             "root_alias": selected.root_alias_identity,
             "root_identity": selected.root_identity,
             "directory_identity": selected.directory_identity,
-            "members": [(name, hashlib.sha256(data).hexdigest()) for name, data in copied],
+            "members": [(name, hashlib.sha256(data).hexdigest()) for name, data in original_files],
         }
         digest = hashlib.sha256(json.dumps(
             basis, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -752,7 +930,7 @@ def assert_import_source_unchanged(
     devices_file: Path,
     *,
     network: str = "eth",
-    separate_spx: bool = False,
+    separate_spx: bool = True,
 ) -> None:
     """Recheck alias, chosen dir, set inventory and bytes before publication."""
     try:
@@ -11279,10 +11457,7 @@ def generate_configs(
         eth_policy = (yaml_file_policies or {}).get("eth", {"source": "built-in"})
         spx_policy = (yaml_file_policies or {}).get("spx", {"source": "built-in", "presence": "absent"})
         eth_src = str(eth_policy.get("source") or "built-in")
-        spx_separate_src = (
-            "spx" in device_types
-            and (spx_policy.get("presence") != "absent" or str(spx_policy.get("source") or "built-in") != "built-in")
-        )
+        spx_separate_src = "spx" in device_types
         spx_src = str(spx_policy.get("source") or "built-in") if spx_separate_src else eth_src
         needs_builtin_eth = (
             (eth_src == "built-in" and bool(device_types & ({"eth", "eth_spx"} if spx_separate_src else {"eth", "eth_spx", "spx"})))
@@ -11323,17 +11498,10 @@ def generate_configs(
             if not dry_run and (eth_src != "built-in" or (spx_separate_src and spx_src != "built-in")):
                 if selected_project is None:
                     raise LoadError("Fabric Studio / external 配置源要求绑定项目目录")
-                spx_mod = _spx_integration()
                 publisher = _import_publisher_module()
                 eff_csv = derived_path if derived_path is not None else (selected_project / "02-devices_config.csv")
                 loaded_devs = publisher.load_csv(str(eff_csv), switch_scope="eth")
                 global_doc = _load_global_document(selected_project / "01-global.yaml")
-                aliases = device_identity.read_device_aliases(
-                    selected_project / device_identity.DEVICE_ALIASES_FILENAME,
-                    allow_missing=True,
-                    known_canonicals=[d["hostname"] for d in loaded_devs.values()],
-                    strict_header=True,
-                )
                 ts_now = import_output_timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
                 if generated is None:
                     output_root.mkdir(parents=True, exist_ok=True)
@@ -11358,44 +11526,10 @@ def generate_configs(
                     fam_devs = {k: v for k, v in loaded_devs.items() if v.get("dev_type") in fam_types}
                     if not fam_devs:
                         continue
-                    if src_kind == "fabricstudio":
-                        switches_list = global_doc.get("switches", [])
-                        ver_map = {
-                            k: str(v.get("version") or "").strip()
-                            for it in (switches_list if isinstance(switches_list, list) else ())
-                            if isinstance(it, dict) and len(it) == 1
-                            for k, v in it.items() if isinstance(v, dict)
-                        }
-                        target_ver = ver_map.get(fam_name) or ver_map.get("eth")
-                        try:
-                            rendered_map = spx_mod.generate_fabricstudio_candidates(
-                                project_dir=selected_project,
-                                family=fam_name,
-                                yaml_file_policy=fam_pol,
-                                global_data=global_doc,
-                                expected_devices=fam_devs,
-                                aliases=aliases,
-                                target_version=target_ver,
-                            )
-                        except spx_mod.SpxIntegrationError as exc:
-                            raise LoadError(str(exc)) from exc
-                        for fname, fbytes in rendered_map.items():
-                            (generated / fname).write_bytes(fbytes)
-                    elif src_kind == "external":
-                        sel_arg = str(fam_pol.get("cli_selector") or "")
-                        cfg_dir = str(fam_pol.get("dir") or "") if not sel_arg else None
-                        with select_import_config_set(
-                            selected_project, sel_arg, network=fam_name, configured_dir=cfg_dir,
-                        ) as ext_sel:
-                            ext_snap = preflight_import_configs(
-                                ext_sel, eff_csv,
-                                network=fam_name,
-                                separate_spx=spx_separate_src,
-                                global_data=global_doc,
-                                credentials_map=credentials_map,
-                            )
-                            for fname, fbytes in ext_snap.files:
-                                (generated / fname).write_bytes(fbytes)
+                    rendered_map = _vendor_candidates(
+                        selected_project, eff_csv, global_doc, loaded_devs, fam_name, fam_pol, credentials_map)
+                    for fname, fbytes in rendered_map.items():
+                        (generated / fname).write_bytes(fbytes)
 
                 # If AIR full-pair YAML directory also exists, sync non-built-in Production YAMLs (with AIR hostname)
                 air_dir = output_root / f"{generated.name.removesuffix('_with_desc')}_air"
@@ -15775,6 +15909,11 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
     cur_domains = compute_global_yaml_domain_hashes(global_doc)
     settings = load_global(project / "01-global.yaml", global_data=global_doc, switch_scope=switch_scope)
 
+    has_mini = (deployment_scope != "air" and (settings.ztp_enabled or settings.dhcp_enabled)
+                and _uses_mini(project / "02-devices_config.csv", switch_scope))
+    if has_mini:
+        prepare_mini_configs(project, global_doc, switch_scope=switch_scope,
+                             preview=True, policies=settings.yaml_file_policies)
     csv_rows = _dev_csv_mod.read_columns(project / "02-devices_config.csv")
     allowed_switch_types: set[str] = {"eth", "eth_spx", "spx", "air", "ib", "nvl"}
     if deployment_scope == "prod":
@@ -15814,6 +15953,9 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         p2p_file=getattr(args, "p2p_file", None),
         p2p_legacy_columns=bool(getattr(args, "p2p_legacy_columns", False)),
     )
+
+    if has_mini:
+        rendered_map.update(preview_mini_sources(project, global_doc, switch_scope, settings.yaml_file_policies))
 
     try:
         proj_cli_arg = (
@@ -17179,7 +17321,11 @@ def main(
                 raise LoadError(str(exc)) from exc
         _ACTIVE_IMPORT_CREDENTIALS_MAP = credentials_map
 
-        if import_selector is not None and getattr(args, "import_network", None) is None:
+        has_mini = deployment_scope != "air" and _uses_mini(project / "02-devices_config.csv", switch_scope)
+        if has_mini and import_selector is not None:
+            if not project.is_dir() or not _meaningful_entries(project):
+                raise LoadError("--import-configs requires an initialized project")
+        elif import_selector is not None and getattr(args, "import_network", None) is None:
             if not project.is_dir() or not _meaningful_entries(project):
                 raise LoadError("--import-configs requires an initialized project")
             failure_phase = "外部 Cumulus 配置只读前置闸门"
@@ -17320,6 +17466,22 @@ def main(
             **({"receipt_effective": receipt_effective} if receipt_attempt is not None else {}),
             **native_key_policy,
         )
+        if has_mini and not args.skip_generate and (
+                inputs.settings.ztp_enabled or inputs.settings.dhcp_enabled or import_selector is not None):
+            failure_phase = "生成独立 mini 管理配置"
+            mini_global = _load_global_document(inputs.global_file)
+            mini_policies = _spx_integration().resolve_effective_yaml_file_policies(
+                mini_global, cli_import_configs=import_selector, cli_import_network=import_network)
+            prepare_mini_configs(project, mini_global, switch_scope=switch_scope,
+                                 preview=args.dry_run, policies=mini_policies)
+            if args.dry_run:
+                preview_mini_sources(project, mini_global, switch_scope, mini_policies, credentials_map)
+            if import_selector is not None and import_network is None:
+                import_selection = select_import_config_set(project, import_selector)
+                import_snapshot = preflight_import_configs(
+                    import_selection, project / "02-devices_config.csv", global_data=mini_global)
+                if receipt_attempt is not None:
+                    receipt_effective["import_source_timestamp"] = import_snapshot.source_name
         if (host_role == "management-server" and local_services_supported
                 and not args.dry_run
                 and type(runtime_backend_instance) is SystemdRuntimeBackend
@@ -17642,7 +17804,8 @@ def main(
                 })
             raw_yaml_policies = getattr(inputs.settings, "yaml_file_policies", None) or {}
             has_custom_yaml_policy = (
-                getattr(args, "import_network", None) is not None
+                (import_selector is not None and "spx" in inputs.device_types)
+                or getattr(args, "import_network", None) is not None
                 or any(
                     isinstance(p, Mapping) and str(p.get("source") or "built-in") != "built-in"
                     for p in raw_yaml_policies.values()

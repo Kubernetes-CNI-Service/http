@@ -87,7 +87,7 @@ REPOSITORY_ROOT = str(Path(SCRIPT_DIR).parents[3])
 if REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, REPOSITORY_ROOT)
 import tools.device_identity as device_identity
-from tools.ntpb_eth_merge import merge_minimal_system
+from tools.ntpb_eth_merge import management_document, merge_minimal_system
 
 
 def _compress_hostnames(names):
@@ -3394,6 +3394,8 @@ def _resolve_device_csv_template(
             "或 devices_template 中显式指定模板，已禁止按 hostname 自动猜测"
         )
         return None
+    if template == "mini":
+        return template
     resolved_tmpl_file, is_exact = _best_template(template, hostname)
     if not is_exact:
         errors.append(
@@ -3446,7 +3448,7 @@ def _apply_project_device_runtime_fields(
     if errors:
         return
     for hostname, dev in devices_data.items():
-        if dev.get("source_yaml_b64"):
+        if dev.get("source_yaml_b64") or dev.get("template") == "mini":
             continue
         if dev.get("vrl"):
             vrl_render = global_data["vrl_render"]
@@ -3548,6 +3550,11 @@ def _ingest_device_csv_row(
     _populate_device_csv_interfaces(
         row, hostname, dev, mac_map, base_indices=layout.base_indices,
     )
+    if template == "mini":
+        dev["vrl"] = False
+        dev["_mini_family"] = "spx" if row_type == "spx" else "eth"
+        devices_data[hostname] = dev
+        return
     ordinary_groups = []
     if schema_version == 2:
         ordinary_groups = _parse_v2_ordinary_vlan_groups(
@@ -3663,7 +3670,7 @@ def _template_requires_lo_ip(templates_dir, template_hint) -> bool:
     if not templates_dir or not os.path.isdir(templates_dir):
         return False
     cleaned = str(template_hint or "").strip()
-    if not cleaned:
+    if not cleaned or cleaned == "mini":
         return False
     if cleaned.endswith(".yaml.j2"):
         cand_path = os.path.join(templates_dir, cleaned)
@@ -4674,6 +4681,7 @@ def _best_template(template_hint, hostname):
     return best_file, False
 
 
+_SPX_RENDER_MINIMUM = object()
 _ETH_RENDER_MINIMUM = object()  # Process-local; no YAML/JSON string can grant cache authority.
 _LAST_RENDERED_DOCUMENT = (None, None)
 
@@ -4693,6 +4701,22 @@ def render(env, global_vars, device_name, device_vars):
     source_b64 = device_vars.get("source_yaml_b64")
     if source_b64:
         return _decode_source_yaml(source_b64, device_vars.get("source_yaml_sha256"))
+
+    if device_vars.get("template") == "mini":
+        if device_vars.get("_mini_family") == "spx":
+            minimum = global_vars.get(_SPX_RENDER_MINIMUM)
+            if minimum is None:
+                cfg = load_global("spx")
+                if not cfg.get("version"):
+                    raise ValueError("mini requires switches.spx.version")
+                minimum = _eth_minimum_for_render(cfg)
+                global_vars[_SPX_RENDER_MINIMUM] = minimum
+        else:
+            minimum = global_vars.get(_ETH_RENDER_MINIMUM) or _eth_minimum_for_render(global_vars)
+        doc = management_document(device_name, device_vars, minimum[0]["set"]["system"])
+        dumped = _dump_generated_yaml(doc)
+        _LAST_RENDERED_DOCUMENT = (dumped, doc)
+        return dumped
 
     device_vars   = preprocess_device(device_vars)
     template_hint = device_vars.get('template')
@@ -6543,7 +6567,7 @@ def generate_all(
                 redundancy_policy_normalized = False
                 vrr_global_injected = False
                 peerlink_breakout_injected = False
-                if not source_yaml_receipt:
+                if not source_yaml_receipt and device_template != "mini":
                     peerlink_breakout_injected = _inject_peerlink_breakout_parents(
                         rendered_doc, device_vars,
                     )
@@ -8760,45 +8784,8 @@ def _build_system_ib(hostname, global_cfg, *, minimum=None):
 
 def _build_yaml_ib(dev, global_cfg, *, minimum=None):
     """根据设备参数和全局配置构建 YAML 数据结构。"""
-    eth0_cidr = f"{dev['eth0_ip']}/{dev['eth0_pfx']}"
-
-    ifaces = {
-        "eth0": {
-            "ipv4": {
-                "address": {eth0_cidr: {}},
-                "gateway": {dev["eth0_gw"]: {}},
-            },
-            "type": "eth",
-        },
-    }
-    if dev["has_eth1"]:
-        eth1_cidr = f"{dev['eth1_ip']}/{dev['eth1_pfx']}"
-        ifaces["eth1"] = {
-            "ipv4": {
-                "address": {eth1_cidr: {}},
-                "gateway": {dev["eth1_gw"]: {}},
-            },
-            "type": "eth",
-        }
-    ifaces["lo"] = {
-        "acl": {
-            "acl-default-loopback": {
-                "inbound": {"control-plane": {}}
-            },
-            "acl-default-loopback-ipv6": {
-                "inbound": {"control-plane": {}}
-            },
-        },
-        "type": "loopback",
-    }
-
-    doc = {
-        "set": {
-            "interface": ifaces,
-            "system":    _build_system_ib(dev["hostname"], global_cfg, minimum=minimum),
-        }
-    }
-    return [doc]
+    system = _build_system_ib(dev["hostname"], global_cfg, minimum=minimum)
+    return management_document(dev["hostname"], dev, system, nvos=True)
 
 
 def _write_yaml_ib(data, path):

@@ -70,7 +70,6 @@ IB_ARCHIVE_NAME_RE = re.compile(
     r"_(?P<file>ibdiagnet2\.tgz|iblinkinfo\.log)$"
 )
 CL_CS_SHEET_RE = re.compile(r"CL|CS", re.IGNORECASE)
-TRUSTED_HOST_SOURCES = frozenset({"bcm", "manual", "oem", "redfish", "ufm"})
 SIM_HOST_SOURCES = frozenset({"oem_lom_sim"})
 _SIM_HOST_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*_sim$")
 _EMPTY_GUID_WORDS = frozenset({"", "na", "n/a", "none", "null", "-"})
@@ -394,9 +393,9 @@ def _validate_host_interfaces_precheck(
                     raise TopologyRefreshError(
                         f"{host_csv.name} 第 {lineno} 行非法仿真来源 source={src_raw!r}"
                     )
-            elif src_cf not in TRUSTED_HOST_SOURCES:
+            elif not src_cf:
                 raise TopologyRefreshError(
-                    f"{host_csv.name} 第 {lineno} 行未授权 source={src_raw!r}（仅允许 {sorted(TRUSTED_HOST_SOURCES)}）"
+                    f"{host_csv.name} 第 {lineno} 行source 不能为空"
                 )
 
             dev_key = _resolve_host_dev_key(host_raw)
