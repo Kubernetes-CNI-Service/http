@@ -157,7 +157,7 @@ class WorkerBusyAndCredentialsState:
 
 
 def resolve_platform_password_slot(device_type: str) -> str:
-    """Map switch `type` (`eth`, `eth_spx`, `spx`, `ib`, `nvl`) to canonical password slot (`eth|ib|nvl`)."""
+    """Map switch `type` to a canonical password slot (`eth|spx|ib|nvl`), keeping eth_spx on eth."""
     cleaned = str(device_type or "").strip().casefold()
     slot = PLATFORM_SLOT_MAP.get(cleaned)
     if slot is None:
@@ -260,7 +260,7 @@ def validate_password_batch(
     body_bytes_len: int = 0,
     ipc_bytes_len: int = 0,
 ) -> dict[str, str | None]:
-    """Atomically validate `(eth, ib, nvl)` password inputs (`<= 256 B` UTF-8, request/IPC `<= 16 KiB`)."""
+    """Atomically validate `(eth, spx, ib, nvl)` password inputs (`<= 256 B` UTF-8, request/IPC `<= 16 KiB`)."""
     if body_bytes_len > MAX_CONTROL_POST_BODY_BYTES:
         raise ScheduleValidationError(
             f"POST body length {body_bytes_len} exceeds {MAX_CONTROL_POST_BODY_BYTES} bytes",

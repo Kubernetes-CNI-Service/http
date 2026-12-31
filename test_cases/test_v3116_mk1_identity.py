@@ -89,6 +89,10 @@ class ScopedIdentityTests(unittest.TestCase):
             "eth": "eth",
             "eth_spx": "eth",
             "spx": "eth",
+            "spx_leaf": "eth",
+            "spx_spine": "eth",
+            "server_bcm": "eth",
+            "server_minerva": "eth",
             "air": "eth",
             "eth_jump": "eth",
             "ib": "ib",
@@ -98,6 +102,11 @@ class ScopedIdentityTests(unittest.TestCase):
             "server_mgmt": "server",
         }
         self.assertEqual(expected_map, dict(DI.DEVICE_TYPE_TO_NETWORK))
+        # The Cumulus identity namespace is distinct from the monitoring domain.
+        for role in ("spx", "spx_leaf", "spx_spine", "server_minerva"):
+            self.assertEqual("spx", DI.monitoring_network(role))
+        for role in ("eth", "eth_spx", "server_bcm"):
+            self.assertEqual("eth", DI.monitoring_network(role))
         with self.assertRaises(TypeError):
             DI.DEVICE_TYPE_TO_NETWORK["custom"] = "eth"  # type: ignore[index]
 

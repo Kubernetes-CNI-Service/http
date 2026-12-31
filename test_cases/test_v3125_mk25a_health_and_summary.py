@@ -1145,7 +1145,11 @@ class AutoScheduleContractAndLoadExemptionTests(unittest.TestCase):
             asc.validate_category_interval("config", 25)
 
         self.assertEqual("eth", asc.resolve_platform_password_slot("eth_spx"))
-        self.assertEqual("eth", asc.resolve_platform_password_slot("spx"))
+        self.assertEqual("eth", asc.resolve_platform_password_slot("eth"))
+        for role in ("spx", "spx_leaf", "spx_spine"):
+            self.assertEqual("spx", asc.resolve_platform_password_slot(role))
+        self.assertEqual({"eth": "one", "spx": "two", "ib": None, "nvl": None}, asc.validate_password_batch(
+            {"eth": "one", "spx": "two"}, body_bytes_len=40, ipc_bytes_len=40))
         self.assertEqual("ib", asc.resolve_platform_password_slot("ib"))
         self.assertEqual("nvl", asc.resolve_platform_password_slot("nvl"))
 
@@ -1159,7 +1163,7 @@ class AutoScheduleContractAndLoadExemptionTests(unittest.TestCase):
             ipc_bytes_len=16_384,
         )
         self.assertEqual(
-            {"eth": exact_256_ascii, "ib": exact_256_utf8, "nvl": "placeholder"},
+            {"eth": exact_256_ascii, "spx": None, "ib": exact_256_utf8, "nvl": "placeholder"},
             valid_batch,
         )
 
