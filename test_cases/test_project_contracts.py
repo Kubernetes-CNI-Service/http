@@ -4411,7 +4411,7 @@ class TemplateContractTests(unittest.TestCase):
             script,
         )
         self.assertIn(
-            "elif self.info_archive or self.link_archive or self.ufm_collected:",
+            "elif self.info_archive or self.link_archive or self.ufm_collected or self.server_hosts:",
             script,
         )
 
@@ -4420,14 +4420,24 @@ class TemplateContractTests(unittest.TestCase):
         source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
         _, section, dispatch = source.partition("        if self.eth_archive:\n")
         self.assertTrue(section, "the Ethernet dispatch must start from this run's archive")
-        ib_nv = "        elif self.info_archive or self.link_archive or self.ufm_collected:\n"
-        eth_branch, section, page_branch = dispatch.partition(ib_nv)
-        self.assertTrue(section, "IB/NV/UFM use the page fallback, not the Ethernet analyzer")
+        page_fallback = "        elif self.info_archive or self.link_archive or self.ufm_collected or self.server_hosts:\n"
+        eth_branch, section, page_branch = dispatch.partition(page_fallback)
+        self.assertTrue(section, "IB/NV/UFM and server-only batches require a page refresh without an Ethernet archive")
         self.assertEqual(3, source.count('"--no-p2p-convert"'))
         self.assertIn("if self.cron_collect_only:", eth_branch)
-        self.assertIn('"ETH-CLOSED-LOOP"', eth_branch)
-        self.assertIn('"--no-p2p-convert"', eth_branch)
-        self.assertIn('post_args.extend(["--worker-context-fd", "0"])', eth_branch)
+        self.assertIn('network_label = "SPX" if self.area == "spx" else "ETH"', eth_branch)
+        sudo_branch, section, worker_branch = eth_branch.partition("elif not post_collect.is_file():")
+        self.assertTrue(section)
+        self.assertIn(
+            'self.run_root_step( f"{network_label}-CLOSED-LOOP", post_collect, "--archive", '
+            'self.eth_archive, post_env_flag, env_scope, "--no-p2p-convert", '
+            '*(["--network", "spx"] if self.area == "spx" else []), )',
+            " ".join(sudo_branch.split()),
+        )
+        self.assertNotIn('"--no-p2p-convert"', worker_branch)
+        self.assertIn('if self.area == "spx": post_args.extend(["--network", "spx"])',
+                      " ".join(worker_branch.split()))
+        self.assertIn('post_args.extend(["--worker-context-fd", "0"])', worker_branch)
         self.assertIn("if self.cron_collect_only:", page_branch)
         self.assertIn('self.run_root_step("MONITOR-HTML", html_generator, html_flag, env_scope, "--no-p2p-convert")', page_branch)
 
@@ -6423,7 +6433,8 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertIn('aria-label="用户手册章节"', text)
         self.assertIn('aria-label="本页目录"', text)
         self.assertNotRegex(text, r'<(?:script|link)[^>]+(?:src|href)=["\']https?://')
-        self.assertIn('data-manual-version="v3.1.27"', text)
+        self.assertIn('data-manual-version="v3.1.28"', text)
+        self.assertIn('data-version-nav="v3.1.28"', text)
         self.assertIn("Native/systemd", text)
         self.assertIn("host-tools/deploy.sh", text)
 
@@ -6474,7 +6485,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
 
     def test_user_manual_starts_each_version_with_release_notes(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        self.assertIn("HTTP-ZTP v3.1.27 部署与运维手册", text)
+        self.assertIn("HTTP-ZTP v3.1.28 部署与运维手册", text)
         self.assertIn("1. 部署模式总览与双闭环", text)
 
     def test_user_manual_names_each_supported_scenario_and_its_boundary(self):

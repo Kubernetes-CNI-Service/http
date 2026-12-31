@@ -19,7 +19,7 @@ Expected values come from the requirement texts, never from the scripts under te
 - v3.1.2 guide WP-13 (the test table), with the decisions of guide section 3 (owner 2026-11-07 「同意你在v3.1.2里的默认
   建议」, http dev 转述): O9 (the group handed over is the operator's passwd primary group), O11 ② and ⑤ (root's
   new project files are fchown'd to the operator; infra-setup hands its log to the owner of the directory it sits
-  in), O12 ① (root logs in with -i <operator home>/.ssh/id_ed25519), O14 (load pre-creates the three cron.lock
+  in), O12 ① (root logs in with -i <operator home>/.ssh/id_ed25519), O14 (load pre-creates the four cron.lock
   for the operator); agentOP report 4.4 (root-private project state, never handed over).
 - Load's permission repair (owner 2026-10-27: load checks and repairs the project's permissions at its start,
   问题文档 I-006 :331, :407; design §4.4; guide WP-6 with O8, O9, O10 ①): what root left in U's project and U's
@@ -87,7 +87,7 @@ UNLOAD = load_script("load_operator_workflow_unload", ROOT / "DAY0-Prepare/13-un
 UNSETUP = load_script("load_operator_workflow_unsetup", ROOT / "DAY0-Prepare/02-unsetup.py")
 # rsync(1) --itemize-changes: the update type, the file type, the attribute columns, a space, the name.
 ITEMIZED = re.compile(r"^[<>ch.*][fdLDS]\S* (.+)$")
-AREAS = ("ethernet", "infiniband", "nvlink")
+AREAS = ("ethernet", "spectrumX", "infiniband", "nvlink")
 SUDO_NAMES = ("SUDO_USER", "SUDO_UID", "SUDO_GID", OI.ROOT_PARENT_MARKER, "HTTP_ZTP_RUNTIME_BACKEND")
 WATCH = ("auto.env", "auto-watch.state", "auto-terminal.json")
 # agentOP report 4.4 #5 (http dev adopted it as the root-private list): the template's only root-private entry.
@@ -262,7 +262,7 @@ class _OperatorFlow(M3.SystemdLoadMainFixture):
         # (``repaired``), goes to U and U's passwd group (O11 ②, O9; 问题文档 :331); nothing else that existed
         # before, no link and no root-private state is touched (agentOP 4.4).
         names = L57.entries_by_inode(flow.project)
-        for area in AREAS:   # O14: load pre-creates the three collection locks for the operator
+        for area in AREAS:   # O14: load pre-creates the four collection locks for the operator
             self.assertTrue(os.path.lexists(flow.root / area / "monitor/cron.lock"), area)
         locks = {(flow.root / area / "monitor/cron.lock").lstat().st_ino: area for area in AREAS}
         operator = (flow.u.pw_uid, flow.u.pw_gid)

@@ -131,7 +131,7 @@ class ZtpRestoreDeclaredHeaderTests(unittest.TestCase):
         sorter = function(self.page, "sortZtpStatus")
         self.assertIn("if (!header || !header.classList.contains('ztp-sortable')) return;", sorter)
         restore = function(self.page, "restoreSortState")
-        for prefix in ("spx", "ibl", "nvl"):
+        for prefix in ("spx", "spx_link", "ibl", "nvl"):
             self.assertIn(prefix + ".restoreSort(state." + prefix + ");", restore)
 
     def test_real_report_writer_reader_and_generated_column16_share_literal_devices(self):
@@ -194,8 +194,8 @@ class ZtpRestoreColumn16GuideTests(unittest.TestCase):
 
     def test_restore_function_is_exactly_the_declared_header_admission(self):
         # 独审 S1：只看 if 条件或 header 行之后的文字，挡不住在分支里换一种写法把上界加回来
-        # （如 `if (ztp.column > 15) return;`，还会顺带跳过三张链路表的恢复）。整段逐字比较；
-        # 期望取自 TEST 9c9327d 的源码块（去掉 `&& ztp.column <= 15`）与指导 :182。
+        # （如 `if (ztp.column > 15) return;`，还会顺带跳过四张链路表的恢复）。整段逐字比较；
+        # 期望取自 TEST 9c9327d 的源码块（去掉 `&& ztp.column <= 15`）与指导 :182。v3.1.28 新增独立 SPX 链路排序。
         expected = (
             "function restoreSortState() {\n"
             "  const state = readSortState();\n"
@@ -209,6 +209,7 @@ class ZtpRestoreColumn16GuideTests(unittest.TestCase):
             "      sortZtpStatus(ztp.column, ztp.kind, ztp.direction, false);\n"
             "  }\n"
             "  spx.restoreSort(state.spx);\n"
+            "  spx_link.restoreSort(state.spx_link);\n"
             "  ibl.restoreSort(state.ibl);\n"
             "  nvl.restoreSort(state.nvl);\n"
             "}"
@@ -217,10 +218,10 @@ class ZtpRestoreColumn16GuideTests(unittest.TestCase):
         self.assertEqual(1, len(re.findall(r"^function restoreSortState\(", self.page, re.M)))
 
     def test_link_tables_restore_through_their_own_contexts(self):
-        # spx/ibl/nvl 三张表在 ZTP 之后各自恢复：上面逐字比较钉住三条调用且其前没有 return；
-        # 这里钉住三个上下文在 restoreSortState 之前于顶层建立、并对外给出 restoreSort。
+        # spx/spx_link/ibl/nvl 四张表在 ZTP 之后各自恢复：上面逐字比较钉住四条调用且其前没有 return；
+        # 这里钉住四个上下文在 restoreSortState 之前于顶层建立、并对外给出 restoreSort。
         restore_at = self.page.index("\nfunction restoreSortState() {\n")
-        for prefix in ("spx", "ibl", "nvl"):
+        for prefix in ("spx", "spx_link", "ibl", "nvl"):
             with self.subTest(table=prefix):
                 declaration = "\nconst " + prefix + " = makeCtx('" + prefix + "');\n"
                 self.assertEqual(1, self.page.count(declaration))

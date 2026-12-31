@@ -83,7 +83,9 @@ PINS = {
     # the bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
     # v3.1.27 R27-08/11/12/19: live progress, project paths, bounded diagnostics and operator key selection.
     # Both bounded helper files and production trust pins are unchanged.
-    SOURCE: "b2c1f3c7974c35259783dccdced9de55b893b43bfb685c05ad20e4cfa2ba847e",
+    # v3.1.28 R28-06: reviewed independent SPX credentials, role projection, and server exclusions
+    # against v3.1.27 (b2c1f3c7). The bounded loader, private FDs and both trusted helpers are unchanged.
+    SOURCE: "69612b534d2a3a00e4d90fccde774d7258722c369d02404f32979a403df919c7",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",

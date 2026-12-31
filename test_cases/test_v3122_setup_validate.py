@@ -298,7 +298,7 @@ class Req19ProjectFilesLifecycleWorkflowTests(unittest.TestCase):
         )
 
     def test_setup_creates_project_files_links_and_import_configs_and_unsetup_cleans_all(self) -> None:
-        # In Batch 2+ (WT-22-2D), nvlink/bringup/nmx-setup/nmx-setup.py is tracked, so all 15 dirs exist!
+        # In Batch 2+ (WT-22-2D), nvlink/bringup/nmx-setup/nmx-setup.py is tracked, so all 16 dirs exist!
         self.assertTrue((self.http / "nvlink/bringup/nmx-setup/nmx-setup.py").is_file())
 
         res_a = self._run("DAY0-Prepare/01-a-setup.py", "--host-role=workstation", "--no-upgrade", "-y", "-p", "site-alpha")
@@ -308,9 +308,10 @@ class Req19ProjectFilesLifecycleWorkflowTests(unittest.TestCase):
         for fam in ("eth", "spx", "ib", "nvl"):
             self.assertTrue((self.proj_a / "import-configs" / fam).is_dir(), fam)
 
-        # REQ19: all 15 existing non-symlink dirs in PROJECT_FILES_LINK_DIRS (including nvlink/bringup/nmx-setup)
+        # REQ19: all 16 existing non-symlink dirs in PROJECT_FILES_LINK_DIRS (including nvlink/bringup/nmx-setup)
         # automatically receive relative project-files!
-        self.assertEqual(15, len(project_contract.PROJECT_FILES_LINK_DIRS))
+        self.assertEqual(16, len(project_contract.PROJECT_FILES_LINK_DIRS))
+        self.assertIn("spectrumX/monitor", project_contract.PROJECT_FILES_LINK_DIRS)
         self.assertTrue({"nvlink/bringup/initial-setup", "nvlink/bringup/upgrade"}.issubset(
             project_contract.PROJECT_FILES_LINK_DIRS))
         manifest_lines = set((self.http / "ztp/.setup_manifest").read_text(encoding="utf-8").splitlines()[1:])
@@ -791,7 +792,7 @@ class Req12SetupValidateAndBug12Tests(unittest.TestCase):
             for col_name, col_val in (
                 ("hostname", host),
                 ("type", dtype),
-                ("template", "oob-leaf"),
+                ("template", "mini" if dtype == "spx" else "oob-leaf"),
                 ("eth0_ip", ip),
                 ("eth0_gw", gw),
                 ("eth0_mac", mac),

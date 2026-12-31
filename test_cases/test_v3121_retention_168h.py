@@ -896,10 +896,9 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
                 (root / area / "monitor" / name).symlink_to(f"../../ethernet/monitor/{name}")
 
         # Optional blocking wrapper around real analyze_lldp.py to test R4 / FB9-J8 Round 1 blocking!
-        real_analyzer = root / "tools/lldp-analyze-tool/analyze_lldp.py"
-        shutil.move(str(real_analyzer), str(root / "tools/lldp-analyze-tool/real_analyze_lldp.py"))
+        # The page imports analyze_lldp to read report provenance. Only the CLI is blocked and recorded.
         _write_exec(
-            real_analyzer,
+            root / "tools/lldp-analyze-tool/record_analyzer.py",
             f"#!{sys.executable}\n"
             "# Delegate wrapper: Path(__file__).with_name(\"build_report.py\"), --project-dir, --payload-json, --collected-epoch, --location-json, read_device_aliases\n"
             "import json, os, subprocess, sys, time\n"
@@ -920,13 +919,13 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             "        time.sleep(0.05)\n"
             "if os.environ.get('ANALYZER_FORCE_RC2') == '1':\n"
             "    sys.exit(2)\n"
-            "real = Path(__file__).with_name('real_analyze_lldp.py')\n"
+            "real = Path(__file__).with_name('analyze_lldp.py')\n"
             "rc = subprocess.call([sys.executable, '-B', str(real), *sys.argv[1:]])\n"
             "if log_file:\n"
             "    open(log_file, 'a', encoding='utf-8').write(json.dumps({'event': 'exit', 'archive': os.path.basename(arch), 'ts': time.time_ns(), 'rc': rc}) + '\\n')\n"
             "sys.exit(rc)\n",
         )
-        (root / "ethernet/monitor/analyze-tool").symlink_to("../../tools/lldp-analyze-tool/analyze_lldp.py")
+        (root / "ethernet/monitor/analyze-tool").symlink_to("../../tools/lldp-analyze-tool/record_analyzer.py")
 
         # Count switch-status.py invocations by wrapping real switch-status.py!
         real_sw = root / "monitor/issue-tracker/switch-status.py"

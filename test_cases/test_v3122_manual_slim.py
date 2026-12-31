@@ -130,6 +130,12 @@ REQUIRED_OPERATOR_CLIS = (
     "nvlink/bringup/nmx-setup/nmx-setup.py",
     "ethernet/monitor/cron.sh",
     "ethernet/monitor/helper-host-info-collect.py",
+    "ethernet/monitor/bcm-info.sh",
+    "spectrumX/monitor/cron.sh",
+    "spectrumX/monitor/sw-info.sh",
+    "spectrumX/monitor/sw-link.sh",
+    "spectrumX/monitor/minerva-info.sh",
+    "spectrumX/monitor/post-collect.py",
     "monitor/collector-cron.py",
     "monitor/generate-monitor-html.py",
     "monitor/issue-tracker/switch-status.py",
@@ -238,13 +244,16 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
         self.assertIn("**/project-files", runtime_patterns)
 
     def test_all_active_operator_clis_and_real_cli_args_are_documented(self) -> None:
-        self.assertEqual(54, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(60, len(REQUIRED_OPERATOR_CLIS))
         self.assertEqual(set(REQUIRED_OPERATOR_CLIS), set(self.cards))
         self.assertIn('href="docs/scripts/README.md"', self.manual_text)
         for cli_path in REQUIRED_OPERATOR_CLIS:
             expected_doc = _script_to_doc_relpath(cli_path)
             with self.subTest(cli=cli_path):
                 self.assertIn(cli_path, self.cards, f"missing operator CLI card: {cli_path}")
+                if cli_path.startswith("spectrumX/") or cli_path == "ethernet/monitor/bcm-info.sh":
+                    for field in ("作用", "是否直接运行", "运行环境", "使用场景", "主要参数"):
+                        self.assertRegex(self.cards[cli_path], f"<dt>{field}：</dt><dd>[^<]+</dd>")
                 self.assertIn(
                     f'href="{expected_doc}"',
                     self.cards[cli_path],
@@ -268,6 +277,14 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             "tools/http-doctor.py": ("-p", "--project", "--json"),
             "tools/bcm-device-sync.py": ("-p", "--project", "--project-dir", "--from-file", "--json"),
             "nvlink/bringup/nmx-setup/nmx-setup.py": ("--project-dir", "-p", "--project", "--devices", "--plan", "--apply"),
+            "ethernet/monitor/bcm-info.sh": ("--pair",),
+            "spectrumX/monitor/cron.sh": ("--category all|device|link", "--device-type", "--devices"),
+            "spectrumX/monitor/sw-info.sh": ("--category all|device", "--json-fast"),
+            "spectrumX/monitor/sw-link.sh": ("--category all|link", "--json-fast"),
+            "spectrumX/monitor/minerva-info.sh": ("--help",),
+            "spectrumX/monitor/post-collect.py": (
+                "--network spx", "--archive", "--scope prod", "--project-dir", "--topology-only",
+            ),
             "monitor/collector-cron.py": ("--scope", "--device-type", "--devices"),
             "tools/tar-for-download.py": ("-p", "--project", "--stop-services", "-o", "--output", "--overwrite"),
             "DAY0-Prepare/01-a-setup.py": ("--validate", "-p", "--project", "--allow-validation-warnings", "--json"),
@@ -292,6 +309,7 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
                 with self.subTest(script=rel, forbidden=forbidden):
                     self.assertNotIn(forbidden, params)
 
+        self.assertNotIn("--pair", card_params("spectrumX/monitor/minerva-info.sh"))
         self.assertNotIn("--type", card_params("DAY0-Prepare/11-load.py"))
         self.assertNotIn("--type", card_params("host-tools/deploy.sh"))
         self.assertNotIn("--force", card_params("host-tools/deploy.sh"))
@@ -309,7 +327,13 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
 
         plain = html.unescape(self.manual_text)
         required_v3123_topics = (
-            "v3.1.27",
+            "v3.1.28",
+            "#eth_spx",
+            "#spx-link",
+            "#spx-val",
+            "Unconfirmed",
+            "server_bcm",
+            "server_minerva",
             "Current Filter",
             "Transceiver Temp",
             "PN",
@@ -740,7 +764,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "docs/scripts/README.md",
             *(_script_to_doc_relpath(cli) for cli in REQUIRED_OPERATOR_CLIS),
         ])
-        self.assertEqual(55, len(expected_docs))
+        self.assertEqual(61, len(expected_docs))
         self.assertEqual(
             expected_docs,
             [p.relative_to(ROOT).as_posix() for p in md_files],
@@ -764,7 +788,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "test_cases/REAL_ENVIRONMENT.md",
             *expected_docs,
         ])
-        self.assertEqual(64, len(expected_all_md))
+        self.assertEqual(70, len(expected_all_md))
         self.assertEqual(expected_all_md, all_repo_md)
         self.assertFalse((ROOT / "examples").exists())
 

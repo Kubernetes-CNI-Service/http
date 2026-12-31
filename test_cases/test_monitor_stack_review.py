@@ -5138,7 +5138,7 @@ print('{{"factory_records_active":true,"valid":true}}')
             with self.switch_worker.CollectionGate(
                 project, "prod",
                 collection_keys=(
-                    "prod-ethernet", "prod-infiniband", "prod-nvlink",
+                    "prod-ethernet", "prod-spx", "prod-infiniband", "prod-nvlink",
                 ),
                 status_dir=status_dir, clock=lambda: 1_000.0,
                 lane="collection",
@@ -8426,7 +8426,12 @@ class CronSingleEnvironmentSelectionTests(unittest.TestCase):
             ("ethernet", self.AIR_ONLY, "ethernet", "prod"),
             ("eth", self.AIR_ONLY, "eth", "prod"),
             ("eth_spx", self.AIR_ONLY, "eth_spx", "prod"),
+            # An explicit SPX type must reach the network/type validator unchanged.
+            # Falling back to AIR here would target unrelated devices.
             ("spx", self.AIR_ONLY, "spx", "prod"),
+            ("spx_leaf", self.AIR_ONLY, "spx_leaf", "prod"),
+            ("spx_spine", self.AIR_ONLY, "spx_spine", "prod"),
+            ("server_minerva", self.AIR_ONLY, "server_minerva", "prod"),
         ):
             with self.subTest(type_filter=type_filter):
                 result, output, calls = self.run_detect(inventory, type_filter)

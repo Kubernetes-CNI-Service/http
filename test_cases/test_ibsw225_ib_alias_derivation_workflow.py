@@ -27,15 +27,20 @@ OLD_WORKSPACE = {
 }
 NETWORK_CSV = (
     ("ethernet/eth.csv", "eth.csv"),
+    ("spectrumX/spx.csv", "spx.csv"),
     # R-016 §10.2 decision E (owner 2026-11-04「按照默认处理」; v3.1.1 WP-12, O4 左列): the project's ib.csv.
     ("infiniband/ib.csv", "ib.csv"),
     ("nvlink/nvsw.csv", "nvsw.csv"),
 )
 INVENTORY_LINKS = (
     ("ethernet/monitor/eth.csv", "eth.csv"),
+    ("spectrumX/monitor/spx.csv", "spx.csv"),
     ("infiniband/monitor/ib.csv", "ib.csv"),
     ("nvlink/monitor/nvsw.csv", "nvsw.csv"),
     (CSV_NAME, "ib.csv"),
+    # R28-05/08 server inventories are independent of the four switch inventories.
+    ("ethernet/monitor/bcm.csv", "bcm.csv"),
+    ("spectrumX/monitor/minerva.csv", "minerva.csv"),
 )
 # R-016 §2 (O4 左列): project links name DAY0-Prepare/activate-project; aliases keep their text.
 GLOBAL_TARGET = "../../../DAY0-Prepare/activate-project/01-global.yaml"
@@ -83,9 +88,16 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
             global_bytes = b"schema_version: 2\nproject: synthetic-alias-only\n"
             csv_bytes = b"hostname,type\nsynthetic-ib,ib\n"
             (project / "01-global.yaml").write_bytes(global_bytes)
-            master = csv_bytes + b"synthetic-eth,eth\nsynthetic-nvl,nvl\n"
-            classified = {"ib.csv": csv_bytes, "eth.csv": b"hostname,type\nsynthetic-eth,eth\n",
-                          "nvsw.csv": b"hostname,type\nsynthetic-nvl,nvl\n"}
+            master = (csv_bytes + b"synthetic-eth,eth\nsynthetic-nvl,nvl\nsynthetic-spx,spx_leaf\n"
+                      b"synthetic-bcm,server_bcm\nsynthetic-minerva,server_minerva\n")
+            classified = {
+                "ib.csv": csv_bytes,
+                "eth.csv": b"hostname,type\nsynthetic-eth,eth\n",
+                "nvsw.csv": b"hostname,type\nsynthetic-nvl,nvl\n",
+                "spx.csv": b"hostname,type\nsynthetic-spx,spx_leaf\n",
+                "bcm.csv": b"hostname,type\nsynthetic-bcm,server_bcm\n",
+                "minerva.csv": b"hostname,type\nsynthetic-minerva,server_minerva\n",
+            }
             (project / "02-devices_config.csv").write_bytes(master)
             # R27-11: the classified project inventory is a regular file.
             for inventory, content in classified.items():
@@ -136,8 +148,11 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
                 entrypoint._resolve_active_or_named_project(workspace),
                 project.resolve(),
             )
-            for name, target in INVENTORY_LINKS[:3]:
+            for name, target in NETWORK_CSV + INVENTORY_LINKS:
                 self.assertTrue((workspace / name).is_symlink())
+                prefix = "../" * name.count("/")
+                self.assertEqual(os.readlink(workspace / name), prefix + "DAY0-Prepare/activate-project/" + target)
+                self.assertEqual(published.get(name), (prefix + "DAY0-Prepare/{project}/" + target, target))
                 self.assertEqual((workspace / name).read_bytes(), classified[target])
 
     def test_unsetup_fallback_literal_inventory_keeps_both_upgrade_aliases(self):

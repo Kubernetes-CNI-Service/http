@@ -309,11 +309,12 @@ class DevicesCsvAndSnContractTests(unittest.TestCase):
 class ProjectLoaderAndBoundaryTests(unittest.TestCase):
     """REQ19 / ARCH-A2: tools/project_loader.py, Apache non-overlap, .gitignore & _package_common.py."""
 
-    EXPECTED_15_DIRS = (
+    EXPECTED_16_DIRS = (
         "tools",
         "infra",
         "monitor/issue-tracker",
         "ethernet/monitor",
+        "spectrumX/monitor",
         "infiniband/monitor",
         "nvlink/monitor",
         "infiniband/bringup",
@@ -332,13 +333,13 @@ class ProjectLoaderAndBoundaryTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
 
-    def test_project_files_link_dirs_exact_15_and_disjoint_from_apache_aliases(self) -> None:
+    def test_project_files_link_dirs_exact_16_and_disjoint_from_apache_aliases(self) -> None:
         from infra.apache import boundary
         from tools import project_contract, project_loader
 
-        self.assertEqual(self.EXPECTED_15_DIRS, project_loader.PROJECT_FILES_LINK_DIRS)
-        self.assertEqual(self.EXPECTED_15_DIRS, project_contract.PROJECT_FILES_LINK_DIRS)
-        self.assertEqual(15, len(project_loader.PROJECT_FILES_LINK_DIRS))
+        self.assertEqual(self.EXPECTED_16_DIRS, project_loader.PROJECT_FILES_LINK_DIRS)
+        self.assertEqual(self.EXPECTED_16_DIRS, project_contract.PROJECT_FILES_LINK_DIRS)
+        self.assertEqual(16, len(project_loader.PROJECT_FILES_LINK_DIRS))
 
         fake_http_root = "/srv/http-ztp"
         for ztp_prefix in ("/ztp", "/custom/ztp-pub"):

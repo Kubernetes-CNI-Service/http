@@ -363,6 +363,11 @@ class CronPageOwnership(unittest.TestCase):
             "test_manual_operator_run_refreshes_the_page_once_through_sudo")
         self.addCleanup(fixture.doCleanups)
         root=fixture.stage_page()
+        # Keep the fixture report writer at the CLI entry. The page imports the real report reader.
+        analyzer = "tools/lldp-analyze-tool/analyze_lldp.py"
+        (root/analyzer).rename(root/"ethernet/monitor/analyze-tool")
+        for name in (analyzer, "ztp/tools/topology_rules.py"):
+            shutil.copyfile(eth.ROOT/name, root/name)
         if not manual:  # only the positive generation arm models an already loaded project
             (root/".deployment.lock").touch(mode=0o644)
         self.assertNotEqual(0,os.geteuid(),"both cron arms run as an ordinary test account")
@@ -385,7 +390,6 @@ class CronPageOwnership(unittest.TestCase):
             # V5-T01 §6.4 W5: both converters are available to root; only ETH should load.
             for name in (*eth.FILES, "ztp/config/nvos/template/P2P/p2p-to-validation.py",
                          "tools/hostname_ranges.py"):
-                if name.startswith("tools/lldp-analyze-tool/"): continue   # retain the cron fixture report writer
                 dest=root/name
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(eth.ROOT/name,dest)

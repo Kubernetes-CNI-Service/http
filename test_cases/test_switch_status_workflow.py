@@ -106,7 +106,7 @@ class SwitchStatusCronWorkflowTest(UfmCronCase):
 
 
 class CronWiringTest(unittest.TestCase):
-    """The switch-status call in collector-cron.py: production only, after the page, before the REQ7 sync, and each type
+    """The switch-status call in collector-cron.py: production only, before the page and the REQ7 sync, and each type
     reads the archive its own collector published in this run."""
 
     def setUp(self):
@@ -119,10 +119,15 @@ class CronWiringTest(unittest.TestCase):
 
     def test_each_collector_publishes_the_archive_its_type_is_given(self):
         calls = dict(re.findall(r'self\.switch_status\("(\w+)",\s*self\.(\w+),', self.source))
-        self.assertEqual(calls, {"eth": "eth_archive", "ib": "ib_info_archive", "nvl": "nv_info_archive",
+        self.assertEqual(calls, {"ib": "ib_info_archive", "nvl": "nv_info_archive",
                                  "ufm": "ufm_info_archive"})
+        # R28: separate collection domains, shared pipeline per OS family.
+        self.assertIn('self.switch_status("spx" if self.area == "spx" else "eth", self.eth_archive,', self.source)
+        self.assertIn('self.server_kind = {"ethernet": "bcm", "spx": "minerva"}.get(self.area, "")', self.source)
+        self.assertIn("self.switch_status(self.server_kind, self.server_archive, self.server_hosts)", self.source)
         for collector, attr in (("collect_eth_info", "eth_archive"), ("collect_ib_info", "ib_info_archive"),
-                                ("collect_nv_info", "nv_info_archive"), ("ufm_info_fetch", "ufm_info_archive")):
+                                ("collect_nv_info", "nv_info_archive"), ("ufm_info_fetch", "ufm_info_archive"),
+                                ("collect_servers", "server_archive")):
             with self.subTest(collector=collector):
                 body = self.method(collector)
                 published = body.index("self.archive_collection_dir(")
@@ -141,7 +146,9 @@ class CronWiringTest(unittest.TestCase):
         self.assertLess(status_pos, sync_pos)
         status_block = exec_body[status_pos:sync_pos]
         self.assertIn('if env_scope == "prod":', status_block)
-        self.assertEqual(status_block.count("self.switch_status("), 4)
+        self.assertEqual(status_block.count("self.switch_status("), 5)
+        self.assertIn("if self.server_hosts:", status_block)
+        self.assertEqual(status_block.split('if env_scope == "prod":', 1)[1].count("self.switch_status("), 4)
         self.assertIn("if self.ufm_candidates:", status_block,
                       "every planned UFM, also when key preparation failed on all of them")
 

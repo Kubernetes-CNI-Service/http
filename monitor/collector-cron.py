@@ -1976,6 +1976,11 @@ class CollectorRun:
             self.type_filter = self.args.device_type_explicit or "ethernet"
             self.collection_env = "prod"
             return True
+        # Preserve explicit SPX selectors for parse_csv_hosts to reject on the
+        # Ethernet entrypoint. Auto-detection must not silently select AIR.
+        if self.type_filter in {"spx", "spx_leaf", "spx_spine", "server_minerva"}:
+            self.collection_env = "prod"
+            return True
         if self.type_filter in {"eth", "eth_spx", "ethernet", "server_bcm"} and self.args.scope_explicit != "auto":
             self.collection_env = "prod"
             return True

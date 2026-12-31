@@ -28,4 +28,4 @@ python3 spectrumX/monitor/post-collect.py --help
 
 ## 6. 安全边界、幂等性与排障要点
 
-先核对项目、归档环境和回执的校验状态。没有 SPX 规划时核对工作表前缀和总表网络。重新分配交换机后重算 ETH 和 SPX 两份报告，避免复用旧分类。
+入口通过 [`tools/exec_trace.py`](../../tools/exec_trace.md) 注册周期任务追踪。排查报告未更新时，先核对项目、归档环境和回执的校验状态。没有 SPX 规划时核对工作表前缀和总表网络。重新分配交换机后重算 ETH 和 SPX 两份报告，避免复用旧分类。

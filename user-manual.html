@@ -1009,33 +1009,33 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
         </details>
         <details data-script-reference="ethernet/monitor/bcm-info.sh" class="script-reference">
           <summary><code>ethernet/monitor/bcm-info.sh</code> — 采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。</summary>
-          <div class="script-body"><dl><dt>作用</dt><dd>采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>BCM 节点</dd><dt>主要参数</dt><dd>[--pair]</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/ethernet/monitor/bcm-info.md"><code>docs/scripts/ethernet/monitor/bcm-info.md</code></a></dd></dl>
+          <div class="script-body"><dl><dt>作用：</dt><dd>采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。</dd><dt>是否直接运行：</dt><dd>否。由采集器投递执行。</dd><dt>运行环境：</dt><dd>BCM 节点</dd><dt>使用场景：</dt><dd>核对本机接口、双机主备角色及受管设备在线数。</dd><dt>主要参数：</dt><dd>[--pair]</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/ethernet/monitor/bcm-info.md"><code>docs/scripts/ethernet/monitor/bcm-info.md</code></a></dd></dl>
           <pre><code>bash ethernet/monitor/bcm-info.sh --help</code></pre></div>
         </details>
         <h3 id="cli-group-spectrumx" data-nav-title="spectrumX/ 命令组">spectrumX/ — 5 个命令入口</h3>
         <details data-script-reference="spectrumX/monitor/cron.sh" class="script-reference">
           <summary><code>spectrumX/monitor/cron.sh</code> — 按独立 SPX 清单调度 Device 和 Link 采集。</summary>
-          <div class="script-body"><dl><dt>作用</dt><dd>按独立 SPX 清单调度 Device 和 Link 采集。</dd><dt>调用方式</dt><dd>管理端可按需执行</dd><dt>运行环境</dt><dd>管理服务器或容器</dd><dt>主要参数</dt><dd>--category all|device|link，--device-type，--devices</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/cron.md"><code>docs/scripts/spectrumX/monitor/cron.md</code></a></dd></dl>
+          <div class="script-body"><dl><dt>作用：</dt><dd>按独立 SPX 清单调度 Device 和 Link 采集。</dd><dt>是否直接运行：</dt><dd>是。可从管理端按需发起采集。</dd><dt>运行环境：</dt><dd>管理服务器或容器</dd><dt>使用场景：</dt><dd>独立刷新 SPX 设备或链路状态。</dd><dt>主要参数：</dt><dd>--category all|device|link，--device-type，--devices</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/spectrumX/monitor/cron.md"><code>docs/scripts/spectrumX/monitor/cron.md</code></a></dd></dl>
           <pre><code>bash spectrumX/monitor/cron.sh --category device</code></pre></div>
         </details>
         <details data-script-reference="spectrumX/monitor/sw-info.sh" class="script-reference">
           <summary><code>spectrumX/monitor/sw-info.sh</code> — 读取 SPX 交换机的软硬件状态、端口与邻居信息。</summary>
-          <div class="script-body"><dl><dt>作用</dt><dd>读取 SPX 交换机的软硬件状态、端口与邻居信息。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>SPX 交换机</dd><dt>主要参数</dt><dd>--category all|device，--json-fast</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/sw-info.md"><code>docs/scripts/spectrumX/monitor/sw-info.md</code></a></dd></dl>
+          <div class="script-body"><dl><dt>作用：</dt><dd>读取 SPX 交换机的软硬件状态、端口与邻居信息。</dd><dt>是否直接运行：</dt><dd>否。由采集器投递执行。</dd><dt>运行环境：</dt><dd>SPX 交换机</dd><dt>使用场景：</dt><dd>核对计算网交换机的版本、健康状态和 LLDP 邻居。</dd><dt>主要参数：</dt><dd>--category all|device，--json-fast</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/spectrumX/monitor/sw-info.md"><code>docs/scripts/spectrumX/monitor/sw-info.md</code></a></dd></dl>
           <pre><code>bash spectrumX/monitor/sw-info.sh --help</code></pre></div>
         </details>
         <details data-script-reference="spectrumX/monitor/sw-link.sh" class="script-reference">
           <summary><code>spectrumX/monitor/sw-link.sh</code> — 采集 SPX 端口链路状态和计数器。</summary>
-          <div class="script-body"><dl><dt>作用</dt><dd>采集 SPX 端口链路状态和计数器。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>SPX 交换机</dd><dt>主要参数</dt><dd>--category all|link，--json-fast</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/sw-link.md"><code>docs/scripts/spectrumX/monitor/sw-link.md</code></a></dd></dl>
+          <div class="script-body"><dl><dt>作用：</dt><dd>采集 SPX 端口链路状态和计数器。</dd><dt>是否直接运行：</dt><dd>否。由采集器投递执行。</dd><dt>运行环境：</dt><dd>SPX 交换机</dd><dt>使用场景：</dt><dd>对比独立计算网端口的误码与链路状态变化。</dd><dt>主要参数：</dt><dd>--category all|link，--json-fast</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/spectrumX/monitor/sw-link.md"><code>docs/scripts/spectrumX/monitor/sw-link.md</code></a></dd></dl>
           <pre><code>bash spectrumX/monitor/sw-link.sh --help</code></pre></div>
         </details>
         <details data-script-reference="spectrumX/monitor/minerva-info.sh" class="script-reference">
           <summary><code>spectrumX/monitor/minerva-info.sh</code> — 采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。</summary>
-          <div class="script-body"><dl><dt>作用</dt><dd>采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>Minerva 节点</dd><dt>主要参数</dt><dd>--help，正常执行无需参数</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/minerva-info.md"><code>docs/scripts/spectrumX/monitor/minerva-info.md</code></a></dd></dl>
+          <div class="script-body"><dl><dt>作用：</dt><dd>采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。</dd><dt>是否直接运行：</dt><dd>否。由采集器投递执行。</dd><dt>运行环境：</dt><dd>Minerva 节点</dd><dt>使用场景：</dt><dd>检查 Minerva 节点的资源使用和本机接口状态。</dd><dt>主要参数：</dt><dd>--help，正常执行无需参数</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/spectrumX/monitor/minerva-info.md"><code>docs/scripts/spectrumX/monitor/minerva-info.md</code></a></dd></dl>
           <pre><code>bash spectrumX/monitor/minerva-info.sh --help</code></pre></div>
         </details>
         <details data-script-reference="spectrumX/monitor/post-collect.py" class="script-reference">
           <summary><code>spectrumX/monitor/post-collect.py</code> — 从 SPX 归档生成独立核线报告和状态记录。</summary>
-          <div class="script-body"><dl><dt>作用</dt><dd>从 SPX 归档生成独立核线报告和状态记录。</dd><dt>调用方式</dt><dd>采集后或拓扑刷新时调用</dd><dt>运行环境</dt><dd>管理服务器或容器</dd><dt>主要参数</dt><dd>--archive，--scope prod，--project-dir，--topology-only</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/post-collect.md"><code>docs/scripts/spectrumX/monitor/post-collect.md</code></a></dd></dl>
+          <div class="script-body"><dl><dt>作用：</dt><dd>从 SPX 归档生成独立核线报告和状态记录。</dd><dt>是否直接运行：</dt><dd>否。由采集器或拓扑刷新流程调用。</dd><dt>运行环境：</dt><dd>管理服务器或容器</dd><dt>使用场景：</dt><dd>基于本轮 SPX 归档和当前规划重算核线结果。</dd><dt>主要参数：</dt><dd>--network spx（默认），--archive，--scope prod，--project-dir，--topology-only</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/spectrumX/monitor/post-collect.md"><code>docs/scripts/spectrumX/monitor/post-collect.md</code></a></dd></dl>
           <pre><code>python3 spectrumX/monitor/post-collect.py --help</code></pre></div>
         </details>
         <h3 id="cli-group-monitor" data-nav-title="monitor/ 命令组">monitor/ — 4 个命令入口</h3>

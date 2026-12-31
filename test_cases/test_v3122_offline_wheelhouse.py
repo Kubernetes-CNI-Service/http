@@ -18,7 +18,7 @@ Covers:
      * NULL (`None`) and `*0`/`*1` failure-token return checks fail closed without leaking plaintext;
      * Real host C-library (`libcrypt.so.1` / `libcrypt.2.dylib`) end-to-end `$6$` known-answer & cross-salt test.
    - `passlib`, stdlib `crypt`, and `openssl passwd -6 -stdin` SHA-512 `$6$` fallback contracts.
-   - `P1 SPX` shared `eth` Cumulus AAA preservation (`SECTION_ORDER == ('eth', 'ib', 'nvl')`, `- spx:` preserved).
+   - `P1 SPX` separate SPX AAA with ETH and Fabric Studio policy preserved.
    - `REQ23` + `REQ19` CLI (`-p/--project` vs positional mutex, `project-files` / `activate-project` resolution,
      cross-project mismatch fence, real generator consumption workflow).
 """
@@ -77,13 +77,19 @@ switches:
           user:
             cumulus:
               full-name: cumulus,,,
-              hashed-password: "'*'" # shared eth+spx AAA
+              hashed-password: "'*'" # ETH AAA
   - spx:
       version: 5.19.0
       yaml-file:
         source: fabricstudio
         input: fabricstudio/spx-two-tier.yaml
         planes: [0, 1]
+      system:
+        aaa:
+          user:
+            cumulus:
+              full-name: cumulus,,,
+              hashed-password: "'*'"
   - ib:
       version: 25-03-2008
       system:
@@ -622,9 +628,9 @@ class PasswordUpdateOfflineLibcryptAndCliTests(unittest.TestCase):
             self.assertTrue(PASSWORD_UPDATE.verify_password(secret, out_ssl))
             self.assertFalse(PASSWORD_UPDATE.verify_password("bad", out_ssl))
 
-    def test_spx_shares_eth_aaa_and_cli_project_loader_workflow_reaches_generator(self) -> None:
-        self.assertEqual(("eth", "ib", "nvl"), PASSWORD_UPDATE.SECTION_ORDER)
-        self.assertEqual(("eth",), PASSWORD_UPDATE._sections_from_platform("spx"))
+    def test_spx_separate_aaa_and_cli_project_loader_workflow_reaches_generator(self) -> None:
+        self.assertEqual(("eth", "ib", "nvl", "spx"), PASSWORD_UPDATE.SECTION_ORDER)
+        self.assertEqual(("spx",), PASSWORD_UPDATE._sections_from_platform("spx"))
         self.assertEqual(("eth",), PASSWORD_UPDATE._sections_from_platform("eth"))
         self.assertEqual(("eth",), PASSWORD_UPDATE._sections_from_platform("cumulus"))
 
@@ -664,7 +670,9 @@ class PasswordUpdateOfflineLibcryptAndCliTests(unittest.TestCase):
         self.assertIn("input: fabricstudio/spx-two-tier.yaml", updated_text)
         with mock.patch.object(GENERATOR, "_GLOBAL_FILE", str(proj / "01-global.yaml")):
             eth_cfg = GENERATOR.load_global("eth")
-        self.assertEqual(SYNTH_SHA512_B, eth_cfg["system"]["aaa"]["user"]["cumulus"]["hashed-password"])
+            spx_cfg = GENERATOR.load_global("spx")
+        self.assertEqual("'*'", eth_cfg["system"]["aaa"]["user"]["cumulus"]["hashed-password"])
+        self.assertEqual(SYNTH_SHA512_B, spx_cfg["system"]["aaa"]["user"]["cumulus"]["hashed-password"])
 
         # 2. Cross-project symlink mismatch must fail closed before reading password:
         (tools_dir / "project-files").unlink()
