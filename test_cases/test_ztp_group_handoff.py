@@ -1045,6 +1045,7 @@ class CompletionGroupTests(unittest.TestCase):
 
     def test_each_group_builds_only_its_own_collection_command(self):
         scripts = {
+            "spx": Path("/collect/spx.sh"),
             "ethernet": Path("/collect/ethernet.sh"),
             "infiniband": Path("/collect/infiniband.sh"),
             "nvlink": Path("/collect/nvlink.sh"),
@@ -1054,12 +1055,14 @@ class CompletionGroupTests(unittest.TestCase):
             "devices": [
                 device("AIR-Leaf01", "air"),
                 device("Leaf01", "spx"),
+                device("Leaf02", "eth_spx"),
                 device("IB-Leaf01", "ib"),
                 device("NVL-Leaf01", "nvl"),
             ],
         }
         ready = MONITOR.ready_completion_handoff_reports(report)
         expected = {
+            "prod-spx": [["bash", "/collect/spx.sh", "--prod"]],
             "air-ethernet": [["bash", "/collect/ethernet.sh", "--air"]],
             "prod-ethernet": [["bash", "/collect/ethernet.sh", "--prod"]],
             "prod-infiniband": [["bash", "/collect/infiniband.sh"]],
@@ -1261,15 +1264,15 @@ class CompletionStateTests(unittest.TestCase):
 
 
 class CollectionGateScopeTests(unittest.TestCase):
-    def test_scope_mapping_uses_exact_one_three_and_four_keys(self):
+    def test_scope_mapping_uses_exact_one_four_and_five_keys(self):
         self.assertEqual(("air-ethernet",), GATE.collection_keys_for_scope("air"))
         self.assertEqual(
-            ("prod-ethernet", "prod-infiniband", "prod-nvlink"),
+            ("prod-ethernet", "prod-spx", "prod-infiniband", "prod-nvlink"),
             GATE.collection_keys_for_scope("prod"),
         )
         self.assertEqual(
             (
-                "air-ethernet", "prod-ethernet",
+                "air-ethernet", "prod-ethernet", "prod-spx",
                 "prod-infiniband", "prod-nvlink",
             ),
             GATE.collection_keys_for_scope("all"),

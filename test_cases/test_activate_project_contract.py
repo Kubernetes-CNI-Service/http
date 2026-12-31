@@ -1272,7 +1272,7 @@ class WP4CheckTemplateTests(unittest.TestCase):
     def required_names(self) -> set[str]:
         return {row.target for row in wp4_table().SETUP_LINK_SPECS
                 if row.base == "project" and row.role == "required"
-                and row.target not in {"p2p.xlsx", "eth.csv", "ib.csv", "nvsw.csv"}}
+                and row.target not in {"p2p.xlsx", "eth.csv", "ib.csv", "nvsw.csv", "bcm.csv", "spx.csv", "minerva.csv"}}
 
     def test_the_real_template_passes_and_nothing_changes(self):
         # R-013 acceptance (WP-8): --check-template on the repository's template returns 0.

@@ -388,6 +388,11 @@ def _build_full_9domain_artifacts(project: str = "proj-v25", scope: str = "prod"
     bundles = {
         "ztp": ztp_b, "bringup": bu_b, "switch_status": sw_b,
         "spx": spx_b, "ibl": ibl_b, "nvl": nvl_b,
+        "spx_link": _build_40col_link_bundle(6, domain="spx_link", project=project, scope=scope),
+        "spx_val": dbs.build_validation_domain_bundle_v1(
+            "spx_val", {}, project=project, scope=scope, network="spx",
+            row_env_fn=PAGE_MOD.topology_row_environment, row_sort_key_fn=PAGE_MOD.air_first_row_key,
+            ascii_fn=PAGE_MOD._ascii_ui)[0],
         "eth_val": eth_val_b, "ib_val": ib_val_b, "topology": topo_b,
     }
     bins: dict[str, bytes] = {}
@@ -895,7 +900,7 @@ function mountRenderedHtmlSkeleton(htmlText) {
   bodyEl.appendChild(topbar);
 
   const tabs = new MiniElement('DIV', 'tabs');
-  ['ztp','eth','etop','spx','itop','ibl','nvl','p2p','air'].forEach(t => {
+  ['ztp','eth','etop','spx','spx_val','spx_link','itop','ibl','nvl','p2p','air'].forEach(t => {
     const b = new MiniElement('BUTTON', '', ['tab'], { 'data-tab': t });
     b.onclick = () => global.switchTab(t);
     tabs.appendChild(b);
@@ -942,7 +947,7 @@ function mountRenderedHtmlSkeleton(htmlText) {
   }
   const ybDlg = new MiniElement('DIALOG', 'yaml-backup-dialog', ['yaml-backup-dialog']);
   ybDlg.appendChild(new MiniElement('STRONG', 'yaml-backup-dialog-title'));
-  ['yaml-backup-password', 'yaml-backup-pw-eth', 'yaml-backup-pw-ib', 'yaml-backup-pw-nvl'].forEach(id => {
+  ['yaml-backup-password', 'yaml-backup-pw-eth', 'yaml-backup-pw-spx', 'yaml-backup-pw-ib', 'yaml-backup-pw-nvl'].forEach(id => {
     ybDlg.appendChild(new MiniElement('INPUT', id, [], { type: 'password', maxlength: '256' }));
   });
   pEth.appendChild(ybDlg);
@@ -961,7 +966,7 @@ function mountRenderedHtmlSkeleton(htmlText) {
     autoDlg.appendChild(new MiniElement('SPAN', 'auto-status-' + cat));
   });
   const autoDetails = new MiniElement('DETAILS', 'auto-config-passwords-details', ['yaml-backup-adv']);
-  ['eth', 'ib', 'nvl'].forEach(plat => {
+  ['eth', 'spx', 'ib', 'nvl'].forEach(plat => {
     autoDetails.appendChild(new MiniElement('INPUT', 'auto-pw-' + plat, [], { type: 'password', maxlength: '256' }));
     autoDetails.appendChild(new MiniElement('SPAN', 'auto-cred-status-' + plat));
   });
@@ -974,7 +979,7 @@ function mountRenderedHtmlSkeleton(htmlText) {
   bodyEl.appendChild(pEth);
 
   // Panels SPX / IBL / NVL
-  ['spx', 'ibl', 'nvl'].forEach(pfx => {
+  ['spx', 'spx_link', 'ibl', 'nvl'].forEach(pfx => {
     const p = new MiniElement('DIV', 'panel-' + pfx, ['panel']);
     const top = new MiniElement('DIV', pfx + '-topbar', ['link-topbar']);
     const meta = new MiniElement('SPAN', '', ['link-meta']);
@@ -1027,7 +1032,7 @@ function mountRenderedHtmlSkeleton(htmlText) {
   bodyEl.appendChild(pZtp);
 
   // Panels ETOP / ITOP
-  [['etop', 'eth_val', 'eth'], ['itop', 'ib_val', 'ib']].forEach(([pname, bdom, net]) => {
+  [['etop', 'eth_val', 'eth'], ['spx_val', 'spx_val', 'spx'], ['itop', 'ib_val', 'ib']].forEach(([pname, bdom, net]) => {
     const p = new MiniElement('DIV', 'panel-' + pname, ['panel', 'topo-panel']);
     const pfx = pname + '-topo';
     const sum = new MiniElement('DIV', '', ['topo-summary']);

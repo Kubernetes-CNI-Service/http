@@ -1252,7 +1252,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
                 actual = topology.build_actual_links(self.workdir).links
                 result = topology.compare_links(actual, planned, host_interfaces=host_csv)
                 self.assertEqual([guid], result.loose_matching["Actual_DstGUID"].tolist(), desc)
-            self.assertEqual("ib-validation-rules-v3.1.26-host-port",
+            self.assertEqual("ib-validation-rules-v3.1.28-six-categories",
                              ib_topology_provenance.IB_VALIDATION_RULES_VERSION)
 
     def test_r25_35_36_portguid_loose_matching_iron_law_tmp_log_and_single_guid_provenance_invalidation(self) -> None:
@@ -1296,7 +1296,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
                         ("ib", "ew-leaf01", "sw4p1", "gpu-wrongdev-03", "G1", "H!3"),
                         # 5) `localhost` reporting PortGUID owned by `gpu-samehost-04:G2` on expected `G1` -> Miswired_Links (same host wrong port)
                         ("ib", "ew-leaf01", "sw5p1", "gpu-samehost-04", "G1", "H!4"),
-                        # 6) `scout` on `gpu-noguid-05:G1` (host has NO guid in 04-host-interfaces.csv) -> Undefined_Links (PENDING_HOST_OS)!
+                        # 6) `scout` on `gpu-noguid-05:G1` (host has NO guid in 04-host-interfaces.csv) -> Unconfirmed_Links (PENDING_HOST_OS)!
                         ("ib", "ew-leaf01", "sw6p1", "gpu-noguid-05", "G1", "H!5"),
                         # 7) Physical DOWN port -> Down_Links
                         ("ib", "ew-leaf01", "sw7p1", "gpu-down-06", "G1", "H!6"),
@@ -1407,7 +1407,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
 
         wb = openpyxl.load_workbook(report_xlsx, data_only=True)
         try:
-            for req_sheet in ("Matching_Links", "Loose_Matching_Links", "Down_Links", "Undefined_Links", "Miswired_Links"):
+            for req_sheet in ("Matching_Links", "Loose_Matching_Links", "Miswired_Links", "Down_Links", "Unconfirmed_Links", "Undefined_Links"):
                 self.assertIn(req_sheet, wb.sheetnames)
             self.assertNotIn("Missing_Links", wb.sheetnames)
 
@@ -1429,7 +1429,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
             self.assertIn("gpu-other-99", str(misw_by_ref["H!3"]["Suggested_Action"]))
             self.assertIn("gpu-samehost-04", str(misw_by_ref["H!4"]["Suggested_Action"]))
 
-            undef_rows = [list(r) for r in wb["Undefined_Links"].iter_rows(values_only=True)]
+            undef_rows = [list(r) for r in wb["Unconfirmed_Links"].iter_rows(values_only=True)]
             undef_by_ref = {r[-1]: dict(zip(undef_rows[0], r)) for r in undef_rows[1:] if r[-1]}
             # H!5 (`gpu-noguid-05` has no registered HCA GUID) -> stays PENDING_HOST_OS!
             self.assertEqual({"H!5"}, set(undef_by_ref.keys()))
@@ -1485,6 +1485,9 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
             valid_new,
             [
                 ("Summary", [("Metric", "Value"), ("Down", 0)]),
+                ("Matching_Links", [("ID", "SrcDevice")]),
+                ("Unconfirmed_Links", [("ID", "SrcDevice", "Status", "Reason")]),
+                ("Undefined_Links", [("ID", "SrcDevice")]),
                 ("Loose_Matching_Links", [("ID", "SU/POD", "SrcDevice", "SrcPort", "Expected_DstDevice", "Expected_DstPort")]),
                 ("Down_Links", [("ID", "SU/POD", "SrcDevice", "SrcPort", "Expected_DstDevice", "Expected_DstPort")]),
                 ("Miswired_Links", [("ID", "SU/POD", "SrcDevice", "SrcPort", "Expected_DstDevice", "Expected_DstPort")]),
@@ -1493,6 +1496,17 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
         ib_topology_provenance._check_report_sheets(valid_new)
         ib_topology_provenance.write_report_provenance(valid_new, cvt_path, actual_log, profile_csv)
         self.assertEqual("ib-report-provenance-v1", ib_topology_provenance.read_report_provenance(valid_new)["schema"])
+
+        historical = self.workdir / "historical-five.xlsx"
+        wb_old = openpyxl.load_workbook(valid_new)
+        try:
+            del wb_old["Unconfirmed_Links"]
+            wb_old.save(historical)
+        finally:
+            wb_old.close()
+        ib_topology_provenance._check_report_sheets(historical)
+        with self.assertRaisesRegex(ib_topology_provenance.ProvenanceError, "Unconfirmed_Links"):
+            ib_topology_provenance.write_report_provenance(historical, cvt_path, actual_log, profile_csv)
 
         # 2) Delete `Loose_Matching_Links` from a new-format workbook with `Down_Links` -> MUST raise `ProvenanceError`!
         wb_tampered = openpyxl.load_workbook(valid_new)
@@ -1631,7 +1645,7 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
         eth_xlsx = eth_proj / "99-output-p2p/20261227-0200-prod-ethernet-topology-validation.xlsx"
         lldp_py = ROOT / "tools/lldp-analyze-tool/analyze_lldp.py"
 
-        # 1) Default production mode: `oem_lom_sim` ignored -> 0 Loose_Matching_Links, 1 Undefined_Links
+        # 1) Default production mode: `oem_lom_sim` ignored -> 0 Loose_Matching_Links, 1 Unconfirmed_Links
         r_eth_prod1 = subprocess.run(
             [
                 sys.executable, "-B", str(lldp_py),
@@ -1650,7 +1664,8 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
         wb_ep1 = openpyxl.load_workbook(eth_xlsx, data_only=True)
         try:
             self.assertEqual(1, wb_ep1["Loose_Matching_Links"].max_row)
-            self.assertEqual(2, wb_ep1["Undefined_Links"].max_row)
+            self.assertEqual(2, wb_ep1["Unconfirmed_Links"].max_row)
+            self.assertEqual(1, wb_ep1["Undefined_Links"].max_row)
         finally:
             wb_ep1.close()
 
@@ -1771,7 +1786,8 @@ class V3125IbArchiveIntegrityAndLooseGuidTests(unittest.TestCase):
         wb_ib1 = openpyxl.load_workbook(ib_report, data_only=True)
         try:
             self.assertEqual(1, wb_ib1["Loose_Matching_Links"].max_row)
-            self.assertEqual(2, wb_ib1["Undefined_Links"].max_row)
+            self.assertEqual(2, wb_ib1["Unconfirmed_Links"].max_row)
+            self.assertEqual(1, wb_ib1["Undefined_Links"].max_row)
         finally:
             wb_ib1.close()
 
@@ -1883,6 +1899,8 @@ class V3125IssueTrackerSyncCompatibilityAndAsuTests(unittest.TestCase):
                 ("Summary", [("Metric", "Value")]),
                 ("Matching_Links", [eth_headers]),
                 ("Loose_Matching_Links", [loose_hdr, loose_row]),
+                ("Unconfirmed_Links", [eth_headers,
+                    ["100004", "SU1", "leaf01", "swp4", "gpu04", "eth0", "NO_LLDP", "up without LLDP", "", "", "L!5"]]),
                 ("Down_Links", [eth_headers, phys_down_row, unverified_gap_row]),
                 ("Miswired_Links", [miswired_hdr, miswired_row]),
             ],
@@ -1905,6 +1923,8 @@ class V3125IssueTrackerSyncCompatibilityAndAsuTests(unittest.TestCase):
         self.assertEqual(1, len(res_new["physical_down_links"]))
         self.assertEqual(1, len(res_new["unverified_gap_links"]))
         self.assertEqual(1, len(res_new["loose_matching_links"]))
+        self.assertEqual("NO_LLDP", res_new["unconfirmed_links"][0]["Status"])
+        self.assertEqual([], res_old["unconfirmed_links"])
         # Fault ticket candidates include ONLY Miswired + physical_down (Loose_Matching_Links & unverified_gap excluded!)
         self.assertEqual(2, len(res_new["fault_ticket_rows"]))
         fault_keys = {r["dedup_key"] for r in res_new["fault_ticket_rows"]}
@@ -1925,6 +1945,10 @@ class V3125IssueTrackerSyncCompatibilityAndAsuTests(unittest.TestCase):
                     }
                 ],
                 "miswired_links": [],
+                "unconfirmed_links": [
+                    {"device_a": "leaf01", "interface_a": "swp4", "device_b": "gpu04", "interface_b": "eth0",
+                     "status": "NO_LLDP", "detail": "up without LLDP"},
+                ],
                 "down_links": [
                     {
                         "device_a": "leaf01", "interface_a": "swp1",
@@ -1942,6 +1966,7 @@ class V3125IssueTrackerSyncCompatibilityAndAsuTests(unittest.TestCase):
         )
         by_port = {(r["local_device"], r["local_port"]): r for r in doc_new["rows"]}
         self.assertEqual("SUCCESS", by_port[("leaf01", "swp10")]["status"])
+        self.assertEqual("WARNING", by_port[("leaf01", "swp4")]["status"])
         self.assertEqual("FAILED", by_port[("leaf01", "swp1")]["status"])
         self.assertIn("Link Down", by_port[("leaf01", "swp1")]["connection_health"])
         self.assertEqual("NO INFO", by_port[("leaf02", "swp1")]["status"])

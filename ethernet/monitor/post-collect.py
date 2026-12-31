@@ -77,8 +77,9 @@ ARCHIVE_STAMP_RE = re.compile(
     re.IGNORECASE,
 )
 
-SUCCESS_STATUSES = frozenset({"CONFIRMED_BOTH_SIDE", "CONFIRMED_SW_SIDE"})
+SUCCESS_STATUSES = frozenset({"CONFIRMED_BOTH_SIDE", "CONFIRMED_SW_SIDE", "CONFIRMED_HOST_MAC"})
 LLDPQ_STATUS_MAP = {
+    "CONFIRMED_HOST_MAC": ("SUCCESS", ""),
     "CONFIRMED_BOTH_SIDE": ("SUCCESS", ""),
     "CONFIRMED_SW_SIDE": ("SUCCESS", ""),
     "DOWN": ("FAILED", "Link Down"),
@@ -348,6 +349,7 @@ def _compute_round_input_digest(status_dir: Path, candidate: dict, archive_sha25
                 exp_dot = None
             prov = _apply_eth_sim_provenance_policy(
                 compute_eth_validation_provenance(
+                    network=candidate.get("network", "eth"),
                     archive_sha256=archive_sha256 or "missing",
                     dot=exp_dot,
                     project_dir=proj_cand,
@@ -1311,6 +1313,7 @@ def submit_or_coalesce_round(
                     "-B",
                     str(Path(__file__).resolve()),
                     "--drain",
+                    "--network", payload.get("network", "eth"),
                     "--status-dir",
                     str(status_dir),
                     "--ack-fd",
@@ -1622,7 +1625,10 @@ def _project_lldpq_wire_document(raw_payload: dict, collected_epoch: float) -> d
         return doc
 
     records: list[dict] = []
-    for key in ("matching_links", "miswired_links", "missing_links"):
+    down_key = "down_links" if "down_links" in raw_payload else "missing_links"
+    for key in ("matching_links", "loose_matching_links", "miswired_links", down_key, "unconfirmed_links"):
+        if key in {"loose_matching_links", "unconfirmed_links"} and key not in raw_payload:
+            continue
         group = raw_payload.get(key)
         if not isinstance(group, list):
             raise ValueError(f"LLDP payload missing {key} list")
@@ -1632,7 +1638,7 @@ def _project_lldpq_wire_document(raw_payload: dict, collected_epoch: float) -> d
     for rec in records:
         status = rec.get("status")
         detail = str(rec.get("detail") or "").strip()
-        if status == "WRONG_PEER":
+        if status in {"WRONG_PEER", "WRONG_HOST_MAC"}:
             wire_status, health = "FAILED", f"{_miswire_kind(detail)}: {detail}"
         elif status in LLDPQ_STATUS_MAP:
             wire_status, label = LLDPQ_STATUS_MAP[status]
@@ -1701,6 +1707,7 @@ def _extract_and_verify_eth_plan(
     plan_record_file: Optional[Path] = None,
     expected_plan_record_sha256: Optional[str] = None,
     expect_plan: bool = False,
+    network: str = "eth",
 ) -> tuple[bool, dict, str]:
     """Verify immutable planned-devices binding (`FB4/5-R2 + R4`) and completeness (`FB4/5-R3`)."""
     meta: Optional[dict] = None
@@ -1880,6 +1887,7 @@ def _extract_and_verify_eth_plan(
             complete_for_sync, _why = alias_extractor.is_complete_eth_snapshot(
                 archive,
                 devices_csv_path=devices_csv,
+                network=network,
                 require_plan=has_embedded_plan,
             )
             if not complete_for_sync and _why == "subset_collection":
@@ -1905,11 +1913,15 @@ def _run_optional_switch_status(
     planned_file: Optional[Path] = None,
     *,
     topology_only: bool = False,
+    network: str = "eth",
 ) -> Optional[dict]:
     if project is None or environment != "prod":
         return None
+    root = project / "99-output-monitor" / ("spectrumX" if network == "spx" else "ethernet")
+    status_root = root / f"{network}-status"
+    sw_path = root / "issue-tracker" / f"{network}-switch-status.json"
     if topology_only:
-        sw_existing = project / "99-output-monitor/ethernet/issue-tracker/eth-switch-status.json"
+        sw_existing = sw_path
         if sw_existing.is_file() and not sw_existing.is_symlink():
             return {
                 "path": str(sw_existing.resolve()),
@@ -1927,14 +1939,14 @@ def _run_optional_switch_status(
         "--project-dir",
         str(project),
         sw_type_flag,
-        "eth",
+        network,
         "--archive",
         str(archive),
     ]
     temp_plan_path: Optional[Path] = None
     try:
         if planned_devices is not None:
-            status_base = ensure_status_dir(project / "99-output-monitor/ethernet/eth-status")
+            status_base = ensure_status_dir(status_root)
             fd, tmp_name = tempfile.mkstemp(prefix=".verified-planned-", suffix=".txt", dir=status_base)
             temp_plan_path = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1959,8 +1971,7 @@ def _run_optional_switch_status(
         if completed.returncode != 0:
             log(f"[SWITCH-STATUS] WARN: switch-status.py exited {completed.returncode}")
             return None
-        sw_path = project / "99-output-monitor/ethernet/issue-tracker/eth-switch-status.json"
-        hist_path = project / "99-output-monitor/ethernet/eth-status/eth-device-status.json"
+        hist_path = status_root / f"{network}-device-status.json"
         if sw_path.is_file():
             if hist_path.is_file():
                 try:
@@ -2013,6 +2024,7 @@ def _publish_eth_point_b(
     switch_status_info: Optional[dict],
     plan_meta: Optional[dict] = None,
     eth_provenance: Optional[dict] = None,
+    network: str = "eth",
     topology_only: bool = False,
 ) -> Path:
     ensure_status_dir(status_dir)
@@ -2027,6 +2039,7 @@ def _publish_eth_point_b(
             from tools.project_contract import compute_eth_validation_provenance
             eth_provenance = _apply_eth_sim_provenance_policy(
                 compute_eth_validation_provenance(
+                    network=network,
                     archive=archive,
                     archive_sha256=archive_sha,
                     dot=expected_dot,
@@ -2063,7 +2076,7 @@ def _publish_eth_point_b(
 
     payload_entry: Optional[dict] = None
     if wire_payload_doc is not None and verified_state == "verified" and full_network_complete:
-        wire_target = status_dir / f"{stem}-eth-lldpq.json"
+        wire_target = status_dir / f"{stem}-{network}-lldpq.json"
         _atomic_write_json(wire_target, wire_payload_doc, mode=0o640)
         payload_entry = {
             "path": str(wire_target.resolve()),
@@ -2089,7 +2102,7 @@ def _publish_eth_point_b(
     if isinstance(eth_provenance, dict) and isinstance(eth_provenance.get("provenance_sha256"), str):
         prov_sha = eth_provenance["provenance_sha256"]
         inputs_map = eth_provenance.get("inputs") if isinstance(eth_provenance.get("inputs"), dict) else {}
-        dedup_key["eth_validation_provenance_sha256"] = prov_sha
+        dedup_key[f"{network}_validation_provenance_sha256"] = prov_sha
         dedup_key["provenance_sha256"] = prov_sha
         dedup_key["host_interfaces_sha256"] = (
             (inputs_map.get("host_interfaces") or {}).get("sha256", "missing")
@@ -2106,8 +2119,10 @@ def _publish_eth_point_b(
         )
 
     project_key = hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()
+    schema = POINT_B_SCHEMA if full_network_complete else DIAG_POINT_B_SCHEMA
     record = {
-        "schema": POINT_B_SCHEMA if full_network_complete else DIAG_POINT_B_SCHEMA,
+        "schema": schema.replace("eth-", f"{network}-", 1),
+        "network": network,
         "project_key": project_key,
         "environment": environment,
         "collected_epoch": collected_epoch,
@@ -2397,7 +2412,8 @@ def _refresh_html(environment: str, *, no_p2p_convert: bool, topology_only: bool
     if background_report:
         try:
             summary = json.loads((HTML_GENERATOR.parent / "data/summary.json").read_text())
-            if summary["domains"]["eth_val"]["report_source"] == background_report:
+            domain = "spx_val" if background_report.endswith("-spx-topology-validation.xlsx") else "eth_val"
+            if summary["domains"][domain]["report_source"] == background_report:
                 log(f"already published validation: {background_report}")
                 return 0
         except (OSError, ValueError, TypeError, KeyError):
@@ -2443,6 +2459,7 @@ def _execute_eth_round(
     expect_plan: bool = False,
     is_background_drain: bool = False,
     device_status_published: bool = False,
+    network: str = "eth",
     topology_only: bool = False,
 ) -> int:
     global _ACTIVE_LOG_FILE
@@ -2461,7 +2478,7 @@ def _execute_eth_round(
         effective_epoch = (
             archive_epoch if archive_epoch is not None else float(int(archive.stat().st_mtime))
         )
-        if qualified_archive and project is not None:
+        if qualified_archive and project is not None and network == "eth":
             _maybe_warm_eth_fact_cache(project, environment, archive)
 
         plan_ok, plan_meta, plan_err = _extract_and_verify_eth_plan(
@@ -2469,6 +2486,7 @@ def _execute_eth_round(
             environment=environment,
             project=project,
             archive_devices=archive_devices,
+            network=network,
             qualified_archive=qualified_archive,
             planned_file=planned_file,
             expected_planned_sha256=expected_planned_sha256,
@@ -2505,6 +2523,7 @@ def _execute_eth_round(
                 if qualified_archive and "source_slot" not in str(exc):
                     _run_optional_switch_status(
                         project, archive, environment, verified_planned_list, planned_file,
+                        network=network,
                         topology_only=topology_only or device_status_published,
                     )
                 log(f"ERROR: {exc}")
@@ -2521,7 +2540,7 @@ def _execute_eth_round(
                         project,
                         output_dir,
                         http_root=HTTP_ROOT,
-                        network="eth",
+                        network=network,
                         environment=environment,
                         log_fn=log,
                     )
@@ -2551,6 +2570,7 @@ def _execute_eth_round(
             is_partial_or_subset = bool(plan_meta.get("partial") or plan_meta.get("subset"))
             if (
                 worker_context_fd is None
+                and network == "eth"
                 and qualified_archive
                 and bool(plan_meta.get("full_network_complete", True))
             ):
@@ -2606,6 +2626,7 @@ def _execute_eth_round(
                 return 2
             sw_info = _run_optional_switch_status(
                 project, archive, environment, verified_planned_list, planned_file,
+                network=network,
                 topology_only=topology_only or device_status_published,
             )
             if worker_context_fd is not None:
@@ -2618,6 +2639,7 @@ def _execute_eth_round(
                     project,
                     archive=archive,
                     canonical_archive=canonical_archive,
+                    network=network,
                     environment=environment,
                     collected_epoch=effective_epoch,
                     verified_state="unverified",
@@ -2640,7 +2662,8 @@ def _execute_eth_round(
             return 0
 
         resolved_output_dir = output_dir.resolve()
-        report = resolved_output_dir / f"{archive_stem(canonical_archive)}-ethernet-topology-validation.xlsx"
+        prefix = "spx" if network == "spx" else "ethernet"
+        report = resolved_output_dir / f"{archive_stem(canonical_archive)}-{prefix}-topology-validation.xlsx"
         previous_signature = None
         if report.is_file():
             rstat = report.stat()
@@ -2650,7 +2673,7 @@ def _execute_eth_round(
         if status_dir is not None and _script_mentions(analyzer, "--payload-json"):
             ensure_status_dir(status_dir)
             staged_payload = (
-                status_dir / f".{archive_stem(canonical_archive)}-eth-payload.{secrets.token_hex(8)}.tmp"
+                status_dir / f".{archive_stem(canonical_archive)}-{network}-payload.{secrets.token_hex(8)}.tmp"
             )
 
         analyze_command = [
@@ -2663,6 +2686,8 @@ def _execute_eth_round(
             "--output-dir",
             str(resolved_output_dir),
         ]
+        if network == "spx":
+            analyze_command.extend(["--network", network])
         if project is not None and worker_context_fd is None and _script_mentions(analyzer, "--project-dir"):
             analyze_command.extend(["--project-dir", str(project)])
         if staged_payload is not None:
@@ -2690,6 +2715,7 @@ def _execute_eth_round(
                 from tools.project_contract import compute_eth_validation_provenance
                 live_eth_prov = _apply_eth_sim_provenance_policy(
                     compute_eth_validation_provenance(
+                        network=network,
                         archive=archive,
                         dot=expected_dot,
                         project_dir=project,
@@ -2715,9 +2741,9 @@ def _execute_eth_round(
             else:
                 emit_process_output(analyzed)
                 if analyzed.returncode not in (0, 1):
-                    analysis_failed_reason = (
-                        f"LLDP analyzer failed with exit code {analyzed.returncode}"
-                    )
+                    analysis_failed_reason = f"LLDP analyzer failed with exit code {analyzed.returncode}"
+                    if f"no {network.upper()} planned links" in analyzed.stderr:
+                        analysis_failed_reason = f"missing_expected_dot: no {network.upper()} planned links"
                     log(f"ERROR: {analysis_failed_reason}")
                 elif not report.is_file() or report.stat().st_size == 0:
                     analysis_failed_reason = (
@@ -2777,6 +2803,7 @@ def _execute_eth_round(
                 return 2
             sw_info = _run_optional_switch_status(
                 project, archive, environment, verified_planned_list, planned_file,
+                network=network,
                 topology_only=topology_only or device_status_published,
             )
             if worker_context_fd is not None:
@@ -2791,6 +2818,7 @@ def _execute_eth_round(
                     project,
                     archive=archive,
                     canonical_archive=canonical_archive,
+                    network=network,
                     environment=environment,
                     collected_epoch=effective_epoch,
                     verified_state="unverified",
@@ -2815,6 +2843,7 @@ def _execute_eth_round(
 
         sw_info = _run_optional_switch_status(
             project, archive, environment, verified_planned_list, planned_file,
+            network=network,
             topology_only=topology_only or device_status_published,
         )
         if status_dir is not None and project is not None:
@@ -2823,6 +2852,7 @@ def _execute_eth_round(
                 project,
                 archive=archive,
                 canonical_archive=canonical_archive,
+                network=network,
                 environment=environment,
                 collected_epoch=effective_epoch,
                 verified_state="verified",
@@ -2847,6 +2877,7 @@ def _execute_eth_round(
             return rc
         if (
             is_background_drain
+            and network == "eth"
             and not topology_only
             and environment == "prod"
             and bool(plan_meta.get("full_network_complete", True))
@@ -2938,6 +2969,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
             "bcm-device-sync 及每日日志归档打包。取值格式：布尔开关。默认关闭。约束：供 topology_refresh.py 使用。"
         ),
     )
+    parser.add_argument(
+        "--network", choices=("eth", "spx"),
+        default="spx" if Path(__file__).absolute().parent.parent.name == "spectrumX" else "eth",
+        help="指定核线网络。取值格式：eth 或 spx。默认使用当前入口所属网络，SPX 仅处理独立计算网采集。",
+    )
     parser.add_argument("--ack-fd", type=int, help=argparse.SUPPRESS)
     return parser.parse_args(effective_argv)
 
@@ -2964,6 +3000,19 @@ def _with_shared_report_lock(output_dir: Path, fn: Callable[[], int]) -> int:
 def main(argv: Iterable[str] | None = None) -> int:
     _install_entrypoint_trace(argv)
     args = parse_args(argv)
+    network = args.network
+    if network == "spx":
+        if args.worker_context_fd is not None:
+            log("ERROR: SPX validation cannot consume an Ethernet activity context")
+            return 2
+        if args.project_dir is None:
+            args.project_dir = (args.status_dir.resolve().parents[2] if args.status_dir else
+                                HTTP_ROOT / "spectrumX/monitor/project-files")
+        if not args.project_dir.is_dir():
+            log("ERROR: missing SPX project directory")
+            return 2
+        if args.status_dir is None:
+            args.status_dir = args.project_dir / "99-output-monitor/spectrumX/spx-status"
     output_dir = resolve_output_dir()
     if (
         OUTPUT_DIR == _DEFAULT_OUTPUT_DIR
@@ -3003,6 +3052,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             return _with_shared_report_lock(
                 output_dir,
                 lambda: _execute_eth_round(
+                    network=network,
                     archive=eff_arch,
                     original_archive=orig_arch,
                     environment=env_name,
@@ -3033,8 +3083,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     environment = args.environment
     if args.archive is None:
         try:
-            archive_dir = (args.project_dir.expanduser().resolve()/"99-output-monitor/ethernet/eth-info"
-                           if args.project_dir else ARCHIVE_DIR)
+            info_dir = "99-output-monitor/spectrumX/spx-info" if network == "spx" else "99-output-monitor/ethernet/eth-info"
+            archive_dir = args.project_dir.expanduser().resolve() / info_dir if args.project_dir else ARCHIVE_DIR
             discovered_archive, inferred_env = discover_newest_eth_archive(archive_dir, environment)
             archive = discovered_archive.resolve()
             environment = environment or inferred_env
@@ -3126,6 +3176,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             environment=environment,
             project=project,
             archive_devices=arch_devs,
+            network=network,
             qualified_archive=qual,
             planned_file=planned_path,
             expected_planned_sha256=planned_sha,
@@ -3139,22 +3190,23 @@ def main(argv: Iterable[str] | None = None) -> int:
 
         if (qual and environment == "prod" and not args.topology_only and project is not None
                 and SWITCH_STATUS.is_file() and (project / "99-output-monitor").is_dir()):
-            status = _run_optional_switch_status(project, archive, environment, _pmeta.get("planned_devices"), planned_path)
+            status = _run_optional_switch_status(project, archive, environment, _pmeta.get("planned_devices"), planned_path, network=network)
             try:
                 if not status:
                     raise ValueError("switch-status failed")
-                doc = json.loads((status_dir / "eth-device-status.json").read_text(encoding="utf-8"))
+                doc = json.loads((status_dir / f"{network}-device-status.json").read_text(encoding="utf-8"))
                 if doc["source"]["archive"] != archive.name:
                     raise ValueError("Device status still references an older archive")
             except (OSError, ValueError, TypeError, KeyError) as exc:
-                log(f"ERROR: {archive.name}: ETH device status not updated: {exc}")
+                log(f"ERROR: {archive.name}: {network.upper()} device status not updated: {exc}")
                 return 2
-            log(f"[SWITCH-STATUS] ETH device status ready: {archive.name}")
+            log(f"[SWITCH-STATUS] {network.upper()} device status ready: {archive.name}")
             device_status_published = True
 
     m_stamp = ARCHIVE_STAMP_RE.match(archive.name)
     round_key = m_stamp.group("minute") if m_stamp else archive_stem(archive)
     round_payload = {
+        "network": network,
         "device_status_published": device_status_published,
         "round_key": round_key,
         "archive": str(archive),
@@ -3202,6 +3254,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             planned = Path(item["planned"]) if item.get("planned") else None
             plan_rec = Path(item["plan_record"]) if item.get("plan_record") else None
             return _execute_eth_round(
+                network=network,
                 archive=eff_arch,
                 original_archive=orig_arch,
                 environment=env_name,
@@ -3228,6 +3281,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
 
     return _execute_eth_round(
+        network=network,
         archive=archive,
         environment=environment,
         output_dir=output_dir,

@@ -145,7 +145,7 @@ NVOS 镜像精确支持 `nvos-amd64-<A.B.C>.bin` 和
   也可临时使用 MONITOR_TIMEZONE 环境变量覆盖。
 
 02-devices_config.csv
-  作用：统一保存 eth、eth_spx、spx、ib、nvl、server、server_mgmt、server_ufm、air 设备及其 hostname、类型、管理IP、MAC、模板和网络参数。
+  作用：统一保存 eth、eth_spx、spx、spx_leaf、spx_spine、ib、nvl、server、server_mgmt、server_ufm、server_bcm、server_minerva、air 设备及其 hostname、类型、管理IP、MAC、模板和网络参数。
   server_mgmt 是 server 的新写法；server_ufm 是 UFM 设备，只填前 7 列
   （hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac，netmask 写 23 或 /23），
   其余列留空但逗号不能省，eth0_gw、eth0_mac 必填。
@@ -256,7 +256,7 @@ ib.csv
         load 和配置生成读取总清单 02-devices_config.csv。读它的 xdr-upgrade v1 升级库已于
         v3.1.9 退役。
   只编辑 02-devices_config.csv，保存后从仓库根执行 python3 DAY0-Prepare/devices-classify.py。
-  正式 load 在确定 P2P 之后生成 eth.csv、ib.csv、nvsw.csv。显式 eth_jump 保留于 IB 和 NVSwitch 清单。
+  正式 load 在确定 P2P 之后生成 eth.csv、ib.csv、nvsw.csv、bcm.csv、spx.csv、minerva.csv。显式 eth_jump 保留于 IB 和 NVSwitch 清单。
   自动推导的管理上联只在对应的分类表中标为 eth_jump。模板不再携带 ib.csv 链接。
   操作范围放在启动目录的同名普通文件中。清单各行必须与总表对应，删除后回到项目范围。
   首次迁移时已有手工清单需要移到操作目录。不得通过修改项目网络表限制升级范围。
@@ -482,11 +482,11 @@ README.txt
 99-output-monitor/
   作用：保存 Ethernet/SPX、InfiniBand、NVLink 的采集结果、链路结果和 cron 日志，
         以及 issue tracker 的准备数据和日志。
-  模板自带 ethernet/、infiniband/、nvlink/，以及 infiniband/ufm-info/、
+  模板自带 ethernet/、spectrumX/、infiniband/、nvlink/，以及 infiniband/ufm-info/、
   infiniband/ufm-ibdiagnet/，每个目录只有一个 .gitkeep。setup 补建其余项目子目录：
     99-output-monitor/ethernet/eth-info/
       保存 Ethernet 设备信息采集结果。
-    99-output-monitor/ethernet/spx-link/
+    99-output-monitor/ethernet/eth_spx-link/
       保存 SPX 链路采集和检查结果。
     99-output-monitor/ethernet/cronjob.log
       保存 Ethernet/SPX 定时采集任务日志。
@@ -513,7 +513,7 @@ README.txt
   可能创建的连接包括：
     ethernet/monitor/eth-info -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/eth-info
     ztp/config/cumulus/template/P2P/eth-info -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/eth-info
-    ethernet/monitor/spx-link -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/spx-link
+    ethernet/monitor/eth_spx-link -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/eth_spx-link
     ethernet/monitor/eth-status -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/eth-status
     ethernet/monitor/cronjob.log -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/cronjob.log
     monitor/ethernet -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet
@@ -674,3 +674,46 @@ dhcp-server.status 自动分流为「轨道 A」与「轨道 B」：
     同步更新 /usr/lib/cgi-bin/*-control 宿主运行端点、队列空闲时安全重启关联常驻服务）；支持 sudo python3 -B tools/hotfix.py --list
     查看批次与待重启服务，以及 sudo python3 -B tools/hotfix.py --rollback latest 一键三重核验原子回退。
 
+
+独立 SPX 网络与管理服务器
+
+  修改 02-devices_config.csv 后，运行 python3 DAY0-Prepare/devices-classify.py
+  更新活动项目的六份清单。无对应设备的清单仅保留表头。eth_spx 属于 Ethernet。
+  spx、spx_leaf、spx_spine 需要 switches[].spx.version。省略配置来源时只支持
+  built-in 的 mini 模板。Fabric Studio 和外部导入可用 mini 补齐管理配置。
+  mini 从总表读取主机名、eth0/eth1，从 common.switch.system 和本族 system 合并设置。
+  临时改用最小配置时请显式选择 built-in。第三方生成失败不会替换上一次发布。
+
+  以下为总表前八列示例，保留原完整表头，其余可选列留空。
+    fabric-leaf01,,spx_leaf,mini,192.0.2.23,24,192.0.2.1,02:00:00:00:01:03
+    fabric-spine01,,spx_spine,mini,192.0.2.24,24,192.0.2.1,02:00:00:00:01:04
+    head01,,server_bcm,,192.0.2.28,,,
+    minerva01,,server_minerva,,192.0.2.29,,,
+
+  两类服务器只参加 Device 采集，预先为 root 配置免密。BCM 的 Interfaces 显示本机网口，
+  BGP 列显示受管节点。Minerva REST 默认关闭，使用独立证书与私钥。不要提交私钥。
+  独立 SPX 读取 spectrumX/monitor 下的清单，Backup 密码与 ETH 互不借用。
+  原 ethernet/spx-link 采集保留，按网络读取拆分后的历史。核线有规划却无法确认对端的记录
+  归为 Unconfirmed，规划外连接归为 Undefined。
+
+  新增链接
+    spectrumX/publickey/<原文件名>.pub -----> DAY0-Prepare/<项目>/<原文件名>.pub
+    spectrumX/01-global.yaml -----> DAY0-Prepare/<项目>/01-global.yaml
+    spectrumX/02-devices_config.csv -----> DAY0-Prepare/<项目>/02-devices_config.csv
+    spectrumX/p2p.xlsx -----> DAY0-Prepare/<项目>/p2p.xlsx
+    spectrumX/spx.csv -----> DAY0-Prepare/<项目>/spx.csv
+    spectrumX/monitor/01-global.yaml -----> DAY0-Prepare/<项目>/01-global.yaml
+    spectrumX/monitor/04-device-aliases.csv -----> DAY0-Prepare/<项目>/04-device-aliases.csv
+    spectrumX/monitor/99-output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p
+    spectrumX/monitor/spx.csv -----> DAY0-Prepare/<项目>/spx.csv
+    spectrumX/monitor/minerva.csv -----> DAY0-Prepare/<项目>/minerva.csv
+    ethernet/monitor/bcm.csv -----> DAY0-Prepare/<项目>/bcm.csv
+    ethernet/monitor/bcm-info -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/bcm-info
+    ethernet/monitor/bcm-status -----> DAY0-Prepare/<项目>/99-output-monitor/ethernet/bcm-status
+    spectrumX/monitor/minerva-info -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX/minerva-info
+    spectrumX/monitor/minerva-status -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX/minerva-status
+    spectrumX/monitor/spx-info -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX/spx-info
+    spectrumX/monitor/spx-link -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX/spx-link
+    spectrumX/monitor/spx-status -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX/spx-status
+    spectrumX/monitor/cronjob.log -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX/cronjob.log
+    monitor/spectrumX -----> DAY0-Prepare/<项目>/99-output-monitor/spectrumX

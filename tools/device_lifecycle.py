@@ -73,7 +73,7 @@ JOURNAL_SCHEMA_VERSION = 1
 REPLACEMENTS_SCHEMA_VERSION = 1
 LIFECYCLE_REPORT_SCHEMA = "http-device-lifecycle-replace-v1"
 
-CUMULUS_SWITCH_TYPES = frozenset({"eth", "eth_spx", "spx", "air"})
+CUMULUS_SWITCH_TYPES = frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"})
 NVOS_SWITCH_TYPES = frozenset({"ib", "nvl"})
 REPLACEABLE_SWITCH_TYPES = CUMULUS_SWITCH_TYPES | NVOS_SWITCH_TYPES
 
@@ -792,7 +792,7 @@ def _monitor_history_files_for_device_type(project_dir: Path, device_type: str) 
         "air": "ethernet/eth-status/eth-air-device-status.json",
         "eth": "ethernet/eth-status/eth-device-status.json",
         "eth_spx": "ethernet/eth-status/eth-device-status.json",
-        "spx": "ethernet/eth-status/eth-device-status.json",
+        **{kind: "spectrumX/spx-status/spx-device-status.json" for kind in ("spx", "spx_leaf", "spx_spine")},
         "ib": "infiniband/ib-status/ib-device-status.json",
         "nvl": "nvlink/nvsw-status/nvl-device-status.json",
     }
@@ -1896,7 +1896,7 @@ def _execute_step1_publish_mappings(
             new_stems_set = set(new_stems)
 
             spx_payload: bytes | None = None
-            if family == "cumulus" and p.dev_row.type in {"eth_spx", "spx"}:
+            if family == "cumulus" and p.dev_row.type in {"eth_spx", "spx", "spx_leaf", "spx_spine"}:
                 spx_payload = f"{p.dev_row.type}\n".encode("ascii")
                 for ost in old_stems:
                     old_spx = rel_dir / f"{ost}.spx"
@@ -2162,7 +2162,7 @@ def _verify_step1_postconditions(
                 mpath = rel_dir / f"{nst}.mode"
                 if not mpath.is_file() or mpath.read_text(encoding="ascii").strip() != plan.apply_mode:
                     raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{mpath.name} 缺失或不匹配")
-                if plan.dev_row.type in {"eth_spx", "spx"} and not (rel_dir / f"{nst}.spx").is_file():
+                if plan.dev_row.type in {"eth_spx", "spx", "spx_leaf", "spx_spine"} and not (rel_dir / f"{nst}.spx").is_file():
                     raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——{nst}.spx 缺失")
 
         # Verify EVERY `.id` sidecar in `rel_dir` shares `rel_gen`

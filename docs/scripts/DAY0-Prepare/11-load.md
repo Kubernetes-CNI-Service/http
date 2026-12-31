@@ -4,7 +4,7 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`DAY0-Prepare/11-load.py` 是整个仓库的**核心端到端编排与受控发布事务总入口**。它将项目输入校验、项目激活、基础设施对账、三网拓扑转换、交换机配置生成、DHCP 配置渲染与租约冲突门禁、统一父子 Release 签名提交、Apache 零断流保活发布、常驻监控/采集守护进程拉起以及日常增量运维转发（`--diff`、`--refresh-topology`、`--replace-device`）整合在单一可审计状态机中。
+`DAY0-Prepare/11-load.py` 是整个仓库的**核心端到端编排与受控发布事务总入口**。它将项目输入校验、项目激活、基础设施对账、四网拓扑转换、交换机配置生成、DHCP 配置渲染与租约冲突门禁、统一父子 Release 签名提交、Apache 零断流保活发布、常驻监控/采集守护进程拉起以及日常增量运维转发（`--diff`、`--refresh-topology`、`--replace-device`）整合在单一可审计状态机中。
 
 - **上游调用方**：
   - **操作员人工 CLI**：在 macOS / Linux 工作站执行配置准备与全量门禁校验，或在 Ubuntu Native 管理服务器上通过 `sudo` 执行 `--diff` 预览、正式发布（含历史缺封存基线项目在 `ztp/dhcp` 禁用下的一次性 `--no-upgrade` 纯监控基准初始化）、`--refresh-topology` 拓扑热刷新与 `--replace-device` `< 2s` 20 位封存换机微发布；
@@ -17,9 +17,13 @@
 
 Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 `/etc/dhcp/dhcpd.conf` 可读、`dhcpd` 与 `systemctl` 可用且 `isc-dhcp-server` 正在运行。预检或重载失败时保留原 `current`，排除故障后重新执行并核对服务状态。
 
-在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。 使用 --diff 的下一步命令保留 --no-upgrade。
+在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv、bcm.csv、spx.csv、minerva.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。 使用 --diff 的下一步命令保留 --no-upgrade。
 
 ## 2. 核心职责、运行环境与适用场景
+
+选择 `template=mini` 的交换机先按所属网络和版本生成管理配置。内置来源可以直接使用。第三方候选在副本中合入管理项并验证，保留原始业务输入。若第三方生成失败，查看 `99-output-ztp/mini/` 和日志，上次发布保持有效。管理配置本身不提供业务转发。
+
+显式选择 `--import-configs` 时默认只覆盖 Ethernet 和 eth_spx。指定 `--import-network spx` 才覆盖独立计算网。配置来源与版本分别从本网络读取。AIR 抽样参数 `--mini` 与逐台模板无关。
 
 - **解决的核心工程问题**：
   1. **边部署边改只读复合影响面预览（`--diff`，`R25-30` 四项修正）与摘要绑定（`--expected-input-digest`）**：
@@ -60,7 +64,7 @@ Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 `/etc/d
 3. **停止旧监控与冻结上一代 Release `A`**：停止旧 Native `12-ztp-monitor.py`；若为空项目则从模板初始化后以退出码 `2` 引导用户填写输入；否则冻结当前代次 `A` 并生成 Schema 4 回滚回执（若发现上次中断遗留的 `.restore-pending`，在停服后先按 `A` 回执完整恢复）。
 4. **模板补齐、可选密码轮换与输入/制品全量校验**：补齐模板约定目录；若传 `--update-passwords` 则交互更新 `01-global.yaml` 口令哈希；校验全部 CSV/YAML/公钥与声明的交换机 OS `.bin` / 固件包（除非显式传入 `--no-upgrade`；输入豁免规则绝不隐式跳过升级镜像检查），规划本机 HTTP/DHCP 监听接口并停妥旧运行态服务。
 5. **项目激活、ZTP 引导渲染与基础设施对账**：写入 `.restore-pending` 后委派 `01-a-setup.py` 切换 `activate-project`（同步推进监控共享根 `activation_epoch` 清理旧分块），配置自定义 `ztp_url_prefix` 软链与 marker，渲染 `ztp.json` 与四套 `ztp-bootstrap_*.sh`；Native 管理服务器按需调用 `infra/infra-setup.py` 并只读核验 Monitor cache authority。
-6. **三网配置生成、租约冲突门禁与原子提交**：在私有临时目录与独立 DHCP 候选目录生成 P2P、Cumulus/NVOS YAML 及 DHCP 配置；组装父 `current-release.json` 候选与外层公钥报告候选；在锁内二次复核 `--expected-input-digest` 并执行 **`enforce_prepublish_dhcp_lease_gate` 单 IP 活跃租约冲突门禁**；调用 `dhcpd -t` 校验并原子安装 `/etc/dhcp`、提交父 Release、外层 `generation-report.json` 与 `generations/` 指针，发布 `99-output-dhcp`。
+6. **四网配置生成、租约冲突门禁与原子提交**：在私有临时目录与独立 DHCP 候选目录生成 P2P、Cumulus/NVOS YAML 及 DHCP 配置；组装父 `current-release.json` 候选与外层公钥报告候选；在锁内二次复核 `--expected-input-digest` 并执行 **`enforce_prepublish_dhcp_lease_gate` 单 IP 活跃租约冲突门禁**；调用 `dhcpd -t` 校验并原子安装 `/etc/dhcp`、提交父 Release、外层 `generation-report.json` 与 `generations/` 指针，发布 `99-output-dhcp`。
 7. **Apache 零断流发布、服务与常驻 Worker 拉起及收尾**：动态渲染并核验 Apache 监听与公开白名单（含 `/monitor/data/summary.json` 与分块精确正则；配置未变则 `keepalive_noop` 不断流保活），启动 `apache2` / `isc-dhcp-server`；将新生成的项目文件属主交还 `<operator>`；按范围依次启动 `12-ztp-monitor.py`、`switch-collection-worker.py` 与 `manual-ztp-worker.py`；Native 管理服务器按绑定主清单更新受管 `/etc/hosts`（`H4`），记录 `load-records` 回执并释放部署锁。
 
 ## 5. 命令行参数、输入源与输出产物契约
@@ -69,7 +73,7 @@ Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 `/etc/d
 - `project` / `-p, --project <PROJECT>`：目标 DAY0 项目名或路径（省略时默认取 `activate-project`）。
 - `--host-role {workstation,management-server}`：Linux 正式运行必填角色；macOS 固定 `workstation`。
 - `--deployment-scope {all,prod,air}` / `--prod` / `--air`：端到端生成与发布环境范围（默认 `all`）。
-- `--switch {eth,ib,nvl}`：仅校验、生成并发布单个网络族（`eth` 含 `eth`/`eth_spx`/`spx`/`air`）。
+- `--switch {eth,ib,nvl}`：仅校验、生成并发布单个网络族（`eth` 含 `eth`/`eth_spx`/`spx`/`spx_leaf`/`spx_spine`/`air`）。
 - `--ztp-monitor-scope {auto,prod,air}`：后台 ZTP 监控与采集环境范围（默认 `auto`；已替代退役参数 `--type`）。
 - `--monitor-interval <SECONDS>`（兼容别名 `--ztp-monitor-interval`）：ZTP 监控轮询间隔（默认 `30` 秒，最小 `5` 秒）。
 - `--start-services` / `--start-ztp-monitor` / `-y, --yes`：非交互明确启动 Apache+DHCP 服务、后台监控及自动确认提示。

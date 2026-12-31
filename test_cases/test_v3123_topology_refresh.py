@@ -314,7 +314,8 @@ class TopologyRefreshCliAndHotRefreshWorkflowTests(unittest.TestCase):
             "import openpyxl\n"
             "wb = openpyxl.Workbook()\n"
             "ws = wb.active; ws.title = 'Summary'; ws.append(['Metric', 'Value']); ws.append(['Total', 1])\n"
-            "wb.create_sheet('Missing_Links').append(['A-Node', 'A-Port', 'Z-Node', 'Z-Port'])\n"
+            "for label in ('Matching', 'Loose_Matching', 'Down', 'Unconfirmed', 'Undefined'):\n"
+            "    wb.create_sheet(label + '_Links').append(['A-Node', 'A-Port', 'Z-Node', 'Z-Port'])\n"
             "wb.create_sheet('Miswired_Links').append(['A-Node', 'A-Port', 'Z-Node', 'Z-Port'])\n"
             "out = Path(args.output); out.parent.mkdir(parents=True, exist_ok=True)\n"
             "wb.save(out); wb.close()\n"
@@ -349,7 +350,7 @@ class TopologyRefreshCliAndHotRefreshWorkflowTests(unittest.TestCase):
             "99-output-ib_nvl/20261219_010000-ib",
             "99-output-monitor/ethernet/eth-info",
             "99-output-monitor/ethernet/eth-status",
-            "99-output-monitor/ethernet/spx-link",
+            "99-output-monitor/ethernet/eth_spx-link",
             "99-output-monitor/infiniband/ib-info",
             "99-output-monitor/infiniband/ib-status",
             "99-output-monitor/infiniband/ib-link",

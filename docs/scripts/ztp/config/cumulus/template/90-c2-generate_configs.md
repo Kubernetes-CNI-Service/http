@@ -4,7 +4,7 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`ztp/config/cumulus/template/90-c2-generate_configs.py` 是本项目的**核心交换机配置编译与合成引擎**。它在 Cumulus 路径下承担 Ethernet（`eth` / `eth_spx`）、独立 Spectrum-X（`spx`）与 NVIDIA AIR（`air`）的 NVUE YAML 渲染，同时作为软链入口 [`ztp/config/nvos/template/90-c2-generate_configs.py`](../../nvos/template/90-c2-generate_configs.md) 的统一真实源码。
+`ztp/config/cumulus/template/90-c2-generate_configs.py` 是本项目的**核心交换机配置编译与合成引擎**。它在 Cumulus 路径下承担 Ethernet（`eth` / `eth_spx`）、独立 Spectrum-X（`spx`、`spx_leaf`、`spx_spine`）与 NVIDIA AIR（`air`）的 NVUE YAML 渲染，同时作为软链入口 [`ztp/config/nvos/template/90-c2-generate_configs.py`](../../nvos/template/90-c2-generate_configs.md) 的统一真实源码。
 
 - **上游调用方**：
   - **`DAY0-Prepare/11-load.py`**：在正常发布与 `--diff` 只读影响面预览阶段调用本脚本生成候选 YAML；
@@ -15,6 +15,10 @@
   - **下游发布器**：生成的 `99-output/<timestamp>[_with_desc]` 与 `<timestamp>_air` 目录交由 [`ztp/config/cumulus/d-hostname2mac.py`](../d-hostname2mac.md) 签发 `.id`/`.mode` 侧车并切换 `latest_yaml`。
 
 ## 2. 核心职责、运行环境与适用场景
+
+选择 `template=mini` 的交换机先按所属网络和版本生成管理配置。内置来源可以直接使用。第三方候选在副本中合入管理项并验证，保留原始业务输入。若第三方生成失败，查看 `99-output-ztp/mini/` 和日志，上次发布保持有效。管理配置本身不提供业务转发。
+
+SPX 单独设置 `switches[].spx.version`。省略来源时默认 built-in，要求 mini。Fabric Studio 的显式角色也要求 mini。系统配置合并 `common.switch.system` 与本网络 system，eth_spx 仍归 ETH。
 
 - **解决的核心工程问题**：
   1. **三源统一配置生成（`built-in` / `fabricstudio` / `external`）**：

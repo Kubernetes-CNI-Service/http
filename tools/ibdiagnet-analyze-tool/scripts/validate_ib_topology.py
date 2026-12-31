@@ -58,6 +58,7 @@ from lib.topology import (  # noqa: E402
     ActualResult,
     CompareResult,
     PlanResult,
+    UNCONFIRMED_COLUMNS,
     attribute_ib_compare_result,
     build_actual_links,
     build_actual_links_from_iblinkinfo,
@@ -342,6 +343,10 @@ def _summary_frame(
 ) -> pd.DataFrame:
     actual_total, actual_sw_hca, actual_sw_sw = _logical_actual_counts(actual)
     plan_total, plan_sw_hca, plan_sw_sw = _plan_counts(plan)
+    classified = (len(compared.matching) + len(compared.loose_matching) + len(compared.miswired)
+                  + len(compared.missing) + len(compared.unconfirmed) + len(compared.undefined))
+    if classified != plan_total + len(compared.undefined):
+        raise ValueError("IB validation categories do not account for each planned link exactly once")
     rows = [
         ("Generated UTC", datetime.now(timezone.utc).isoformat(timespec="seconds"), ""),
         ("Actual Format", actual_format, "auto-detected by analyze.py"),
@@ -368,9 +373,11 @@ def _summary_frame(
         ("Actual Endpoint Conflicts", len(compared.actual_conflicts), "excluded"),
         ("Matching", len(compared.matching), ""),
         ("Loose Matching", len(compared.loose_matching), "matched via registered HCA PortGUID in 04-host-interfaces.csv"),
-        ("Down", len(compared.missing), "in P2P, not in actual topology"),
-        ("Undefined", len(compared.undefined), "in actual topology, not in P2P"),
         ("Miswired", len(compared.miswired), "wrong destination"),
+        ("Down", len(compared.missing), "in P2P, not in actual topology"),
+        ("Unconfirmed", len(compared.unconfirmed), "planned host waiting for OS identification"),
+        ("Undefined", len(compared.undefined), "unplanned observations, counted by direction"),
+        ("Classified Rows", classified, "planned links plus unplanned observations"),
     ]
     if plan.format_name == "cvt":
         rows.append(("Unchecked Links", len(plan.unclassified) + len(plan.mapping_failed),
@@ -462,14 +469,25 @@ def write_report(
         + [c for c in down_df.columns if c not in down_order]
     ].copy()
 
-    raw_undef = compared.undefined if compared.undefined is not None else pd.DataFrame()
+    unconfirmed_df = decorate_comparison_sheet(
+        compared.unconfirmed, peer_col="Expected_DstDevice", default_columns=UNCONFIRMED_COLUMNS,
+        location_payload=location_payload, aliases=aliases,
+    )
     undefined_df = decorate_comparison_sheet(
-        _strip_internal(raw_undef),
+        _strip_internal(compared.undefined),
         peer_col=None,
-        default_columns=["SrcDevice", "SrcPort", "DstDevice", "DstPort"],
+        default_columns=["SrcDevice", "SrcPort", "DstDevice", "DstPort", "Status", "Reason", "Source-Ref"],
         location_payload=location_payload,
         aliases=aliases,
     ).copy()
+    # Both directions share the observation ID and the same spare-shift explanation.
+    notes = attribution["undefined_notes"]
+    if notes:
+        def wire_key(idx):
+            row = undefined_df.iloc[idx]
+            return tuple(sorted(((row["SrcDevice"], row["SrcPort"]), (row["DstDevice"], row["DstPort"]))))
+        by_wire = {wire_key(idx): note for idx, note in notes.items()}
+        undefined_df["Reason"] = [by_wire.get(wire_key(idx), "") for idx in range(len(undefined_df))]
     undef_order = ["SU/POD", "SrcDevice", "SrcPort", "DstDevice", "DstPort"]
     for opt_col in ("Status", "Reason"):
         if opt_col in undefined_df.columns:
@@ -521,32 +539,19 @@ def write_report(
         src_alias_col: str = "",
         z_alias_col: str = "",
         default_kind: str = "planned",
-        orig_undef: pd.DataFrame | None = None,
     ) -> list[tuple[str, str, str, str, str, str, str]]:
         specs: list[tuple[str, str, str, str, str, str, str]] = []
         if frame.empty:
             return specs
-        orig_records = orig_undef.to_dict("records") if orig_undef is not None and not orig_undef.empty else None
-        for r_i, f_row in enumerate(frame.to_dict("records")):
+        for f_row in frame.to_dict("records"):
             a_n = clean_text(f_row.get("SrcDevice"))
             a_p = clean_text(f_row.get("SrcPort"))
             z_n = clean_text(f_row.get(z_dev_col))
             z_p = clean_text(f_row.get(z_port_col))
             a_pa = clean_text(f_row.get(src_alias_col)) if src_alias_col else ""
             z_pa = clean_text(f_row.get(z_alias_col)) if z_alias_col else ""
-            kind_val = default_kind
-            if orig_records is not None and r_i < len(orig_records):
-                u_row = orig_records[r_i]
-                plan_zn = clean_text(u_row.get("_planned_dst_device"))
-                plan_zp = clean_text(u_row.get("_planned_dst_port"))
-                if plan_zn and plan_zp:
-                    z_n = plan_zn
-                    z_p = plan_zp
-                    a_pa = clean_text(u_row.get("_planned_src_port_alias"))
-                    z_pa = clean_text(u_row.get("_planned_dst_port_alias"))
-                    kind_val = "planned"
             lkey = canonical_link_key(
-                "ib", a_n, a_p, z_n, z_p, kind=kind_val, alias_map=ledger_aliases
+                "ib", a_n, a_p, z_n, z_p, kind=default_kind, alias_map=ledger_aliases
             )
             specs.append((lkey, a_n, a_p, z_n, z_p, a_pa, z_pa))
         return specs
@@ -563,9 +568,13 @@ def write_report(
         down_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
         src_alias_col="SrcPort_Alias", z_alias_col="Expected_DstPort_Alias",
     )
+    unconfirmed_specs = _sheet_row_specs(
+        unconfirmed_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
+        src_alias_col="SrcPort_Alias", z_alias_col="Expected_DstPort_Alias",
+    )
     undef_specs = _sheet_row_specs(
         undefined_df, z_dev_col="DstDevice", z_port_col="DstPort",
-        default_kind="undefined", orig_undef=raw_undef,
+        default_kind="undefined",
     )
     misw_specs = _sheet_row_specs(
         miswired_df, z_dev_col="Expected_DstDevice", z_port_col="Expected_DstPort",
@@ -574,7 +583,7 @@ def write_report(
 
     all_link_keys = [
         spec[0]
-        for group_specs in (match_specs, loose_specs, down_specs, undef_specs, misw_specs)
+        for group_specs in (match_specs, loose_specs, down_specs, unconfirmed_specs, undef_specs, misw_specs)
         for spec in group_specs
         if spec[0]
     ]
@@ -586,6 +595,7 @@ def write_report(
         (matching_df, match_specs),
         (loose_matching_df, loose_specs),
         (down_df, down_specs),
+        (unconfirmed_df, unconfirmed_specs),
         (undefined_df, undef_specs),
         (miswired_df, misw_specs),
     ):
@@ -619,9 +629,10 @@ def write_report(
     for cmp_name, cmp_df in (
         ("Matching_Links", matching_df),
         ("Loose_Matching_Links", loose_matching_df),
-        ("Down_Links", down_df),
-        ("Undefined_Links", undefined_df),
         ("Miswired_Links", miswired_df),
+        ("Down_Links", down_df),
+        ("Unconfirmed_Links", unconfirmed_df),
+        ("Undefined_Links", undefined_df),
     ):
         _write_comparison_sheet(workbook, cmp_name, cmp_df)
     if plan.format_name == "cvt":
@@ -941,9 +952,11 @@ def main(argv: list[str] | None = None) -> None:
     section("Validation Results")
     count_line("Matching", len(compared.matching))
     count_line("Loose Matching", len(compared.loose_matching))
-    count_line("Down", len(compared.missing))
-    count_line("Undefined", len(compared.undefined))
     count_line("Miswired", len(compared.miswired))
+    count_line("Down", len(compared.missing))
+    count_line("Unconfirmed", len(compared.unconfirmed))
+    count_line("Undefined", len(compared.undefined))
+    count_line("Classified Rows", plan_total + len(compared.undefined))
     count_line("Actual endpoint conflicts", len(compared.actual_conflicts))
 
     print(f"\nExcel report written: {output}")

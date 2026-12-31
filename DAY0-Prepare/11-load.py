@@ -115,6 +115,7 @@ import ssh_key_preparation as ssh_keys
 import device_identity, operator_identity
 HTTP_ROOT = operator_identity.resolve_http_root(__file__)
 from project_contract import (
+    validate_spx_inventory, normalize_minerva_policy,
     GLOBAL_SCHEMA_VERSION,
     ActiveProjectPointerError,
     PublicationPlan,
@@ -242,13 +243,13 @@ SHARED_ARTIFACT_RECEIPT_MAX_ENTRIES = 10_000
 SHARED_ARTIFACT_MAX_BYTES = 16 * 1024 * 1024 * 1024
 VALID_TYPES = {
     "eth", "eth_spx", "spx", "ib", "nvl", "server", "air", "eth_jump",
-    "server_mgmt", "server_ufm",
+    "server_mgmt", "server_ufm", "server_bcm", "server_minerva", "spx_leaf", "spx_spine",
 }
 # Server rows are never switches (owner 2026-10-19..22): server_mgmt is the new
 # spelling of server (deployed by infra/); server_ufm is a UFM appliance that
 # fills only the first seven columns and is handled by
 # infiniband/bringup/ufm-setup-upgrade and the monitor, never by this load.
-SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm"})
+SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva"})
 BOOTSTRAP_BY_ROLE = {
     "air_oobofoob": "ztp-bootstrap_oobofoob.sh",
     "air_oob": "ztp-bootstrap_oob.sh",
@@ -772,7 +773,7 @@ def preflight_import_configs(
         raise LoadError(f"unsupported import network: {network!r}")
     pub_scope = "eth" if net in {"eth", "spx"} else net
     if net == "eth":
-        allowed_types = {"eth", "eth_spx"} if separate_spx else {"eth", "eth_spx", "spx"}
+        allowed_types = {"eth", "eth_spx"} if separate_spx else {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}
         family_label = "Cumulus"
     elif net == "spx":
         allowed_types = {"spx"}
@@ -1287,6 +1288,7 @@ class ProjectInputs:
     device_methods: dict[str, str] | None = None
     effective_devices_file: Path | None = None
     effective_devices_sha256: str | None = None
+    vendor_yaml_sha256: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -2746,9 +2748,9 @@ def find_placeholder_password_sections(
         if family == "spx":
             if family in values:
                 raise LoadError("global.switches 包含重复设备类型：spx")
-            if isinstance(config, dict) and "system" in config:
+            if selected_scope in {"all", "eth"} and isinstance(config, dict) and "system" in config:
                 node_spx: object = config
-                for key in SWITCH_CREDENTIAL_PATHS["eth"]:
+                for key in SWITCH_CREDENTIAL_PATHS["spx"]:
                     node_spx = node_spx.get(key) if isinstance(node_spx, dict) else None
                 values["spx"] = node_spx
             else:
@@ -2792,12 +2794,12 @@ def find_placeholder_password_sections(
 def _placeholder_password_error(
     project: Path, sections: tuple[str, ...], *, host_role: str,
 ) -> LoadError:
-    platforms = {"eth": "cumulus", "ib": "ib", "nvl": "nvl"}
+    platforms = {"eth": "cumulus", "spx": "spx", "ib": "ib", "nvl": "nvl"}
     commands = [
         f"DAY0-Prepare/11-load.py {project} --update-passwords "
         f"--host-role={host_role}"
     ]
-    if sections == SWITCH_CREDENTIAL_FAMILY_ORDER:
+    if sections in {SWITCH_CREDENTIAL_FAMILY_ORDER, ("eth", "ib", "nvl")}:
         commands.append(
             f"python3 tools/password-update.py {project} --platform all"
         )
@@ -3012,7 +3014,14 @@ def load_device_types(
                 seen_hostnames[hostname_key] = (lineno, hostname)
                 # server_ufm leaves every column after eth0_mac empty and has no
                 # executor in this repo, so (like eth_jump) it declares no method.
-                if kind == "server_ufm":
+                if kind in device_identity.MONITOR_SERVER_TYPES:
+                    if method_index is not None and not _device_csv_na(row[method_index]):
+                        raise LoadError(f"{hostname} {kind} config_method 必须为空")
+                    try:
+                        ipaddress.IPv4Address(raw_address)
+                    except ValueError as exc:
+                        raise LoadError(f"{hostname} {kind} eth0_ip 必填 IPv4") from exc
+                elif kind == "server_ufm":
                     pass
                 elif method_index is not None:
                     if len(row) <= method_index:
@@ -3038,7 +3047,7 @@ def load_device_types(
                         raise LoadError(
                             f"devices_config.csv 第 {lineno} 行 {hostname} {exc}"
                         ) from exc
-                if kind not in {"eth_jump", "server_ufm"}:
+                if kind not in {"eth_jump", "server_ufm", "server_bcm", "server_minerva"}:
                     scoped_methods[hostname_key] = (hostname.casefold(), method)
                 selected_kind = (
                     selected_scope == "all"
@@ -3098,7 +3107,7 @@ def load_device_types(
                     continue
                 if not selected_kind:
                     continue
-                if kind in {"eth", "eth_spx", "spx"} and (
+                if kind in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"} and (
                     not template or template.casefold() in {"na", "none", "null"}
                 ):
                     raise LoadError(
@@ -3111,7 +3120,7 @@ def load_device_types(
                     raise LoadError(
                         f"devices_config.csv 第 {lineno} 行 eth0_ip={address!r} 无效"
                     ) from exc
-                types.add(kind)
+                types.add("spx" if kind in device_identity.SPX_TYPES else kind)
                 # I-041 (v3.1.9 H15): eth1_mac feeds DHCP and the latest MAC links of the switch rows
                 # selected here, so a wrong one only gets a hint: both given and eth1 is not eth0 + 1
                 # (M4, P3b 2.2).  A missing value gives no hint; a value that is not a MAC keeps the
@@ -4243,8 +4252,8 @@ def prepare_pubkeys(
 
 
 SWITCH_SCOPE_TYPES = {
-    "all": frozenset({"eth", "eth_spx", "spx", "air", "ib", "nvl"}),
-    "eth": frozenset({"eth", "eth_spx", "spx", "air"}),
+    "all": frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}),
+    "eth": frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}),
     "ib": frozenset({"ib"}),
     "nvl": frozenset({"nvl"}),
 }
@@ -4277,16 +4286,19 @@ def expected_images(
         image_device_types, switch_scope,
     )
     expected: dict[str, str] = {}
-    if image_device_types & {"eth", "eth_spx", "spx"}:
+    if image_device_types & {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
         spx_ver = settings.versions.get("spx")
         eth_ver = settings.versions.get("eth")
         has_non_spx_eth = bool(image_device_types & {"eth", "eth_spx"})
-        if has_non_spx_eth or not (spx_ver and "spx" in image_device_types):
+        if has_non_spx_eth:
             if not eth_ver:
-                raise LoadError("devices CSV 有 eth/eth_spx/spx，但 global 缺少 switches.eth.version")
+                raise LoadError("devices CSV 有 eth/eth_spx，但 global 缺少 switches.eth.version")
             expected["eth"] = f"cumulus-linux-{eth_ver}-mlx-amd64.bin"
-        if "spx" in image_device_types and spx_ver and spx_ver != eth_ver:
-            expected["spx"] = f"cumulus-linux-{spx_ver}-mlx-amd64.bin"
+        if image_device_types & device_identity.SPX_TYPES:
+            if not spx_ver:
+                raise LoadError("devices CSV 有独立 SPX，但 global 缺少 switches.spx.version")
+            if not has_non_spx_eth or spx_ver != eth_ver:
+                expected["spx"] = f"cumulus-linux-{spx_ver}-mlx-amd64.bin"
     for kind in ("ib", "nvl"):
         if kind not in image_device_types:
             continue
@@ -10185,6 +10197,7 @@ def _checked_splitter_sources(project: Path, selected: Path):
 def _current_splitter_provenance(
     project: Path, devices_file: Path, p2p_file: Path, release_dir: Path,
     manifest: dict[str, object], schema_version: int,
+    vendor_yaml_sha256: dict[str, str] | None = None,
 ) -> dict[str, object] | None:
     """Bind published breakout YAML to current source authority, not a stale cache."""
     rows = manifest.get("devices")
@@ -10192,17 +10205,28 @@ def _current_splitter_provenance(
         raise LoadError("cumulus manifest.devices 必须是 list")
     breakouts: dict[str, dict[str, str]] = {}
     configs: dict[str, Path] = {}
+    vendor = {}
     for row in rows:
         if not isinstance(row, dict):
             raise LoadError("cumulus manifest.devices 包含非 object 元素")
         hostname = str(row.get("hostname") or "").strip()
         config = release_dir / str(row.get("config") or "")
+        # Fabric Studio owns the port ranges of its rendered YAML. Bind the
+        # exact approved bytes instead of treating them as P2P splitter intent.
+        if vendor_yaml_sha256 and hostname.casefold() in vendor_yaml_sha256:
+            digest = _sha256_path(config)
+            if digest != vendor_yaml_sha256[hostname.casefold()]:
+                raise LoadError(f"third-party YAML changed before publication: {hostname}")
+            vendor[hostname.casefold()] = digest
+            continue
         profiles = _published_breakouts(config)
         if profiles:
             key = hostname.casefold()
             breakouts[key] = profiles
             configs[key] = config
-    if not breakouts:
+    if vendor_yaml_sha256 and vendor != vendor_yaml_sha256:
+        raise LoadError("third-party YAML missing from publication")
+    if not breakouts and not vendor:
         return None
 
     devices_path, devices_identity = _project_inventory_authority(
@@ -10237,6 +10261,8 @@ def _current_splitter_provenance(
         "published_profiles": breakouts,
         "source_yaml_sha256": source_yaml,
     }
+    if vendor:
+        provenance["vendor_yaml_sha256"] = vendor
     if not generated:
         return provenance
 
@@ -10520,7 +10546,7 @@ def validate_and_publish_release(
             "manifest_sha256": _sha256_path(dhcp_path),
         }
     platform_specs = (
-        ("cumulus", {"eth", "eth_spx", "spx", "air"},
+        ("cumulus", {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"},
          ZTP_DIR / "config/cumulus/latest_yaml"),
         ("nvos", {"ib", "nvl"}, ZTP_DIR / "config/nvos/latest_yaml"),
     )
@@ -10578,6 +10604,7 @@ def validate_and_publish_release(
             splitter_provenance = _current_splitter_provenance(
                 project, effective_devices, inputs.p2p_file, release_dir,
                 manifest, inputs.settings.schema_version,
+                getattr(inputs, "vendor_yaml_sha256", None),
             )
             if splitter_provenance is not None:
                 if inputs.effective_devices_file is not None and (
@@ -10850,6 +10877,7 @@ def _recheck_prepared_splitter_provenance(candidate: PreparedParentRelease) -> N
         current = _current_splitter_provenance(
             project, inventory_path, project / "p2p.xlsx",
             release_dir, manifest, expected["devices_schema_version"],
+            expected.get("vendor_yaml_sha256"),
         )
     except (OSError, ValueError, RuntimeError) as exc:
         raise LoadError(f"P2P splitter precommit 复验失败：{exc}") from exc
@@ -11252,7 +11280,7 @@ def _validate_mixed_version_pure_sn_cumulus_gate(
             if not any(str(c or "").strip() for c in row):
                 continue
             kind = str(row[t_idx] if t_idx < len(row) else "").strip().casefold()
-            if kind not in {"eth", "eth_spx", "spx"}:
+            if kind not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
                 continue
             host = str(row[h_idx] if h_idx < len(row) else "").strip()
             ip_str = str(row[ip_idx] if ip_idx < len(row) else "").strip().split("/", 1)[0]
@@ -11271,7 +11299,7 @@ def _validate_mixed_version_pure_sn_cumulus_gate(
                     break
     for net_str, entries in by_subnet.items():
         has_eth = any(k in {"eth", "eth_spx"} for _h, k, _m, _s in entries)
-        has_spx = any(k == "spx" for _h, k, _m, _s in entries)
+        has_spx = any(k in device_identity.SPX_TYPES for _h, k, _m, _s in entries)
         if not (has_eth and has_spx):
             continue
         pure_sn_hosts = [h for h, _k, m, s in entries if s and not m]
@@ -11305,6 +11333,7 @@ def generate_configs(
     import_output_timestamp: str | None = None,
     yaml_file_policies: Mapping[str, Mapping[str, object]] | None = None,
     credentials_map: Mapping[str, str] | None = None,
+    vendor_yaml_sha256: dict[str, str] | None = None,
 ) -> DerivedInventory | None:
     if dhcp_candidate_dir is not None and not dhcp_enabled:
         raise LoadError("DHCP disabled generation cannot accept a DHCP candidate")
@@ -11370,7 +11399,7 @@ def generate_configs(
         ])
     if mini_air:
         p2p_command.extend(["--mini", str(mini_devices_file)])
-    cumulus_types_present = bool(device_types & {"eth", "eth_spx", "spx", "air"})
+    cumulus_types_present = bool(device_types & {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"})
     ztp_disabled_for_ib_only = not dhcp_enabled
     if ztp_disabled_for_ib_only and selected_project is not None and (selected_project / "01-global.yaml").is_file():
         try:
@@ -11449,7 +11478,7 @@ def generate_configs(
         switch_scope=selected_switch,
     )
 
-    if device_types & {"eth", "eth_spx", "spx", "air"}:
+    if device_types & {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}:
         template_dir = ZTP_DIR / "config/cumulus/template"
         output_root = template_dir / "99-output"
         eth_pattern = re.compile(r"\d{8}_\d{6}")
@@ -11460,7 +11489,7 @@ def generate_configs(
         spx_separate_src = "spx" in device_types
         spx_src = str(spx_policy.get("source") or "built-in") if spx_separate_src else eth_src
         needs_builtin_eth = (
-            (eth_src == "built-in" and bool(device_types & ({"eth", "eth_spx"} if spx_separate_src else {"eth", "eth_spx", "spx"})))
+            (eth_src == "built-in" and bool(device_types & ({"eth", "eth_spx"} if spx_separate_src else {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"})))
             or (spx_separate_src and spx_src == "built-in" and "spx" in device_types)
             or ("air" in device_types and deployment_scope != "prod")
         )
@@ -11517,7 +11546,7 @@ def generate_configs(
                     if "spx" in device_types:
                         sub_families.append(("spx", spx_policy, {"spx"}))
                 else:
-                    sub_families.append(("eth", eth_policy, {"eth", "eth_spx", "spx"}))
+                    sub_families.append(("eth", eth_policy, {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}))
 
                 for fam_name, fam_pol, fam_types in sub_families:
                     src_kind = str(fam_pol.get("source") or "built-in")
@@ -11530,6 +11559,8 @@ def generate_configs(
                         selected_project, eff_csv, global_doc, loaded_devs, fam_name, fam_pol, credentials_map)
                     for fname, fbytes in rendered_map.items():
                         (generated / fname).write_bytes(fbytes)
+                        if vendor_yaml_sha256 is not None:
+                            vendor_yaml_sha256[Path(fname).stem.casefold()] = hashlib.sha256(fbytes).hexdigest()
 
                 # If AIR full-pair YAML directory also exists, sync non-built-in Production YAMLs (with AIR hostname)
                 air_dir = output_root / f"{generated.name.removesuffix('_with_desc')}_air"
@@ -12447,7 +12478,7 @@ def start_switch_collection_worker(
             _reload_apache_if_active(backend, cgi_changed=False)
     if operator is not None and backend.name == "systemd":
         if operator.action == "represent":
-            for area in ("ethernet", "infiniband", "nvlink"):
+            for area in ("ethernet", "spectrumX", "infiniband", "nvlink"):
                 descriptor = os.open(
                     HTTP_ROOT / area / "monitor/cron.lock",
                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
@@ -12456,7 +12487,7 @@ def start_switch_collection_worker(
                     os.fchown(descriptor, operator.operator.uid, operator.operator.gid)
                 finally:
                     os.close(descriptor)
-            ok(f"采集锁 cron.lock（ethernet、infiniband、nvlink）已交给操作员 {operator.operator.name}")
+            ok(f"采集锁 cron.lock（ethernet、spectrumX、infiniband、nvlink）已交给操作员 {operator.operator.name}")
     if _start_supervisor_program(
         "switch-collection", scope, runtime_backend=backend,
     ):
@@ -14689,6 +14720,11 @@ def validate_inputs(
             devices_file, settings.schema_version, switch_scope=switch_scope,
             methods_out=device_methods,
         )
+        try:
+            normalize_minerva_policy(global_data)
+            validate_spx_inventory(global_data, devices_file)
+        except ValueError as exc:
+            raise LoadError(str(exc)) from exc
         _validate_mixed_version_pure_sn_cumulus_gate(
             devices_file, subnet_file, settings, deployment_scope,
         )
@@ -15785,7 +15821,7 @@ def _render_candidate_yamls_readonly(
         global_doc = _load_global_document(sbx_proj / "01-global.yaml")
         settings = load_global(sbx_proj / "01-global.yaml", global_data=global_doc, switch_scope=switch_scope)
 
-        want_eth = switch_scope in {"all", "eth"} and bool(present_types & {"eth", "eth_spx", "spx", "air"})
+        want_eth = switch_scope in {"all", "eth"} and bool(present_types & {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"})
         want_nvos = deployment_scope != "air" and switch_scope in {"all", "ib", "nvl"} and bool(
             present_types & ({"ib", "nvl"} if switch_scope == "all" else {switch_scope})
         )
@@ -15886,7 +15922,7 @@ def _locate_baseline_yaml(project: Path, hostname: str, dev_type: str) -> tuple[
 
 
 def _stale_artifact_names_for_identity(old_mac: str, old_sn: str, dev_type: str) -> list[str]:
-    exts = ("yaml", "mode", "spx", "id") if dev_type in {"eth", "eth_spx", "spx", "air"} else ("yaml", "id")
+    exts = ("yaml", "mode", "spx", "id") if dev_type in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"} else ("yaml", "id")
     out: list[str] = []
     if old_mac:
         stem = old_mac.replace(":", "").replace("-", "").lower()
@@ -15915,13 +15951,13 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         prepare_mini_configs(project, global_doc, switch_scope=switch_scope,
                              preview=True, policies=settings.yaml_file_policies)
     csv_rows = _dev_csv_mod.read_columns(project / "02-devices_config.csv")
-    allowed_switch_types: set[str] = {"eth", "eth_spx", "spx", "air", "ib", "nvl"}
+    allowed_switch_types: set[str] = {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}
     if deployment_scope == "prod":
         allowed_switch_types.discard("air")
     elif deployment_scope == "air":
         allowed_switch_types = {"air"}
     if switch_scope == "eth":
-        allowed_switch_types &= {"eth", "eth_spx", "spx", "air"}
+        allowed_switch_types &= {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}
     elif switch_scope in {"ib", "nvl"}:
         allowed_switch_types &= {switch_scope}
 
@@ -16014,7 +16050,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
     all_known_devices: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in csv_rows:
         rdtype = str(row["type"]).casefold()
-        if rdtype not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+        if rdtype not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}:
             continue
         rk = _diff_scoped_key(rdtype, str(row["hostname"]))
         macs_set = {m for m in (str(row["eth0_mac"] or "").strip().lower(), str(row["eth1_mac"] or "").strip().lower()) if m}
@@ -16035,7 +16071,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
             dtype = str(item.get("type") or "eth").casefold()
             if not hn:
                 continue
-            if dtype in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+            if dtype in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}:
                 bk = _diff_scoped_key(dtype, hn)
                 entry_meta = all_known_devices.setdefault(
                     bk,
@@ -16069,7 +16105,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                     frozen_base_bytes = resolved_fc.read_bytes()
                     for fr in _dev_csv_mod.read_columns(resolved_fc):
                         fdtype = str(fr["type"]).casefold()
-                        if fdtype in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+                        if fdtype in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}:
                             frozen_base_rows_by_key[_diff_scoped_key(fdtype, str(fr["hostname"]))] = fr
                     break
                 except Exception:
@@ -16085,7 +16121,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 for ditem in dmf_doc["devices"]:
                     if isinstance(ditem, dict) and ditem.get("hostname"):
                         dt_s = str(ditem.get("type") or "eth").casefold()
-                        if dt_s in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+                        if dt_s in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}:
                             dsk = _diff_scoped_key(dt_s, str(ditem["hostname"]))
                             dif = str(ditem.get("interface") or "eth0").casefold()
                             dip = str(ditem.get("planned_ip") or ditem.get("ip") or "").strip()
@@ -17811,7 +17847,9 @@ def main(
                     for p in raw_yaml_policies.values()
                 )
             )
+            vendor_digests = {}
             if has_custom_yaml_policy:
+                generation_options["vendor_yaml_sha256"] = vendor_digests
                 spx_mod_gen = _spx_integration()
                 eff_policies = spx_mod_gen.resolve_effective_yaml_file_policies(
                     _load_global_document(inputs.global_file),
@@ -17848,6 +17886,8 @@ def main(
                         ) + "\n",
                         encoding="utf-8",
                     )
+            if vendor_digests:
+                inputs = replace(inputs, vendor_yaml_sha256=vendor_digests)
             if isinstance(generated_inventory, DerivedInventory):
                 if load_identity is not None and load_identity.action == "represent":
                     hand_operator_private_project_dirs(

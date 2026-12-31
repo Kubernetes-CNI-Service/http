@@ -65,6 +65,9 @@ _EXTRA_SN_PLACEHOLDERS: frozenset[str] = frozenset({
 
 MONITOR_INFO_SUBDIRS: tuple[str, ...] = (
     "ethernet/eth-info",
+    "ethernet/bcm-info",
+    "spectrumX/spx-info",
+    "spectrumX/minerva-info",
     "infiniband/ib-info",
     "infiniband/ufm-info",
     "nvlink/nvsw-info",
@@ -465,6 +468,15 @@ def extract_ipv4_interfaces(sections: Sequence[tuple[str, str]]) -> dict[str, st
                         lip = str(ainfo.get("local") or "").strip()
                         if lip and not lip.startswith("127."):
                             ip_to_if.setdefault(lip, ifname)
+        elif cmd_l.strip() == "ip -br addr":
+            for line in sec.splitlines():
+                fields = line.split()
+                if len(fields) < 3 or fields[0] == "lo":
+                    continue
+                for field in fields[2:]:
+                    ip = field.partition("/")[0]
+                    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip) and not ip.startswith("127."):
+                        ip_to_if.setdefault(ip, fields[0].lower())
         elif "-j" not in cmd_l and "-br" not in cmd_l and re.search(r"\bip\b.*\b(?:addr|a)\b", cmd_l):
             current_if = ""
             for line in sec.splitlines():
@@ -543,7 +555,7 @@ def extract_facts_from_info_text(
         if ifn in mac_map and mac_map[ifn]
     }
 
-    if is_ufm:
+    if is_ufm and srv_type_hdr.strip().casefold() not in {"bcm", "minerva"}:
         eth0_cands: list[str] = []
         if "eth0" in ufm_aliases:
             eth0_cands.append(ufm_aliases["eth0"].lower())
@@ -771,7 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "显式指定数据源路径（支持 .tar.gz/.tgz 归档、.info 文件、目录或备份 devices_config.csv，可重复传入）。"
             " 取值格式：存在的文件或目录路径。"
-            " 默认行为：未传时自动发现 <project>/99-output-monitor/{ethernet/eth-info,infiniband/ib-info,infiniband/ufm-info,nvlink/nvsw-info} 最新归档及最新 99-output-backup/*-backup/devices_config.csv。"
+            " 默认行为：未传时自动发现 <project>/99-output-monitor/{ethernet/eth-info,ethernet/bcm-info,spectrumX/spx-info,spectrumX/minerva-info,infiniband/ib-info,infiniband/ufm-info,nvlink/nvsw-info} 最新归档及最新 99-output-backup/*-backup/devices_config.csv。"
             " 约束：.info 实测字段优先，备份 CSV 仅补齐缺失字段。"
         ),
     )
@@ -1022,7 +1034,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         eff_eth0_mac = facts.eth0_mac
         eff_eth1_mac = facts.eth1_mac
-        if facts.ip_to_mac and row_type.strip().casefold() == "server_ufm":
+        if facts.ip_to_mac and row_type.strip().casefold() in {"server_ufm", "server_bcm", "server_minerva"}:
             r_e0_ip = row[eth0_ip_idx].strip() if (eth0_ip_idx is not None and eth0_ip_idx < len(row)) else ""
             r_e1_ip = row[eth1_ip_idx].strip() if (eth1_ip_idx is not None and eth1_ip_idx < len(row)) else ""
             if r_e0_ip and r_e0_ip in facts.ip_to_mac:

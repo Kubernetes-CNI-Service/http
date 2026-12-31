@@ -18,8 +18,10 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+手动与周期 Backup 将 ETH、SPX、IB、NVLink 凭据分开。eth_spx 使用 ETH 凭据。独立计算网的 cumulus 密码需在 SPX 栏单独填写，不使用 ETH 或共享密码。SSH 密钥可用时优先使用密钥。
+
 - **解决的核心工程问题**：
-  1. **多候选地址韧性连接**：针对每台交换机（`eth` / `eth_spx` / `spx` / `air` / `ib` / `nvl`），按 `eth0_ip → 同网段 SVI → eth1_ip → DHCP 过渡租约地址 → hostname` 顺序探测首个可达 SSH 端点，分别采集 Cumulus `/etc/nvue.d/startup.yaml` 或 NVOS `/etc/sonic/nvue.d/startup.yaml`、`eth0`/`eth1` 实测 IP/网关/MAC 以及硬件序列号 `SN`。
+  1. **多候选地址韧性连接**：针对每台交换机（`eth` / `eth_spx` / `spx` / `spx_leaf` / `spx_spine` / `air` / `ib` / `nvl`），按 `eth0_ip → 同网段 SVI → eth1_ip → DHCP 过渡租约地址 → hostname` 顺序探测首个可达 SSH 端点，分别采集 Cumulus `/etc/nvue.d/startup.yaml` 或 NVOS `/etc/sonic/nvue.d/startup.yaml`、`eth0`/`eth1` 实测 IP/网关/MAC 以及硬件序列号 `SN`。
   2. **静态与过渡路径一致的 Fail-Closed 身份防串写（含 `FB13` `M4a` + `M5` 加固）**：
      - **静态地址路径（`FB13-M4a`）**：凡 CSV 为该设备明确填写了预期 `eth0_mac` 或硬件 `sn`，实机 SSH 读取失败、返回空值、返回无效占位词（如 `UNKNOWN` / `NA` / `Default string`）或与预期值不一致时，**一律判定身份核验失败并拒绝将 `<hostname>.yaml` 正文写入备份目录**（仅在 `backup.log` 记录明确失败原因），彻底杜绝因取证命令失败而静默落盘错误设备配置；
      - **DHCP 租约过渡与动态回退路径（`FB13-M5`）**：当配置了静态 `sn` 约束的交换机通过 `dhcp-lease-transition` 过渡地址（或动态候选地址）连接时，即使 `eth0_mac` 已匹配，**仍强制继续核验实机硬件 `sn` 与 CSV 静态 `sn` 完全一致**（双填设备须 `MAC + SN` 双重满足，绝不在匹配 MAC 后跳过 `SN` 校验；纯动态且 CSV 未配置 `sn` 的设备维持原动态 MAC 规则）。
@@ -32,7 +34,7 @@
    - 使用受保护的临时私有目录与 `SSH_ASKPASS` 内存/受控通道传递交互密码，配合独立命名的 `<sha256>.known_hosts` 主机密钥钉死机制：首次连接（First-Use）安全记录主机公钥，若已钉死目标发生 `SSH host key changed` 则立即报错阻断该台采集，防中间人或未清障换机串写。
 2. **分家族备份目录布局**：
    - 批次根目录 `<project>/99-output-backup/<YYYYMMDD_HHMM>-{prod,air}-backup/`；
-   - 按家族拆分子目录：`eth/<hostname>.yaml`（含 `eth` / `eth_spx` / `air`）、`spx/<hostname>.yaml`（独立 `spx`）、`ib/<hostname>.yaml`、`nvl/<hostname>.yaml`；
+   - 按家族拆分子目录：`eth/<hostname>.yaml`（含 `eth` / `eth_spx` / `air`）、`spx/<hostname>.yaml`（独立 `spx`、`spx_leaf`、`spx_spine`）、`ib/<hostname>.yaml`、`nvl/<hostname>.yaml`；
    - 元数据文件：`collection.json`（记录环境、输入清单摘要、采集器版本与带时区时间戳）、`devices_config.csv`（回填实测 IP/MAC/SN 快照）与 `backup.log`。
 3. **存量无环境标签批次迁移状态**：
    - 针对早期仅有 `<YYYYMMDD>_<HHMMSS>` 命名的历史批次，拒绝按字典序盲猜环境，提供显式 `--prepare-retention-migration-inventory` 与 `--approve-retention-migration-inventory` 两阶段人工确认状态机。
@@ -40,8 +42,8 @@
 ## 4. 核心逻辑与端到端执行流程
 
 1. **阶段 1 — 参数解析与可达环境锁定**：解析 `--scope prod|air`（或 `--prod` / `--air`）；未显式指定时调用 `detect_environment()` 自动探测当前管理机可达环境。
-2. **阶段 2 — 表头感知设备清单加载与过滤**：通过表头感知解析器读取 `02-devices_config.csv`（兼容任意非重复单值列位置的 `sn`），剔除 `server` / `server_mgmt` / `server_ufm` / `eth_jump` 非交换机行，并合并对应环境的动态/过渡租约候选地址。
-3. **阶段 3 — 认证模式探测与线程池并发采集**：先验证 SSH 公钥免密可用性，对需口令的设备族仅在终端安全提示一次共用密码；随后通过 `ThreadPoolExecutor` 并行连接各交换机：
+2. **阶段 2 — 表头感知设备清单加载与过滤**：通过表头感知解析器读取 `02-devices_config.csv`（兼容任意非重复单值列位置的 `sn`），剔除 `server` / `server_mgmt` / `server_ufm` / `server_bcm` / `server_minerva` / `eth_jump` 非交换机行，并合并对应环境的动态/过渡租约候选地址。
+3. **阶段 3 — 认证模式探测与线程池并发采集**：先验证 SSH 公钥免密可用性，对需口令的设备族按平台获取密码；随后通过 `ThreadPoolExecutor` 并行连接各交换机：
    - 逐候选地址探测可达性并校验 `hostname -s`；
    - 读取实机 `eth0`/`eth1` MAC 与平台硬件 `SN`，执行 **Fail-Closed 身份门禁**（静态与过渡路径均强制兑现 CSV 声明的全部 `MAC`/`SN` 证据，缺证据或失配直接跳过正文写入）；
    - 通过 `sudo -n cat`（或受控 `sudo -S`）读取 `startup.yaml`，以敏感权限原子写入对应家族子目录。

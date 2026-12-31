@@ -53,6 +53,7 @@ from monitor.tools.switch_collection_gate import (
     capture_dispatched_device_identities,
     collection_keys_for_scope,
     collector_inventory,
+    with_server_inventory,
     filter_unchanged_dispatched_devices,
     project_inventory_targets,
 )
@@ -115,7 +116,7 @@ MAX_PASSWORD_UTF8_BYTES = 256
 MAX_PASSWORD_BYTES = MAX_PASSWORD_UTF8_BYTES
 MAX_MEMORY_IPC_BYTES = 16_384
 MAX_MEMORY_REQUEST_BYTES = MAX_MEMORY_IPC_BYTES
-PLATFORM_PASSWORD_KEYS = ("eth", "ib", "nvl")
+PLATFORM_PASSWORD_KEYS = ("eth", "spx", "ib", "nvl")
 MAX_REQUEST_ACK_CACHE_ENTRIES = 256
 MAX_ATTEMPT_OUTCOME_ENTRIES = 128
 NEW_AUTO_ACTIONS = frozenset((
@@ -131,6 +132,7 @@ MAX_TASK_RESULT_TEXT_BYTES = COLLECTION_CYCLE_MAX_FAILED_DEVICE_TEXT_BYTES
 HTML_SCRIPT = HTTP_ROOT / "monitor/generate-monitor-html.py"
 SCRIPTS = {
     "ethernet": HTTP_ROOT / "ethernet/monitor/cron.sh",
+    "spx": HTTP_ROOT / "spectrumX/monitor/cron.sh",
     "infiniband": HTTP_ROOT / "infiniband/monitor/cron.sh",
     "nvlink": HTTP_ROOT / "nvlink/monitor/cron.sh",
 }
@@ -445,8 +447,10 @@ def _validate_collection_cycle_run_result(
     validated_identity = validate_collection_cycle_identity(value["identity"])
     if validated_identity != identity:
         raise ValueError("collection cycle run result identity mismatch")
-    slots = collection_cycle_source_slots(identity["scope"])
     raw_outcomes = value["outcomes"]
+    include_spx = isinstance(raw_outcomes, list) and any(
+        isinstance(item, dict) and item.get("source_slot") == "spx/prod" for item in raw_outcomes)
+    slots = collection_cycle_source_slots(identity["scope"], include_spx=include_spx)
     if not isinstance(raw_outcomes, list) or len(raw_outcomes) != len(slots):
         raise ValueError("collection cycle outcome set does not match scope")
     outcomes = [
@@ -470,7 +474,7 @@ def _validate_collection_cycle_run_result(
         expected = summarize_collection_cycle_results(
             identity,
             [item["child_result"] for item in outcomes],
-            html_annotation=summary.get("html_annotation"),
+            html_annotation=summary.get("html_annotation"), include_spx=include_spx,
         )
         if summary != expected:
             raise ValueError("collection cycle summary is not worker-derived")
@@ -1298,7 +1302,7 @@ def _validated_password(value) -> str:
 
 def _validated_passwords_map(value) -> dict[str, str]:
     if not isinstance(value, dict) or not set(value).issubset(PLATFORM_PASSWORD_KEYS):
-        raise ValueError("passwords must be an eth/ib/nvl mapping")
+        raise ValueError("passwords must be an eth/spx/ib/nvl mapping")
     return {
         key: _validated_password(value[key])
         for key in PLATFORM_PASSWORD_KEYS
@@ -1618,6 +1622,15 @@ def commands_for_scope(scope: str, lock_wait: int = 600) -> list[list[str]]:
             ["bash", str(SCRIPTS["infiniband"]), *wait_args],
             ["bash", str(SCRIPTS["nvlink"]), *wait_args],
         ])
+        if "spx" in SCRIPTS:
+            directory = SCRIPTS["spx"].parent
+            if ((directory / "project-files").is_dir() or (directory / "spx.csv").is_file()
+                    or (directory / "minerva.csv").is_file()):
+                _, payload = _collection_inventory_payload(directory, "spx")
+                from tools.device_identity import SPX_TYPES
+                if any((row.get("type") or "").strip().casefold() in SPX_TYPES | {"server_minerva"}
+                       for row in csv.DictReader(io.StringIO(payload.decode("utf-8-sig")))):
+                    commands.insert(len(commands) - 2, ["bash", str(SCRIPTS["spx"]), *wait_args, "--prod"])
     return commands
 
 
@@ -2417,7 +2430,7 @@ def parse_collection_slot_result(
     only a future v2 producer is allowed to make.
     """
     identity = validate_collection_cycle_identity(expected_context)
-    if expected_slot not in collection_cycle_source_slots(identity["scope"]):
+    if expected_slot not in collection_cycle_source_slots(identity["scope"], include_spx=True):
         raise CollectionSlotParseError(
             "identity_mismatch", "collection slot is outside the expected scope"
         )
@@ -2521,7 +2534,7 @@ def validate_collection_slot_outcome(
 ) -> dict[str, object]:
     """Validate one exact worker-owned terminal lifecycle wrapper."""
     identity = validate_collection_cycle_identity(expected_context)
-    if expected_slot not in collection_cycle_source_slots(identity["scope"]):
+    if expected_slot not in collection_cycle_source_slots(identity["scope"], include_spx=True):
         raise ValueError("collection slot outcome is outside the expected scope")
     if not isinstance(value, dict) or set(value) != {
         "source_slot", "outcome", "child_result", "evidence"
@@ -2617,10 +2630,11 @@ def _collection_artifact_path(root: Path, relative: object) -> Path:
 def _collection_inventory_count(content: bytes, slot: str) -> tuple[int, bool]:
     text = content.decode("utf-8")
     rows = list(csv.DictReader(io.StringIO(text)))
-    expected_type = {"ethernet": {"eth", "eth_spx", "spx"},
+    expected_type = {"ethernet": {"eth", "eth_spx", "server_bcm"},
+                     "spx": {"spx", "spx_leaf", "spx_spine", "server_minerva"},
                      "infiniband": {"ib"}, "nvlink": {"nvl"}}[slot.split("/")[0]]
     selected = [row for row in rows if row.get("type", "").lower() in expected_type]
-    return len(selected), any(row.get("type", "").lower() in {"eth_spx", "spx"}
+    return len(selected), any(row.get("type", "").lower() in {"eth_spx", "spx", "spx_leaf", "spx_spine"}
                               for row in selected)
 
 
@@ -2633,12 +2647,21 @@ def _collection_target_plan_matches_sources(
         plan = context["target_plan"]
         rows = list(csv.DictReader(io.StringIO(inventory.decode("utf-8"))))
         types = {"ethernet": {"air"} if scope == "air" else
-                 {"eth", "eth_spx", "spx"},
+                 {"eth", "eth_spx"}, "spx": {"spx", "spx_leaf", "spx_spine"},
                  "infiniband": {"ib"}, "nvlink": {"nvl"}}[area]
         static = [row for row in rows if row.get("type", "").strip().lower() in types]
-        key = {"ethernet": "eth", "infiniband": "ib", "nvlink": "nv"}[area]
+        key = {"ethernet": "eth", "spx": "spx_switches", "infiniband": "ib", "nvlink": "nv"}[area]
         entries = plan[key]
-        if not isinstance(entries, list) or not entries:
+        servers = []
+        for kind, lane in (("bcm", "ethernet"), ("minerva", "spx")):
+            expected = [f'{row["hostname"].strip()}|{row["eth0_ip"].strip()}' for row in rows
+                        if row.get("type", "").strip().lower() == f"server_{kind}"
+                        and row["hostname"].strip() and not row["hostname"].strip().startswith("#")
+                        and area == lane and scope == "prod"]
+            if plan.get(kind, []) != expected:
+                return False
+            servers.extend(expected)
+        if not isinstance(entries, list) or not (entries or servers):
             return False
         parsed = []
         for item in entries:
@@ -2678,12 +2701,12 @@ def _collection_target_plan_matches_sources(
         if area == "ethernet":
             expected_links = [row["hostname"].strip() for row in static
                               if row.get("type", "").strip().lower() in
-                              {"eth_spx", "spx"}]
+                              {"eth_spx"}]
             if [item.split("|", 1)[0] for item in plan["spx"]] != expected_links:
                 return False
         elif plan["spx"] or plan["dynamic_identities"]:
             return False
-        if any(plan[name] for name in {"eth", "ib", "nv"} - {key}):
+        if any(plan.get(name) for name in {"eth", "spx_switches", "ib", "nv"} - {key}):
             return False
         expected_extra = []
         expected_identities = []
@@ -2865,7 +2888,8 @@ def _collection_validate_artifact_roles(
         return False
     slot = child["source_slot"]
     area, _scope = slot.split("/", 1)
-    prefix = {"ethernet": ("eth-info", "spx-link", "spx-link"),
+    prefix = {"ethernet": ("eth-info", "eth_spx-link", "eth_spx-link"),
+              "spx": ("spx-info", "spx-link", "spx-link"),
               "infiniband": ("ib-info", "ib-link", "ib-link"),
               "nvlink": ("nvsw-info", "nvsw-link", "nvsw-link")}[area]
     eff_category = str(
@@ -2877,14 +2901,19 @@ def _collection_validate_artifact_roles(
     count, link_selected = _collection_inventory_count(inventory, slot)
     if context is not None:
         plan = context["target_plan"]
-        key = {"ethernet": "eth", "infiniband": "ib", "nvlink": "nv"}[area]
-        entries = plan[key]
-        if not isinstance(entries, list) or not entries:
+        key = {"ethernet": "eth", "spx": "spx_switches", "infiniband": "ib", "nvlink": "nv"}[area]
+        switches = plan[key]
+        if not isinstance(switches, list):
             return False
+        entries = list(switches)
+        if eff_category != "link":
+            entries += plan.get("bcm", []) + plan.get("minerva", [])
+        if not switches and entries:
+            prefix = (("bcm-info" if area == "ethernet" else "minerva-info"), *prefix[1:])
         names = [entry.split("|", 1)[0] for entry in entries]
         if len({name.casefold() for name in names}) != len(names):
             return False
-        link_selected = False if _scope == "air" else (area != "ethernet" or bool(plan["spx"]))
+        link_selected = False if _scope == "air" else bool(plan["spx"] if area == "ethernet" else switches)
         if eff_category == "link":
             if _scope == "air":
                 count = 0
@@ -2897,10 +2926,11 @@ def _collection_validate_artifact_roles(
     elif eff_category == "link":
         if _scope == "air":
             count, link_selected = 0, False
-        elif area == "ethernet":
+        elif area in {"ethernet", "spx"}:
             text = inventory.decode("utf-8")
             rows = list(csv.DictReader(io.StringIO(text)))
-            spx_rows = [r for r in rows if r.get("type", "").lower() in {"eth_spx", "spx"}]
+            link_types = {"eth_spx"} if area == "ethernet" else {"spx", "spx_leaf", "spx_spine"}
+            spx_rows = [r for r in rows if r.get("type", "").lower() in link_types]
             count = len(spx_rows)
             link_selected = bool(spx_rows)
     if count != child["planned"] or (eff_category != "link" and count == 0):
@@ -2922,7 +2952,7 @@ def _collection_validate_artifact_roles(
                 roles[:3],
                 category=eff_category,
                 slot=slot,
-                has_link_targets=(area != "ethernet" or link_selected),
+                has_link_targets=(area not in {"ethernet", "spx"} or link_selected),
                 http_root=None,
                 previous_artifact_hashes=prev_hashes if isinstance(prev_hashes, (set, frozenset)) else None,
             )
@@ -2939,7 +2969,7 @@ def _collection_validate_artifact_roles(
             return False
         if role["state"] == "not_applicable":
             if eff_category == "all":
-                applicable = index == 0 or (slot != "ethernet/air" and (area != "ethernet" or link_selected))
+                applicable = index == 0 or (slot != "ethernet/air" and (area not in {"ethernet", "spx"} or link_selected))
                 if applicable:
                     return False
             if any(role[key] is not None for key in ("relative_path", "sha256", "size_bytes")):
@@ -2949,16 +2979,17 @@ def _collection_validate_artifact_roles(
             return False
         if eff_category == "all" and slot == "ethernet/air" and index in (1, 2):
             return False
-        if eff_category == "all" and area == "ethernet" and not link_selected and index in (1, 2):
+        if eff_category == "all" and area in {"ethernet", "spx"} and not link_selected and index in (1, 2):
             return False
         relative = role["relative_path"]
         if not isinstance(relative, str):
             return False
         parent = root / Path(relative).parent
-        if parent != root / area / "monitor" / prefix[index]:
+        folder = "spectrumX" if area == "spx" else area
+        if parent != root / folder / "monitor" / prefix[index]:
             active = active_project_dir(root)
             if (active is None or collection_cycle_project_key(str(active)) != child.get("project_key")
-                    or parent != active / "99-output-monitor" / area / prefix[index]):
+                    or parent != active / "99-output-monitor" / folder / prefix[index]):
                 return False
         path = _collection_artifact_path(root, relative)
         suffix = ".csv" if index == 2 else ".tar.gz"
@@ -3085,6 +3116,7 @@ def _collection_slot_artifacts_match(
             plan_raw = _canonical_json_line(plan)
             # Six keys since 2026-10-21; a cycle recorded before that keeps its five-key plan.
             if (not isinstance(plan, dict) or set(plan) not in (
+                {"eth", "spx", "ib", "nv", "dynamic_identities", "ufm", "bcm", "minerva", "spx_switches"},
                 {"eth", "spx", "ib", "nv", "dynamic_identities", "ufm"},
                 {"eth", "spx", "ib", "nv", "dynamic_identities"},
             ) or hashlib.sha256(plan_raw).hexdigest()
@@ -3212,7 +3244,8 @@ def _collection_inventory_payload(directory: Path, area: str):
     if master is not None and selected is not None:
         from tools.inventory_subset import restrict_payload
         content = restrict_payload(content, source)
-    return selected, content
+    return selected, with_server_inventory(directory, area, content,
+                                           effective=selected.effective_payload if selected else None)
 
 
 def _collection_snapshot_inventory(slot: str, bindings: dict) -> bytes:
@@ -3952,7 +3985,6 @@ def run_collection_slots(
     eff_category = str(category or "all").strip().casefold()
     if eff_category not in {"all", "device", "link"}:
         raise ValueError(f"invalid collection category: {category!r}")
-    slots = collection_cycle_source_slots(validated_identity["scope"])
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise ValueError("collection slot timeout must be a positive integer")
     if isinstance(lock_wait, bool) or not isinstance(lock_wait, int) or lock_wait < 0:
@@ -3961,6 +3993,8 @@ def run_collection_slots(
         raise ValueError("collection slot artifact bindings must be a mapping")
 
     commands = commands_for_scope(validated_identity["scope"], lock_wait)
+    include_spx = "spx" in SCRIPTS and any(str(SCRIPTS["spx"]) in command for command in commands)
+    slots = collection_cycle_source_slots(validated_identity["scope"], include_spx=include_spx)
     if eff_category in {"device", "link"} and _collector_supports_category_flag():
         commands = [[*cmd, "--category", eff_category] for cmd in commands]
     if len(commands) != len(slots):
@@ -3982,7 +4016,7 @@ def run_collection_slots(
     slot_invoking = [threading.Event() for _ in slots]
     slot_collect_invoking = [threading.Event() for _ in slots]
     slot_done = [threading.Event() for _ in slots]
-    area_locks = {area: threading.Lock() for area in ("ethernet", "infiniband", "nvlink")}
+    area_locks = {area: threading.Lock() for area in ("ethernet", "spx", "infiniband", "nvlink")}
 
     def _run_single_slot(slot_idx: int, slot: str, command: list[str]) -> dict[str, object]:
         if slot_idx > 0:
@@ -4061,7 +4095,8 @@ def run_collection_slots(
                 # rows (cron.sh's rule: hostname not empty, not starting with '#') and none of this
                 # lane's types.  Unreadable bytes, no hostname/type header, no row, or an unavailable
                 # runtime resolver for ethernet/prod still run cron.sh, which fails an empty lane.
-                lane_types = {"ethernet/prod": {"eth", "eth_spx", "spx"},
+                lane_types = {"ethernet/prod": {"eth", "eth_spx", "server_bcm"},
+                              "spx/prod": {"spx", "spx_leaf", "spx_spine", "server_minerva"},
                               "infiniband/prod": {"ib", "server_ufm"},
                               "nvlink/prod": {"nvl"}}.get(slot)
                 if lane_types is not None:
@@ -4083,8 +4118,11 @@ def run_collection_slots(
                             row.split("|", 3) for row in context["prod_runtime_rows"]
                         ) if mac
                     )
-                    if row_types and not lane_types & set(row_types) and not (
-                        slot == "ethernet/prod" and runtime_devices
+                    if (area in {"ethernet", "spx"} and eff_category == "link"):
+                        lane_types = {"eth_spx"} if area == "ethernet" else {"spx", "spx_leaf", "spx_spine"}
+                    no_configured_targets = (row_types or (table and "type" in header and (cwd / "project-files").is_dir()))
+                    if no_configured_targets and not lane_types & set(row_types) and not (
+                        slot == "ethernet/prod" and runtime_devices and eff_category != "link" and row_types
                     ):
                         _append_lane_cron_log(
                             cwd, area,
@@ -4161,16 +4199,20 @@ def run_collection_slots(
                     plan = json.loads(plan_raw)
                     if _canonical_json_line(plan) != plan_raw:
                         raise ValueError("collector target plan is noncanonical")
-                    if not isinstance(plan, dict) or set(plan) != {
-                        "eth", "spx", "ib", "nv", "dynamic_identities", "ufm"
-                    }:
+                    base_keys = {"eth", "spx", "ib", "nv", "dynamic_identities", "ufm"}
+                    if not isinstance(plan, dict) or set(plan) not in (
+                        base_keys, base_keys | {"bcm", "minerva", "spx_switches"}
+                    ):
                         raise ValueError("collector target plan shape is invalid")
                     context["target_plan"] = plan
+                    if ("spx_switches" in plan or area == "spx") and not _collection_target_plan_matches_sources(
+                            context, frozen, slot):
+                        raise ValueError("collector target plan disagrees with frozen inventory")
                     context["target_plan_sha256"] = hashlib.sha256(plan_raw).hexdigest()
                     _collection_freeze_plan_sources(slot, bindings, context, plan_raw)
                 activity = _collection_snapshot_activity_sources(
                     slot, bindings, project_key=validated_identity["project_key"],
-                )
+                ) if plan["eth"] and eff_category != "link" else None
                 if activity is not None:
                     context["activity"] = activity
                 with tempfile.TemporaryFile(mode="w+b") as context_file:
@@ -4349,7 +4391,7 @@ def run_collection_slots(
             summary = summarize_collection_cycle_results(
                 validated_identity,
                 [item["child_result"] for item in outcomes],
-                html_annotation=html_annotation,
+                html_annotation=html_annotation, include_spx=include_spx,
             )
     if op_ctx is not None:
         _reclaim_project_outputs_to_operator(op_ctx[0])
@@ -4526,7 +4568,7 @@ def run_collection_cycle_coordinator(
             os.pwrite(context_file.fileno(), b"go\n", context_size)
             coordinator_timeout = max(
                 60,
-                timeout * (len(collection_cycle_source_slots(start["scope"])) + 1),
+                timeout * (len(collection_cycle_source_slots(start["scope"], include_spx=True)) + 1),
             )
             try:
                 _stdout, stderr = process.communicate(timeout=coordinator_timeout)
@@ -4591,11 +4633,11 @@ def _task_result_status_fields(result: dict) -> dict:
 
 
 _AUTH_FAILURE_REASON_RE = re.compile(
-    r"\b(?P<code>auth_failed|sudo_authentication_failed)(?:\s*\((?P<slot>eth|ib|nvl)\))?",
+    r"\b(?P<code>auth_failed|sudo_authentication_failed)(?:\s*\((?P<slot>eth|spx|ib|nvl)\))?",
     re.IGNORECASE,
 )
 _MISSING_CRED_REASON_RE = re.compile(
-    r"\bcredentials_required_after_restart(?:\s*\((?P<slot>eth|ib|nvl|ssh)\))?",
+    r"\bcredentials_required_after_restart(?:\s*\((?P<slot>eth|spx|ib|nvl|ssh)\))?",
     re.IGNORECASE,
 )
 
@@ -4766,7 +4808,7 @@ def run_yaml_backup(
     try:
         project = active_project_identity(HTTP_ROOT)
         op_ctx = _native_project_operator(project)
-        targets = project_inventory_targets(project, scope)
+        targets = project_inventory_targets(project, scope, include_servers=False)
         if targets == ():
             write_yaml_backup_status(
                 "success", scope=scope, started_at=started_at,
@@ -4817,7 +4859,7 @@ def run_yaml_backup(
                 try:
                     if validated_map:
                         merged_map = {
-                            key: validated_map.get(key, password)
+                            key: validated_map.get(key, "" if key == "spx" else password)
                             for key in PLATFORM_PASSWORD_KEYS
                         }
                         encoded = json.dumps(
@@ -7246,7 +7288,7 @@ def handle_memory_request(message: dict, scope: str, timeout: int, lock_wait: in
             if mins % 60 == 0 and 1 <= (mins // 60) <= 24:
                 pw_map = dict(message.get("passwords") or {})
                 if not pw_map and message.get("password"):
-                    pw_map = {k: message["password"] for k in PLATFORM_PASSWORD_KEYS}
+                    pw_map = {k: message["password"] for k in PLATFORM_PASSWORD_KEYS if k != "spx"}
                 handle_auto_schedule_request(
                     {
                         "action": "auto_schedule_apply",

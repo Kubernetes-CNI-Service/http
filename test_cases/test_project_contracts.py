@@ -5934,19 +5934,19 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         # REQ7 retirement batch 2 (2026-10-24): the UFM tab showed only the retired D-70 evidence panel
         # (owner 2026-10-22: no separate UFM page; UFM servers are shown in Switch Status).
         self.assertEqual(
-            ["ztp", "eth", "etop", "spx", "itop", "ibl", "nvl", "p2p", "air"],
+            ["ztp", "eth", "etop", "spx", "spx_val", "spx_link", "itop", "ibl", "nvl", "p2p", "air"],
             tab_ids,
         )
         self.assertEqual(
             [
                 "ZTP Status", "Switch Status", "Eth Link Validation",
-                "SPX Link Monitor", "IB Link Validation", "IB Link Monitor",
+                "Eth_SPX Link Monitor", "SPX Link Validation", "SPX Link Monitor", "IB Link Validation", "IB Link Monitor",
                 "NVLink Monitor", "Ethernet Diagram", "AIR Diagram",
             ],
             labels,
         )
         self.assertIn(
-            "const TAB_NAMES = ['ztp','eth','etop','spx','itop','ibl','nvl','p2p','air'];",
+            "const TAB_NAMES = ['ztp','eth','etop','spx','spx_val','spx_link','itop','ibl','nvl','p2p','air'];",
             source,
         )
 

@@ -90,7 +90,7 @@ def load_inventory(path: str, environment: str) -> list[Identity]:
             dev_type = value(row, "type").lower()
             if environment == "air" and dev_type not in {"", "air"}:
                 continue
-            if environment == "prod" and dev_type not in {"", "eth", "eth_spx", "spx"}:
+            if environment == "prod" and dev_type not in {"", "eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
                 continue
             if hostname and ip and ip.upper() != "NA":
                 alternates = []

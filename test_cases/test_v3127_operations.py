@@ -26,6 +26,10 @@ class OperatorTests(unittest.TestCase):
                          ['cumulus']*3+['admin']*2)
         self.assertEqual(mod['targets'](f,'ib','leaf[002-005]'),[('leaf004','admin','192.0.2.4')])
         self.assertEqual(mod['targets'](f,'eth','leaf004'),[])
+        f.write_text('hostname,type,eth0_ip\na,eth_spx,192.0.2.1\nb,spx_leaf,192.0.2.2\n')
+        groups={}
+        rows=mod['targets'](f,None,None,groups=groups)
+        self.assertEqual(['eth','spx'],[groups[row[0]] for row in rows])
 
     def test_password_not_in_arguments_and_check_again(self):
         m=runpy.run_path(str(ROOT/'tools/helper-prepare-ssh.py'))

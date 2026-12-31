@@ -13,9 +13,11 @@
   - 公共契约与基础库：`tools/project_contract.py`（维护 `SETUP_LINK_SPECS` 链接规格表、`ACTIVE_PROJECT_POINTER`、`PROJECT_FILES_LINK_DIRS` 与 `infra/logs` 同文件系统迁移锁）、`tools/devices_csv.py`（支持任意扩展列布局与列顺序感知解析）、`tools/device_identity.py`（主机名/MAC/SN 与 `04-device-aliases.csv` 校验）、`tools/p2p_project_rules.py`（P2P 工作簿选择规则）、`tools/operator_identity.py`（项目属主与 `sudo` 发起人身份核验）、`tools/deployment_lock.py`（全局部署互斥锁）、`tools/ztp_service_runtime.py`（切换前安全停止 Native `12-ztp-monitor.py`）以及 `tools/exec_trace.py`（脚本运行自证追踪）。
   - 反向复用关系：当以 `root` 代表普通操作员（方式 A）新建项目条目时，按需加载 `DAY0-Prepare/11-load.py` 的属主交接实现将新建条目归还给操作员 UID/GID。
 
-在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。
+在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv、bcm.csv、spx.csv、minerva.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。
 
 ## 2. 核心职责、运行环境与适用场景
+
+新增计算网设备时核对 `spx_leaf`、`spx_spine`、`spx` 的独立版本。SPX 内置配置指定 `template=mini`。两种服务器 `server_bcm`、`server_minerva` 按主机名和管理 IPv4 登记，模板留空。激活后检查项目内的六张分类表和 `spectrumX/monitor/project-files`。
 
 - **解决的核心工程问题**：
   1. **项目脚手架安全初始化（`--create`）**：从 `DAY0-Prepare/template/` 初始化标准目录骨架、输出目录与 `p2p-rules/`，自动从操作员本机 `~/.ssh` 提取或准备 `laptop.pub`（绝不直接照搬模板占位公钥），杜绝多项目混用模板测试密钥。

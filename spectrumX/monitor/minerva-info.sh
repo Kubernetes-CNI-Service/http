@@ -1,0 +1,1 @@
+../../ethernet/monitor/bcm-info.sh

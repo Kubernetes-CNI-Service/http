@@ -412,7 +412,7 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
 
     def test_flapping_uses_earliest_valid_snapshot_in_24h_window_and_configurable_multipliers(self) -> None:
         # Verify Y21-3 configurable constant dict exists with clean keys
-        self.assertEqual({"spx", "ibl", "nvl"}, set(self.page.FLAPPING_EVENT_MULTIPLIERS.keys()))
+        self.assertEqual({"spx", "spx_link", "ibl", "nvl"}, set(self.page.FLAPPING_EVENT_MULTIPLIERS.keys()))
         for v in self.page.FLAPPING_EVENT_MULTIPLIERS.values():
             self.assertIsInstance(v, int)
             self.assertGreaterEqual(v, 1)
@@ -782,9 +782,9 @@ console.log(JSON.stringify({{
         self.assertIn("window.sessionStorage", html_text)
         self.assertIn("network-monitor:link-ui:", html_text)
         self.assertIn("No problem ports (", html_text)
-        self.assertIn("LINK_REFRESH_TABS = new Set(['spx', 'ibl', 'nvl'])", html_text)
+        self.assertIn("LINK_REFRESH_TABS = new Set(['spx', 'spx_link', 'ibl', 'nvl'])", html_text)
         self.assertIn("LINK_REFRESH_MIGRATED_KEY", html_text)
-        for pfx in ("spx", "ibl", "nvl"):
+        for pfx in ("spx", "spx_link", "ibl", "nvl"):
             panel_chunk = html_text.split(f'data-refresh-tab="{pfx}"', 1)[1].split("</label>", 1)[0]
             self.assertIn('min="1" max="60"', panel_chunk)
             self.assertIn('value="10"', panel_chunk)
@@ -1190,7 +1190,7 @@ class SwitchStatusFiveStateDirectTests(unittest.TestCase):
                 NV_LOG=project / "02-devices_config.csv",
                 ETH_MON_DIR=out / "ethernet",
                 ETH_INFO_DIR=out / "ethernet/eth-info",
-                SPX_LINK_DIR=out / "ethernet/spx-link",
+                SPX_LINK_DIR=out / "ethernet/eth_spx-link",
                 IB_MON_DIR=out / "infiniband",
                 IB_INFO_DIR=out / "infiniband/ib-info",
                 IBL_LINK_DIR=out / "infiniband/ib-link",
@@ -1453,7 +1453,7 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
                 mon,
                 out / "ethernet/eth-info",
                 out / "ethernet/eth-status",
-                out / "ethernet/spx-link",
+                out / "ethernet/eth_spx-link",
                 out / "infiniband/ib-info",
                 out / "infiniband/ib-status",
                 out / "infiniband/ib-link",
@@ -1472,7 +1472,7 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
             )
             csv_round1 = (
                 "hostname,type,template,eth0_ip,eth0_mac\n"
-                "tan-leaf01,eth,tan-leaf,192.0.2.11,02:00:00:00:01:01\n"
+                "tan-leaf01,eth_spx,tan-leaf,192.0.2.11,02:00:00:00:01:01\n"
                 "ib-spine01,ib,NA,192.0.2.21,02:00:00:00:02:01\n"
                 "ib-leaf01,ib,NA,192.0.2.22,02:00:00:00:02:02\n"
                 "ib-leaf02,ib,NA,192.0.2.23,02:00:00:00:02:03\n"
@@ -1567,12 +1567,12 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
                 archive.unlink()
 
             # Add Link CSVs & active Bringup state
-            (out / "ethernet/spx-link/20261201-0100.csv").write_text(
+            (out / "ethernet/eth_spx-link/20261201-0100.csv").write_text(
                 "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
                 "tan-leaf01,swp1,1E-254,0,2,2026-12-01,01:00:00,0,0,0,up,peer,swp1\n",
                 encoding="utf-8",
             )
-            (out / "ethernet/spx-link/20261201-0300.csv").write_text(
+            (out / "ethernet/eth_spx-link/20261201-0300.csv").write_text(
                 "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
                 "tan-leaf01,swp1,1E-254,0,8,2026-12-01,03:00:00,0,0,0,up,peer,swp1\n"
                 "tan-leaf01,swp2,2E-12,3,1,2026-12-01,03:00:00,0,0,0,polling,peer,swp2\n",

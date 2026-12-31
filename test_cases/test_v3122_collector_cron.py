@@ -593,7 +593,7 @@ Default Gateway MAC     : 02:00:00:00:00:09
             (project / "02-devices_config.csv").write_text(
                 "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,lo_ip,config_method,sn\n"
                 "eth-spx01,eth_spx,leaf,192.0.2.11,24,192.0.2.254,02:00:00:00:00:11,,,,,,ztp,SN-ETH01\n"
-                "eth-vx01,spx,leaf,192.0.2.12,24,192.0.2.254,, ,,,,,ztp,SN-ETH02\n"
+                "eth-vx01,eth_spx,leaf,192.0.2.12,24,192.0.2.254,, ,,,,,ztp,SN-ETH02\n"
                 "ib-sw01,ib,ib,192.0.2.21,24,192.0.2.254,02:00:00:00:00:21,,,,,,ztp,SN-IB01\n"
                 "ib-sw02,ib,ib,192.0.2.22,24,192.0.2.254,02:00:00:00:00:22,,,,,,ztp,SN-IB02\n"
                 "ufm01,server_ufm,NA,198.51.100.31,24,198.51.100.254,02:00:00:00:aa:01\n"
@@ -649,7 +649,7 @@ Default Gateway MAC     : 02:00:00:00:00:09
             self.assertIn("waiting 15s, then checking every 10s", r_eth.stdout)
             self.assertRegex(r_eth.stdout, r"eligible=1, skipped VX=1, parallel=2, elapsed=[0-9.]+s")
             # Run both modes within the same minute, each with a fresh output directory.
-            spx = root / "ethernet/monitor/spx-link"
+            spx = root / "ethernet/monitor/eth_spx-link"
             spx.rename(base / "first-spx")
             spx.mkdir()
             r_link = subprocess.run(

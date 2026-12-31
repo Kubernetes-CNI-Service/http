@@ -353,7 +353,7 @@ class CompletionDisplayParityTests(unittest.TestCase):
                 self.assertNotEqual("success", row["overall"])
         # Independent declared supported switch families retain completion;
         # future types need reviewed inventory/executor contracts, not inference.
-        for kind in ("eth", "eth_spx", "spx", "air", "ib", "nvl"):
+        for kind in ("eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"):
             with self.subTest(supported=kind):
                 row = self.complete_fixture()
                 row["type"] = kind
@@ -361,6 +361,16 @@ class CompletionDisplayParityTests(unittest.TestCase):
                 self.assertEqual("success", row["overall"])
                 self.assertTrue(MONITOR.completion_handoff_device_complete(row))
                 self.assertTrue(HTML.ztp_completed(row))
+
+    def test_spx_post_provision_collection_and_device_scope(self):
+        for kind in ("spx", "spx_leaf", "spx_spine"):
+            row = {"type":kind}
+            self.assertEqual("prod-spx", MONITOR.completion_handoff_group(row))
+            self.assertEqual([["bash",str(ROOT/"spectrumX/monitor/cron.sh"),"--prod"]],
+                             MONITOR.completion_collection_commands({"devices":[row]}))
+        self.assertEqual("prod-ethernet", MONITOR.completion_handoff_group({"type":"eth_spx"}))
+        self.assertEqual([], MONITOR.completion_collection_commands(
+            {"devices":[{"type":"server_bcm"},{"type":"server_minerva"}]}))
 
     def test_actual_analyzer_cannot_promote_a_falsy_malformed_identity_mapping(self):
         text = "- set: {}\n"
@@ -935,7 +945,9 @@ class EnvironmentDisplayTests(unittest.TestCase):
             root = Path(directory)
             empty = root / "empty"
             empty.mkdir()
-            spx = root / "spx-link"
+            inventory = root / "02-devices_config.csv"
+            inventory.write_text("hostname,type,template\nleaf10,eth_spx,tan-leaf\nleaf2,eth_spx,tan-leaf\n")
+            spx = root / "eth_spx-link"
             spx.mkdir()
             (spx / "20260907-1428.csv").write_text(
                 "Hostname,Interface,Effective-BER,Effective-Error,"
@@ -955,6 +967,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
             ), mock.patch.multiple(
                 HTML,
                 generation_lock=partial(HTML.generation_lock, root / ".generate-monitor-html.lock"),
+                DEVICES_CSV=inventory, ETH_LOG=inventory,
                 ETH_INFO_DIR=empty, SPX_LINK_DIR=spx,
                 IB_INFO_DIR=empty, IBL_LINK_DIR=empty,
                 NV_INFO_DIR=empty, NVL_LINK_DIR=empty,

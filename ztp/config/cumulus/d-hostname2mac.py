@@ -121,7 +121,7 @@ _COL_ETH1_MAC = 10
 _NCOLS        = 11
 # 服务器行不是交换机，直接跳过：server_mgmt 是 server 的新写法；server_ufm 是 UFM，
 # 只填前 7 列，由 ufm-setup-upgrade 处理（owner 2026-10-19..22）。
-_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm"})
+_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva"})
 _EXPECTED_HEADER_PREFIX = (
     "hostname", "type", "template", "eth0_ip", "netmask", "eth0_gw",
     "eth0_mac", "eth1_ip", "netmask", "eth1_gw", "eth1_mac",
@@ -203,7 +203,8 @@ def _csv_mac(value, lineno, field):
 def _row_type(row, type_col, hn_col=0):
     """按 type 列判断设备类型；无 type 列时按主机名兜底。"""
     if type_col is not None and len(row) > type_col:
-        return row[type_col].strip().lower()
+        kind = row[type_col].strip().lower()
+        return "spx" if kind in device_identity.SPX_TYPES else kind
     raw_hn = row[hn_col] if hn_col < len(row) else ""
     return "ib" if raw_hn.strip().lower().startswith("ib") else "eth"
 

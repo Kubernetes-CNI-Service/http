@@ -183,7 +183,7 @@ NEW_ALIAS_TEXTS = {
     "infiniband/bringup/xdr-initial-setup/latest_yaml": "../../../ztp/config/nvos/latest_yaml",
 }
 # R-016 §3.4.
-REQUIRED_INPUTS = {"01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv", "ib.csv", "eth.csv", "nvsw.csv", "p2p.xlsx"}
+REQUIRED_INPUTS = {"01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv", "ib.csv", "eth.csv", "nvsw.csv", "bcm.csv", "spx.csv", "minerva.csv", "p2p.xlsx"}
 OPTIONAL_TARGETS = {
     "99-output-p2p/p2p-air.json", "04-device-aliases.csv",
     # "ndr-upgrade-logs 这类只有某些项目用的": the bringup tool logs.
@@ -192,7 +192,7 @@ OPTIONAL_TARGETS = {
 }
 PREPARED_FILE_NAMES = {"91-devices.yaml", "dhcpd.conf", "dhcp-release-manifest.json", "cronjob.log",
                        "dhcpd_eth.hosts", "dhcpd_ib.hosts", "dhcpd_nvl.hosts"}
-PUBLICKEY_DIRECTORIES = {"ztp/config/publickey", "ethernet/publickey", "infiniband/publickey", "nvlink/publickey"}
+PUBLICKEY_DIRECTORIES = {"ztp/config/publickey", "ethernet/publickey", "spectrumX/publickey", "infiniband/publickey", "nvlink/publickey"}
 # I-024: the project-independent section holds exactly the two shared-image families.
 SHARED_PATHS = {"ztp/image/*/*.bin", "infiniband/bringup/ufm-setup-upgrade/image"}
 # Git-tracked bridges; packaging keeps excluding them (test_upload_package_contract, test_deploy_upload_archive).
@@ -255,6 +255,30 @@ class LinkSpecificationTableTest(unittest.TestCase):
         # 74 − monitor/99-output-ufm (WP-8, R-013) − 3 tools/*/99-output-* (v3.1.11 §2)
         # + 6 structure + 3 networks' 02 + 3 alias tables + 4 status + 99-output-bringup + 2 (O2) + 1 = 90.
         self.assertEqual(90, len(expected))
+        del expected["ethernet/monitor/spx-link"]
+        expected["ethernet/monitor/eth_spx-link"] = ("project", "99-output-monitor/ethernet/eth_spx-link")
+        expected.update({
+            "spectrumX/01-global.yaml": ("project", "01-global.yaml"),
+            "spectrumX/02-devices_config.csv": ("project", "02-devices_config.csv"),
+            "spectrumX/p2p.xlsx": ("project", "p2p.xlsx"),
+            "spectrumX/spx.csv": ("project", "spx.csv"),
+            "spectrumX/monitor/01-global.yaml": ("project", "01-global.yaml"),
+            "spectrumX/monitor/04-device-aliases.csv": ("project", "04-device-aliases.csv"),
+            "spectrumX/monitor/99-output-p2p": ("project", "99-output-p2p"),
+            "spectrumX/monitor/spx.csv": ("project", "spx.csv"),
+            "spectrumX/monitor/minerva.csv": ("project", "minerva.csv"),
+            "ethernet/monitor/bcm.csv": ("project", "bcm.csv"),
+            "ethernet/monitor/bcm-info": ("project", "99-output-monitor/ethernet/bcm-info"),
+            "ethernet/monitor/bcm-status": ("project", "99-output-monitor/ethernet/bcm-status"),
+            "spectrumX/monitor/minerva-info": ("project", "99-output-monitor/spectrumX/minerva-info"),
+            "spectrumX/monitor/minerva-status": ("project", "99-output-monitor/spectrumX/minerva-status"),
+            "spectrumX/monitor/spx-info": ("project", "99-output-monitor/spectrumX/spx-info"),
+            "spectrumX/monitor/spx-link": ("project", "99-output-monitor/spectrumX/spx-link"),
+            "spectrumX/monitor/spx-status": ("project", "99-output-monitor/spectrumX/spx-status"),
+            "spectrumX/monitor/cronjob.log": ("project", "99-output-monitor/spectrumX/cronjob.log"),
+            "monitor/spectrumX": ("project", "99-output-monitor/spectrumX"),
+        })
+        self.assertEqual(109, len(expected))
         self.assertTrue(expected.keys().isdisjoint(WP7_PROJECT_FILES))
         expected.update({path: ("project", target) for path, (target, _) in WP7_PROJECT_FILES.items()})
         self.assertEqual(set(expected), set(rows))
@@ -512,6 +536,7 @@ R013_TEMPLATE_DIRECTORIES = (
     "99-output-ib_nvl/bringup/ufm-setup-upgrade-logs",
     # xdr-upgrade-v2-logs: 「A6 时去掉」 (详细工作指导 1.3) - gone with v3.1.9 A6 (O6), checked below.
     "99-output-monitor/ethernet",
+    "99-output-monitor/spectrumX",
     "99-output-monitor/infiniband",
     "99-output-monitor/nvlink",
     "99-output-monitor/infiniband/ufm-info",

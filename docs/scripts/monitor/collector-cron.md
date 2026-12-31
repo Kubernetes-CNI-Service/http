@@ -4,20 +4,22 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`monitor/collector-cron.py` 是三网监控体系的**统一采集、身份核验、归档保留与后处理总编排器**。它完整收编了 Ethernet（`ETH` + `SPX` + `AIR`）、InfiniBand（`IB` + `IBL` + `UFM` 全量观测）与 NVLink（`NV` + `NVL`）三大网络的全部采集状态机。
+`monitor/collector-cron.py` 是四网监控体系的**统一采集、身份核验、归档保留与后处理总编排器**。它完整收编了 Ethernet（ETH、Eth_SPX、AIR、BCM）、SPX（交换机和 Minerva）、InfiniBand（`IB` + `IBL` + `UFM` 全量观测）与 NVLink（`NV` + `NVL`）四个网络的全部采集状态机。
 
 - **上游调用方**：
   - **常驻守护进程 `monitor/switch-collection-worker.py`**：通过 `--worker-context-fd` 与 `--preheld-lock-fd` 驱动周期性或 Web 即时请求采集；
-  - **三网 `cron.sh` 兼容转发壳**：[`ethernet/monitor/cron.sh`](../ethernet/monitor/cron.md)、`infiniband/monitor/cron.sh`、`nvlink/monitor/cron.sh` 均通过 `exec` 转发至本脚本；
+  - **四网 `cron.sh` 兼容转发壳**：[`ethernet/monitor/cron.sh`](../ethernet/monitor/cron.md)、[SPX 入口](../spectrumX/monitor/cron.md)、`infiniband/monitor/cron.sh`、`nvlink/monitor/cron.sh` 均通过 `exec` 转发至本脚本；
   - **[`infiniband/bringup/bringup.py`](../infiniband/bringup/bringup.md) & `DAY0-Prepare/12-ztp-monitor.py`**：在开局/升级收尾后触发首轮采集验收；
   - **操作员人工 CLI**：支持全网采集或通过 `--devices <expr>` 对指定 1～N 台设备做秒级局部重采。
 - **下游调用与数据消费链路**：
-  - **远端设备侧探针**：向交换机与主备 UFM 投递对应网络目录下的只读采集脚本（`eth-info.sh`、`spx-link.sh`、`ib-info.sh`、`ib-link.sh`、`ufm-info.sh` + `tools/ufm_rest_snapshot.py`、`nvsw-info.sh`、`nvsw-link.sh`）；
+  - **远端设备侧探针**：向交换机与主备 UFM 投递对应网络目录下的只读采集脚本（`sw-info.sh`、`sw-link.sh`、`bcm-info.sh`、`minerva-info.sh`、`ufm-info.sh` + `tools/ufm_rest_snapshot.py`、`nvsw-info.sh`、`nvsw-link.sh`）；
   - **后处理与状态聚合**：调用 `ethernet/monitor/post-collect.py` / `infiniband/monitor/post-collect.py`（核线分析与 `latest-b.json` 发布）、[`monitor/issue-tracker/switch-status.py`](issue-tracker/switch-status.md)（设备健康历史与异常行生成）、[`monitor/generate-monitor-html.py`](generate-monitor-html.md)（渲染 `/monitor/monitor.html`）以及在满足全量条件时按 `publish_every_cycles` 触发 [`monitor/issue-tracker/issue-tracker-sync.py`](issue-tracker/issue-tracker-sync.md)。
 
 `ufm_slow` 回执携带 `bound_link_seq` 和 `attempt_seq` 两个整数。Worker 核对两者以及目标数、成功数和失败数，拒绝过期或计数不一致的回执。
 
 ## 2. 核心职责、运行环境与适用场景
+
+独立计算网可执行 `python3 monitor/collector-cron.py --network spx --category device`。BCM 和 Minerva 分别使用 root SSH 身份从目标取回本机快照。管理接口的客户端证书与 SSH 身份分开维护。两网链路分别存入 `ethernet/eth_spx-link` 与 `spectrumX/spx-link`。
 
 - **解决的核心工程问题**：
   1. **`COL-ID-GUARD` 采集期统一身份防串写核验（含 `FB13` `M2` + `M5` 深度加固）**：
@@ -37,7 +39,7 @@
 
 ## 4. 核心逻辑与端到端执行流程
 
-1. **阶段 1 — 入口识别、操作员身份对齐与 `cron.lock` 获取**：从 `--network` 或 `--entry-path` 确定网络通道（`ethernet` / `infiniband` / `nvlink`），对齐 `<operator>` 身份并获取网络专属 `cron.lock`。
+1. **阶段 1 — 入口识别、操作员身份对齐与 `cron.lock` 获取**：从 `--network` 或 `--entry-path` 确定网络通道（`ethernet` / `spx` / `infiniband` / `nvlink`），对齐 `<operator>` 身份并获取网络专属 `cron.lock`。
 2. **阶段 2 — 目标清单构建与韧性 SSH/身份预检**：加载对应网络 CSV（IB 通道同时纳管 `ib` 交换机与 `server_ufm`），应用 `--scope`、`--device-type`、`--devices` 过滤并避让活跃 bringup 设备；并行探测可达性并执行 **`COL-ID-GUARD`（含过渡路径静态 `SN` 校验）**，失配单机记录明确错误并剔除出本轮列表。
 3. **阶段 3 — 远端脚本投递与异步轮询取回**：
    - 交换机侧并发部署探针脚本、异步启动并按 `15s` 首等 + `10s` 轮询取回结果，打包为 `.tar.gz` 与链路 CSV；
@@ -51,19 +53,19 @@
 ## 5. 命令行参数、输入源与输出产物契约
 
 - **公开命令行参数**：
-  - `--network ethernet|infiniband|nvlink`：显式指定采集网络（经各目录 `cron.sh` 调用时由 `--entry-path` 自动推导）；
+  - `--network ethernet|spx|infiniband|nvlink`：显式指定采集网络（经各目录 `cron.sh` 调用时由 `--entry-path` 自动推导）；
   - `--scope prod|air|auto`、`--prod`、`--air`：目标环境范围；
   - `--category all|device|link|ufm_slow` 选择本轮任务。默认 `all`，Auto 分别使用 `device` 和 `link`，UFM 独立扫描用 `ufm_slow`。
   - `--device-type <TYPE>`：收窄设备子类型（如在 `infiniband` 通道仅采 `ib` 或 `server_ufm`）；
   - `--devices <EXPR>`：主机名选择器局部快速重采（如 `nvl-sw-01,nvl-sw-02`）；
   - `--wait-lock`：遇 `cron.lock` 忙碌时等待而非立即退出；
   - `--credentials-fd <FD>`：从已打开文件描述符单次读取 JSON 凭据并立即关闭。
-- **输入源**：`<project>/{01-global.yaml,02-devices_config.csv,eth.csv,ib.csv,nvsw.csv,04-device-aliases.csv,04-host-interfaces.csv}`、`99-output-p2p/` 拓扑基准及各网络采集探针脚本。
+- **输入源**：`<project>/{01-global.yaml,02-devices_config.csv,eth.csv,ib.csv,nvsw.csv,bcm.csv,spx.csv,minerva.csv,04-device-aliases.csv,04-host-interfaces.csv}`、`99-output-p2p/` 拓扑基准及各网络采集探针脚本。
 - **输出产物**：`<project>/99-output-monitor/{ethernet,infiniband,nvlink}/` 下的 `*-info/*.tar.gz`、`*-link/*.{tar.gz,csv}`、`ufm-ibdiagnet/*`、`*-status/*` 及更新后的 `/monitor/monitor.html`。
 
-### v3.1.27 清单和输出选择
+### v3.1.28 清单和输出选择
 
-`11-load.py` 用项目总表 `02-devices_config.csv` 生成三张分类表。管理员直接改动总表后，在仓库根执行以下命令刷新当前活动项目。自动更新总表的维护流程会同步刷新分类表。
+`11-load.py` 用项目总表 `02-devices_config.csv` 生成六张分类表。管理员直接改动总表后，在仓库根执行以下命令刷新当前活动项目。自动更新总表的维护流程会同步刷新分类表。
 
 ```bash
 python3 -B DAY0-Prepare/devices-classify.py
@@ -71,15 +73,16 @@ python3 -B DAY0-Prepare/devices-classify.py
 
 | 任务目录 | 分类表 | 实际目标 | 默认输出 |
 | --- | --- | --- | --- |
-| `ethernet/monitor` | `eth.csv` | Device 选 ETH 和 SPX，Link 选 SPX，AIR 遵循发布范围 | `project-files/99-output-monitor/ethernet/` |
+| `ethernet/monitor` | `eth.csv`、`bcm.csv` | Device 采集 ETH 和 BCM，Link 仅 eth_spx，AIR 遵循发布范围 | `project-files/99-output-monitor/ethernet/` |
+| `spectrumX/monitor` | `spx.csv`、`minerva.csv` | Device 采集计算网交换机和 Minerva，Link 只采集交换机 | `project-files/99-output-monitor/spectrumX/` |
 | `infiniband/monitor` | `ib.csv` | IB 交换机。UFM 任务单列 | `project-files/99-output-monitor/infiniband/` |
 | `nvlink/monitor` | `nvsw.csv` | NVSwitch | `project-files/99-output-monitor/nvlink/` |
 
-各入口逐项选择文件与输出目录。优先采用本级已有的独立普通文件和实际输出目录，缺项再走 `project-files/`。原有受管链接按项目入口处理。子集清单须通过当前项目总表与发布范围校验。错误、空表、越界或异项目应先修正，避免误采全网。升级目录的局部清单不影响三网监控。只在项目内维护总表，测试小范围采集优先用 `--devices`。
+各入口逐项选择文件与输出目录。优先采用本级已有的独立普通文件和实际输出目录，缺项再走 `project-files/`。原有受管链接按项目入口处理。子集清单须通过当前项目总表与发布范围校验。错误、空表、越界或异项目应先修正，避免误采全网。升级目录的局部清单不影响四网监控。只在项目内维护总表，测试小范围采集优先用 `--devices`。
 
 `eth_jump` 只供初始化使用。交换机采集继续直连，UFM 和跳板均不计入交换机数量。有效 UFM 归档在确认所属项目后，可把接口信息合并到项目 `04-host-interfaces.csv`。该动作不改设备总表。
 
-### v3.1.27 手动和 Auto 运行观察
+### v3.1.28 手动和 Auto 运行观察
 
 在 Switch Status 的进度区展开当前任务，查看触发方式、类别、状态、开始时间、各网计划、成功、失败、剩余、当前阶段、耗时和更新时间。查看日志时使用页面显示的部署服务器实际路径。以下命令适用于默认入口。
 

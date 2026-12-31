@@ -559,6 +559,15 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         self.write(path, marker + "field output\n")
         self.assert_rejected(self.audit(), "placeholder-content")
 
+    def test_spx_output_sentinel_is_exact_without_opening_output_tree(self):
+        base = "DAY0-Prepare/template/99-output-monitor/spectrumX/"
+        self.write(base+".gitkeep", "# Retain this empty runtime-output skeleton in source checkouts.\n")
+        self.assertEqual(0, self.audit().returncode)
+        self.write(base+".gitkeep", "site data\n")
+        self.assert_rejected(self.audit(), "placeholder-content")
+        self.write(base+"private.csv", "example\n")
+        self.assert_rejected(self.audit(), "field-path")
+
     def test_infra_output_sentinel_is_exact_without_opening_output_tree(self):
         path = "DAY0-Prepare/template/99-output-infra/.gitkeep"
         marker = "# Retain this empty runtime-output skeleton in source checkouts.\n"

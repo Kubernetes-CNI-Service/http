@@ -22,7 +22,7 @@ import sys
 import tarfile
 import tempfile
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 from xml.etree import ElementTree as ET
 import zipfile
 
@@ -138,6 +138,7 @@ REQUIRED_REPORT_SHEETS = frozenset({
     "Loose_Matching_Links",
     "Miswired_Links",
     "Down_Links",
+    "Unconfirmed_Links",
     "Undefined_Links",
 })
 LEGACY_REQUIRED_REPORT_SHEETS = frozenset({
@@ -205,6 +206,23 @@ class LinkResult:
     actual_peer_host: str = ""
     actual_peer_port: str = ""
     evidence_confidence: str = "per_port"
+    host_conflict: bool = False
+
+    @property
+    def category(self) -> str:
+        if self.status in STRICT_SUCCESS_STATUSES:
+            return "matching_links"
+        if self.status in LOOSE_SUCCESS_STATUSES:
+            return "loose_matching_links"
+        if self.status in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}:
+            return "down_links"
+        if self.status in {"SW_LLDP_PRESENT", "NO_LLDP"}:
+            if self.link_type == "SW-OTHER" and not self.host_conflict:
+                return "unconfirmed_links"
+            return "miswired_links"
+        if self.status in {"WRONG_PEER", "WRONG_HOST_MAC"}:
+            return "miswired_links"
+        raise ValueError(f"unknown LLDP link status {self.status!r}")
 
 
 @dataclass(frozen=True)
@@ -680,6 +698,66 @@ def parse_dot(path: Path) -> list[ExpectedLink]:
     if not links:
         raise ValueError(f"no LLDPq edges found in {path}")
     return links
+
+
+def _switch_membership(switch_networks, aliases):
+    index = _SnapshotLookupIndex(switch_networks, _get_alias_index(aliases))
+
+    def resolve(device):
+        name = normalize_device(device)
+        exact = index.resolve(name)
+        if exact is None and "." in name:
+            short = name.split(".", 1)[0]
+            if short in switch_networks and device_names_match(name, short, aliases):
+                exact = short
+        return switch_networks.get(exact)
+
+    return resolve
+
+
+def network_planned_links(links, network, switch_networks, aliases=None):
+    """Assign a physical wire once, using its planned switches before looking at LLDP."""
+    if network not in {"eth", "spx"}:
+        raise ValueError(f"unsupported LLDP network {network}")
+    if "spx" not in switch_networks.values():
+        return list(links) if network == "eth" else []
+    from ztp.tools.p2p_standardize import DEFAULT_OOB_MANAGEMENT_PORTS
+    membership = _switch_membership(switch_networks, aliases)
+    selected = []
+    for link in links:
+        endpoints = (link.left, link.right)
+        owners = {membership(ep.device) for ep in endpoints} - {None}
+        if not owners:
+            raise ValueError(f"unknown switch ownership DOT:{link.line}: {link.left} -- {link.right}")
+        if len(owners) == 2:
+            if not any(membership(ep.device) == "spx" and normalize_interface(ep.interface)
+                       in DEFAULT_OOB_MANAGEMENT_PORTS for ep in endpoints):
+                raise ValueError(f"ambiguous cross-network plan DOT:{link.line}: {link.left} -- {link.right}")
+            owner = "eth"
+        else:
+            owner = next(iter(owners))
+        if owner == network:
+            selected.append(link)
+    return selected
+
+
+def network_plan_ports(project_dir: Path, dot: Path, network: str) -> dict[str, set[str]]:
+    """Return local planned ports, including host ports, for the selected validation network."""
+    from tools.project_contract import validation_switch_networks
+    switches = validation_switch_networks(project_dir)
+    links = parse_dot(dot)
+    names = {ep.device for link in links for ep in (link.left, link.right)}
+    snapshot = load_alias_snapshot(project_dir / "04-device-aliases.csv", allow_missing_csv=True,
+                                   known_canonicals=names)
+    aliases = project_aliases(snapshot.canonical_to_aliases, names)
+    membership = _switch_membership(switches, aliases)
+    ports: dict[str, set[str]] = {}
+    for link in network_planned_links(links, network, switches, aliases):
+        for ep in (link.left, link.right):
+            if membership(ep.device) in {network, None}:
+                name = normalize_device(ep.device)
+                ports.setdefault(name, set()).add(normalize_interface(ep.interface))
+    return ports
 
 
 def load_inventory(path: Path) -> tuple[dict[str, list[str]], list[str]]:
@@ -3155,7 +3233,8 @@ def _evaluate_sw_other_without_lldp(
         return (
             "WRONG_HOST_MAC",
             f"{local.device}:{local.interface} (local FDB on {source}) sees "
-            f"{wrong.hostname}:{wrong.interface}, expected {peer.device}:{peer.interface}",
+            f"{wrong.hostname}:{wrong.interface}, expected {peer.device}:{peer.interface}; "
+            f"FDB={','.join(sorted(set(macs)))}",
             wrong.hostname,
             wrong.interface,
             confidence,
@@ -3247,6 +3326,7 @@ def analyze_link(
     actual_peer_host = ""
     actual_peer_port = ""
     evidence_confidence = "per_port"
+    host_conflict = False
 
     for local, peer in ((link.left, link.right), (link.right, link.left)):
         if not is_switch(local):
@@ -3341,7 +3421,19 @@ def analyze_link(
                                      port_mapping_rules=port_mapping_rules, host_index=host_index):
                 status = "CONFIRMED_SW_SIDE"
                 detail = f"{label} is up and reports {state.remote_host}:{state.remote_port}"
-        elif strict_only or known_other:
+            else:
+                host_conflict = True
+        elif (strict_only or known_other or (
+            not unnamed_port and normalize_interface(reported_port) != exp_p
+            and normalize_interface(normalize_host_port(
+                reported_port, role=peer_role, port_mapping_rules=port_mapping_rules,
+            )) != exp_target_port
+            and not _single_dpu_pcie_ports_match(
+                normalize_interface(reported_port), exp_target_port,
+                allow_bdf=_host_has_at_most_two_non_bmc_nics(peer.device, host_index, aliases),
+            )
+        )):
+            host_conflict = True
             detail = f"{observation}; configured device and interface must both match"
         elif (peer_role.casefold() == "nvl-sw" and exp_target_port == "eth0"
               and re.fullmatch(r"[0-9-]+\.s[0-9]+-nico-site-[0-9]+\.local", name)
@@ -3373,6 +3465,15 @@ def analyze_link(
                         planned_data_ports_by_host=planned_data_ports_by_host,
                         bmc_hs_dev_macs=bmc_hs_dev_macs,
                     )
+                    if not bf_status and owners:
+                        bmc_mac = _valid_unicast_mac(bf_match.group(1).replace("-", ":"))
+                        bmc_hosts = {r.hostname for r in host_index.by_mac.get(bmc_mac, ())}
+                        if len(bmc_hosts) == 1 and not any(
+                            device_names_match(r.hostname, next(iter(bmc_hosts)), aliases) for r in owners
+                        ):
+                            host_conflict = True
+                            status = "SW_LLDP_PRESENT"
+                            detail = f"{observation}; BMC MAC {bmc_mac} belongs to {next(iter(bmc_hosts))}, inconsistent with port MAC"
                     if bf_status:
                         status = bf_status
                         detail = bf_detail
@@ -3394,7 +3495,7 @@ def analyze_link(
                     port_mapping_rules=port_mapping_rules, aliases=aliases,
                     host_index=host_index, l2_sw=l2_sw,
                 )
-                if status == "SW_LLDP_PRESENT":
+                if status == "SW_LLDP_PRESENT" or (same_name and unnamed_port and status == "CONFIRMED_HOST_MAC"):
                     fb_status, fb_detail, fb_host, fb_port, evidence_confidence = _evaluate_sw_other_without_lldp(
                         local, peer, snapshot_key=_sk, aliases=aliases, peer_role=peer_role,
                         allow_extra_unknown=same_name and unnamed_port,
@@ -3402,10 +3503,11 @@ def analyze_link(
                         switch_l2_states=switch_l2_states, arp_mac_map=arp_mac_map,
                         bond_expected_peers=bond_expected_peers,
                     )
-                    if fb_status != "NO_LLDP" or not name or not reported_port or (
-                        same_name and (not host_index or not _peer_has_non_bmc_mac_entries(
-                            peer.device, host_index, aliases, extra_name=name, exp_target_port=exp_target_port))
-                    ):
+                    if fb_status in {"WRONG_HOST_MAC", "CONFIRMED_HOST_MAC"} or (status == "SW_LLDP_PRESENT" and (
+                        fb_status != "NO_LLDP" or not name or not reported_port or
+                        (same_name and (not host_index or not _peer_has_non_bmc_mac_entries(
+                            peer.device, host_index, aliases, extra_name=name, exp_target_port=exp_target_port)))
+                    )):
                         status, detail = fb_status, fb_detail
                         actual_peer_host, actual_peer_port = fb_host, fb_port
                         if name:
@@ -3416,6 +3518,7 @@ def analyze_link(
         actual_peer_host=actual_peer_host,
         actual_peer_port=actual_peer_port,
         evidence_confidence=evidence_confidence,
+        host_conflict=host_conflict,
     )
 
 
@@ -3579,6 +3682,7 @@ EXPECTED_PROVENANCE_KEYS = frozenset({
 
 
 OPTIONAL_XLSX_PROVENANCE_KEYS = frozenset({
+    "lldp_prov_network",
     "lldp_prov_fault_map_sha256",
     "lldp_prov_intra_rack_sha256",
     "lldp_prov_allow_sim_sources",
@@ -3612,6 +3716,8 @@ def _decorate_eth_provenance_with_sim_mode(
 
 def _compute_eth_provenance_bundle(
     *,
+    network: str = "eth",
+    switch_networks: Mapping[str, str] | None = None,
     archive: Path | None = None,
     archive_sha256: str | None = None,
     dot: Path | None = None,
@@ -3631,6 +3737,8 @@ def _compute_eth_provenance_bundle(
     try:
         from tools.project_contract import compute_eth_validation_provenance
         base = compute_eth_validation_provenance(
+            network=network,
+            switch_networks=switch_networks,
             archive=archive,
             archive_sha256=archive_sha256,
             dot=dot,
@@ -3675,7 +3783,9 @@ def _compute_eth_provenance_bundle(
     loc_st, loc_sha = _opt_state_sha(None, location_sha256 or "missing")
 
     rules_payload = {
-        "validation_rules_version": "v3.1.26-host-port",
+        "network": network,
+        "switch_networks": dict(sorted((switch_networks or {}).items())),
+        "validation_rules_version": "v3.1.28-six-categories",
         "inventory": {"state": inv_st, "sha256": inv_sha},
         "port_mapping": {"state": pm_st, "sha256": pm_sha},
         "splitter": {"state": sp_st, "sha256": sp_sha},
@@ -3692,6 +3802,7 @@ def _compute_eth_provenance_bundle(
     }
     digest = hashlib.sha256(canon({"schema": REPORT_PROVENANCE_SCHEMA, "inputs": inputs_obj})).hexdigest()
     props = {
+        "lldp_prov_network": network,
         "lldp_prov_schema": REPORT_PROVENANCE_SCHEMA,
         "lldp_prov_archive_sha256": arch_sha,
         "lldp_prov_dot_sha256": dot_sha,
@@ -3726,7 +3837,10 @@ def read_eth_report_provenance(
                 for el in wb_root.findall("x:sheets/x:sheet", _WORKBOOK_NS)
             }
             sheets_ok = REQUIRED_REPORT_SHEETS.issubset(sheets) or (
-                allow_legacy_sheets and LEGACY_REQUIRED_REPORT_SHEETS.issubset(sheets)
+                allow_legacy_sheets and (
+                    LEGACY_REQUIRED_REPORT_SHEETS.issubset(sheets)
+                    or (REQUIRED_REPORT_SHEETS - {"Unconfirmed_Links"}).issubset(sheets)
+                )
             )
             if not sheets_ok:
                 return None
@@ -3986,8 +4100,6 @@ def _apply_eth_miswire_attribution(
 
     undef_inputs = []
     for idx, item in enumerate(undefined_items):
-        if item.get("is_pending_p2p_host"):
-            continue
         dev_a = str(item.get("device_a") or "")
         if_a = str(item.get("interface_a") or "")
         dev_b = str(item.get("device_b") or "")
@@ -4067,10 +4179,12 @@ def write_report(
     intra_rack_binding: dict[str, object] | None = None,
     project_dir: Path | None = None,
     allow_sim_sources: bool = False,
+    network: str = "eth",
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_base = re.sub(r"\.tar\.gz$|\.tgz$", "", archive.name, flags=re.I)
-    output_path = output_dir / f"{archive_base}-ethernet-topology-validation.xlsx"
+    prefix = "spx" if network == "spx" else "ethernet"
+    output_path = output_dir / f"{archive_base}-{prefix}-topology-validation.xlsx"
     expected_endpoints = {
         endpoint_key(endpoint)
         for link in links for endpoint in (link.left, link.right)
@@ -4157,6 +4271,8 @@ def write_report(
             "observation_a": obs_a,
             "observation_b": state_fields(right),
         }
+        base_record.pop("host_conflict")
+        base_record["category"] = result.category
         wire_records.append(base_record)
         xlsx_records.append({
             **base_record,
@@ -4181,60 +4297,23 @@ def write_report(
         natural_key(str(item["device_b"])), natural_key(str(item["interface_b"])),
     ))
 
-    # Zero-duplication partition across Matching, Loose_Matching, Miswired, Down, and Undefined!
-    pending_host_xlsx: list[dict[str, object]] = []
-    xlsx_matching: list[dict[str, object]] = []
-    xlsx_loose_matching: list[dict[str, object]] = []
-    xlsx_miswired: list[dict[str, object]] = []
-    xlsx_down: list[dict[str, object]] = []
-    for item in xlsx_records:
-        st = str(item["status"])
-        if st in STRICT_SUCCESS_STATUSES:
-            xlsx_matching.append(item)
-        elif st in LOOSE_SUCCESS_STATUSES:
-            xlsx_loose_matching.append(item)
-        elif st == "NO_LLDP" and str(item.get("link_type")) == "SW-OTHER":
-            obs_a = item.get("observation_a") if isinstance(item.get("observation_a"), Mapping) else {}
-            pending_host_xlsx.append({
-                "su_pod": item["su_pod"],
-                "device_a": item["device_a"],
-                "interface_a": item["interface_a"],
-                "oper_status": obs_a.get("oper") or "up",
-                "device_b": obs_a.get("remote_host") or "",
-                "interface_b": obs_a.get("remote_port") or "",
-                "planned_device_b": item["device_b"],
-                "planned_interface_b": item["interface_b"],
-                "detail": item["detail"],
-                "is_pending_p2p_host": True,
-            })
-        elif st in {"WRONG_PEER", "SW_LLDP_PRESENT", "WRONG_HOST_MAC", "NO_LLDP"}:
-            xlsx_miswired.append(item)
-        elif st in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}:
-            xlsx_down.append(item)
+    def partition(records):
+        groups = {key: [] for key in (
+            "matching_links", "loose_matching_links", "miswired_links", "down_links", "unconfirmed_links",
+        )}
+        for record in records:
+            groups[record.pop("category")].append(record)
+        return groups
 
-    wire_undefined = [
-        *[asdict(item) for item in unexpected],
-        *[
-            {
-                "device_a": p["device_a"],
-                "interface_a": p["interface_a"],
-                "device_b": p["device_b"],
-                "interface_b": p["interface_b"],
-                "detail": p["detail"],
-            }
-            for p in pending_host_xlsx
-        ],
-    ]
+    xlsx_groups = partition(xlsx_records)
+    wire_groups = partition(wire_records)
     xlsx_undefined = [
-        *[
-            {
-                **asdict(item),
-                "oper_status": "up",
-                "su_pod": resolve_eth_device_location(location_payload, item.device_a, alias_snapshot),
-            }
-            for item in unexpected
-        ],
-        *pending_host_xlsx,
+        {
+            **asdict(item),
+            "oper_status": "up",
+            "su_pod": resolve_eth_device_location(location_payload, item.device_a, alias_snapshot),
+        }
+        for item in unexpected
     ]
     xlsx_undefined.sort(key=lambda item: (
         _natural_location_sort_key(
@@ -4250,8 +4329,8 @@ def write_report(
         *display_names.values(),
     })
     attribution_meta, attr_by_dot_line = _apply_eth_miswire_attribution(
-        xlsx_miswired,
-        xlsx_down,
+        xlsx_groups["miswired_links"],
+        xlsx_groups["down_links"],
         xlsx_undefined,
         known_devices=known_devs,
         aliases=aliases,
@@ -4269,6 +4348,7 @@ def write_report(
 
     metadata: dict[str, object] = {
         "generated_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "network": network,
         "expected_dot": str(display_dot or dot),
         "collection_archive": str(display_archive or archive),
         "output": str(output_path),
@@ -4289,7 +4369,7 @@ def write_report(
             from monitor.tools import link_id_ledger
             mon_dir = link_id_ledger.resolve_project_monitor_dir(output_path)
             if mon_dir is not None:
-                fmap_file = link_id_ledger.fault_map_path(mon_dir, "eth")
+                fmap_file = link_id_ledger.fault_map_path(mon_dir, network)
                 if fmap_file.is_file() and not fmap_file.is_symlink():
                     xlsx_report_provenance = {
                         **xlsx_report_provenance,
@@ -4311,16 +4391,9 @@ def write_report(
             "metadata": metadata,
             "p2p_links": p2p_links,
             "interface_status": interface_status,
-            "matching_links": xlsx_matching,
-            "loose_matching_links": xlsx_loose_matching,
-            "miswired_links": xlsx_miswired,
-            "down_links": xlsx_down,
-            "missing_links": xlsx_down,
-            "undefined_links": [
-                {k: v for k, v in item.items() if k != "is_pending_p2p_host"}
-                for item in xlsx_undefined
-            ],
-            "pending_host_links_count": len(pending_host_xlsx),
+            **xlsx_groups,
+            "analyzed_links_count": len(results),
+            "undefined_links": xlsx_undefined,
             "miswire_attribution": attribution_meta,
             "warnings": warnings,
         }
@@ -4379,10 +4452,6 @@ def write_report(
         if len(set(seen_identities)) != len(seen_identities):
             raise ValueError("LLDP analysis result repeats a planned link")
 
-        wire_down = [
-            item for item in wire_records
-            if item["status"] in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}
-        ]
         wire_payload: dict[str, object] = {
             "schema_version": 1,
             "domain": "lldp_results",
@@ -4393,20 +4462,9 @@ def write_report(
             "metadata": metadata,
             "p2p_links": p2p_links,
             "interface_status": interface_status,
-            "matching_links": [
-                item for item in wire_records if item["status"] in STRICT_SUCCESS_STATUSES
-            ],
-            "loose_matching_links": [
-                item for item in wire_records if item["status"] in LOOSE_SUCCESS_STATUSES
-            ],
-            "miswired_links": [
-                item for item in wire_records
-                if item["status"] in {"WRONG_PEER", "SW_LLDP_PRESENT", "WRONG_HOST_MAC"}
-                or (item["status"] == "NO_LLDP" and item.get("link_type") == "SW-SW")
-            ],
-            "down_links": wire_down,
-            "missing_links": wire_down,
-            "undefined_links": wire_undefined,
+            **wire_groups,
+            "missing_links": wire_groups["down_links"],
+            "undefined_links": [asdict(item) for item in unexpected],
             "miswire_attribution": attribution_meta,
             "warnings": warnings,
         }
@@ -4500,6 +4558,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                     "Run directly from tools/ to use the active project-files.",
         allow_abbrev=False,
     )
+    parser.add_argument("--network", choices=("eth", "spx"), default="eth",
+                        help="核线网络，取值 eth 或 spx，默认 eth。SPX 需要项目交换机总表。")
     parser.add_argument(
         "--project-dir",
         dest="project_dir",
@@ -4714,6 +4774,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     try:
         cycle_binding = None
         activity_context = None
+        if args.network == "spx" and (args.worker_context_fd is not None or args.activity_evidence_output):
+            raise ValueError("Ethernet issue tracker activity cannot use SPX snapshots")
         if args.worker_context_fd is not None:
             if args.activity_evidence_output is not None or args.archive is None:
                 raise ValueError("worker activity requires exact archive and FD-owned output")
@@ -4875,6 +4937,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         else:
             if "archive_dir" in explicit and args.archive_dir is not None:
                 archive_dir = args.archive_dir.expanduser().resolve()
+            elif args.network == "spx" and effective_project_dir is not None:
+                archive_dir = effective_project_dir / "99-output-monitor/spectrumX/spx-info"
             elif managed and (WORKSPACE / "ethernet" / "monitor" / "eth-info").is_dir():
                 archive_dir = (WORKSPACE / "ethernet" / "monitor" / "eth-info").resolve()
             else:
@@ -5074,8 +5138,27 @@ def main(argv: Iterable[str] | None = None) -> int:
                 alias_snapshot = initial_alias_snapshot
 
             base_aliases = project_aliases(alias_snapshot.canonical_to_aliases, dot_canonicals)
+            try:
+                from tools.project_contract import validation_switch_networks
+            except ImportError:
+                switch_networks = {}
+            else:
+                switch_networks = validation_switch_networks(effective_project_dir)
+            all_links = links
+            split = "spx" in switch_networks.values() or args.network == "spx"
+            if split:
+                links = network_planned_links(all_links, args.network, switch_networks, base_aliases)
+                if not links:
+                    raise ValueError(f"no {args.network.upper()} planned links in {dot}")
             snapshots, display_names, warnings = archive_snapshots(consumed_archive)
             switch_l2_states = _get_cached_l2_states(consumed_archive)
+            if split:
+                membership = _switch_membership(switch_networks, base_aliases)
+                snapshots = {key: rows for key, rows in snapshots.items() if membership(key) == args.network}
+                if not snapshots:
+                    raise ValueError(f"no {args.network.upper()} switch snapshots in {archive}")
+                display_names = {key: name for key, name in display_names.items() if key in snapshots}
+                switch_l2_states = {key: rows for key, rows in switch_l2_states.items() if key in snapshots}
             for diag in alias_snapshot.diagnostics:
                 alias_label = consumed_aliases.name if consumed_aliases is not None else "04-device-aliases.csv"
                 warnings.append(f"{alias_label}:{diag.lineno} [{diag.reason}] {diag.message}")
@@ -5107,6 +5190,10 @@ def main(argv: Iterable[str] | None = None) -> int:
             }
             # A collected .info file is authoritative evidence that the endpoint is
             # an Ethernet switch, even when its name does not match inventory globs.
+            if split:
+                eth_names = {name for name, net in switch_networks.items() if net == args.network}
+                eth_names.update(ep.device for link in links for ep in (link.left, link.right)
+                                 if membership(ep.device) == args.network)
             eth_names.update(snapshots)
 
             aliases = _augment_aliases_with_in_pass_host_bindings(
@@ -5126,7 +5213,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             bond_expected_peers: dict[tuple[str, str], list[Endpoint]] = {}
             planned_names = {
                 normalize_lldp_identity(ep.device).split(".", 1)[0]
-                for lk in links for ep in (lk.left, lk.right)
+                for lk in all_links for ep in (lk.left, lk.right)
             }
             planned_data_ports_by_host: dict[str, set[str]] = {}
             for lk in links:
@@ -5182,7 +5269,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                     )
                 ) is not None
             ]
-            expected = {canonical_link(link.left, link.right) for link in links}
+            # A remote management endpoint assigned to ETH is not an extra SPX observation.
+            expected = {canonical_link(link.left, link.right) for link in all_links}
             unexpected = unexpected_lldp(
                 snapshots,
                 expected,
@@ -5194,6 +5282,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             )
 
             provenance_bundle = _compute_eth_provenance_bundle(
+                network=args.network,
+                switch_networks=switch_networks,
                 archive=consumed_archive,
                 archive_sha256=(
                     source_sha256["archive"]
@@ -5240,6 +5330,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 display_names,
                 eth_names,
                 aliases,
+                network=args.network,
                 alias_snapshot=alias_snapshot,
                 location_payload=location_payload,
                 report_provenance=report_provenance,
@@ -5269,21 +5360,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         counts[result.status] = counts.get(result.status, 0) + 1
     sw_other_count = sum(1 for r in results if r.link_type == "SW-OTHER")
     sw_sw_count = sum(1 for r in results if r.link_type == "SW-SW")
-    matching_count = sum(1 for r in results if r.status in STRICT_SUCCESS_STATUSES)
-    loose_matching_count = sum(1 for r in results if r.status in LOOSE_SUCCESS_STATUSES)
-    pending_host_count = sum(
-        1 for r in results if r.status == "NO_LLDP" and r.link_type == "SW-OTHER"
-    )
-    down_count = sum(
-        1 for r in results if r.status in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}
-    )
-    miswired_count = sum(
-        1
-        for r in results
-        if r.status in {"WRONG_PEER", "SW_LLDP_PRESENT", "WRONG_HOST_MAC"}
-        or (r.status == "NO_LLDP" and r.link_type != "SW-OTHER")
-    )
-    undefined_count = len(unexpected) + pending_host_count
+    category_counts: dict[str, int] = {"undefined_links": len(unexpected)}
+    for result in results:
+        category_counts[result.category] = category_counts.get(result.category, 0) + 1
 
     line_w = 60
     sep = "─" * line_w
@@ -5319,11 +5398,10 @@ def main(argv: Iterable[str] | None = None) -> int:
     _count_line("SW-SW", sw_sw_count)
 
     _section("Validation Results")
-    _count_line("Matching", matching_count)
-    _count_line("Loose Matching", loose_matching_count)
-    _count_line("Down", down_count)
-    _count_line("Undefined", undefined_count)
-    _count_line("Miswired", miswired_count)
+    for label in ("Matching", "Loose Matching", "Miswired", "Down", "Unconfirmed", "Undefined"):
+        key = label.lower().replace(" ", "_") + "_links"
+        _count_line(label, category_counts.get(key, 0))
+    _count_line("Classified Rows", len(results) + len(unexpected))
     for key in sorted(counts):
         _count_line(key, counts[key], indent=8)
 

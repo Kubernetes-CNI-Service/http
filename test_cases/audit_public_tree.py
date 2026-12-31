@@ -50,6 +50,7 @@ EMPTY_DIRECTORY_SENTINELS = frozenset(
         # R-013 第 1 条 (owner 2026-11-03; v3.1.1 WP-8).
         "DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.gitkeep",
         "DAY0-Prepare/template/99-output-monitor/ethernet/.gitkeep",
+        "DAY0-Prepare/template/99-output-monitor/spectrumX/.gitkeep",
         "DAY0-Prepare/template/99-output-monitor/infiniband/.gitkeep",
         "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
         "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-info/.gitkeep",

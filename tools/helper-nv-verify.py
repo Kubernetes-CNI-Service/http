@@ -1143,7 +1143,7 @@ def ssh_flags(control):
 
 
 # CSV runs compare equal inventories in separate, timed phases. No CSV field is a command.
-SWITCHES={"eth":"cumulus","eth_spx":"cumulus","spx":"cumulus","ib":"ib","nvl":"nvlink"}
+SWITCHES={"eth":"cumulus","eth_spx":"cumulus","spx":"cumulus","spx_leaf":"cumulus","spx_spine":"cumulus","ib":"ib","nvl":"nvlink"}
 OPTICS="nv show platform transceiver detail"
 DETAIL=BASE+" --view detail"
 

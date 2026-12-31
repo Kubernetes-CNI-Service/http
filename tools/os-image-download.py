@@ -899,15 +899,9 @@ def _switch_selection(args):
                     kinds = kinds - {"air"}
                 kinds = load["filter_device_types_for_switch_scope"](kinds, switch)
                 requested -= {"ib", "nvl"} - kinds
-                if not kinds & {"spx", "eth_spx"}:
+                if not kinds & {"spx", "spx_leaf", "spx_spine"}:
                     requested.discard("spx")
-                # O8(a) suppresses the SPX rows' existing ETH requirement only
-                # when this invocation actually selects a declared SPX version.
-                # With SPX off or unrequested, never inspect its future field.
-                dedicated = "spx" in requested and any(
-                    isinstance(item, dict) and isinstance(item.get("spx"), dict)
-                    and item["spx"].get("version") for item in (doc.get("switches") or []))
-                if not (kinds & {"eth", "air"} or (not dedicated and kinds & {"spx", "eth_spx"})):
+                if not kinds & {"eth", "eth_spx", "air"}:
                     requested.discard("eth")
             elif dep == "air":
                 requested.discard("spx")

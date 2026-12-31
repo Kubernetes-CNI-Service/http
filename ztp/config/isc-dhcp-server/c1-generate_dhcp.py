@@ -99,8 +99,8 @@ _CONFIRM_TIMEOUT = 15
 _LEGACY_SUBNET_COLUMNS = {"bootfile_name", "cumulus_provision_url"}
 # 服务器行不生成 DHCP 条目：server_mgmt 是 server 的新写法（由 infra 部署）；
 # server_ufm 是 UFM，只填前 7 列，由 ufm-setup-upgrade 处理（owner 2026-10-19..22）。
-_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm"})
-_CSV_TYPES = frozenset({"eth", "eth_spx", "spx", "ib", "nvl", "air", "eth_jump"}) | _SERVER_TYPES
+_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva"})
+_CSV_TYPES = frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "ib", "nvl", "air", "eth_jump"}) | _SERVER_TYPES
 _CUMULUS_BOOTSTRAP_BY_PROFILE = {
     "oob": "ztp-bootstrap_oob.sh",
     "oobofoob": "ztp-bootstrap_oobofoob.sh",
@@ -344,7 +344,7 @@ def load_csv(path, schema_version=1):
                 fmt = _fallback_fmt(raw_hn)
             # server_ufm 只填到 eth0_mac，也没有 infra 执行者：在列数与
             # config_method 检查之前跳过。
-            if fmt == "server_ufm":
+            if fmt == "server_ufm" or fmt in device_identity.MONITOR_SERVER_TYPES:
                 continue
             if len(row) < min_switch_width:
                 raise ValueError(
@@ -583,7 +583,7 @@ def inherit_air_records_from_production(path, air_records, *, skip_missing=False
         # Only Cumulus Production rows can be cloned into AIR Cumulus
         # reservations/configs.  A coincidentally named server/IB/NVL row must
         # never make a dynamic AIR node look statically provisionable.
-        if hostname and row_type in {"eth", "eth_spx", "spx"}:
+        if hostname and row_type in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
             production.append((hostname, row))
 
     resolved = []
@@ -645,7 +645,7 @@ def _production_air_pair(left, right, *, production_records=None):
 
     air_record, production_record = (left, right) if left_air else (right, left)
     prod_type = str(production_record.get("type") or "eth").strip().casefold()
-    if prod_type not in {"eth", "eth_spx", "spx"}:
+    if prod_type not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
         return False
     prod_host = str(production_record.get("hostname") or "").strip()
     if not prod_host:
@@ -664,7 +664,7 @@ def _production_air_pair(left, right, *, production_records=None):
         for candidate in production_records:
             cand_type = str(candidate.get("type") or "eth").strip().casefold()
             cand_host = str(candidate.get("hostname") or "").strip()
-            if cand_type not in {"eth", "eth_spx", "spx"} or not cand_host:
+            if cand_type not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"} or not cand_host:
                 continue
             skey = device_identity.short_key(cand_host)
             if skey and skey not in seen_prod:
@@ -910,7 +910,7 @@ def validate(all_records):
     valid            = []
     eth_prod_records = [
         r for r in all_records
-        if str(r.get("type") or "eth").strip().casefold() in {"eth", "eth_spx", "spx"}
+        if str(r.get("type") or "eth").strip().casefold() in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}
         and r.get("hostname")
     ]
 
@@ -1147,7 +1147,7 @@ def plan_dhcp_assignments(records, subnets, *, versions=None):
             continue
         sub_recs = [r for r in records if r.get("served_subnet") == net_str]
         has_eth = any(str(r.get("type") or "").casefold() in {"eth", "eth_spx"} for r in sub_recs)
-        has_spx = any(str(r.get("type") or "").casefold() == "spx" for r in sub_recs)
+        has_spx = any(str(r.get("type") or "").casefold() in device_identity.SPX_TYPES for r in sub_recs)
         mixed_ver = bool(has_eth and has_spx and spx_diff)
         subnet["_mixed_cumulus_versions"] = mixed_ver
         subnet["_spx_only_distinct_version"] = bool(has_spx and not has_eth and spx_diff)
@@ -1155,7 +1155,7 @@ def plan_dhcp_assignments(records, subnets, *, versions=None):
         if mixed_ver:
             for r in sub_recs:
                 rtype = str(r.get("type") or "").casefold()
-                if rtype in {"eth", "eth_spx", "spx"} and r.get("sn_only"):
+                if rtype in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"} and r.get("sn_only"):
                     errors.append(
                         f"  {r['src']} [{r['hostname']}/{r['iface']}]："
                         f"生产子网 {net_str} 同时包含不同目标 Cumulus 版本的 eth({versions['eth']}) "
@@ -1171,7 +1171,7 @@ def plan_dhcp_assignments(records, subnets, *, versions=None):
             sub = subnet_by_net.get(rec.get("served_subnet") or "")
             if sub is None:
                 continue
-            if rtype == "spx" and sub.get("spx_provision_url"):
+            if rtype in device_identity.SPX_TYPES and sub.get("spx_provision_url"):
                 rec["_host_provision_url"] = sub["spx_provision_url"]
             elif rtype in {"eth", "eth_spx"} and sub.get("_mixed_cumulus_versions") and sub.get("cumulus_provision_url"):
                 rec["_host_provision_url"] = sub["cumulus_provision_url"]
@@ -1203,8 +1203,8 @@ def records_for_release_scope(
     """Filter DHCP inventory by environment and selected switch family."""
     scoped = records_for_deployment_scope(records, deployment_scope)
     families = {
-        "all": {"eth", "eth_spx", "spx", "air", "ib", "nvl"},
-        "eth": {"eth", "eth_spx", "spx", "air"},
+        "all": {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"},
+        "eth": {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"},
         "ib": {"ib"},
         "nvl": {"nvl"},
     }
@@ -2769,7 +2769,7 @@ def main():
         except (OSError, ValueError, csv.Error) as exc:
             print(f"[ERROR] 设备 CSV 无法安全读取：{exc}")
             sys.exit(1)
-        eth_n = sum(1 for r in recs if r["type"] in ("eth", "eth_spx", "spx", "air") and r["iface"] == "eth0")
+        eth_n = sum(1 for r in recs if r["type"] in ("eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air") and r["iface"] == "eth0")
         ib_n  = sum(1 for r in recs if r["type"] == "ib"  and r["iface"] == "eth0")
         nvl_n = sum(1 for r in recs if r["type"] == "nvl" and r["iface"] == "eth0")
         print(f"  eth/eth_spx/spx/air {eth_n} 台，ib {ib_n} 台，nvl {nvl_n} 台，"
@@ -2862,7 +2862,7 @@ def main():
             f"switch scope={switch_scope} 没有可生成的设备记录"
         )
         sys.exit(1)
-    eth_records = [r for r in scoped_records if r["type"] in ("eth", "eth_spx", "spx", "air")]
+    eth_records = [r for r in scoped_records if r["type"] in ("eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air")]
     ib_records  = [r for r in scoped_records if r["type"] == "ib"]
     nvl_records = [r for r in scoped_records if r["type"] == "nvl"]
 

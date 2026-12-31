@@ -215,7 +215,8 @@ class PageHasNoUfmEvidencePanelTest(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertNotIn(marker, self.html)
         [names] = re.findall(r"const TAB_NAMES = \[([^\]]*)\];", self.html)
-        tabs = re.findall(r"'([a-z0-9]+)'", names)
+        tabs = re.findall(r"'([a-z0-9_]+)'", names)
+        self.assertEqual(len(tabs), 11)
         self.assertIn("air", tabs, "control: the tab list is read")
         self.assertNotIn("ufm", tabs)
 

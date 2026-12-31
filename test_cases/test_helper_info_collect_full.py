@@ -672,12 +672,12 @@ class SelectionTests(unittest.TestCase):
             return None
         expected = literal_set(ROOT / "DAY0-Prepare/11-load.py", "VALID_TYPES")
         self.assertEqual({"eth", "eth_spx", "spx", "ib", "nvl", "server", "air", "eth_jump", "server_mgmt",
-                          "server_ufm"}, expected)
+                          "server_ufm", "server_bcm", "server_minerva", "spx_leaf", "spx_spine"}, expected)
         self.assertEqual(expected, literal_set(HELPER, "VALID_TYPES"))
 
     def test_05_type_and_all_choose_the_same_devices_as_before(self):
         # 原则 8：--type 缺省为本族类型、--type 与 --all 的选择与改动前一致（helper @7c0c1ca choose_devices）。
-        cases = [(("identity.hostname",), "ethernet/monitor", {"eth-a", "espx-a", "spx-a", "air-a"}),
+        cases = [(("identity.hostname",), "ethernet/monitor", {"eth-a", "espx-a", "air-a"}),
                  (("identity.hostname",), "infiniband/monitor", {"ib-a"}),
                  (("identity.hostname",), "nvlink/monitor", {"nvl-a"}),
                  (("identity.hostname", "--type", "server_ufm"), "ethernet/monitor", {"ufm-a"}),
@@ -710,9 +710,9 @@ class SelectionTests(unittest.TestCase):
             full_group("full-ufm", ("p", ["#@type server_ufm", "#@origin none 测试"], "echo ufm"))))
         cases = [(("--full", "--all"), "ethernet/monitor", "all"),
                  (("--full", "--type", "eth,spx"), "ethernet/monitor", "eth+spx"),
-                 (("--full",), "ethernet/monitor", "eth+eth_spx+spx+air"),
+                 (("--full",), "ethernet/monitor", "eth+eth_spx+air"),
                  (("--full",), "infiniband/monitor", "ib"),
-                 (("--full", "--devices", "eth-a"), "ethernet/monitor", "eth+eth_spx+spx+air-dev"),
+                 (("--full", "--devices", "eth-a"), "ethernet/monitor", "eth+eth_spx+air-dev"),
                  (("full-ufm", "--type", "server_ufm"), "ethernet/monitor", "server_ufm")]
         for args, entry, scope in cases:
             before = set(p.name for p in self.tree.runs("full-"))

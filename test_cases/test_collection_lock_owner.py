@@ -59,7 +59,7 @@ WORKER = load_script(
     "collection_lock_owner_worker", ROOT / "monitor/switch-collection-worker.py",
 )
 LOAD = M3.LOAD
-AREAS = ("ethernet", "infiniband", "nvlink")
+AREAS = ("ethernet", "spectrumX", "infiniband", "nvlink")
 PINNED_PATH = 'export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
 SUDO_NAMES = ("SUDO_USER", "SUDO_UID", "SUDO_GID", operator_identity.ROOT_PARENT_MARKER)
 
@@ -371,7 +371,7 @@ class CollectionLockOwnerTests(_LockTree, unittest.TestCase):
 class LoadCollectionLockPrecreateTests(M3.SystemdLoadMainFixture, _LockTree, unittest.TestCase):
     """load pre-creates the three locks for the operator before the worker starts (O14)."""
 
-    def test_load_precreates_three_cron_locks_owned_by_operator(self) -> None:
+    def test_load_precreates_four_cron_locks_owned_by_operator(self) -> None:
         # O14; 问题文档 I-006 :350; guide WP-9: O_CREAT|O_NOFOLLOW, 0600, an existing lock only opened, all
         # handed to the operator before the worker starts.  The operator is a third party (uid + 1).
         root = self.make_tree()
@@ -391,7 +391,7 @@ class LoadCollectionLockPrecreateTests(M3.SystemdLoadMainFixture, _LockTree, uni
         names = [event[0] for event in events]
         self.assertEqual(["switch-collection-worker.py"], [e[1] for e in events if e[0] == "popen"])
         self.assertLess(max(i for i, name in enumerate(names) if name == "fchown"), names.index("popen"))
-        for area in ("ethernet", "nvlink"):
+        for area in ("ethernet", "spectrumX", "nvlink"):
             metadata = (root / area / "monitor/cron.lock").lstat()
             self.assertTrue(stat.S_ISREG(metadata.st_mode))
             self.assertEqual(0o600, stat.S_IMODE(metadata.st_mode))

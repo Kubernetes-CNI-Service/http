@@ -8,7 +8,7 @@ The inventory and port mapping come from p2p-rules in the explicitly selected
 project, or the active project when --project is omitted. Breakout fanout is inferred globally from all P2P
 link rows, including rows whose peer device is ``NA``.
 
-Reads TAN/OOB sheets from the P2P xlsx file, resolves device ports via the
+Reads TAN/OOB/SPX sheets from the P2P xlsx file, resolves device ports via the
 inventory / port-mapping files plus global splitter inference, and writes DOT topologies plus
 an NVIDIA AIR import JSON file under the project's fixed name 99-output-p2p/p2p-air.json (I-031).
 The input is always the selected project's p2p.xlsx; its source file may be a link.
@@ -115,7 +115,7 @@ def _timed_input(prompt, timeout=10, default=""):
 
 # ── xlsx extraction config (delegated to ztp.tools.p2p_standardize) ──────────
 
-SHEET_PREFIXES        = ("TAN", "OOB")
+SHEET_PREFIXES        = ("TAN", "OOB", "SPX")
 FALLBACK_COLS         = [6, 7, 12, 13]
 AUXILIARY_SHEET_NAMES = frozenset({"tan fabric", "oob fabric", "oob plan"})
 METADATA_SHEET_NAMES  = frozenset({
@@ -246,7 +246,7 @@ def extract_xlsx(xlsx_path):
 
 
 def _scanned_xlsx_sheets(xlsx_path):
-    """Return the exact TAN/OOB sheet names used by extraction diagnostics."""
+    """Return the exact TAN/OOB/SPX sheet names used by extraction diagnostics."""
     workbook = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
     try:
         return [
@@ -474,7 +474,7 @@ def _extract_csv_breakout_subports(csv_file):
                     continue
                 host = row[h_idx].strip() if h_idx < len(row) else ""
                 dtype = row[t_idx].strip().casefold() if t_idx < len(row) else "eth"
-                if not host or dtype not in {"eth", "eth_spx", "spx"}:
+                if not host or dtype not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
                     continue
                 host_map = subports_by_host.setdefault(host, {})
                 for col_idx in p_idxs:

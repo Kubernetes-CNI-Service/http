@@ -67,14 +67,14 @@ DEVICE_SOURCE_METADATA_COLUMNS: tuple[str, ...] = (
 )
 
 DEVICE_CONFIG_METHOD_TYPES: dict[str, frozenset[str]] = {
-    "ztp": frozenset({"eth", "eth_spx", "spx", "ib", "nvl", "air"}),
+    "ztp": frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "ib", "nvl", "air"}),
     "initial-setup": frozenset({"ib"}),
     "deploy_infra": frozenset({"server", "server_mgmt"}),
 }
 DEVICE_DEFAULT_CONFIG_METHODS: dict[str, str] = {
     "eth": "ztp",
     "eth_spx": "ztp",
-    "spx": "ztp",
+    "spx": "ztp", "spx_leaf": "ztp", "spx_spine": "ztp",
     "air": "ztp",
     "ib": "ztp",
     "nvl": "ztp",
@@ -82,7 +82,7 @@ DEVICE_DEFAULT_CONFIG_METHODS: dict[str, str] = {
     "server_mgmt": "deploy_infra",
 }
 CONFIGURABLE_DEVICE_TYPES: frozenset[str] = frozenset(DEVICE_DEFAULT_CONFIG_METHODS)
-NO_EXECUTOR_DEVICE_TYPES: frozenset[str] = frozenset({"server_ufm", "eth_jump"})
+NO_EXECUTOR_DEVICE_TYPES: frozenset[str] = frozenset({"server_ufm", "eth_jump", "server_bcm", "server_minerva"})
 
 
 def validate_device_config_method(kind: str, method: str) -> str:

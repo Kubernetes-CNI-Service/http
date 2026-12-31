@@ -74,8 +74,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.hostname_ranges import SelectorError, parse_selector, select  # noqa: E402
 
 FAMILIES = {
-    "eth": {"dir": "ethernet", "csv": "eth.csv", "types": ("eth", "eth_spx", "spx", "air"),
+    "eth": {"dir": "ethernet", "csv": "eth.csv", "types": ("eth", "eth_spx", "air"),
             "user": "cumulus"},
+    "spx": {"dir": "spectrumX", "csv": "spx.csv", "types": ("spx","spx_leaf","spx_spine"), "user": "cumulus"},
     "ib": {"dir": "infiniband", "csv": "ib.csv", "types": ("ib",), "user": "admin"},
     "nvl": {"dir": "nvlink", "csv": "nvsw.csv", "types": ("nvl",), "user": "admin"},
 }
@@ -87,7 +88,7 @@ OTHER_USER = "root"                              # other non-switch rows (server
 # A copy of DAY0-Prepare/11-load.py VALID_TYPES (this helper imports no repository module but
 # tools.hostname_ranges, R-020); test_helper_info_collect_full compares the two texts.
 VALID_TYPES = frozenset({"eth", "eth_spx", "spx", "ib", "nvl", "server", "air", "eth_jump",
-                         "server_mgmt", "server_ufm"})
+                         "server_mgmt", "server_ufm", "server_bcm", "server_minerva", "spx_leaf", "spx_spine"})
 FULL_PREFIX = "full-"
 ITEM_TIMEOUT = {"full": 60, "info": 120}        # per item without #@timeout and --timeout (04 Q-151)
 DEVICE_MARGIN = 30                               # a device's limit: the sum of its items' limits + this
@@ -191,6 +192,10 @@ def applies(item, csv_type, family):
     """An item runs where its #@type names the CSV type or its #@family the family; without both, everywhere."""
     if not item["family"] and not item["types"]:
         return True
+    if csv_type in ("spx_leaf", "spx_spine"):
+        csv_type = "spx" if "spx" in (item["types"] or ()) else csv_type
+    if family == "spx":
+        family = "eth"  # SPX uses the Cumulus command catalog
     return bool(item["types"] and csv_type in item["types"]) or bool(item["family"] and family in item["family"])
 
 

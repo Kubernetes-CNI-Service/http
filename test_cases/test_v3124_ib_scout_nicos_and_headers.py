@@ -296,19 +296,21 @@ class V3124IbNicosAndScoutDirectTests(unittest.TestCase):
             self.assertEqual(0, len(compared.matching))
             self.assertEqual(0, len(compared.missing))
 
-            # Undefined must receive: 4 (su01-019) + 4 (su01-265/266 mlx5_2/3) + 2 (single-01) = 10 PENDING_HOST_OS links!
-            self.assertEqual(10, len(compared.undefined))
-            self.assertTrue((compared.undefined["Status"] == "PENDING_HOST_OS").all())
-            undef_srcs = set(zip(compared.undefined["SrcDevice"], compared.undefined["SrcPort"]))
+            # Unconfirmed must receive: 4 (su01-019) + 4 (su01-265/266 mlx5_2/3) + 2 (single-01) = 10 PENDING_HOST_OS links!
+            self.assertEqual(10, len(compared.unconfirmed))
+            self.assertTrue((compared.unconfirmed["Status"] == "PENDING_HOST_OS").all())
+            undef_srcs = set(zip(compared.unconfirmed["SrcDevice"], compared.unconfirmed["SrcPort"]))
             self.assertIn(("ew-leaf001", "sw10p1"), undef_srcs)
             self.assertIn(("ew-leaf012", "sw25p1"), undef_srcs)
             self.assertIn(("ew-leaf016", "sw25p2"), undef_srcs)
             self.assertIn(("ew-leaf002", "sw1p1"), undef_srcs)
-            row_019 = compared.undefined[
-                (compared.undefined["SrcDevice"] == "ew-leaf001")
-                & (compared.undefined["SrcPort"] == "sw10p1")
+            row_019 = compared.unconfirmed[
+                (compared.unconfirmed["SrcDevice"] == "ew-leaf001")
+                & (compared.unconfirmed["SrcPort"] == "sw10p1")
             ].iloc[0]
-            self.assertEqual("scout (expected su01-019)", row_019["DstDevice"])
+            self.assertEqual("scout", row_019["Actual_DstDevice"])
+            self.assertEqual("su01-019", row_019["Expected_DstDevice"])
+            self.assertTrue(compared.undefined.empty)
 
             # Miswired must retain: wrong-rail su01-020 + cross-wired (su01-265, su01-266) on (mlx5_0, mlx5_1)!
             mis_pairs = set(zip(compared.miswired["SrcDevice"], compared.miswired["SrcPort"]))
@@ -349,7 +351,7 @@ class V3124IbNicosAndScoutDirectTests(unittest.TestCase):
             b300_plan.loc[b300_plan["DstDevice"] == "b300-02", "SrcPort_Alias"] = "sw2p1"
             cmp_b300 = topology.compare_links(b300_act, b300_plan)
             self.assertTrue(cmp_b300.miswired.empty, "8-HCA single-port B300 host must NOT trigger CX8 +0x30 cross-wire!")
-            self.assertEqual(4, len(cmp_b300.undefined))
+            self.assertEqual(4, len(cmp_b300.unconfirmed))
 
             # 2) Provisioned peer (not scout/localhost) or wrong rail (mlx5_2 instead of sibling mlx5_1) must NOT trigger +0x30!
             guard_plan = pd.DataFrame([
@@ -432,7 +434,7 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
                         ("ib", "ew-leaf001", "sw1p1", "su01-010", "G1", "CL!2"),
                         # 2) Provisioned host same-server wrong HCA port (expected G2=mlx5_1, saw ibP18p3s0=mlx5_3) -> Miswired (Fail), NO "Operator action"
                         ("ib", "ew-leaf005", "sw1p1", "su01-010", "G2", "CL!3"),
-                        # 3) Healthy scout host (+0x30 on G1/G2) -> Undefined_Links (PENDING_HOST_OS) in Round 1, Matching in Round 2!
+                        # 3) Healthy scout host (+0x30 on G1/G2) -> Unconfirmed_Links (PENDING_HOST_OS) in Round 1, Matching in Round 2!
                         ("ib", "ew-leaf001", "sw10p1", "su01-019", "G1", "CL!4"),
                         ("ib", "ew-leaf005", "sw10p1", "su01-019", "G2", "CL!5"),
                         # 4) Swapped scout hosts (+0x30 cross-wire between su01-265 & su01-266) -> Miswired (Fail)
@@ -555,7 +557,7 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
             ],
         )
 
-        # --- Round 1: su01-019 is in `scout` (`Undefined_Links` `PENDING_HOST_OS`) ---
+        # --- Round 1: su01-019 is in `scout` (`Unconfirmed_Links` `PENDING_HOST_OS`) ---
         tgz_r1 = self._build_snapshot(self.workdir / "round1_ibdiagnet2.tgz", su01_019_booted=False)
         xlsx_r1 = self.out_p2p / "round1-ibdiagnet-topology-validation.xlsx"
         json_r1 = self.workdir / "round1-ib-cvt.json"
@@ -679,15 +681,28 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
             # Same-host wrong HCA port puts local host check guidance in Suggested_Action (-2)
             self.assertIn("check local host", str(misw_by_ref["CL!3"][-2]).casefold())
 
-            # Undefined has 2 PENDING_HOST_OS rows (su01-019) + 1 spare-host row = 3 data rows
-            self.assertEqual(4, len(undef_rows))
-            undef_by_src = {(r[2], r[3]): r for r in undef_rows[1:]}
-            r1_019_id_g1 = str(undef_by_src[("ew-leaf001", "sw10p1")][0])
-            r1_019_id_g2 = str(undef_by_src[("ew-leaf005", "sw10p1")][0])
+            # Only the actual spare-host observation is Undefined.
+            self.assertEqual(2, len(undef_rows))
+            self.assertEqual("spare-host", undef_rows[1][4])
+            pending = list(wb1["Unconfirmed_Links"].values)
+            self.assertEqual(3, len(pending))
+            self.assertEqual(loose_rows[0][:-2] + ["Status", "Reason", "Source-Ref"], list(pending[0]))
+            pending_by_src = {(r[2], r[4]): dict(zip(pending[0], r)) for r in pending[1:]}
+            first = pending_by_src[("ew-leaf001", "sw10p1")]
+            r1_019_id_g1 = str(first["ID"])
+            r1_019_id_g2 = str(pending_by_src[("ew-leaf005", "sw10p1")]["ID"])
             self.assertRegex(r1_019_id_g1, r"^200\d{3}$")
             self.assertRegex(r1_019_id_g2, r"^200\d{3}$")
-            self.assertEqual("PENDING_HOST_OS", undef_by_src[("ew-leaf001", "sw10p1")][6])
-            self.assertEqual("CL!4", undef_by_src[("ew-leaf001", "sw10p1")][-1])
+            self.assertEqual("PENDING_HOST_OS", first["Status"])
+            self.assertEqual("CL!4", first["Source-Ref"])
+            self.assertEqual("su01-019", first["Expected_DstDevice"])
+            self.assertEqual("scout", first["Actual_DstDevice"])
+            self.assertRegex(p1.stdout, r"Unconfirmed +: +2\b")
+            self.assertRegex(p1.stdout, r"Undefined +: +1\b")
+            counts = {r[0]: r[1] for r in wb1["Summary"].values}
+            self.assertEqual(10, counts["Classified Rows"])
+            self.assertEqual(2, counts["Unconfirmed"])
+            self.assertEqual(1, counts["Undefined"])
 
             # Ensure IBDGNT_Link_Table has zero leaked _* internal columns
             ibdgnt_hdrs = [c for c in next(wb1["IBDGNT_Link_Table"].iter_rows(values_only=True))]
@@ -735,7 +750,7 @@ class V3124IbWorkflowHeadersIdsAndCvtJsonTests(unittest.TestCase):
         self.assertIn("su01-265", cabling_hosts)
         self.assertIn("su01-266", cabling_hosts)
 
-        # --- Round 2: su01-019 boots production OS -> moves Undefined_Links -> Matching_Links keeping EXACT SAME ID! ---
+        # --- Round 2: su01-019 boots production OS -> moves Unconfirmed_Links -> Matching_Links keeping EXACT SAME ID! ---
         tgz_r2 = self._build_snapshot(self.workdir / "round2_ibdiagnet2.tgz", su01_019_booted=True)
         xlsx_r2 = self.out_p2p / "round2-ibdiagnet-topology-validation.xlsx"
         p2 = subprocess.run(

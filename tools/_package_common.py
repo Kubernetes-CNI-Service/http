@@ -87,7 +87,7 @@ MANAGEMENT_PUBKEY_MARKER = ".management-pubkeys"
 PROJECT_RESULT_PREFIX = "99-output-"
 PROJECT_RESULT_DIRS = {"99-backup-all"}
 PROJECT_LEGACY_DIRS = {"old", "staging"}
-CODE_TREE_NAMES = {"infra", "ztp", "monitor", "ethernet", "infiniband", "nvlink"}
+CODE_TREE_NAMES = {"infra", "ztp", "monitor", "ethernet", "spectrumX", "infiniband", "nvlink"}
 PROJECT_DEPLOYMENT_INPUTS = {
     "01-global.yaml",
     "02-devices_config.csv",

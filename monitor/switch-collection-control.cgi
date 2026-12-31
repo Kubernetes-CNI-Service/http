@@ -42,7 +42,7 @@ CONFIG_INTERVAL_DEFAULT_HOURS = 12
 
 AUTO_CATEGORIES = ("device", "link", "config")
 AUTO_STATUS_VALUES = ("Paused", "Scheduled", "Running")
-PLATFORM_PASSWORD_FIELDS = ("eth", "ib", "nvl")
+PLATFORM_PASSWORD_FIELDS = ("eth", "spx", "ib", "nvl")
 MAX_PASSWORD_UTF8_BYTES = 256
 MAX_CONTROL_POST_BODY_BYTES = 16_384
 MAX_MEMORY_IPC_BYTES = 16_384
@@ -894,7 +894,7 @@ def _extract_backup_passwords(fields):
             overrides[plat] = validated
     if overrides or (len(passwords) == 0 and has_platform_field):
         platform_passwords = {
-            plat: overrides.get(plat, base_password)
+            plat: overrides.get(plat, "" if plat == "spx" else base_password)
             for plat in PLATFORM_PASSWORD_FIELDS
         }
     else:

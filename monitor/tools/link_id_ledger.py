@@ -29,14 +29,17 @@ FAULT_MAP_FILENAME = "fault-id-map.json"
 START_IDS: dict[str, int] = {
     "eth": 100001,
     "ib": 200001,
+    "spx": 1000001,
 }
 MAX_IDS: dict[str, int] = {
     "eth": 199999,
     "ib": 999999,
+    "spx": 1999999,
 }
 NETWORK_SUBDIRS: dict[str, str] = {
     "eth": "ethernet",
     "ib": "infiniband",
+    "spx": "spectrumX",
 }
 
 
@@ -46,6 +49,8 @@ def _norm_net(net: str) -> str:
         return "eth"
     if token in {"ib", "infiniband"}:
         return "ib"
+    if token == "spx":
+        return "spx"
     raise ValueError(f"unsupported link_id_ledger network: {net!r}")
 
 
@@ -229,7 +234,7 @@ def _load_ledger_doc(ledger_path: Path) -> dict[str, object]:
         return {
             "schema": LEDGER_SCHEMA,
             "next_seq": dict(START_IDS),
-            "links": {"eth": {}, "ib": {}},
+            "links": {key: {} for key in START_IDS},
         }
     if ledger_path.is_symlink() or not ledger_path.is_file():
         raise ValueError(f"invalid link ID ledger file: {ledger_path}")
@@ -243,9 +248,12 @@ def _load_ledger_doc(ledger_path: Path) -> dict[str, object]:
     next_raw = loaded.get("next_seq")
     if not isinstance(links_raw, dict) or not isinstance(next_raw, dict):
         raise ValueError(f"malformed link ID ledger structure in {ledger_path}")
-    links_out: dict[str, dict[str, str]] = {"eth": {}, "ib": {}}
+    links_out: dict[str, dict[str, str]] = {key: {} for key in START_IDS}
     next_out: dict[str, int] = dict(START_IDS)
-    for nk in ("eth", "ib"):
+    for nk in START_IDS:
+        # Older ledgers have neither SPX section. Reject partially written sections.
+        if nk == "spx" and nk not in links_raw and nk not in next_raw:
+            continue
         if nk not in links_raw or nk not in next_raw:
             raise ValueError(f"missing required {nk} section in {ledger_path}")
         sub = links_raw[nk]
@@ -300,7 +308,7 @@ def assign_link_ids(
         doc = {
             "schema": LEDGER_SCHEMA,
             "next_seq": dict(START_IDS),
-            "links": {"eth": {}, "ib": {}},
+            "links": {key: {} for key in START_IDS},
         }
         out, _ = _allocate(doc)
         return out

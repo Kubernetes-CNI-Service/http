@@ -232,6 +232,8 @@ def _stage_collector_repo(base: Path) -> tuple[Path, Path]:
         "monitor/tools/issue_tracker_activity_source.py",
         "monitor/tools/switch_collection_gate.py",
         "ethernet/monitor/cron.sh",
+        "ethernet/monitor/bcm-info.sh",
+        "spectrumX/monitor/minerva-info.sh",
         "ethernet/monitor/sw-info.sh",
         "ethernet/monitor/sw-link.sh",
         "infiniband/monitor/ufm-info.sh",
@@ -256,7 +258,7 @@ def _stage_collector_repo(base: Path) -> tuple[Path, Path]:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
-    for area in ("infiniband", "nvlink"):
+    for area in ("spectrumX", "infiniband", "nvlink"):
         mon = root / area / "monitor"
         mon.mkdir(parents=True, exist_ok=True)
         for name in ("cron.sh", "sw-info.sh", "sw-link.sh"):
@@ -271,13 +273,13 @@ def _stage_collector_repo(base: Path) -> tuple[Path, Path]:
         capture_output=True,
     )
     pub_bytes = key_base.with_suffix(".pub").read_bytes()
-    for area in ("ethernet", "infiniband", "nvlink"):
+    for area in ("ethernet", "spectrumX", "infiniband", "nvlink"):
         pk = root / area / "publickey"
         pk.mkdir(parents=True, exist_ok=True)
         (pk / "mgmt-server.pub").write_bytes(pub_bytes)
 
     _write_exec(root / "monitor/generate-monitor-html.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
-    for area in ("ethernet", "infiniband", "nvlink"):
+    for area in ("ethernet", "spectrumX", "infiniband", "nvlink"):
         _write_exec(root / area / "monitor/post-collect.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
     _write_exec(root / "monitor/issue-tracker/switch-status.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
     _write_exec(root / "monitor/issue-tracker/issue-tracker-sync.py", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
@@ -294,6 +296,10 @@ def _stage_collector_repo(base: Path) -> tuple[Path, Path]:
         "cmd = args[-1] if args else ''\n"
         "p = os.environ.get('FAKE_SSH_LOG')\n"
         "if p:\n    open(p, 'a', encoding='utf-8').write(json.dumps({'host': host, 'cmd': cmd}) + '\\n')\n"
+        "for kind in ('minerva', 'bcm'):\n"
+        "    if f'/{kind}-info.sh' in cmd:\n"
+        "        assert target.startswith('root@') and 'cmha' not in cmd\n"
+        "        print(f'Device: {kind}01\\nServer Type: {kind}\\nSeq: {os.environ[\"FAKE_COLLECT_SEQ\"]}\\n# Collect complete'); sys.exit(0)\n"
         "if 'system-type' in cmd:\n    print('SN5600'); sys.exit(0)\n"
         "if 'ls ' in cmd and '.ufm-obs.tgz' in cmd:\n    sys.exit(1)\n"
         "sys.exit(0)\n",
@@ -335,7 +341,7 @@ def _setup_monitor_project_workspace(
         mon_dir / "data",
         mon_dir / "status",
         out_mon / "ethernet/eth-info",
-        out_mon / "ethernet/spx-link",
+        out_mon / "ethernet/eth_spx-link",
         out_mon / "infiniband/ib-info",
         out_mon / "infiniband/ib-link",
         out_mon / "infiniband/ufm-info",
@@ -474,18 +480,24 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
             "dynamic_identities": [],
             "ufm": [],
         }
+        if area == "spx" or any(r["type"] == "server_bcm" for r in rows):
+            plan.update(spx_switches=[], minerva=[], bcm=[])
         for r in rows:
             h = r["hostname"].strip()
             t = r["type"].strip().lower()
             ip = r["eth0_ip"].strip()
             ep = f"{h}|{ip}"
-            if area == "ethernet":
+            if t in {"server_minerva", "server_bcm"}:
+                plan[t.split("_")[1]].append(ep)
+            elif area == "ethernet":
                 if scope == "air" and t == "air":
                     plan["eth"].append(ep)
-                elif scope != "air" and t in {"eth", "eth_spx", "spx"}:
+                elif scope != "air" and t in {"eth", "eth_spx"}:
                     plan["eth"].append(ep)
-                    if t in {"eth_spx", "spx"}:
+                    if t == "eth_spx":
                         plan["spx"].append(ep)
+            elif area == "spx" and t in {"spx", "spx_leaf", "spx_spine"}:
+                plan["spx_switches"].append(ep)
             elif area == "infiniband":
                 if t == "ib":
                     plan["ib"].append(ep)
@@ -527,6 +539,10 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
             csv_path = project / "02-devices_config.csv"
             csv_path.write_text("hostname,type,eth0_ip,eth0_mac\n", encoding="utf-8")
             (root / "ethernet/monitor/eth.csv").symlink_to(csv_path)
+            (root / "spectrumX/monitor/spx.csv").symlink_to(csv_path)
+            for network, kind in (("ethernet", "bcm"), ("spectrumX", "minerva")):
+                (root / network / "monitor" / f"{kind}.csv").symlink_to(csv_path)
+                (root / network / "monitor" / f"{kind}-info").mkdir()
             (root / "infiniband/monitor/ib.csv").symlink_to(csv_path)
             (root / "infiniband/monitor/01-global.yaml").symlink_to(project / "01-global.yaml")
             (root / "infiniband/monitor/ufm-info").symlink_to(project / "99-output-monitor/infiniband/ufm-info")
@@ -556,7 +572,7 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                     "network": "ethernet",
                     "slot": "ethernet/prod",
                     "extra_cli": ["--scope", "prod"],
-                    "link_dir": root / "ethernet/monitor/spx-link",
+                    "link_dir": root / "ethernet/monitor/eth_spx-link",
                     "has_link_targets": False,
                     "csv": (
                         "hostname,type,eth0_ip,eth0_mac\n"
@@ -570,7 +586,7 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                     "network": "ethernet",
                     "slot": "ethernet/prod",
                     "extra_cli": ["--scope", "prod"],
-                    "link_dir": root / "ethernet/monitor/spx-link",
+                    "link_dir": root / "ethernet/monitor/eth_spx-link",
                     "has_link_targets": True,
                     "csv": (
                         "hostname,type,eth0_ip,eth0_mac\n"
@@ -579,6 +595,45 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                     ),
                     "expected_device_ips": {"192.0.2.10", "192.0.2.11"},
                     "expected_link_ips": {"192.0.2.11"},
+                },
+                {
+                    "name": "bcm_only",
+                    "network": "ethernet",
+                    "slot": "ethernet/prod",
+                    "extra_cli": ["--scope", "prod"],
+                    "link_dir": root / "ethernet/monitor/eth_spx-link",
+                    "has_link_targets": False,
+                    "csv": "hostname,type,eth0_ip,eth0_mac\nbcm01,server_bcm,192.0.2.15,\n",
+                    "expected_device_ips": {"192.0.2.15"},
+                    "expected_link_ips": set(),
+                },
+                {
+                    "name": "minerva_only",
+                    "network": "spx",
+                    "slot": "spx/prod",
+                    "extra_cli": ["--scope", "prod"],
+                    "link_dir": root / "spectrumX/monitor/spx-link",
+                    "has_link_targets": False,
+                    "csv": "hostname,type,eth0_ip,eth0_mac\nminerva01,server_minerva,192.0.2.16,\n",
+                    "expected_device_ips": {"192.0.2.16"},
+                    "expected_link_ips": set(),
+                },
+                {
+                    "name": "independent_spx",
+                    "network": "spx",
+                    "slot": "spx/prod",
+                    "extra_cli": ["--scope", "prod"],
+                    "link_dir": root / "spectrumX/monitor/spx-link",
+                    "has_link_targets": True,
+                    "csv": (
+                        "hostname,type,eth0_ip,eth0_mac\n"
+                        "fabric-leaf01,spx_spine,192.0.2.12,02:00:00:00:00:12\n"
+                        "fabric-spine01,spx_leaf,192.0.2.13,02:00:00:00:00:13\n"
+                        "fabric-sw03,spx,192.0.2.14,02:00:00:00:00:14\n"
+                        "minerva01,server_minerva,192.0.2.16,\n"
+                    ),
+                    "expected_device_ips": {"192.0.2.12", "192.0.2.13", "192.0.2.14", "192.0.2.16"},
+                    "expected_link_ips": {"192.0.2.12", "192.0.2.13", "192.0.2.14"},
                 },
                 {
                     "name": "ib",
@@ -615,7 +670,7 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                     "network": "ethernet",
                     "slot": "ethernet/air",
                     "extra_cli": ["--air"],
-                    "link_dir": root / "ethernet/monitor/spx-link",
+                    "link_dir": root / "ethernet/monitor/eth_spx-link",
                     "has_link_targets": False,
                     "csv": (
                         "hostname,type,eth0_ip,eth0_mac\n"
@@ -693,6 +748,9 @@ class FiveSlotCategoryMatrixWorkflowTests(unittest.TestCase):
                         )
                         contacted = {rec["host"] for rec in ssh_records}
 
+                        if topo["name"] == "independent_spx":
+                            self.assertIn("[SPX] done", proc.stdout + proc.stderr)
+                            self.assertNotIn("[ETH] done", proc.stdout + proc.stderr)
                         if cat == "device":
                             self.assertFalse(
                                 link_dir.exists(),
@@ -1280,7 +1338,7 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                 {"nvl-sw01.info": info_body.replace("ETH", "NVLINK")},
                 mtime=base_epoch_1000,
             )
-            (out_mon / "ethernet/spx-link/20261225-1000.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261225-1000.csv").write_text(
                 spx_hdr
                 + "spx-leaf01,swp1,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,peer1,eth0\n"
                 + "spx-leaf01,swp2,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,peer1,eth1\n"
@@ -1320,7 +1378,7 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
                 WORKER_MOD.tick_auto_scheduler("prod", 60, 0, now_mono=1901.0, now_epoch=float(base_epoch_1000 + 1901), dispatch_async=False),
                 "Device is not due until 11:00",
             )
-            (out_mon / "ethernet/spx-link/20261225-1030.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261225-1030.csv").write_text(
                 spx_hdr
                 + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,10:30:00,0,0,0,up,peer1,eth0\n"
                 + "spx-leaf01,swp2,1E-254,0,0,2026-12-25,10:30:00,0,0,0,up,peer1,eth1\n"
@@ -1395,7 +1453,7 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             self.assertTrue(WORKER_MOD.join_ufm_slow_task(timeout=5.0))
             self.assertEqual(3, WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["published_seq"])
             self.assertEqual("idle", WORKER_MOD._AUTO_SCHEDULE_STATE["categories"]["link"]["ufm_slow"]["status"])
-            (out_mon / "ethernet/spx-link/20261225-1042.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261225-1042.csv").write_text(
                 spx_hdr
                 + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,10:42:00,0,0,0,up,peer1,eth0\n"
                 + "spx-leaf01,swp2,1E-254,0,0,2026-12-25,10:42:00,0,0,0,up,peer1,eth1\n"
@@ -1419,7 +1477,7 @@ class Joint1000And1030MultiFreqWorkflowTests(unittest.TestCase):
             #    - `spx-leaf02` drops out of Round-4 Link CSV (`due_but_missing` -> `UNVERIFIED`!)
             #    - `spx-leaf01:swp2` develops a new `Warning` (`Effective-Error` `0 -> 6`, `SEVERITY_WARNING == 1`)!
             #    -> `published_seq == 3`, `effective_observed_seq == 4`, `status == "partial"`, mixed domains never regress!
-            (out_mon / "ethernet/spx-link/20261225-1112.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261225-1112.csv").write_text(
                 spx_hdr
                 + "spx-leaf01,swp1,1E-254,0,1,2026-12-25,11:12:00,0,0,0,up,peer1,eth0\n"
                 + "spx-leaf01,swp2,1E-254,6,0,2026-12-25,11:12:00,0,0,0,up,peer1,eth1\n",
@@ -1759,7 +1817,7 @@ class SharedLockCrossProjectAndEndToEndHtmlWorkflowTests(unittest.TestCase):
                 proj_alpha / "99-output-monitor/ethernet/eth-info/20261225-1000-prod.tar.gz",
                 {"alpha-oob01.info": info_a, "alpha-spx01.info": info_a},
             )
-            (proj_alpha / "99-output-monitor/ethernet/spx-link/20261225-1000.csv").write_text(
+            (proj_alpha / "99-output-monitor/ethernet/eth_spx-link/20261225-1000.csv").write_text(
                 "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
                 "alpha-spx01,swp1,1E-254,0,0,2026-12-25,10:00:00,0,0,0,up,hostA,eth0\n",
                 encoding="utf-8",
@@ -2171,7 +2229,7 @@ class R26MultiAutoZeroRecollectAndDuplicateMacWorkflowTests(unittest.TestCase):
                     proj / "99-output-monitor/ethernet/eth-info/20261228-1000-prod.tar.gz",
                     {"eth-oob01.info": info_txt, "spx-leaf01.info": info_txt},
                 )
-                (proj / "99-output-monitor/ethernet/spx-link/20261228-1000.csv").write_text(
+                (proj / "99-output-monitor/ethernet/eth_spx-link/20261228-1000.csv").write_text(
                     "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
                     "spx-leaf01,swp1,1E-254,0,0,2026-12-28,10:00:00,0,0,0,up,fixture-host-01,eth0\n",
                     encoding="utf-8",

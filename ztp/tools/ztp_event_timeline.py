@@ -213,7 +213,7 @@ _LATEST_YAML_SN_RE = re.compile(
     r"(?:^|/)(?:cumulus|nvos)/latest_yaml/sn-(?P<sn>[A-Za-z0-9_-]{4,32})\.(?P<ext>id|yaml|mode|spx)$"
 )
 
-_SERVER_IGNORE_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "eth_jump"})
+_SERVER_IGNORE_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva", "eth_jump"})
 
 
 # ── Escaping, Redaction & Timestamp Helpers ──────────────────────────────────

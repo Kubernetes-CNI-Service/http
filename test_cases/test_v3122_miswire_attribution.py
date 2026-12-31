@@ -12,7 +12,7 @@ Covers:
    - 8-col schema, `00:00:00:00:00:00` / `0.0.0.0` normalization, `bond*` IP-only rule, empty-shell skip
    - Idempotent first-seen `timestamp`, zero-rewrite invariant (`mtime` & `sha256` preserved), `source=manual` untouched
 3. REQ26 Switch<->Host FDB/ARP/Bond Link Validation in `analyze_lldp.py` & `build_report.py`:
-   - Absent `04-host-interfaces.csv` zero-error operation; unverified host ports -> `Undefined_Links`
+   - Absent `04-host-interfaces.csv` zero-error operation; unverified host ports -> `Unconfirmed_Links`
    - `BMC->rf0`, `ipmi->rf0`, `mgmt->eth0`, `02-port-mapping.log`, cross-port host alias sharing
    - Strict FDB filtering (`permanent`/`self`/`local`/`vxlan*`/`peerlink*`/`br_default`/`eth0`/`lo` excluded)
    - 2-hop `CSV bond0.ip <-> switch all-VRF ARP <-> local FDB` random OS `bond0` MAC resolution
@@ -554,7 +554,7 @@ class HostLinkValidationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def test_absent_host_csv_routes_non_lldp_host_ports_to_undefined_and_5input_provenance_updates(self) -> None:
+    def test_absent_host_csv_routes_non_lldp_host_ports_to_unconfirmed_and_5input_provenance_updates(self) -> None:
         dot = self.out_p2p / "site-lldpq.dot"
         dot.write_text(
             '"leaf01":"swp1" -- "P2P-GPU-01":"BMC"\n'
@@ -590,7 +590,7 @@ class HostLinkValidationTests(unittest.TestCase):
         )
         payload1 = self.workdir / "payload1.json"
 
-        # 1) Run WITHOUT 04-host-interfaces.csv -> zero error, both non-LLDP host ports go to Undefined_Links!
+        # 1) Run WITHOUT 04-host-interfaces.csv -> zero error, both non-LLDP host ports go to Unconfirmed_Links!
         p1 = subprocess.run(
             [
                 sys.executable, "-B", str(ETH_ANALYZER),
@@ -605,9 +605,9 @@ class HostLinkValidationTests(unittest.TestCase):
         self.assertEqual(1, p1.returncode, p1.stdout + p1.stderr)
         report = self.out_p2p / "20261219-0100-prod-ethernet-topology-validation.xlsx"
         miswired1 = _read_xlsx_sheet(report, "Miswired_Links")
-        undefined1 = _read_xlsx_sheet(report, "Undefined_Links")
+        undefined1 = _read_xlsx_sheet(report, "Unconfirmed_Links")
         self.assertEqual(1, len(miswired1), "non-LLDP host ports must NOT be in Miswired_Links")
-        self.assertEqual(3, len(undefined1), "header + 2 pending non-LLDP host ports in Undefined_Links")
+        self.assertEqual(3, len(undefined1), "header + 2 pending non-LLDP host ports in Unconfirmed_Links")
         doc1 = json.loads(payload1.read_text(encoding="utf-8"))
         prov1 = doc1["provenance"]["provenance_sha256"]
         self.assertEqual("missing", doc1["provenance"]["inputs"]["host_interfaces"]["state"])
@@ -638,10 +638,11 @@ class HostLinkValidationTests(unittest.TestCase):
         self.assertEqual(0, p2.returncode, p2.stdout + p2.stderr)
         matching2 = _read_xlsx_sheet(report, "Matching_Links")
         loose_matching2 = _read_xlsx_sheet(report, "Loose_Matching_Links")
-        undefined2 = _read_xlsx_sheet(report, "Undefined_Links")
+        undefined2 = _read_xlsx_sheet(report, "Unconfirmed_Links")
         self.assertEqual(1, len(matching2))
         self.assertEqual(3, len(loose_matching2))
         self.assertEqual(1, len(undefined2))
+        self.assertEqual(1, len(_read_xlsx_sheet(report, "Undefined_Links")))
         self.assertEqual("ID", matching2[0][0])
         self.assertEqual("ID", loose_matching2[0][0])
         self.assertEqual("CONFIRMED_HOST_MAC", loose_matching2[1][loose_matching2[0].index("Status")])
@@ -696,9 +697,9 @@ class HostLinkValidationTests(unittest.TestCase):
             self.assertIn(token, proc.stderr)
         report = self.out_p2p / "20261229-0100-prod-ethernet-topology-validation.xlsx"
         loose = _read_xlsx_sheet(report, "Loose_Matching_Links")
-        pending = _read_xlsx_sheet(report, "Undefined_Links")
+        pending = _read_xlsx_sheet(report, "Unconfirmed_Links")
         self.assertEqual(["swp3"], [r[loose[0].index("Interface A")] for r in loose[1:]])
-        self.assertEqual({"swp1", "swp2"}, {r[pending[0].index("Interface")] for r in pending[1:]})
+        self.assertEqual({"swp1", "swp2"}, {r[pending[0].index("Interface A")] for r in pending[1:]})
         for row in pending[1:]:
             self.assertIn("duplicate", row[pending[0].index("Detail")].lower())
         self.assertEqual(raw, host_csv.read_text(encoding="utf-8"))
@@ -784,7 +785,7 @@ class HostLinkValidationTests(unittest.TestCase):
         original = host_csv.read_bytes()
         from tools.project_contract import compute_eth_validation_provenance
         prov = compute_eth_validation_provenance(project_dir=self.project, archive_sha256="a" * 64, dot=dot)
-        self.assertEqual("v3.1.26-host-port", prov["inputs"]["p2p_rules"]["validation_rules_version"])
+        self.assertEqual("v3.1.28-six-categories", prov["inputs"]["p2p_rules"]["validation_rules_version"])
         archive = self.workdir / "20261229-0215-prod.tar.gz"
         remote = "10-0-0-1.s1-nico-site-2.local"
         info = _make_info_file(
@@ -934,7 +935,7 @@ class HostLinkValidationTests(unittest.TestCase):
         dot.write_text(
             # 1) leaf01:swp1 -> LACP MLAG bond1 (up, aggregated, ARP random bond0 MAC -> Matching!)
             '"leaf01":"swp1" -- "gpu-01":"BF-P1"\n'
-            # 2) leaf01:swp2 -> LACP MLAG bond2 (up, unaggregated 00:00:..:00, only peer extern_learn MAC -> MUST stay Undefined!)
+            # 2) leaf01:swp2 -> LACP MLAG bond2 (up, unaggregated 00:00:..:00, only peer extern_learn MAC -> MUST stay Unconfirmed!)
             '"leaf01":"swp2" -- "gpu-02":"BF-P1"\n'
             # 3) leaf01:swp3 & swp4 -> LACP localbond bond10 (swp3 local expected MAC, swp4 local rogue MAC)
             '"leaf01":"swp3" -- "gpu-03":"BF-P1"\n'
@@ -1086,14 +1087,14 @@ class HostLinkValidationTests(unittest.TestCase):
         matching = _read_xlsx_sheet(report, "Matching_Links")
         loose_matching = _read_xlsx_sheet(report, "Loose_Matching_Links")
         miswired = _read_xlsx_sheet(report, "Miswired_Links")
-        undefined = _read_xlsx_sheet(report, "Undefined_Links")
+        undefined = _read_xlsx_sheet(report, "Unconfirmed_Links")
 
         match_if_idx = matching[0].index("Interface A")
         loose_if_idx = loose_matching[0].index("Interface A")
         loose_st_idx = loose_matching[0].index("Status")
         mis_if_idx = miswired[0].index("Interface A")
         mis_st_idx = miswired[0].index("Status")
-        undef_if_idx = undefined[0].index("Interface")
+        undef_if_idx = undefined[0].index("Interface A")
         undef_det_idx = undefined[0].index("Detail")
 
         match_ports = {r[match_if_idx]: r for r in matching[1:]}

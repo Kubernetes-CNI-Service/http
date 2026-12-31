@@ -64,7 +64,7 @@ _AUTO_YES = False  # 由 -y 参数设置
 # operator runs infiniband/bringup/ufm-setup-upgrade.  Its row fills only the
 # first seven columns, so it is skipped before any config_method check
 # (owner 2026-10-19..22).
-_NO_EXECUTOR_CONFIG_TYPES = frozenset({"server_ufm"})
+_NO_EXECUTOR_CONFIG_TYPES = frozenset({"server_ufm", "server_bcm", "server_minerva"})
 _EXCLUDED_CONFIG_TYPES = frozenset({"air", "eth_jump"}) | _NO_EXECUTOR_CONFIG_TYPES
 _SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _MAC_SCALAR_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
@@ -3038,7 +3038,7 @@ def _triage_device_csv_row(
     if _exclude_config_type(row_type):
         skipped_excluded[row_type] = skipped_excluded.get(row_type, 0) + 1
         return None
-    if row_type not in ("eth", "eth_spx", "spx"):
+    if row_type not in ("eth", "eth_spx", "spx", "spx_leaf", "spx_spine"):
         return None
     if config_method is None:
         try:
@@ -3552,7 +3552,7 @@ def _ingest_device_csv_row(
     )
     if template == "mini":
         dev["vrl"] = False
-        dev["_mini_family"] = "spx" if row_type == "spx" else "eth"
+        dev["_mini_family"] = "spx" if row_type in {"spx", "spx_leaf", "spx_spine"} else "eth"
         devices_data[hostname] = dev
         return
     ordinary_groups = []
@@ -7048,7 +7048,7 @@ def _load_csv_hostnames():
             row_type = (row.get("type") or "").strip().lower()
             if not row_type:
                 row_type = "ib" if raw_host.lower().startswith("ib") else "eth"
-            if row_type not in ("eth", "eth_spx", "spx"):
+            if row_type not in ("eth", "eth_spx", "spx", "spx_leaf", "spx_spine"):
                 continue
             h = device_identity.short_key(raw_host)
             if h:

@@ -87,6 +87,7 @@ DEFAULT_APACHE_LOG = Path("/var/log/apache2/access.log")
 DEFAULT_DHCP_LEASES = Path("/var/lib/dhcp/dhcpd.leases")
 ACTIVE_AIR_JSON = HTTP_ROOT / "ztp/config/isc-dhcp-server/p2p-air.json"
 COLLECTOR_SCRIPTS = {
+    "spx": HERE.parent / "spectrumX" / "monitor" / "cron.sh",
     "ethernet": HERE.parent / "ethernet" / "monitor" / "cron.sh",
     "infiniband": HERE.parent / "infiniband" / "monitor" / "cron.sh",
     "nvlink": HERE.parent / "nvlink" / "monitor" / "cron.sh",
@@ -120,7 +121,8 @@ HANDOFF_STATE_NAME = ".ztp-completion-handoff.json"
 HANDOFF_RETRY_MIN_SECONDS = 120
 COMPLETION_HANDOFF_GROUP_TYPES = {
     "air-ethernet": frozenset({"air", "pending_air"}),
-    "prod-ethernet": frozenset({"eth", "eth_spx", "spx", "pending_eth"}),
+    "prod-ethernet": frozenset({"eth", "eth_spx", "pending_eth"}),
+    "prod-spx": frozenset({"spx", "spx_leaf", "spx_spine"}),
     "prod-infiniband": frozenset({"ib", "pending_ib"}),
     "prod-nvlink": frozenset({"nvl", "pending_nvl"}),
 }
@@ -128,7 +130,7 @@ COMPLETION_HANDOFF_KEYS = tuple(COMPLETION_HANDOFF_GROUP_TYPES)
 # Rows that are never ZTP targets and must never be SSHed as cumulus@/admin@:
 # server_mgmt is the new spelling of server; server_ufm is a UFM appliance that
 # fills only the first seven columns (owner 2026-10-19..22).
-SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm"})
+SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva"})
 _SNAPSHOT_NAME_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
 _ZTP_LOG_LINE_RE = re.compile(
     r"^\[\d{4}-\d{2}-\d{2}(?:T|\s)[^\]\r\n]+\]\s.*$"
@@ -544,7 +546,7 @@ def read_devices(
                         seen_sns[norm_sn] = (lineno, raw_hostname)
                     sn_by_scoped_key.setdefault(scoped_key, norm_sn)
                 # server_ufm (like eth_jump) has no configuration executor here.
-                if kind not in {"eth_jump", "server_ufm"}:
+                if kind not in {"eth_jump", "server_ufm", "server_bcm", "server_minerva"}:
                     declared = padded[method_index] if method_index is not None else None
                     try:
                         configuration_methods[scoped_key] = resolve_device_config_method(kind, declared)
@@ -3147,7 +3149,7 @@ def bind_monitor_live_observation(
     hostname = str(device.get("hostname") or "").strip()
     remote_hostname = str(result.get("remote_hostname") or "").strip()
     address = result.get("connected_ip")
-    if (str(device.get("type") or "").casefold() not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}
+    if (str(device.get("type") or "").casefold() not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}
             or device.get("unbound_identity", False) is not False
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", hostname)
             or remote_hostname.casefold() != hostname.casefold()
@@ -5761,7 +5763,7 @@ def assign_stage_success_indices(
         if (
             str(device.get("trigger_source") or "") in {"manual_web", "manual_cli"}
             and str(device.get("type") or "").casefold()
-            in {"", "eth", "eth_spx", "spx", "air"}
+            in {"", "eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}
         ):
             manual_marker = str(device.get("manual_cycle_marker") or "")
             cycle_started = str(device.get("cycle_started_at") or "")
@@ -6236,7 +6238,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             except (OSError, ValueError, TypeError, KeyError, UnicodeError, RuntimeError) as exc:
                 initial_error = str(exc)
         for device in collection_devices:
-            if device.get("config_method") != "ztp" or device.get("type") not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+            if device.get("config_method") != "ztp" or device.get("type") not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}:
                 continue
             context: dict[str, Any] = {}
             method_contexts[id(device)] = context
@@ -6880,7 +6882,7 @@ def print_environment_summary(report: dict[str, Any]) -> None:
         if explicit == "air" or (not explicit and device_type == "air"):
             name = "AIR"
         elif explicit in {"prod", "production"} or (
-            not explicit and device_type in {"eth", "eth_spx", "spx", "ib", "nvl"}
+            not explicit and device_type in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "ib", "nvl"}
         ):
             name = "Production"
         else:
@@ -6927,8 +6929,10 @@ def completion_collection_commands(
     commands: list[list[str]] = []
     if "air" in types:
         commands.append(["bash", str(scripts["ethernet"]), "--air"])
-    if types & {"eth", "eth_spx", "spx"}:
+    if types & {"eth", "eth_spx"}:
         commands.append(["bash", str(scripts["ethernet"]), "--prod"])
+    if types & device_identity.SPX_TYPES:
+        commands.append(["bash", str(scripts["spx"]), "--prod"])
     if "ib" in types:
         commands.append(["bash", str(scripts["infiniband"])])
     if "nvl" in types:

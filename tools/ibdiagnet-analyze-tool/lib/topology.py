@@ -67,6 +67,8 @@ LOOSE_MATCHING_COLUMNS = [
     "Reason", "Source-Ref",
 ]
 
+UNCONFIRMED_COLUMNS = [*LOOSE_MATCHING_COLUMNS[:-2], "Status", "Reason", "Source-Ref"]
+
 MEDIA_UNPLUGGED_REMEDIATION = "Insert, Reseat or Replace Cable/Transceiver"
 MISWIRING_REMEDIATION = "Fix miswiring"
 BER_REMEDIATION = "Pre-staging: Link Bit Error Rate is high. Reseat the connector."
@@ -227,6 +229,10 @@ class CompareResult:
     actual_conflicts: pd.DataFrame
     loose_matching: pd.DataFrame = field(
         default_factory=lambda: pd.DataFrame(columns=LOOSE_MATCHING_COLUMNS)
+    )
+
+    unconfirmed: pd.DataFrame = field(
+        default_factory=lambda: pd.DataFrame(columns=UNCONFIRMED_COLUMNS)
     )
 
     @property
@@ -1738,9 +1744,6 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
     )
     keep = []
     for row in result.undefined.itertuples():
-        if getattr(row, "Status", "") == "PENDING_HOST_OS":
-            keep.append(True)
-            continue
         source = (resolve(row.SrcDevice), port_key(row.SrcPort))
         keep.append(peers.get(source) != [resolve(row.DstDevice)])
     result.undefined = result.undefined.loc[keep].reset_index(drop=True)
@@ -2047,7 +2050,7 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
                 crosswire_by_idx[side_item["idx"]] = (grp_key, msg)
 
     loose_matching_rows: list[dict[str, object]] = []
-    pending_undefined_rows: list[dict[str, object]] = []
+    unconfirmed_rows: list[dict[str, object]] = []
     if not miswired.empty:
         keep_miswired_mask: list[bool] = []
         cw_groups: list[str] = []
@@ -2142,18 +2145,19 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
                     cw_actions.append(act_msg)
                 else:
                     keep_miswired_mask.append(False)
-                    pending_undefined_rows.append({
+                    unconfirmed_rows.append({
                         "SrcDevice": clean_text(m_row.get("SrcDevice")) or clean_text(m_row.get("Actual_SrcDevice")),
                         "SrcPort": clean_text(m_row.get("SrcPort")) or clean_text(m_row.get("Actual_SrcPort")),
-                        "DstDevice": f"{act_dev} (expected {exp_dev})",
-                        "DstPort": clean_text(m_row.get("Actual_DstPort")),
+                        "SrcPort_Alias": clean_text(m_row.get("SrcPort_Alias")),
+                        "Expected_DstDevice": exp_dev,
+                        "Expected_DstPort": exp_port,
+                        "Expected_DstPort_Alias": clean_text(m_row.get("DstPort_Alias")),
+                        "Actual_DstDevice": act_dev,
+                        "Actual_DstPort": clean_text(m_row.get("Actual_DstPort")),
+                        "Actual_DstGUID": obs_guid or "",
                         "Status": "PENDING_HOST_OS",
-                        "Reason": f"Host booted in provisioning image ({act_dev}); rail port matches Server Profile",
+                        "Reason": f"Host booted in provisioning image ({act_dev}); no registered PortGUID for {exp_dev}:{exp_port}",
                         "Source-Ref": clean_text(m_row.get("Source-Ref")),
-                        "_planned_dst_device": exp_dev,
-                        "_planned_dst_port": exp_port,
-                        "_planned_src_port_alias": clean_text(m_row.get("SrcPort_Alias")),
-                        "_planned_dst_port_alias": clean_text(m_row.get("DstPort_Alias")),
                     })
             else:
                 keep_miswired_mask.append(True)
@@ -2217,21 +2221,6 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
             "Actual_DstDevice": "DstDevice", "Actual_DstPort": "DstPort",
         }
     )
-    if pending_undefined_rows:
-        if not undefined.empty:
-            undefined = undefined.copy()
-            undefined["Status"] = ""
-            undefined["Reason"] = ""
-            undefined["Source-Ref"] = ""
-            undefined["_planned_dst_device"] = ""
-            undefined["_planned_dst_port"] = ""
-            undefined["_planned_src_port_alias"] = ""
-            undefined["_planned_dst_port_alias"] = ""
-            undefined = pd.concat(
-                [undefined, pd.DataFrame(pending_undefined_rows)], ignore_index=True
-            )
-        else:
-            undefined = pd.DataFrame(pending_undefined_rows)
     loose_matching_df = (
         pd.DataFrame(loose_matching_rows, columns=LOOSE_MATCHING_COLUMNS)
         if loose_matching_rows
@@ -2242,6 +2231,7 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
         undefined=undefined.reset_index(drop=True), miswired=miswired.reset_index(drop=True),
         actual_conflicts=actual_conflicts.reset_index(drop=True),
         loose_matching=loose_matching_df.reset_index(drop=True),
+        unconfirmed=pd.DataFrame(unconfirmed_rows, columns=UNCONFIRMED_COLUMNS),
     )
 
 
@@ -4111,6 +4101,7 @@ def attribute_ib_compare_result(
             "miswired_cols": ([""] * n_mis, [""] * n_mis, [""] * n_mis),
             "missing_cols": ([""] * n_miss, [""] * n_miss, [""] * n_miss),
             "by_src_endpoint": {},
+            "undefined_notes": {},
             "metadata": {"schema": "topology-miswire-attribution-v1", "counts": {}, "groups": []},
         }
 
@@ -4200,8 +4191,6 @@ def attribute_ib_compare_result(
     undefined_inputs = []
     if compared.undefined is not None and not compared.undefined.empty:
         for idx, row in enumerate(compared.undefined.to_dict("records")):
-            if clean_text(row.get("Status")) == "PENDING_HOST_OS":
-                continue
             src_d = clean_text(row.get("SrcDevice"))
             src_p = clean_text(row.get("SrcPort"))
             act_d = clean_text(row.get("DstDevice"))
@@ -4273,6 +4262,7 @@ def attribute_ib_compare_result(
         "miswired_cols": (mis_groups, mis_actions, mis_patterns),
         "missing_cols": (miss_groups, miss_actions, miss_patterns),
         "by_src_endpoint": by_src_ep,
+        "undefined_notes": summary.undefined_notes,
         "metadata": summary.to_metadata_dict(),
     }
 

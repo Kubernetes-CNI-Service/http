@@ -173,7 +173,7 @@ ALL_LINKS_CSV_HEADERS: tuple[str, ...] = (
     "diagnostics",
 )
 
-_ETH_SHEET_PREFIXES = ("TAN", "OOB")
+_ETH_SHEET_PREFIXES = ("TAN", "OOB", "SPX")
 _CL_CS_RE = re.compile(r"CL|CS", re.IGNORECASE)
 _HEADER_PORT_RE = re.compile(r"(?:^|[/ _-])port(?:$|[/ _-])", re.IGNORECASE)
 _BAD_QUOTES = str.maketrans("", "", "‘’“”")
@@ -2498,11 +2498,11 @@ def standardize_p2p_workbook(
                     selected_name_label="",
                     row_count=0,
                     confidence=0.0,
-                    reason="sheet outside eth (TAN/OOB) scope",
+                    reason="sheet outside eth (TAN/OOB/SPX) scope",
                 )
                 continue
 
-            if scope == "ib" and not _CL_CS_RE.search(sheet_name):
+            if scope == "ib" and (sheet_name.strip().upper().startswith("SPX") or not _CL_CS_RE.search(sheet_name)):
                 sheet_summaries_by_index[idx] = SheetParseSummary(
                     sheet=sheet_name,
                     status="skipped_unmatched",

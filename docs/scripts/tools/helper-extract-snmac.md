@@ -18,7 +18,7 @@
   - 更新后的 `<project>/02-devices_config.csv` 经 `DAY0-Prepare/11-load.py` 提交后，正式锁定三级身份守卫（`MAC + SN` 双因子强校验）与 DHCP/ZTP 静态绑定；
   - 仅依赖 Python 标准库及只读公共规范模块 `tools/device_identity.py`、`tools/cli_args.py`、`tools/fs_atomic.py`。
 
-写回正式设备总表后自动刷新三张分类表。只读检查或另存普通输出不修改活动项目。
+写回正式设备总表后自动刷新六张分类表。只读检查或另存普通输出不修改活动项目。
 
 ## 2. 核心职责、运行环境与适用场景
 

@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="HTTP-ZTP v3.1.27 网络自动化开局、升级、运维与三网监控完整离线用户手册">
-<title>HTTP-ZTP v3.1.27 User Manual</title>
+<meta name="description" content="HTTP-ZTP v3.1.28 网络自动化开局、升级、运维与四网监控完整离线用户手册">
+<title>HTTP-ZTP v3.1.28 User Manual</title>
 <style>
   :root {
     --green: #76b900;
@@ -225,7 +225,7 @@
 
 <div class="toolbar" role="search">
   <div class="toolbar-meta">
-    <span class="version-badge">v3.1.27</span>
+    <span class="version-badge">v3.1.28</span>
     <span>离线完整版 · Native &amp; Ubuntu 24.04 Docker 双闭环</span>
   </div>
   <div class="search-wrap">
@@ -236,20 +236,20 @@
 
 <div class="layout">
   <aside class="sidebar">
-    <p class="sidebar-title">v3.1.27 章节导航</p>
+    <p class="sidebar-title">v3.1.28 章节导航</p>
     <div class="tree-actions" aria-label="目录展开控制">
       <button type="button" data-tree-action="expand">全部展开</button>
       <button type="button" data-tree-action="collapse">全部收起</button>
     </div>
     <p class="tree-hint">点击章节或子项直达对应位置；顶部搜索框自动筛选展开匹配卡片并用高亮标记关键词。</p>
     <nav aria-label="用户手册章节">
-      <ol class="chapter-tree" data-version-nav="v3.1.27">
+      <ol class="chapter-tree" data-version-nav="v3.1.28">
         <li><a href="#sec-deploy-modes">1. 部署模式总览与双闭环</a></li>
         <li><a href="#sec-day0-inputs">2. DAY0 项目输入契约</a></li>
         <li><a href="#sec-day0-ztp">3. 静态体检、发布与 ZTP</a></li>
         <li><a href="#sec-bringup-upgrade">4. 一站式开局与固件升级</a></li>
         <li><a href="#sec-day2-ops">5. 边部署边改与 Day-2 运维</a></li>
-        <li><a href="#sec-monitor-troubleshoot">6. 三网监控、身份核验与排障</a></li>
+        <li><a href="#sec-monitor-troubleshoot">6. 四网监控、身份核验与排障</a></li>
         <li><a href="#sec-cli-reference">7. 操作员命令行速查索引</a></li>
       </ol>
     </nav>
@@ -258,14 +258,14 @@
   <main id="manual-content" tabindex="-1">
     <p class="empty-search" id="empty-search">当前未找到匹配的章节或命令卡片，请尝试缩短关键词（如输入 <code>--diff</code>、<code>replace</code>、<code>Unhealthy</code> 或 <code>deploy.sh</code>）。</p>
 
-    <article data-manual-version="v3.1.27" data-visible-in="v3.1.27">
-      <div class="breadcrumb"><a href="index.html">首页</a> / User Manual / v3.1.27</div>
-      <h1>HTTP-ZTP v3.1.27 部署与运维手册</h1>
-      <p class="lede">本手册直接面向架构、实施与驻场运维工程师，完整覆盖 Ethernet（Cumulus / SPX / Fabric Studio）、InfiniBand（NVOS + UFM）与 NVLink（GB200 NVSW + NMX）三网统一开局、升级、边部署边改（轨道 A 纯监控 0s 免 <code>load</code> 与轨道 B <code>&lt; 2s</code> 20 位封存微发布）与 <code>MDB1</code> 增量监控排障全流程。全页零外部依赖，支持完全离线浏览。</p>
+    <article data-manual-version="v3.1.28" data-visible-in="v3.1.28">
+      <div class="breadcrumb"><a href="index.html">首页</a> / User Manual / v3.1.28</div>
+      <h1>HTTP-ZTP v3.1.28 部署与运维手册</h1>
+      <p class="lede">本手册直接面向架构、实施与驻场运维工程师，完整覆盖 Ethernet、独立 SPX 计算网、InfiniBand（NVOS + UFM）与 NVLink（GB200 NVSW + NMX）四网统一开局、升级、边部署边改（轨道 A 纯监控 0s 免 <code>load</code> 与轨道 B <code>&lt; 2s</code> 20 位封存微发布）与 <code>MDB1</code> 增量监控排障全流程。全页零外部依赖，支持完全离线浏览。</p>
 
       <section id="sec-deploy-modes" data-chapter>
         <h2>1. 部署模式总览与双闭环</h2>
-        <p>管理服务器严格采用「受管代码树 + <code>DAY0-Prepare/&lt;project&gt;/</code> 项目数据分离」架构。生产服务生命周期支持 <strong>Native/systemd</strong> 与 <strong>Ubuntu 24.04 通用 Docker 容器</strong> 两种互斥后端，以及面向存量已开局机房的<strong>纯监控 / 链路校验免 ZTP 模式</strong>。两种后端共享同一套项目输入、<code>/run/http-ztp/deployment.lock</code> 部署互斥锁（容器内独立运行态）与 <code>infra/apache/boundary.py</code> 动态公开白名单（<code># HTTP-ZTP-PUBLIC-BOUNDARY-V2</code>）。以 <code>DAY0-Prepare/11-load.py</code> 为中枢覆盖全部 54 个可执行脚本、静态模板、项目输入与 <code>99-output-*</code> 产物的端到端架构流图详见 <a href="architecture-flow.md"><code>architecture-flow.md</code></a>（及 <a href="index.html#architecture-flow-diagram"><code>index.html</code> 首页可视化架构图</a>），单脚本 6 章节深度剖析详见 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code></a>。</p>
+        <p>管理服务器严格采用「受管代码树 + <code>DAY0-Prepare/&lt;project&gt;/</code> 项目数据分离」架构。生产服务生命周期支持 <strong>Native/systemd</strong> 与 <strong>Ubuntu 24.04 通用 Docker 容器</strong> 两种互斥后端，以及面向存量已开局机房的<strong>纯监控 / 链路校验免 ZTP 模式</strong>。两种后端共享同一套项目输入、<code>/run/http-ztp/deployment.lock</code> 部署互斥锁（容器内独立运行态）与 <code>infra/apache/boundary.py</code> 动态公开白名单（<code># HTTP-ZTP-PUBLIC-BOUNDARY-V2</code>）。以 <code>DAY0-Prepare/11-load.py</code> 为中枢覆盖全部 60 个可执行脚本、静态模板、项目输入与 <code>99-output-*</code> 产物的端到端架构流图详见 <a href="architecture-flow.md"><code>architecture-flow.md</code></a>（及 <a href="index.html#architecture-flow-diagram"><code>index.html</code> 首页可视化架构图</a>），单脚本 6 章节深度剖析详见 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code></a>。</p>
 
         <table>
           <thead><tr><th>部署模式</th><th>唯一生命周期入口</th><th>运行位置与权限隔离</th><th>核心适用场景</th></tr></thead>
@@ -286,7 +286,7 @@
               <td><strong>纯监控 / 链路校验模式</strong></td>
               <td>上述任一后端入口追加 <code>--no-upgrade</code></td>
               <td><code>01-global.yaml</code> 设 <code>dhcp-server.status: disabled</code> 且 <code>ztp.status: disabled</code>，无需准备数 GB 交换机 OS <code>.bin</code> 或固件包。</td>
-              <td>现网已开局集群接入三网持续采集、LLDP/CVT 拓扑核线、UFM <code>Unhealthy Port</code> 监控与在线工单同步。</td>
+              <td>现网已开局集群接入四网持续采集、LLDP/CVT 拓扑核线、UFM <code>Unhealthy Port</code> 监控与在线工单同步。</td>
             </tr>
           </tbody>
         </table>
@@ -374,7 +374,7 @@ sha256sum -c SHA256SUMS
             <tr data-path-pattern="apps/ubuntu-24.04/&lt;arch&gt;/"><td><code>apps/ubuntu-24.04/&lt;arch&gt;/</code></td><td>Ubuntu 离线 APT 仓库（含 <code>repository.meta</code>、<code>Packages.gz</code> 与完整依赖闭包）。</td></tr>
             <tr data-path-pattern="download/*"><td><code>download/*</code></td><td><code>tar-for-download.py</code> 导出的 <code>0600</code> 全景备份归档存放区，由 <code>import-from-download.py</code> 校验 <code>archive-manifest.json</code> 后安全审阅导入。</td></tr>
             <tr data-path-pattern="monitor/status/*"><td><code>monitor/status/*</code></td><td>采集周期台账、请求队列与持续任务控制文件，由持锁 worker 串行维护。</td></tr>
-            <tr data-path-pattern="DAY0-Prepare/&lt;project&gt;/99-output-trace/"><td><code>&lt;project&gt;/99-output-trace/</code></td><td><code>v3.1.27</code> 脚本执行自证黑匣子默认 <code>0700</code> 目录（含 <code>metrics-30d.jsonl</code>、<code>sessions/</code>、<code>periodic/</code>、<code>crashes/</code> 四池），与公开 Web 路径严格零重叠。</td></tr>
+            <tr data-path-pattern="DAY0-Prepare/&lt;project&gt;/99-output-trace/"><td><code>&lt;project&gt;/99-output-trace/</code></td><td><code>v3.1.28</code> 脚本执行自证黑匣子默认 <code>0700</code> 目录（含 <code>metrics-30d.jsonl</code>、<code>sessions/</code>、<code>periodic/</code>、<code>crashes/</code> 四池），与公开 Web 路径严格零重叠。</td></tr>
           </tbody>
         </table>
 
@@ -383,11 +383,13 @@ sha256sum -c SHA256SUMS
           <li><strong>三源配置生成策略（<code>switches[].{eth,spx,ib,nvl}.yaml-file</code>）：</strong>
             <code>source: built-in</code>（默认，使用本仓模板 + CSV + P2P 渲染）；
             <code>source: fabricstudio</code>（调用内置零修改 Fabric Studio 引擎：ETH Control 读取 <code>fabricstudio/eth-inventory.xlsx</code> 及可选 <code>cluster.yaml</code> / <code>inventory.ini</code>，独立 <code>spx</code> 段读取 <code>fabricstudio/spx-two-tier.yaml</code> 及可选 <code>planes: [0, 1]</code>，生成后自动合并受管 AAA/NTP/DNS/ZTP 底座；<code>common.mgmt.http.fabricstudio_web_url</code> 可在首页展示外部 Fabric Studio Web 入口，禁填 <code>localhost</code>）；
-            <code>source: external</code>（从 <code>import-configs/&lt;net&gt;/</code> 原字节保真导入现成 <code>&lt;hostname&gt;.yaml</code>）。</li>
+            <code>source: external</code>（读取 <code>import-configs/&lt;net&gt;/</code> 的外部配置，在副本中处理显式 mini 的合并）。</li>
+          <li><strong>最小管理配置</strong>　有完整内置业务模板时沿用原名。只配置管理功能时在 CSV 明确填 <code>template=mini</code>。它和 AIR 抽样参数 <code>--mini</code> 用途不同。先生成各台的管理配置，内置来源可直接采用。第三方来源在候选副本内合并管理项，保留业务配置及源文件。第三方生成失败时检查 <code>99-output-ztp/mini/</code> 和日志，线上保留上次有效配置。仅有管理配置不能验证业务转发。</li>
+          <li><strong>SPX 独立版本和来源</strong>　清单包含 <code>spx_leaf</code>、<code>spx_spine</code> 或 <code>spx</code> 时填写 <code>switches[].spx.version</code>。未指定来源时使用 built-in，只接受 mini。Fabric Studio 下新角色同样填写 mini，旧 spx 保留合法非空模板。各网络合并 <code>common.switch.system</code> 和本网络的 system。单次 <code>--import-configs</code> 默认只覆盖 ETH，导入计算网时加 <code>--import-network spx</code>。<code>eth_spx</code> 始终使用 ETH 的版本与配置。</li>
           <li><strong>在线工单同步（<code>common.mgmt.issue-tracker</code> + <code>cre.json</code>）：</strong>设置 <code>status: enabled</code>、<code>spreadsheet_id</code>、可选 <code>publish_every_cycles</code>、<code>google_proxy</code>（如 <code>socks5h://192.0.2.100:1080</code>）与 <code>instance</code>，并在项目根放置权限 <code>0600</code> 的单链接普通文件 <code>cre.json</code>。</li>
           <li><strong>BCM 主机清单接入（<code>common.mgmt.bcm</code>）：</strong>配置 <code>endpoint: 'https://198.51.100.10:8081'</code> 与项目内 <code>0600</code> 客户端证书 <code>bcm-admin.pem</code> / <code>bcm-admin.key</code>，供 <code>bcm-device-sync.py</code> 拉取主机网卡与序列号。</li>
           <li><strong>脚本执行黑匣子（<code>common.mgmt.execution-trace</code>）：</strong>支持 <code>status: disabled | enabled</code>（默认 <code>disabled</code> 零 I/O）、<code>mode: light | verbose</code>、可选受控绝对路径 <code>dir</code> 及 <code>max_mb: 200</code>（<code>10..2048</code>）。</li>
-          <li><strong>UFM HA 与全量观测策略（<code>servers[].ufm</code> / <code>ufm.rest</code> / <code>ufm.telemetry</code>）：</strong>除主备接口、<code>vip</code>（如 <code>192.0.2.250</code>）与升级版本外，可选配置 <code>ufm.rest</code>（默认本机 <code>http://127.0.0.1:8000</code> <code>remote_user: admin</code>，或远端 HTTPS + 项目内 <code>token_file</code> / <code>credentials_file</code>，单接口限时 <code>15s</code>、上限 <code>16 MiB</code>）与 <code>ufm.telemetry</code>（主 <code>127.0.0.1:9001</code> / 辅 <code>127.0.0.1:9002</code> CSV 快照，单路限时 <code>20s</code>、上限 <code>32 MiB</code>）。<code>v3.1.27</code> 起 <code>servers[].ufm</code>（及顶层 <code>ufm</code>）<strong>整块归入 <code>independent_ops_sha256</code> 免 <code>load</code> 动态运维域</strong>（取消注释或修改 <code>vip</code> / <code>version</code> / <code>interfaces</code> / <code>rest</code> / <code>telemetry</code> / <code>upgrade</code> 均无需重跑 <code>11-load.py</code>）。</li>
+          <li><strong>UFM HA 与全量观测策略（<code>servers[].ufm</code> / <code>ufm.rest</code> / <code>ufm.telemetry</code>）：</strong>除主备接口、<code>vip</code>（如 <code>192.0.2.250</code>）与升级版本外，可选配置 <code>ufm.rest</code>（默认本机 <code>http://127.0.0.1:8000</code> <code>remote_user: admin</code>，或远端 HTTPS + 项目内 <code>token_file</code> / <code>credentials_file</code>，单接口限时 <code>15s</code>、上限 <code>16 MiB</code>）与 <code>ufm.telemetry</code>（主 <code>127.0.0.1:9001</code> / 辅 <code>127.0.0.1:9002</code> CSV 快照，单路限时 <code>20s</code>、上限 <code>32 MiB</code>）。<code>v3.1.28</code> 起 <code>servers[].ufm</code>（及顶层 <code>ufm</code>）<strong>整块归入 <code>independent_ops_sha256</code> 免 <code>load</code> 动态运维域</strong>（取消注释或修改 <code>vip</code> / <code>version</code> / <code>interfaces</code> / <code>rest</code> / <code>telemetry</code> / <code>upgrade</code> 均无需重跑 <code>11-load.py</code>）。</li>
         </ul>
         <div class="callout warning">
           <strong><code>01-global.yaml</code> 16 区块 <code>[LOAD 规则：...]</code> 三档判定总表（<code>compute_global_yaml_domain_hashes</code>，<code>R25-25</code>～<code>R25-27</code>）</strong>
@@ -417,11 +419,12 @@ sha256sum -c SHA256SUMS
         <h3 id="day0-csv-and-tables" data-nav-title="2.3 02-devices_config.csv 任意列 sn 与配套表">2.3 <code>02-devices_config.csv</code> 表头感知扩展列与配套表格契约</h3>
         <ul>
           <li><strong><code>02-devices_config.csv</code> 支持任意非重复单值列位置放置 <code>sn</code> / <code>config_method</code>（<code>CSV-EXT-ANY</code> + <code>R25-28</code> 双域哈希）：</strong>默认模板表头升级为 <code>hostname,sn,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,...</code>，同时 100% 兼容旧版无 <code>sn</code> 表头、表尾 <code>...,sn</code> 或前 12 列之间的任意单值列位置（仅禁止插入 <code>eth0_ip,netmask</code>、<code>vlan_id..vlan_ports</code>、<code>evpn_vrf..vlan_ports</code> 等重复多列组内部，且禁止重复同名列）。系统按表头与列位置独立计算核心业务域 <code>devices_core_sha256</code> 与硬件身份域 <code>devices_identity_sha256</code>：在纯监控态（<code>ztp</code> 与 <code>dhcp-server</code> 均 <code>disabled</code>）下仅修改 <code>(sn, eth0_mac, eth1_mac)</code> 时 <strong>0 秒免 <code>11-load.py</code> 直通</strong>（全仓读取器含 <code>ufm-setup-upgrade.py</code> 对 8 列 <code>server_ufm</code> 短行统一按表头名寻址）。</li>
+          <li><strong>清单分类</strong>　只维护 <code>02-devices_config.csv</code>。项目按类型生成 <code>eth.csv</code>、<code>ib.csv</code>、<code>nvsw.csv</code>、<code>bcm.csv</code>、<code>spx.csv</code> 和 <code>minerva.csv</code>。两类 Ubuntu 管理节点按 <code>server_bcm</code> 或 <code>server_minerva</code> 填写 hostname、type、eth0_ip，模板留空。它们不参加交换机配置、ZTP、链路采集或 YAML 备份。</li>
           <li><strong>四类设备身份模式与纯监控留空支持（<code>REQ24</code> + <code>COL-ID-GUARD</code>）：</strong>支持 ① 纯 <code>eth0_mac</code>（如 <code>02:00:00:00:01:01</code>）；② 纯硬件 <code>sn</code>（免抄 MAC 直接基于 DHCP Option 61 / 系统序列号 ZTP 开局）；③ <code>MAC + SN</code> 双填强互验；④ 纯监控/链路校验场景下，交换机与 <code>server_ufm</code> 行均允许同时留空 <code>eth0_mac</code> 与 <code>sn</code>（仅在显式运行 <code>ufm-setup-upgrade.py</code> 初始化部署 UFM 时要求提供 <code>server_ufm</code> 的 <code>eth0_mac</code>）。</li>
           <li><strong><code>02-dhcp-subnet_config.csv</code>：</strong>定义各管理网段的 <code>subnet</code>、<code>netmask</code>、动态地址池起止范围、<code>gateway</code>、管理端 Service IP（如 <code>192.0.2.10</code>）及平台 ZTP 开关；当 <code>ztp</code> 与 <code>dhcp-server</code> 同时为 <code>disabled</code> 时豁免漂移告警（一旦任一重新启用则严格校验 SHA-256）。</li>
           <li><strong><code>04-device-aliases.csv</code></strong> 多源表头为 <code>Source,P2P Device Name,Alias,Generator Name</code>。Source 在首列，可省略末列 Generator Name。旧表仍支持 <code>P2P Device Name,Alias</code> 和追加 Generator Name 的三列。Alias 用于识别现场名称，Generator Name 参与配置生成，修改后要核对配置差异。</li>
-          <li><strong><code>04-host-interfaces.csv</code></strong> 前八列为 <code>source,hostname,sn,interface,mac,ip,bond_master,timestamp</code>，可追加第九列 <code>guid</code> 保存 IB HCA PortGUID。保留不同来源。BCM 同步保留非 BCM 行和 GUID。UFM 新快照只补缺失的物理网卡与真实 BMC MAC，冲突保留旧值并告警。同一来源重复 MAC 的相关接口不参与宽松匹配，其他接口继续核线。</li>
-          <li><strong><code>p2p.xlsx</code> 与 <code>p2p-rules/</code>：</strong>包含标准 TAN/OOB、CL/CS 连线工作表及可选 <code>Intra-Rack</code> 机柜内管理连线表（供 NVSW <code>&lt; 10G</code> 同机柜单层接力升级推导 <code>&lt;rack_id&gt;@&lt;oob_short_key&gt;</code>）；注意区分「在 <code>p2p/</code> 目录旁置新工作簿」与「切换 <code>p2p.xlsx</code> 软链实际生效绑定」；<code>p2p-rules/{01-inventory.log,02-port-mapping.log,03-splitter.log}</code> 为端口分类与硬件拆分（<code>1to2</code>/<code>1to4</code>/<code>1to8</code>）唯一规则源。</li>
+          <li><strong><code>04-host-interfaces.csv</code></strong> 前八列为 <code>source,hostname,sn,interface,mac,ip,bond_master,timestamp</code>，可追加第九列 <code>guid</code> 保存 IB HCA PortGUID。正式来源可用任意非空且非模拟的标记，如 <code>data</code> 或 <code>site-import</code>。带 <code>_sim</code> 后缀的记录仅供隔离离线验证。生产预检前先清理模拟行。BCM 同步保留非 BCM 行和 GUID。UFM 新快照只补缺失的物理网卡与真实 BMC MAC，冲突保留旧值并告警。同一来源重复 MAC 的相关接口不参与宽松匹配，其他接口继续核线。</li>
+          <li><strong><code>p2p.xlsx</code> 与 <code>p2p-rules/</code>：</strong>包含标准 TAN/OOB/SPX、CL/CS 连线工作表及可选 <code>Intra-Rack</code> 机柜内管理连线表（供 NVSW <code>&lt; 10G</code> 同机柜单层接力升级推导 <code>&lt;rack_id&gt;@&lt;oob_short_key&gt;</code>）；注意区分「在 <code>p2p/</code> 目录旁置新工作簿」与「切换 <code>p2p.xlsx</code> 软链实际生效绑定」；<code>p2p-rules/{01-inventory.log,02-port-mapping.log,03-splitter.log}</code> 为端口分类与硬件拆分（<code>1to2</code>/<code>1to4</code>/<code>1to8</code>）唯一规则源。</li>
         </ul>
       </section>
       <section id="sec-day0-ztp" data-chapter>
@@ -442,7 +445,7 @@ python3 DAY0-Prepare/01-a-setup.py --validate -p &lt;project&gt; --json</code></
         </ul>
 
         <h3 id="ztp-load-diff-keepalive" data-nav-title="3.2 11-load.py 预览、保活与租约门禁">3.2 <code>11-load.py</code> 变更影响面预览、Apache 零断流保活与单 IP 租约门禁</h3>
-        <p><code>DAY0-Prepare/11-load.py</code> 在 <code>v3.1.27</code> 提供从只读复合差异预览、摘要防篡改绑定到在途连接无损发布的完整保护链：</p>
+        <p><code>DAY0-Prepare/11-load.py</code> 在 <code>v3.1.28</code> 提供从只读复合差异预览、摘要防篡改绑定到在途连接无损发布的完整保护链：</p>
         <pre><code># 1) 纯只读免 sudo 预览六类设备级变更影响面与 DHCP 地址池余量，获取快照摘要
 python3 DAY0-Prepare/11-load.py --diff -p &lt;project&gt;
 python3 DAY0-Prepare/11-load.py --diff --prod --switch ib -p &lt;project&gt; --json
@@ -522,7 +525,7 @@ python3 infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py --project-dir 
       <section id="sec-day2-ops" data-chapter>
         <h2>5. 边部署边改与 Day-2 双轨运维工具箱</h2>
         <p>Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 /etc/dhcp/dhcpd.conf 可读、dhcpd 与 systemctl 可用且 isc-dhcp-server 正在运行。预检或重载失败时保留原 current，排除故障后重新执行并核对服务状态。</p>
-        <p>现场修改设备身份（<code>sn</code> / <code>eth0_mac</code> / <code>eth1_mac</code>）或项目输入文件时，<code>v3.1.27</code> 按当前项目的 <code>common.mgmt.ztp.status</code> 与 <code>common.mgmt.dhcp-server.status</code> 自动分流为 <strong>轨道 A（纯监控 0 秒免 <code>load</code> 直通）</strong> 与 <strong>轨道 B（ZTP/DHCP 开局态 <code>&lt; 2s</code> 20 位封存微发布）</strong>：</p>
+        <p>现场修改设备身份（<code>sn</code> / <code>eth0_mac</code> / <code>eth1_mac</code>）或项目输入文件时，<code>v3.1.28</code> 按当前项目的 <code>common.mgmt.ztp.status</code> 与 <code>common.mgmt.dhcp-server.status</code> 自动分流为 <strong>轨道 A（纯监控 0 秒免 <code>load</code> 直通）</strong> 与 <strong>轨道 B（ZTP/DHCP 开局态 <code>&lt; 2s</code> 20 位封存微发布）</strong>：</p>
 
         <h3 id="ops-track-a-sop" data-nav-title="5.0A 轨道 A 纯监控 8 场景免 load SOP">5.0A 轨道 A 操作手册（纯监控 / 存量运维模式：<code>ztp: disabled</code> 且 <code>dhcp-server: disabled</code>）</h3>
         <table>
@@ -621,7 +624,7 @@ python3 infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py --project-dir 
 python3 tools/topology_refresh.py -p &lt;project&gt; --scope prod --json
 python3 DAY0-Prepare/11-load.py --refresh-topology -p &lt;project&gt;</code></pre>
         <ul>
-          <li><strong>零服务中断原地刷新与委派参数边界（<code>FB13-M9</code>）：</strong>以普通操作员身份获取 <code>.topology-refresh.lock</code> 与 <code>.report-writer.lock</code>，原地刷新 <code>99-output-p2p/</code> P2P 标准化与 DOT/CVT/<code>location.json</code> 转换产物、重签 <code>ib_topology_provenance.py</code> 血统清单与 <code>active-topology-snapshot.json</code>，并自动选取磁盘最新合格三网采集归档在 2～3 秒内原地更新 <code>.xlsx</code>/<code>.json</code> 验证报告与 <code>monitor.html</code>；全程<strong>绝不触碰 <code>/etc/dhcp</code>、Apache、<code>latest_yaml/</code> 或 <code>current-release.json</code>，且默认绝不触发在线工单关单</strong>。注意：经 <code>11-load.py --refresh-topology</code> 委派调用时直接就地更新上述本地验证产物，<strong>明确拒绝组合传入 <code>--dry-run</code></strong>（以及不适用于拓扑热刷的 <code>--expected-input-digest</code>、<code>--switch</code> 等发布参数），防止误以为只读预演而发生文件写入。</li>
+          <li><strong>零服务中断原地刷新与委派参数边界（<code>FB13-M9</code>）：</strong>以普通操作员身份获取 <code>.topology-refresh.lock</code> 与 <code>.report-writer.lock</code>，原地刷新 <code>99-output-p2p/</code> P2P 标准化与 DOT/CVT/<code>location.json</code> 转换产物、重签 <code>ib_topology_provenance.py</code> 血统清单与 <code>active-topology-snapshot.json</code>，并自动选取磁盘最新合格四网采集归档在 2～3 秒内原地更新 <code>.xlsx</code>/<code>.json</code> 验证报告与 <code>monitor.html</code>；全程<strong>绝不触碰 <code>/etc/dhcp</code>、Apache、<code>latest_yaml/</code> 或 <code>current-release.json</code>，且默认绝不触发在线工单关单</strong>。注意：经 <code>11-load.py --refresh-topology</code> 委派调用时直接就地更新上述本地验证产物，<strong>明确拒绝组合传入 <code>--dry-run</code></strong>（以及不适用于拓扑热刷的 <code>--expected-input-digest</code>、<code>--switch</code> 等发布参数），防止误以为只读预演而发生文件写入。</li>
           <li><strong>验证态与配置态精确提示：</strong>若检测到 <code>04-device-aliases.csv</code> <code>Generator Name</code> 列 变化，或新版 <code>p2p.xlsx</code> 改变了交换机端口/BGP/拆分配置生成输入，工具照常刷新本地连线验证视图，同时在终端与 JSON 输出显式打印 <code>[CONFIG-DRIFT-NOTICE]</code>（<code>"config_drift_notice": true</code>）提醒择机执行 <code>11-load.py</code>。</li>
         </ul>
 
@@ -685,12 +688,13 @@ python3 tools/exec_trace.py off -p &lt;project&gt;</code></pre>
       </section>
 
       <section id="sec-monitor-troubleshoot" data-chapter>
-        <h2>6. 三网监控、采集身份核验与排障速查</h2>
-        <p>三网采集由 <code>monitor/collector-cron.py</code>（及 <code>ethernet/</code>、<code>infiniband/</code>、<code>nvlink/</code> 下 5 行 <code>cron.sh</code> 转发壳）统一编排，支持 <code>15s</code> 首等 + <code>10s</code> 轮询快速取回，结果由 <code>monitor/generate-monitor-html.py</code> 渲染为单页离线可读的 <code>/monitor/monitor.html</code>。</p>
+        <h2>6. 四网监控、采集身份核验与排障速查</h2>
+        <p>四网采集由 <code>monitor/collector-cron.py</code>（及 <code>ethernet/</code>、<code>spectrumX/</code>、<code>infiniband/</code>、<code>nvlink/</code> 下 5 行 <code>cron.sh</code> 转发壳）统一编排，支持 <code>15s</code> 首等 + <code>10s</code> 轮询快速取回，结果由 <code>monitor/generate-monitor-html.py</code> 渲染为单页离线可读的 <code>/monitor/monitor.html</code>。</p>
 
         <h3 id="mon-col-id-guard" data-nav-title="6.1 COL-ID-GUARD 采集期三级身份核验">6.1 采集编排、局部重采与 <code>COL-ID-GUARD</code> 三级统一身份核验</h3>
-        <pre><code># 全量三网或单网采集
+        <pre><code># 全量四网或单网采集
 python3 monitor/collector-cron.py --network ethernet --scope prod
+python3 monitor/collector-cron.py --network spx --scope prod
 python3 monitor/collector-cron.py --network infiniband --scope prod
 python3 monitor/collector-cron.py --network nvlink --scope prod
 
@@ -712,10 +716,15 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <li><strong>UFM 全量观测采集归档（<code>OBS-1</code> + <code>FB10-D1</code>）：</strong>活动主 UFM 节点（<code>ufm-info.sh</code> + <code>tools/ufm_rest_snapshot.py</code>）零数据库依赖只读采集三大类数据源并随 <code>infiniband/monitor/ufm-info/*.tar.gz</code>（<code>ufm-obs/</code> 子目录）按 168h/日包策略归档：① 6 类 UFM REST 接口（<code>ufm_version.json</code>、<code>alarms.json</code>、<code>events.json</code>、<code>unhealthy_ports.json</code>、<code>unhealthy_devices.json</code>、<code>pkeys.json</code>）；② 主/辅两路 Telemetry CSV 快照（<code>9001</code> / <code>9002</code>，未启用记 <code>unavailable</code> 不阻断采集）；③ <code>/opt/ufm/files/log/{ufm,opensm,event,ufmhealth}.log</code> 有界脱敏尾部（每文件 <code>&lt;= 256 KiB</code>）。归一化器严格区分<strong>合法空数组 <code>[]</code>（绿色 <code>0</code>）与请求超时/截断（<code>incomplete</code>/<code>failed</code>，显示 <code>采集异常</code>/<code>未采集</code>）</strong>，显式保留 <code>UnhealthyNodeType</code> / <code>PeerNodeType</code>（<code>switch</code> / <code>host</code> / <code>Unknown</code>）与 <code>unresolved</code>，统一输出 <code>total_records</code>、<code>dedup_unhealthy_ports</code>、<code>resolved_link_ports</code> 三种口径。</li>
           <li><strong><code>Switch Status</code> 与 <code>IB Link</code> <code>Unhealthy Port</code> 双页联动（不做 <code>PKey</code> 页面展示）及 <code>FB10-N6</code> 失步横幅：</strong>
             <code>Switch Status</code> 的 <code>UFM</code> 表（Active 主节点显绿 <code>0</code> 或分类徽章点击展开明细，Standby 显 <code>— (Standby)</code>）与 <code>IB 交换机</code> 表（默认勾选 <code>Unhealthy Port</code> 列：本机交换机口异常显红 <code>N (sw)</code>，仅对端主机 HCA 或未知类型对端异常显琥珀色 <code>N (peer-host)</code> / <code>N (peer-unknown)</code> 而不把健康交换机误判标红为 <code>NOT OK</code>）同步展示；<code>IB Link</code> 顶部工具栏新增同构 <strong><code>Unhealthy Port (&lt;count&gt;)</code></strong> 筛选按钮（支持 <code>sessionStorage</code> 独立持久化与 CSV 导出 <code>UFM_Unhealthy</code> / <code>UFM_Condition</code> 列）。若检测到 <code>switch-status</code> 历史与问题状态双文件 <code>generation</code> 不一致，页面顶部显式渲染<strong>「历史与问题状态不同步，请执行拓扑/状态重算」</strong>告警横幅。</li>
-          <li><strong>Link Monitor 导出与光模块</strong>　SPX 50 列、IB 42 列、NVLink 29 列。SPX、IB 在 <code>Transceiver Temp</code> 后显示可排序的 <code>PN</code> 和 <code>FW</code>。前者显示部件号，后者优先显示固件版本，缺失时采用厂商修订号，未知值显示 <code>-</code>。NVLink 省略这三列。三网 CSV 均可选择 <code>Attention</code>（含独立缺测设备记录）、<code>Current Filter</code>（全部筛选命中项）、<code>Problems</code> 或 <code>All</code>。折叠和滚动位置不限制导出。</li>
+          <li><strong>Switch Status 分组</strong>　Ethernet 下依次显示 OOBofOOB、OOB / Border、BCM、TAN 和其他适用分组。无法按模板归类的 <code>eth_spx</code> 进入 Eth_SPX。独立 SPX 下依次为 Minerva、Leaf、Spine 和未分角色。明确类型优先，旧 spx 才按短主机名推断。每台设备只计一次。</li>
+          <li><strong>两种服务器</strong>　管理端用已有 root SSH 身份直连 Ubuntu 主机。BCM 的版本列同时显示 BCM 和 Ubuntu，双机 HA 显示 Active 或 Passive 角色以及检查结果。Interfaces 只统计本机活跃、规划和总接口数，缺少本机规划时中间为短横线。BCM 的 BGP 列显示 Managed Nodes，如 <code>2/4/*</code> 表示四台已分类节点中两台 UP，容量未知。悬停查看各分类。Minerva 只显示适用的本机信息。SSH 失败时查看 Access Check 和最近成功时间。<code>common.mgmt.minerva</code> 默认为 disabled，具有独立的 endpoint、cert、key、verify_tls 和 timeout 配置。客户端文件默认 <code>minerva.pem</code>、<code>minerva.key</code>，与 BCM 分开。主机采集无需启用 REST。</li>
+          <li><strong>十一页导航与历史</strong>　<a href="monitor/monitor.html#eth_spx">Eth_SPX Link Monitor</a> 沿用 Ethernet 子集，旧书签 <code>#spx</code> 仍指向它。独立计算网使用 <a href="monitor/monitor.html#spx-val">SPX Link Validation</a> 与 <a href="monitor/monitor.html#spx-link">SPX Link Monitor</a>。未配置计算网交换机时显示未配置。升级时保留旧混合目录，系统按清单拆分至 <code>ethernet/eth_spx-link/history/</code> 与 <code>spectrumX/spx-link/history/</code>，各页独立选择七天内基线。同一设备端口在同一批次重复时采用新快照。查看本页采集时间，缺少规划时 Unused 显示 Unknown。</li>
+          <li><strong>核线结果</strong>　Ethernet 和 SPX 共用一份 DOT。接到 SPX 管理口的 ETH 线路归 ETH，SPX 数据线归 SPX。调整设备所属网络后重算两份报告。在 ETH、SPX 和 IB 核线页，已规划且证据不足的连接查看 <code>Unconfirmed</code> 的状态、原因及来源行。<code>Undefined</code> 用于规划外的 UP 端口。旧报告保留原分类。可导出当前筛选的 CSV，或下载本网络完整 XLSX。</li>
+          <li><strong>手动和周期 Backup</strong>　ETH、SPX、IB、NVLink 各自使用独立凭据。ETH 与 SPX 虽然都用 cumulus，仍应分别填写。SPX 不借用共享密码。Auto 只在勾选 Backup 时发送口令，支持单独清除和全部清除。服务器不参加 YAML 备份。</li>
+          <li><strong>Link Monitor 导出与光模块</strong>　Eth_SPX 和 SPX 各 50 列、IB 42 列、NVLink 29 列。Eth_SPX、SPX、IB 在 <code>Transceiver Temp</code> 后显示可排序的 <code>PN</code> 和 <code>FW</code>。前者显示部件号，后者优先显示固件版本，缺失时采用厂商修订号，未知值显示 <code>-</code>。NVLink 省略这三列。四网 CSV 均可选择 <code>Attention</code>（含独立缺测设备记录）、<code>Current Filter</code>（全部筛选命中项）、<code>Problems</code> 或 <code>All</code>。折叠和滚动位置不限制导出。</li>
           <li><strong>Switch Status 筛选</strong> 默认展开异常设备，包含仅 CPU 或温度告警的设备。Access Check 看 NO DATA 和本轮 Offline，Health Check 看 Health 非 OK，Upgrade Check 看任一组件待升级，Config Check 看 NTP、Interfaces、BGP、HA、ASIC LID 异常。All Good 展示无异常设备。多选 Check 或 Diff 取并集，重复设备只列一次。资源告警可能仅出现在默认异常列表中。Hostname 的淡橙、淡红、淡黄、淡绿依次表示不可访问、健康异常、待升级、其余情况。链路告警请到 Link Monitor 查看。</li>
           <li><strong>Switch Status 与在线更新</strong>　列表支持按 <code>Attention</code>、<code>Current Filter</code> 或 <code>All</code> 导出 XLSX。Collect 完成后自动检查新快照，Backup 只更新备份状态。会话失权或登录用户变化时，页面清空数据、禁用导出并停止轮询。重新认证后刷新页面。</li>
-          <li><strong><code>MDB1</code> 分块增量大盘、NVSW 液冷、光模块 <code>Signal</code> 与宽松主机核线（<code>v3.1.27</code>）：</strong><code>generate-monitor-html.py</code> 锁外构建无自指纯数据 <code>MDB1</code>（<code>deflate-raw</code>）分块，经共享根锁 <code>.summary-publish.lock</code> 原子发布完全离线自包含的 <code>monitor/monitor.html</code>（<code>&lt;= 8 MiB</code>）与在线轻量摘要 <code>monitor/data/summary.json</code>（<code>&lt;= 8 KiB</code>）及按需域分块 <code>monitor/data/&lt;dom&gt;-&lt;sha16&gt;.bin</code>，配合 <code>Device / Link / Config</code> 分频 <code>Auto</code> 调度与内存口令保险箱实现零整页刷新热更新；支持分类型「显示列」定制（7 个公共核心列固定）与 <code>Data Hall -&gt; Pod/SU -&gt; Row -&gt; Rack</code> 自然序分组；NVSW 表展示 <code>ASIC LID</code>、液冷 <code>Leaking</code>（全 <code>ok</code> 为绿 <code>NO</code>，异常显红 <code>YES</code>）、<code>NMX-C/T</code>（<code>Yes</code>/<code>No</code>/<code>—</code>）及分离的 <code>BMC</code>/<code>FPGA</code>/<code>ERoT</code> 列；<code>SPX Link</code>/ <code>IB Link</code> / <code>NVLink</code> 提供光功率 <code>Signal</code> 列（绿 <code>N</code> / 红 <code>H</code>/<code>L</code>/<code>H/L</code> 悬停各通道 <code>RX/TX dBm</code>）与 <code>Bad Signal</code> 筛选按钮；<code>Eth/IB Link Validation</code> 统一五类顺序（<code>Matching / Loose_Matching / Miswired / Down / Undefined</code>），ETH 为 19 列，IB 为 17 列，结合 <code>04-host-interfaces.csv</code> 输出成对错线 <code>Fix_Group</code>、<code>Suggested_Action</code> 物理换线指引与 22 列（<code>分类</code> + 21 列）Switch Status 全文本 XLSX 导出。</li>
+          <li><strong><code>MDB1</code> 分块增量大盘、NVSW 液冷、光模块 <code>Signal</code> 与宽松主机核线（<code>v3.1.28</code>）：</strong><code>generate-monitor-html.py</code> 锁外构建无自指纯数据 <code>MDB1</code>（<code>deflate-raw</code>）分块，经共享根锁 <code>.summary-publish.lock</code> 原子发布完全离线自包含的 <code>monitor/monitor.html</code>（<code>&lt;= 8 MiB</code>）与在线轻量摘要 <code>monitor/data/summary.json</code>（<code>&lt;= 8 KiB</code>）及按需域分块 <code>monitor/data/&lt;dom&gt;-&lt;sha16&gt;.bin</code>，配合 <code>Device / Link / Config</code> 分频 <code>Auto</code> 调度与内存口令保险箱实现零整页刷新热更新；支持分类型「显示列」定制（7 个公共核心列固定）与 <code>Data Hall -&gt; Pod/SU -&gt; Row -&gt; Rack</code> 自然序分组；NVSW 表展示 <code>ASIC LID</code>、液冷 <code>Leaking</code>（全 <code>ok</code> 为绿 <code>NO</code>，异常显红 <code>YES</code>）、<code>NMX-C/T</code>（<code>Yes</code>/<code>No</code>/<code>—</code>）及分离的 <code>BMC</code>/<code>FPGA</code>/<code>ERoT</code> 列；<code>SPX Link</code>/ <code>IB Link</code> / <code>NVLink</code> 提供光功率 <code>Signal</code> 列（绿 <code>N</code> / 红 <code>H</code>/<code>L</code>/<code>H/L</code> 悬停各通道 <code>RX/TX dBm</code>）与 <code>Bad Signal</code> 筛选按钮；<code>Eth/SPX/IB Link Validation</code> 的新报告按六类排列（<code>Matching / Loose_Matching / Miswired / Down / Unconfirmed / Undefined</code>），ETH 和 SPX 为 19 列，IB 为 17 列，结合 <code>04-host-interfaces.csv</code> 输出成对错线 <code>Fix_Group</code>、<code>Suggested_Action</code> 物理换线指引与 22 列（<code>分类</code> + 21 列）Switch Status 全文本 XLSX 导出。</li>
           <li><strong>Link Validation</strong> 对正式设备名或别名先核对设备和端口。已知错设备或错端口保留 Miswired。缺失邻居、占位名、端口缺失或只上报 MAC 时，Loose Matching 核对预期接口的独立证据。ETH 使用本地交换机 swp 或 bond 学到的 MAC，IB 使用 PortGUID。已配置的 test-001 至 test-003 必须严格匹配。右上角为只读计数。Down 后的 No Data 是其中的缺测子集，明细保留 NO DATA 和原因。MISSING_DEVICE 表示整台缺档，MISSING_INTERFACE 表示缺少该接口的记录。仅缺 LLDP 或 MAC 不能判为缺测。</li>
           <li><strong>Link Monitor</strong> Show Good 和 Hide Good 括号内显示全部链路正常设备数与总数。缺测设备不计入正常。设备行淡红表示有 Problems，仅 Warnings 时为淡黄。已知规划中未使用的端口在接口名后标注 (Unused)。将鼠标悬停在 L/H 单元格查看每通道 RX/TX。温度单位为 °C。</li>
           <li><strong><code>cabletracker-v3.0</code> 在线 Google Sheet 三表无损同步：</strong><code>monitor/issue-tracker/issue-tracker-sync.py</code> 严守仅增量更新 <code>ETH&amp;IB Switch</code>、<code>ETH Cabling</code>、<code>IB Cabling</code> 三张业务表（及两张底表），100% 保护第 5 列 <code>RU</code>、第 9 列 <code>Model</code> 的 <code>VLOOKUP</code> 公式与人工排障备注列（合同详见 <a href="docs/scripts/monitor/issue-tracker/issue-tracker-sync.md"><code>docs/scripts/monitor/issue-tracker/issue-tracker-sync.md</code></a>）。</li>
@@ -756,15 +765,15 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
       <section id="sec-cli-reference" data-chapter>
         <h2>7. 操作员命令行速查索引</h2>
         <h3 id="inventory-operations">清单、采集与升级</h3>
-        <p>在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 python3 DAY0-Prepare/devices-classify.py 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。</p><p>显式路径优先。手工限定范围时，在操作目录放置经总表校验的对应 CSV。缺项从 project-files 读同名分类表。不要删除或覆写项目总表及其兼容链接。分类脚本仅把本网络管理上联在分类副本中标为 eth_jump。管理连接由 P2P 决定，支持别名，NVSwitch 还可使用项目机柜模板。初始化按跳板规则登录，--direct-access 指定直连。常规升级和采集直接连接目标设备。</p>
+        <p>在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv、bcm.csv、spx.csv、minerva.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 python3 DAY0-Prepare/devices-classify.py 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。</p><p>显式路径优先。手工限定范围时，在操作目录放置经总表校验的对应 CSV。缺项从 project-files 读同名分类表。不要删除或覆写项目总表及其兼容链接。分类脚本仅把本网络管理上联在分类副本中标为 eth_jump。管理连接由 P2P 决定，支持别名，NVSwitch 还可使用项目机柜模板。初始化按跳板规则登录，--direct-access 指定直连。常规升级和采集直接连接目标设备。</p>
         <p>Switch Status 的 Cronjob、Status 和 Last-Run 分别显示任务、状态和上一次实际自动启动时间。Device 或 Link 处于 Scheduled 或 Running 时 Collect 置灰，Backup 独立控制。手动执行期间启用相应周期会等待本轮结束。查看本轮进度和日志路径，核对设备采集时间及核线报告时间。规划缺失时 Unused (Unknown) 表示无法判断。</p>
         <p>手动 Backup 与周期 Backup 按项目操作员身份使用 SSH 密钥。管理服务器启动 Worker 前核查两个受管进程模块的内容及属主。不要把私钥复制到 root。按当前轮次核对日志、成功数和已发布的 startup.yaml。</p>
         <p>预检先读取设备状态，按实际升级路线选择所需镜像。可先作只读版本比较。只要部署服务器提供同名 .sha256，目标端在使用复用或新传输镜像前必须校验。缺少校验文件保留原传输检查。校验失败时停止当前设备升级，核实源文件、目标文件和传输记录。指定 --skip-canary 时进度显示 canary=SKIPPED。</p><p>已有 HA 双机使用 ha-upgrade。先只读核对实时主备、VIP、版本和同步状态，再在维护窗口使用 ha-upgrade --apply。先升级备用节点并检查版本及 HA。仅在原主节点仍需升级时执行一次切换。确认接管且 DRBD 同步后升级新的备用节点，结束时不自动切回。状态不明、失去 quorum 或版本未达标时停止。新建集群仍使用先升级后配置 HA 的原流程。</p>
 
-        <p>以下卡片汇总面向操作员开放的全部受支持命令行入口（已剔除内部私有库与开发测试脚本）。所有入口统一启用 <code>allow_abbrev=False</code>（禁止参数缩写猜测）、移除并显式拒绝冗余 <code>-v/--verbose</code>（<code>D-01</code>），全部非 <code>helper-</code> 生产 Python 脚本统一内置 <code>tools/exec_trace.py</code> 可重入执行黑匣子支持（<code>D-03</code>），并支持同目录 <code>project-files</code> 自动定位当前激活项目；可在顶部搜索框输入脚本名或 <code>--参数</code> 即时过滤并高亮。如需深入查阅每个脚本在项目中的上下游位置、内部架构、执行流程与输入输出契约，请进入 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code>（54 篇可执行功能脚本架构与流程详解总索引）</a> 或点击各卡片内的详细架构链接。</p>
+        <p>以下卡片汇总面向操作员开放的全部受支持命令行入口（已剔除内部私有库与开发测试脚本）。所有入口中的 Python 参数解析器采用 <code>allow_abbrev=False</code>（禁止参数缩写猜测）、移除并显式拒绝冗余 <code>-v/--verbose</code>（<code>D-01</code>），全部非 <code>helper-</code> 生产 Python 脚本统一内置 <code>tools/exec_trace.py</code> 可重入执行黑匣子支持（<code>D-03</code>）。管理端按入口查找当前项目，设备端探针由采集器投递；可在顶部搜索框输入脚本名或 <code>--参数</code> 即时过滤并高亮。如需深入查阅每个脚本在项目中的上下游位置、内部架构、执行流程与输入输出契约，请进入 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code>（60 篇可执行功能脚本架构与流程详解总索引）</a> 或点击各卡片内的详细架构链接。</p>
         <div class="catalog-summary">
-          <span><strong>54</strong> 个受支持操作员 CLI 入口</span>
-          <span><strong>9</strong> 个模块域分组</span>
+          <span><strong>60</strong> 个受支持操作员 CLI 入口</span>
+          <span><strong>10</strong> 个模块域分组</span>
           <span>零外部依赖 · 支持卡片级过滤与关键词高亮</span>
           <span>全量配套 <a href="docs/scripts/README.md"><code>docs/scripts/</code></a> 六节深度解析</span>
         </div>
@@ -987,16 +996,47 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <div class="script-body"><dl><dt>作用：</dt><dd>NVLink 机柜级 NMX-Controller / NMX-Telemetry 自动发现、防双主校验与物理首台 fm_config 启用工具。</dd><dt>是否直接运行：</dt><dd>是；--plan 全机柜只读扫描零写入，--apply 幂等启用或复用唯一 leader。</dd><dt>运行环境：</dt><dd>管理服务器。</dd><dt>使用场景：</dt><dd>GB200 NVLink 机柜开局或扩容后收敛 NMX 控制面至 CONTROL_PLANE_STATE_CONFIGURED。</dd><dt>主要参数：</dt><dd>--project-dir, -p, --project, --devices-file, --devices, --leader, --plan, --dry-run, --apply, -y, --yes, --connect-timeout, --jobs, --credentials-fd, --refresh-host-key, --known-hosts, --user, --fm-config-url, --enable-manager, --no-enable-manager, --verify-timeout, --poll-interval, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/nvlink/bringup/nmx-setup/nmx-setup.md"><code>docs/scripts/nvlink/bringup/nmx-setup/nmx-setup.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>python3 -B nvlink/bringup/nmx-setup/nmx-setup.py -p &lt;project&gt; --devices nvl-sw-0[1-8] --plan</code></pre></div>
         </details>
-        <h3 id="cli-group-ethernet" data-nav-title="ethernet/ 命令组">ethernet/ — 2 个命令入口</h3>
+        <h3 id="cli-group-ethernet" data-nav-title="ethernet/ 命令组">ethernet/ — 3 个命令入口</h3>
         <details data-script-reference="ethernet/monitor/cron.sh" class="script-reference">
-          <summary><code>ethernet/monitor/cron.sh</code> — 以太网（ETH / SPX / AIR）监控采集兼容壳，自动转发至统一编排器 monitor/collector-cron.py。</summary>
-          <div class="script-body"><dl><dt>作用：</dt><dd>以太网（ETH / SPX / AIR）监控采集兼容壳，自动转发至统一编排器 monitor/collector-cron.py。</dd><dt>是否直接运行：</dt><dd>是；手工或由 switch-collection-worker 调度执行。</dd><dt>运行环境：</dt><dd>管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>触发以太网交换机状态、SPX 链路与 LLDP 拓扑验证采集。</dd><dt>主要参数：</dt><dd>--scope, --devices, --air, --prod, --entry-path</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/ethernet/monitor/cron.md"><code>docs/scripts/ethernet/monitor/cron.md</code></a></dd></dl>
+          <summary><code>ethernet/monitor/cron.sh</code> — 以太网（ETH / Eth_SPX / AIR）监控采集兼容壳，自动转发至统一编排器 monitor/collector-cron.py。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>以太网（ETH / Eth_SPX / AIR）监控采集兼容壳，自动转发至统一编排器 monitor/collector-cron.py。</dd><dt>是否直接运行：</dt><dd>是；手工或由 switch-collection-worker 调度执行。</dd><dt>运行环境：</dt><dd>管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>触发以太网交换机状态、Eth_SPX 链路与 LLDP 拓扑验证采集。</dd><dt>主要参数：</dt><dd>--scope, --devices, --air, --prod, --entry-path</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/ethernet/monitor/cron.md"><code>docs/scripts/ethernet/monitor/cron.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>bash ethernet/monitor/cron.sh --scope prod</code></pre></div>
         </details>
         <details data-script-reference="ethernet/monitor/helper-host-info-collect.py" class="script-reference">
           <summary><code>ethernet/monitor/helper-host-info-collect.py</code> — 非 BCM 纳管 CPU/管理主机网卡、Bond 与序列号只读辅助采集工具（输出标准 8 列 CSV）。</summary>
           <div class="script-body"><dl><dt>作用：</dt><dd>非 BCM 纳管 CPU/管理主机网卡、Bond 与序列号只读辅助采集工具（输出标准 8 列 CSV）。</dd><dt>是否直接运行：</dt><dd>是；人工准备与主机接口核对辅助入口（--help 零副作用）。</dd><dt>运行环境：</dt><dd>可 SSH 登录目标 Linux 主机的运维终端或目标本机（--local）。</dd><dt>使用场景：</dt><dd>采集非 BCM 节点的网卡 MAC/Bond/SN 供合入 04-host-interfaces.csv（source=manual）。</dd><dt>主要参数：</dt><dd>--local, --hosts, --hosts-file, --from-probe-json, --devices, --user, --port, --connect-timeout, --jobs, --no-header, -o, --output, --json</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/ethernet/monitor/helper-host-info-collect.md"><code>docs/scripts/ethernet/monitor/helper-host-info-collect.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>python3 -B ethernet/monitor/helper-host-info-collect.py --hosts 192.0.2.61 -o /tmp/host-ifaces.csv</code></pre></div>
+        </details>
+        <details data-script-reference="ethernet/monitor/bcm-info.sh" class="script-reference">
+          <summary><code>ethernet/monitor/bcm-info.sh</code> — 采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。</summary>
+          <div class="script-body"><dl><dt>作用</dt><dd>采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>BCM 节点</dd><dt>主要参数</dt><dd>[--pair]</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/ethernet/monitor/bcm-info.md"><code>docs/scripts/ethernet/monitor/bcm-info.md</code></a></dd></dl>
+          <pre><code>bash ethernet/monitor/bcm-info.sh --help</code></pre></div>
+        </details>
+        <h3 id="cli-group-spectrumx" data-nav-title="spectrumX/ 命令组">spectrumX/ — 5 个命令入口</h3>
+        <details data-script-reference="spectrumX/monitor/cron.sh" class="script-reference">
+          <summary><code>spectrumX/monitor/cron.sh</code> — 按独立 SPX 清单调度 Device 和 Link 采集。</summary>
+          <div class="script-body"><dl><dt>作用</dt><dd>按独立 SPX 清单调度 Device 和 Link 采集。</dd><dt>调用方式</dt><dd>管理端可按需执行</dd><dt>运行环境</dt><dd>管理服务器或容器</dd><dt>主要参数</dt><dd>--category all|device|link，--device-type，--devices</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/cron.md"><code>docs/scripts/spectrumX/monitor/cron.md</code></a></dd></dl>
+          <pre><code>bash spectrumX/monitor/cron.sh --category device</code></pre></div>
+        </details>
+        <details data-script-reference="spectrumX/monitor/sw-info.sh" class="script-reference">
+          <summary><code>spectrumX/monitor/sw-info.sh</code> — 读取 SPX 交换机的软硬件状态、端口与邻居信息。</summary>
+          <div class="script-body"><dl><dt>作用</dt><dd>读取 SPX 交换机的软硬件状态、端口与邻居信息。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>SPX 交换机</dd><dt>主要参数</dt><dd>--category all|device，--json-fast</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/sw-info.md"><code>docs/scripts/spectrumX/monitor/sw-info.md</code></a></dd></dl>
+          <pre><code>bash spectrumX/monitor/sw-info.sh --help</code></pre></div>
+        </details>
+        <details data-script-reference="spectrumX/monitor/sw-link.sh" class="script-reference">
+          <summary><code>spectrumX/monitor/sw-link.sh</code> — 采集 SPX 端口链路状态和计数器。</summary>
+          <div class="script-body"><dl><dt>作用</dt><dd>采集 SPX 端口链路状态和计数器。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>SPX 交换机</dd><dt>主要参数</dt><dd>--category all|link，--json-fast</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/sw-link.md"><code>docs/scripts/spectrumX/monitor/sw-link.md</code></a></dd></dl>
+          <pre><code>bash spectrumX/monitor/sw-link.sh --help</code></pre></div>
+        </details>
+        <details data-script-reference="spectrumX/monitor/minerva-info.sh" class="script-reference">
+          <summary><code>spectrumX/monitor/minerva-info.sh</code> — 采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。</summary>
+          <div class="script-body"><dl><dt>作用</dt><dd>采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。</dd><dt>调用方式</dt><dd>由采集器投递执行</dd><dt>运行环境</dt><dd>Minerva 节点</dd><dt>主要参数</dt><dd>--help，正常执行无需参数</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/minerva-info.md"><code>docs/scripts/spectrumX/monitor/minerva-info.md</code></a></dd></dl>
+          <pre><code>bash spectrumX/monitor/minerva-info.sh --help</code></pre></div>
+        </details>
+        <details data-script-reference="spectrumX/monitor/post-collect.py" class="script-reference">
+          <summary><code>spectrumX/monitor/post-collect.py</code> — 从 SPX 归档生成独立核线报告和状态记录。</summary>
+          <div class="script-body"><dl><dt>作用</dt><dd>从 SPX 归档生成独立核线报告和状态记录。</dd><dt>调用方式</dt><dd>采集后或拓扑刷新时调用</dd><dt>运行环境</dt><dd>管理服务器或容器</dd><dt>主要参数</dt><dd>--archive，--scope prod，--project-dir，--topology-only</dd><dt>详细架构与流程</dt><dd><a href="docs/scripts/spectrumX/monitor/post-collect.md"><code>docs/scripts/spectrumX/monitor/post-collect.md</code></a></dd></dl>
+          <pre><code>python3 spectrumX/monitor/post-collect.py --help</code></pre></div>
         </details>
         <h3 id="cli-group-monitor" data-nav-title="monitor/ 命令组">monitor/ — 4 个命令入口</h3>
         <details data-script-reference="monitor/collector-cron.py" class="script-reference">
@@ -1010,8 +1050,8 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
           <p><strong>示例：</strong></p><pre><code>python3 -B monitor/generate-monitor-html.py --scope prod --no-p2p-convert</code></pre></div>
         </details>
         <details data-script-reference="monitor/issue-tracker/switch-status.py" class="script-reference">
-          <summary><code>monitor/issue-tracker/switch-status.py</code> — 汇总三网交换机与 UFM 健康状态、聚合 FB10-D1 三口径 Unhealthy Port 并维护换机历史截止线与工单候选行。</summary>
-          <div class="script-body"><dl><dt>作用：</dt><dd>汇总三网交换机与 UFM 健康状态、聚合 FB10-D1 三口径 Unhealthy Port 并维护换机历史截止线与工单候选行。</dd><dt>是否直接运行：</dt><dd>是；通常由采集后处理与 topology_refresh 自动调用，亦可独立运行。</dd><dt>运行环境：</dt><dd>管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>生成设备状态 JSON/XLSX 汇总及在线工单 ETH&amp;IB Switch 待同步载荷。</dd><dt>主要参数：</dt><dd>--project-dir, --device-type, --scope, --archive, --no-archive, --planned</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/monitor/issue-tracker/switch-status.md"><code>docs/scripts/monitor/issue-tracker/switch-status.md</code></a></dd></dl>
+          <summary><code>monitor/issue-tracker/switch-status.py</code> — 汇总四网交换机与 UFM 健康状态、聚合 FB10-D1 三口径 Unhealthy Port 并维护换机历史截止线与工单候选行。</summary>
+          <div class="script-body"><dl><dt>作用：</dt><dd>汇总四网交换机与 UFM 健康状态、聚合 FB10-D1 三口径 Unhealthy Port 并维护换机历史截止线与工单候选行。</dd><dt>是否直接运行：</dt><dd>是；通常由采集后处理与 topology_refresh 自动调用，亦可独立运行。</dd><dt>运行环境：</dt><dd>管理服务器或通用容器内部。</dd><dt>使用场景：</dt><dd>生成设备状态 JSON/XLSX 汇总及在线工单 ETH&amp;IB Switch 待同步载荷。</dd><dt>主要参数：</dt><dd>--project-dir, --device-type, --scope, --archive, --no-archive, --planned</dd><dt>详细架构与流程：</dt><dd><a href="docs/scripts/monitor/issue-tracker/switch-status.md"><code>docs/scripts/monitor/issue-tracker/switch-status.md</code></a></dd></dl>
           <p><strong>示例：</strong></p><pre><code>python3 -B monitor/issue-tracker/switch-status.py --project-dir DAY0-Prepare/&lt;project&gt; --scope prod</code></pre></div>
         </details>
         <details data-script-reference="monitor/issue-tracker/issue-tracker-sync.py" class="script-reference">
@@ -1060,7 +1100,7 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
   </aside>
 </div>
 
-<footer>HTTP-ZTP v3.1.27 User Manual · Native &amp; Ubuntu 24.04 Generic Docker · 离线自包含文档</footer>
+<footer>HTTP-ZTP v3.1.28 User Manual · Native &amp; Ubuntu 24.04 Generic Docker · 离线自包含文档</footer>
 
 <script>
 (() => {
@@ -1076,9 +1116,9 @@ python3 monitor/collector-cron.py --network nvlink --scope prod --devices nvl-sw
   const themeBtn = document.getElementById("theme-toggle");
 
   const availableVersions = articles.map(a => a.dataset.manualVersion).filter(Boolean);
-  let currentVersion = availableVersions.includes("v3.1.27")
-    ? "v3.1.27"
-    : (availableVersions.includes("v2") ? "v2" : (availableVersions[0] || "v3.1.27"));
+  let currentVersion = availableVersions.includes("v3.1.28")
+    ? "v3.1.28"
+    : (availableVersions.includes("v2") ? "v2" : (availableVersions[0] || "v3.1.28"));
 
   if (themeBtn && document.documentElement) {
     try {

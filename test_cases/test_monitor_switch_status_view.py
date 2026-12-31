@@ -253,7 +253,7 @@ def button_number(button, cls="grp-num"):
 
 def make_switch(page, hostname, kind, health="OK", **fields):
     """A parsed ordinary switch: kind is the collector header word."""
-    family = {"ETH": "ETH", "IB": "IB", "NVLINK": "NVL"}[kind]
+    family = {"SPX": "SPX", "ETH": "ETH", "IB": "IB", "NVLINK": "NVL"}[kind]
     device = page.parse_info_file(hostname, info_text(kind, health=health))
     device["sw_type"] = family
     device.update(fields)
@@ -367,7 +367,7 @@ class SwitchStatusV2Tests(unittest.TestCase):
             ("ETH", "public-a02.example.test", {"template": "oob-su-leaf"}, "oob"),
             ("ETH", "public-a03.example.test", {"template": "border"}, "oob"),
             ("ETH", "public-a04.example.test", {"template": "tan-cp-leaf"}, "tan"),
-            ("ETH", "public-a05.example.test", {"template": "", "csv_type": "spx"}, "spx"),
+            ("SPX", "public-a05.example.test", {"template": "", "csv_type": "spx"}, "spx-unassigned"),
             ("ETH", "public-oob-tan-cl.example.test", {"template": ""}, None),
             ("IB", "public-spine01.example.test", {}, "ib-spine"),
             ("IB", "public-leaf01.example.test", {}, "ib-leaf"),
@@ -384,7 +384,7 @@ class SwitchStatusV2Tests(unittest.TestCase):
                         device = make_switch(self.page, host,
                                              {"NVL": "NVLINK"}.get(sw_type, sw_type), **fields)
                     row = row_for(parse_html(self.page.render_sw_list_row(device)), host)
-                    family = {"ETH": "eth", "IB": "ib", "NVL": "nvl"}[sw_type]
+                    family = {"SPX": "spx", "ETH": "eth", "IB": "ib", "NVL": "nvl"}[sw_type]
                     if expected is None:
                         self.assertIsNone(row.attrs.get("data-group"), "unclassified rows are not counted")
                         self.assertNotEqual("other", row.attrs.get("data-cat"))

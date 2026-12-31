@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Staging Server | HTTP-ZTP v3.1.27 Overview &amp; Architecture</title>
+<title>Staging Server | HTTP-ZTP v3.1.28 Overview &amp; Architecture</title>
 <style>
   :root {
     --bg: #f3f6fa;
@@ -196,14 +196,14 @@
   <header class="hero-header">
     <div class="hero-title-row">
       <h1>Staging HTTP/HTTPS Server</h1>
-      <span class="ver-pill">HTTP-ZTP v3.1.27</span>
+      <span class="ver-pill">HTTP-ZTP v3.1.28</span>
     </div>
-    <p class="hero-sub">Open the live Network Monitor Dashboard, or browse the offline User Manual, 54 operator script references, and the end-to-end architecture centered on <code>DAY0-Prepare/11-load.py</code>:</p>
+    <p class="hero-sub">Open the live Network Monitor Dashboard, or browse the offline User Manual, 60 operator script references, and the end-to-end architecture centered on <code>DAY0-Prepare/11-load.py</code>:</p>
 
     <div class="cards">
       <a class="card" href="monitor/monitor.html">
         <h2>Network Monitor Dashboard</h2>
-        <p>View Ethernet, InfiniBand, and NVLink switch status, optical signals, link counters, and topology validation reports. Export filtered link CSV and switch XLSX files (<code>MDB1</code> incremental bundles).</p>
+        <p>View Ethernet, SPX, InfiniBand, and NVLink switch status, BCM and Minerva node health, optical signals, link counters, and topology validation reports. Export filtered link CSV and switch XLSX files (<code>MDB1</code> incremental bundles).</p>
       </a>
       <a class="card" href="monitor/monitor.html#panel-ztp">
         <h2>ZTP Status</h2>
@@ -215,7 +215,7 @@
       </a>
       <a class="card" href="docs/scripts/README.md">
         <h2>Executable Scripts Index</h2>
-        <p>Detailed 6-section architecture, state-machine, and CLI troubleshooting reference for all 54 operator scripts.</p>
+        <p>Detailed 6-section architecture, state-machine, and CLI troubleshooting reference for all 60 operator scripts.</p>
       </a>
       <a class="card" href="architecture-flow.md">
         <h2>Architecture Flow (Markdown)</h2>
@@ -349,7 +349,7 @@
 
         <div class="step-card">
           <div class="step-head"><span class="step-num">2</span>P2P Topology &amp; Validation Workbook Build</div>
-          <p class="step-desc">Convert <code>p2p.xlsx</code> into Ethernet LLDPQ/AIR DOT, splitter profiles, <code>p2p-air.json</code>, and IB/NVLink CVT validation workbooks.</p>
+          <p class="step-desc">Convert <code>p2p.xlsx</code> into a shared Ethernet and SPX LLDPQ plan, AIR DOT, splitter profiles, <code>p2p-air.json</code>, and IB/NVLink CVT validation workbooks.</p>
           <div class="pill-row">
             <a class="pill pill-hub" href="docs/scripts/ztp/config/cumulus/template/P2P/b-xlsx_to_dot.md">b-xlsx_to_dot.py</a>
             <a class="pill pill-hub" href="docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md">p2p-to-validation.py</a>
@@ -360,7 +360,7 @@
 
         <div class="step-card">
           <div class="step-head"><span class="step-num">3</span>Multi-Fabric Switch YAML Rendering</div>
-          <p class="step-desc">Render Cumulus and NVOS configurations via built-in Jinja2 templates, zero-touch Fabric Studio merge, or external imported batches.</p>
+          <p class="step-desc">Build per-device management settings with <code>template=mini</code>. Apply the selected Ethernet or SPX configuration source independently. Validate Fabric Studio and imported configurations before publication.</p>
           <div class="pill-row">
             <a class="pill pill-hub" href="docs/scripts/ztp/config/cumulus/template/90-c2-generate_configs.md">cumulus/90-c2-generate_configs.py</a>
             <a class="pill pill-hub" href="docs/scripts/ztp/config/nvos/template/90-c2-generate_configs.md">nvos/90-c2-generate_configs.py</a>
@@ -487,7 +487,18 @@
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>Post-Collection LLDP/ibdiagnet Validation &amp; Device Health Aggregation</span></div>
+          <div class="sub-group-label"><span>BCM and Minerva health &middot; Independent SPX device, link, and validation data</span></div>
+          <div class="pill-row">
+            <a class="pill pill-mon" href="docs/scripts/ethernet/monitor/bcm-info.md">ethernet/monitor/bcm-info.sh</a>
+            <a class="pill pill-mon" href="docs/scripts/spectrumX/monitor/cron.md">spectrumX/monitor/cron.sh</a>
+            <a class="pill pill-mon" href="docs/scripts/spectrumX/monitor/sw-info.md">spectrumX/monitor/sw-info.sh</a>
+            <a class="pill pill-mon" href="docs/scripts/spectrumX/monitor/sw-link.md">spectrumX/monitor/sw-link.sh</a>
+            <a class="pill pill-mon" href="docs/scripts/spectrumX/monitor/minerva-info.md">spectrumX/monitor/minerva-info.sh</a>
+            <a class="pill pill-mon" href="docs/scripts/spectrumX/monitor/post-collect.md">spectrumX/monitor/post-collect.py</a>
+          </div>
+        </div>
+        <div class="sub-group">
+          <div class="sub-group-label"><span>Separate Ethernet, SPX and IB Validation &amp; Device Health Aggregation</span></div>
           <div class="pill-row">
             <a class="pill pill-mon" href="architecture-flow.md#downstream-2-monitoring">{ethernet,infiniband,nvlink}/monitor/post-collect</a>
             <span class="flow-arrow-inline">-&gt;</span>
@@ -495,7 +506,7 @@
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>Single-Page Offline Dashboard Rendering &amp; Google Sheets Issue Tracker Sync</span></div>
+          <div class="sub-group-label"><span>11-Tab Offline Dashboard Rendering &amp; Google Sheets Issue Tracker Sync</span></div>
           <div class="pill-row">
             <a class="pill pill-mon" href="docs/scripts/monitor/generate-monitor-html.md">monitor/generate-monitor-html.py</a>
             <span class="flow-arrow-inline">-&gt;</span>

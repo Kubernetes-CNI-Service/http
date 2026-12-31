@@ -6,7 +6,7 @@ Covers:
    `admin` read-only `403`, `X-Requested-With`, Origin/Host CSRF guards, and `GET ?view=auto_schedule`
    redaction (`has_password`, `credential_version`, `auth_halted`, `halt_reason`; zero secrets on disk/wire).
 2. Whole-batch atomic validation: `CONTENT_LENGTH > 16_384` -> `413`, `257 B` UTF-8 password or
-   `\x00|\r|\n` -> `400` with zero partial writes, and shared `"eth"` slot for ETH + SPX.
+   `\x00|\r|\n` -> `400` with zero partial writes, and independent ETH and SPX slots.
 3. Context & CAS guards: cross-project / `activation_epoch` mismatch -> `409 active_project_changed`
    (both CGI primary and Worker pre-commit secondary checks), stale `expected_schedule_version` ->
    `409 schedule_version_conflict`.
@@ -483,7 +483,8 @@ class V3125CgiContractAndCasTests(unittest.TestCase):
 
         self.assertEqual("eth", asc.resolve_platform_password_slot("eth"))
         self.assertEqual("eth", asc.resolve_platform_password_slot("eth_spx"))
-        self.assertEqual("eth", asc.resolve_platform_password_slot("spx"))
+        for kind in ("spx", "spx_leaf", "spx_spine"):
+            self.assertEqual("spx", asc.resolve_platform_password_slot(kind))
         self.assertEqual("ib", asc.resolve_platform_password_slot("ib"))
         self.assertEqual("nvl", asc.resolve_platform_password_slot("nvl"))
 
@@ -737,7 +738,7 @@ class V3125CgiContractAndCasTests(unittest.TestCase):
             proj_b_state = self.worker.initialize_auto_scheduler("prod")
             self.assertEqual("proj-b", proj_b_state["project"])
             self.assertEqual(2, proj_b_state["activation_epoch"])
-            self.assertEqual({k: None for k in ("eth", "ib", "nvl")}, self.worker._RAM_PASSWORDS)
+            self.assertEqual({k: None for k in ("eth", "spx", "ib", "nvl")}, self.worker._RAM_PASSWORDS)
             self.assertFalse(proj_b_state["categories"]["config"]["enabled"])
 
     def test_quad_tuple_request_id_receipts_202_timeout_400_conflict_and_256_cache(self) -> None:
@@ -2429,6 +2430,7 @@ class V3125RamAuthPoolHaltAndRmaIsolationTests(unittest.TestCase):
 
         pw_attempts_lock = threading.Lock()
         eth_pw_attempts: list[str] = []
+        spx_pw_attempts: list[str] = []
         ib_pw_attempts: list[str] = []
 
         def _fake_run_ssh_key_fail(user, ip, cmd, _timeout, extra_opts, env=None, stdin_text=None):
@@ -2439,7 +2441,12 @@ class V3125RamAuthPoolHaltAndRmaIsolationTests(unittest.TestCase):
         def _fake_pw_ssh_attempt(user, password, target, command, timeout, project_output, scope, stdin_text=None):
             with pw_attempts_lock:
                 if user == "cumulus":
-                    eth_pw_attempts.append(target)
+                    if password == "BadSpxPw":
+                        spx_pw_attempts.append(target)
+                    elif password == "BadEthPw":
+                        eth_pw_attempts.append(target)
+                    else:
+                        raise AssertionError("unexpected password slot")
                     rc = subprocess.CompletedProcess(["ssh"], 255, "", "Permission denied, please try again.")
                     return rc, None, project_output / "pin"
                 ib_pw_attempts.append((target, command))
@@ -2460,12 +2467,13 @@ class V3125RamAuthPoolHaltAndRmaIsolationTests(unittest.TestCase):
         ):
             with ThreadPoolExecutor(max_workers=8) as pool:
                 futs = [
-                    pool.submit(self.backup.collect_device, d, str(out_a), "BadEthPw", "GoodIbPw", "")
+                    pool.submit(self.backup.collect_device, d, str(out_a), "BadEthPw", "GoodIbPw", "", spx_pass="BadSpxPw")
                     for d in [*eth_devs, ib_dev]
                 ]
                 results_a = [f.result() for f in futs]
 
-        # EXACTLY 1 ETH password login attempt across all 8 concurrent ETH/SPX switches!
+        # Authentication pauses are independent even with the same SSH user.
+        self.assertEqual(1, len(spx_pw_attempts))
         self.assertEqual(1, len(eth_pw_attempts), f"expected 1 ETH password attempt, got {eth_pw_attempts}")
         ib_log, ib_res = results_a[-1]
         self.assertIsNotNone(ib_res, ib_log)

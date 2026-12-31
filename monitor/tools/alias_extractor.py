@@ -259,11 +259,13 @@ def _extract_ib_neighbor_hostname(raw_desc: str, *, force_switch: bool = False) 
     return host_part
 
 
-def _scoped_eth_csv_short_keys(devices_csv_path: Path, environment: str) -> set[str]:
+def _scoped_eth_csv_short_keys(devices_csv_path: Path, environment: str, network: str = "eth") -> set[str]:
     found: set[str] = set()
     if not devices_csv_path.is_file():
         return found
-    allowed = {"air"} if environment == "air" else {"eth", "eth_spx", "spx"}
+    allowed = {"air"} if environment == "air" else {"eth", "eth_spx"}
+    if network == "spx":
+        allowed = {"spx", "spx_leaf", "spx_spine"}
     try:
         with devices_csv_path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
@@ -290,6 +292,7 @@ def _scoped_eth_csv_short_keys(devices_csv_path: Path, environment: str) -> set[
 def is_complete_eth_snapshot(
     snapshot_path: Path,
     *,
+    network: str = "eth",
     devices_csv_path: Optional[Path] = None,
     require_plan: bool = False,
 ) -> tuple[bool, str]:
@@ -412,7 +415,7 @@ def is_complete_eth_snapshot(
                 raw_env = str((meta or {}).get("environment") or "").strip().casefold()
                 if raw_env not in {"air", "prod"}:
                     raw_env = "air" if re.search(r"[-_]air\.(?:tar\.gz|tgz)$", path.name, re.I) else "prod"
-                csv_skeys = _scoped_eth_csv_short_keys(Path(devices_csv_path), raw_env)
+                csv_skeys = _scoped_eth_csv_short_keys(Path(devices_csv_path), raw_env, network)
                 if csv_skeys and not csv_skeys.issubset(observed_info_skeys):
                     return False, "subset_collection"
     except (OSError, tarfile.TarError, EOFError, UnicodeDecodeError, ValueError, TypeError) as exc:

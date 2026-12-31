@@ -316,7 +316,7 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
             for inp in fixed_inputs:
                 self.assertIn("disabled", inp.attrs)
         col_meta = _extract_js_json_const(html, "SWITCH_FAMILY_COLUMNS")
-        self.assertEqual({"eth", "ib", "nvl"}, set(col_meta.keys()))
+        self.assertEqual({"eth", "spx", "ib", "nvl"}, set(col_meta.keys()))
         self.assertIn("network-monitor:switch-cols:", html)
 
     def _row_cells_by_key(self, row_html: str, family: str) -> dict:
@@ -718,7 +718,7 @@ class Req16IncrementalSubsetMergeTests(unittest.TestCase):
                 NV_LOG=mon / "02-devices_config.csv",
                 ETH_MON_DIR=mon / "ethernet",
                 ETH_INFO_DIR=eth_dir,
-                SPX_LINK_DIR=mon / "ethernet/spx-link",
+                SPX_LINK_DIR=mon / "ethernet/eth_spx-link",
                 IB_MON_DIR=mon / "infiniband",
                 IB_INFO_DIR=mon / "infiniband/ib-info",
                 IBL_LINK_DIR=mon / "infiniband/ib-link",
@@ -1040,7 +1040,7 @@ class Req23CliAndEndToEndWorkflowTests(unittest.TestCase):
                 mon,
                 out / "ethernet/eth-info",
                 out / "ethernet/eth-status",
-                out / "ethernet/spx-link",
+                out / "ethernet/eth_spx-link",
                 out / "infiniband/ib-info",
                 out / "infiniband/ib-status",
                 out / "infiniband/ib-link",

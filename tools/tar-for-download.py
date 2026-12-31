@@ -377,7 +377,7 @@ def _collect_runtime_tree_files(
         record_file(http_root / exact)
     for boot in sorted((http_root / "ztp").glob("ztp-bootstrap_*.sh")) if (http_root / "ztp").is_dir() else ():
         record_file(boot)
-    for fam in ("ethernet", "infiniband", "nvlink"):
+    for fam in ("ethernet", "spectrumX", "infiniband", "nvlink"):
         record_file(http_root / fam / "monitor/cronjob.log")
 
     for rdir in (

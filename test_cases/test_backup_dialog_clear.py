@@ -36,11 +36,13 @@ PASSWORD_VARIABLE = r"(?<![-\w'])password(?![-\w'])"
 MANUAL_PW_IDS = (
     "yaml-backup-password",
     "yaml-backup-pw-eth",
+    "yaml-backup-pw-spx",
     "yaml-backup-pw-ib",
     "yaml-backup-pw-nvl",
 )
 AUTO_PW_IDS = (
     "auto-pw-eth",
+    "auto-pw-spx",
     "auto-pw-ib",
     "auto-pw-nvl",
 )
@@ -91,8 +93,10 @@ class BackupDialogDirectTests(unittest.TestCase):
             "const input = document.getElementById('yaml-backup-password');\n  if (input) input.value = '';",
         )
         auto_body = function_body(self.page, "clearAutoSchedulePasswordInputs")
+        self.assertIn("AUTO_SCHEDULE_PW_SLOTS.forEach", auto_body)
+        slots = self.page.split("const AUTO_SCHEDULE_PW_SLOTS = [", 1)[1].split("];", 1)[0]
         for pw_id in AUTO_PW_IDS:
-            self.assertIn(pw_id, auto_body)
+            self.assertIn(pw_id, slots)
         self.assertNotIn("fetch(", auto_body)
         self.assertIn(".value = '';", auto_body)
 
@@ -391,7 +395,7 @@ class BackupDialogGeneratedWorkflowTests(unittest.TestCase):
                     self.assertEqual(360, auto_payload["categories"]["link"]["max_interval"])
                     self.assertEqual(30, auto_payload["categories"]["link"]["saved_interval"])
                     creds = auto_payload["categories"]["config"]["credentials"]
-                    self.assertEqual({"eth", "ib", "nvl"}, set(creds.keys()))
+                    self.assertEqual({"eth", "spx", "ib", "nvl"}, set(creds.keys()))
                     for plat_info in creds.values():
                         self.assertFalse(plat_info["has_password"])
                         self.assertFalse(plat_info["auth_halted"])

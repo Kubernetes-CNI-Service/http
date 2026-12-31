@@ -17,8 +17,10 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+发现 `spectrumX/spx-info` 中的生产归档后，SPX 与 Ethernet 从同一 DOT 分别重算。交换机所属网络进入输入摘要，主机接线改网后需要两份新报告。核对项目输出中 `*-ethernet-topology-validation.xlsx`、`*-spx-topology-validation.xlsx` 和各自的 `latest-b.json`。正式主机接口来源保留原名，空来源和未经允许的模拟来源应先修正。
+
 - **解决的核心工程问题**：
-  1. **零服务中断、免 `sudo` 秒级刷新**：不获取系统级 `/run/http-ztp/deployment.lock`，不触碰 `/etc/dhcp`、Apache、`ztp/config/*/latest_yaml` 或 `current-release.json`，仅利用磁盘已有的最新合格 ETH / IB / NVLink 采集归档在本地重跑拓扑比对与 `monitor.html` 渲染；
+  1. **零服务中断、免 `sudo` 秒级刷新**：不获取系统级 `/run/http-ztp/deployment.lock`，不触碰 `/etc/dhcp`、Apache、`ztp/config/*/latest_yaml` 或 `current-release.json`，仅利用磁盘已有的最新合格 ETH / SPX / IB / NVLink 采集归档在本地重跑拓扑比对与 `monitor.html` 渲染；
   2. **严格区分“仅影响验证展示”与“影响交换机配置生成”的改动（`[CONFIG-DRIFT-NOTICE]`）**：自动对比刷新前后的 `04-device-aliases.csv` 第 3 列（`Generator Name`）、`p2p.xlsx` SHA-256、Ethernet 配置向产物（`*-lldpq.dot`、`*-splitter-profiles.json`、`*-description-intent.json`）及 `splitter_provenance` 拆分模式；一旦检测到影响交换机生成配置的实质漂移，在完成本地验证刷新的同时显式打印 `[CONFIG-DRIFT-NOTICE]` 并在 `--json` 中置 `"config_drift_notice": true`，提醒管理员随后执行 `11-load.py` 更新配置发布物；
   3. **非激活项目安全渲染隔离**：当通过 `-p <other-project>` 刷新非当前激活项目时，自动将 HTML 渲染到 `<other-project>/99-output-monitor/monitor.html`，绝不覆盖线上活动项目的 `monitor/monitor.html`。
 - **支持的运行环境与权限要求**：
@@ -49,7 +51,7 @@
      - 提取 `BasicData` 生成 `<stem>-location.json`；
    - 调用 `_evaluate_config_drift()` 对比 `Generator Name` 映射、Ethernet P2P 产物哈希及 `splitter_provenance` 拆分配置是否偏离 `current-release.json`；
    - 原子发布 `active-topology-snapshot.json`。
-3. **锁降级与三网最新采集归档本地重算（`recompute_validation_reports`）**：
+3. **锁降级与四网最新采集归档本地重算（`recompute_validation_reports`）**：
    - 将 `.report-writer.lock` 从 `LOCK_EX` 降级为 `LOCK_SH`；
    - 在 `<project>/99-output-monitor/` 下分别查找目标环境（`prod` / `air`）最新的 Ethernet 采集包（`eth-info`）、InfiniBand `ibdiagnet2.tgz` / `iblinkinfo.log`（`ufm-ibdiagnet`）与 NVLink 采集包（`nvsw-info`），依次调用各自 `post-collect.py`（带 `--no-p2p-convert` 与本地限流环境变量）刷新 `latest-b.json` 与验证工作簿。
 4. **刷新 `monitor.html` 并输出汇总（`refresh_monitor_html`）**：
@@ -63,7 +65,7 @@
 - `--json`：输出 `http-topology-refresh-v1` 结构化 JSON 报告。
 
 ### 5.2 输入源与输出产物
-- **输入源**：`<project>/{p2p.xlsx,01-global.yaml,02-devices_config.csv,04-device-aliases.csv,04-host-interfaces.csv,p2p-rules/*}`、`<project>/99-output-ztp/current-release.json`（只读比对）及 `<project>/99-output-monitor/` 下已有的三网采集归档包。
+- **输入源**：`<project>/{p2p.xlsx,01-global.yaml,02-devices_config.csv,04-device-aliases.csv,04-host-interfaces.csv,p2p-rules/*}`、`<project>/99-output-ztp/current-release.json`（只读比对）及 `<project>/99-output-monitor/` 下已有的四网采集归档包。
 - **输出产物**：`<project>/99-output-p2p/` 下的 `*-cvt.xlsx`（及 provenance sidecar）、`*-lldpq.dot`、`*-description-intent.json`、`*-splitter-profiles.json`、`*-location.json`、`active-topology-snapshot.json`，三网 `*-status/latest-b.json` 与验证报告，以及刷新的 `monitor.html`。
 - **标准退出码**：`0`（刷新成功，无论是否触发 `[CONFIG-DRIFT-NOTICE]` 提示）、`1`（输入校验、P2P 转换或报告重算失败）、`2`（CLI 参数或 `--scope` 取值非法）。
 

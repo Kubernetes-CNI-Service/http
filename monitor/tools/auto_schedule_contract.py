@@ -60,11 +60,13 @@ CATEGORY_SPEC: dict[str, dict[str, object]] = {
     },
 }
 
-PLATFORM_PASSWORD_FIELDS: tuple[str, ...] = ("eth", "ib", "nvl")
+PLATFORM_PASSWORD_FIELDS: tuple[str, ...] = ("eth", "spx", "ib", "nvl")
 PLATFORM_SLOT_MAP: dict[str, str] = {
     "eth": "eth",
     "eth_spx": "eth",
-    "spx": "eth",
+    "spx": "spx",
+    "spx_leaf": "spx",
+    "spx_spine": "spx",
     "ib": "ib",
     "nvl": "nvl",
 }
@@ -80,6 +82,7 @@ V2_VALID_CATEGORIES: tuple[str, ...] = ("all", "device", "link", "ufm_slow")
 V2_VALID_SLOTS: frozenset[str] = frozenset({
     "ethernet/air",
     "ethernet/prod",
+    "spx/prod",
     "infiniband/prod",
     "nvlink/prod",
 })
@@ -738,7 +741,7 @@ def serialize_schedule_for_disk(state: Mapping[str, object]) -> dict[str, object
         row.pop("next_due_mono", None)
         if cat == "config" and isinstance(row.get("credentials"), dict):
             for p in PLATFORM_PASSWORD_FIELDS:
-                p_doc = row["credentials"].get(p)  # type: ignore[union-attr]
+                p_doc = row["credentials"].setdefault(p, {"credential_version": 0})  # type: ignore[union-attr]
                 if isinstance(p_doc, dict):
                     p_doc.pop("password", None)
                     p_doc["has_password"] = False
@@ -783,7 +786,7 @@ def recover_schedule_after_restart(
             row["ufm_slow"]["pending_bound_link_seq"] = None
         if cat == "config" and isinstance(row.get("credentials"), dict):
             for p in PLATFORM_PASSWORD_FIELDS:
-                p_doc = row["credentials"].get(p)
+                p_doc = row["credentials"].setdefault(p, {"credential_version": 0})
                 if isinstance(p_doc, dict):
                     p_doc["has_password"] = False
                     p_doc["auth_halted"] = False

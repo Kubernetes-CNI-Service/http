@@ -1,0 +1,38 @@
+# Server Type: BCM
+
+####################################################
+# Execute Command: cat /etc/cm-install-release
+####################################################
+# This head node was originally installed with BCM 11.32.0 ISO on Apr 24 2026 05:14PM +0000.
+# NOTE: This file is static and does not change. It exists just to keep track of the BCM version and
+# installation date of the initial head node install and does not reflect any changes/updates that
+# are later applied via the package manager.
+---
+date:       Apr 24 2026 05:14PM +0000
+medium:     ISO
+release:    11.32.0
+installer:  baremetal
+
+####################################################
+# Execute Command: cmha status
+####################################################
+Node Status: running in active mode
+
+bcm01* -> bcm02
+    mysql         [  OK  ]
+    ping          [  OK  ]
+    status        [  OK  ]
+
+bcm02 -> bcm01*
+    mysql         [  OK  ]
+    ping          [  OK  ]
+    status        [  OK  ]
+
+####################################################
+# Execute Command: lsb_release -a
+####################################################
+No LSB modules are available.
+Distributor ID: Ubuntu
+Description:    Ubuntu 24.04.3 LTS
+Release:        24.04
+Codename:       noble

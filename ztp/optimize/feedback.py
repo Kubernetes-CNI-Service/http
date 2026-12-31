@@ -90,7 +90,7 @@ assert METADATA_COLS == DEVICE_SOURCE_METADATA_COLUMNS
 SOURCE_YAML_GZIP_PREFIX = "gzip+base64:"
 # Excel 单元格最多容纳 32767 个字符；保留少量余量，避免不同导入器在边界处拆列。
 MAX_SPREADSHEET_CELL_CHARS = 32_000
-YAML_DEVICE_TYPES = {"eth", "spx", "eth_spx", "air"}
+YAML_DEVICE_TYPES = {"eth", "spx", "spx_leaf", "spx_spine", "eth_spx", "air"}
 MAX_ARCHIVE_FILES = 20_000
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_GLOBAL_CONFIG_BYTES = 8 * 1024 * 1024

@@ -4,7 +4,7 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py` 是以太网与 NVIDIA AIR 拓扑管线的**源头标准化与多形态制品转换器**。它将现场维护的物理连线工作簿 `p2p.xlsx`（`TAN*` / `OOB*` 工作表）转化为下游配置渲染、LLDP 物理核线与 AIR 仿真所需的全部权威拓扑基准。
+`ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py` 是以太网与 NVIDIA AIR 拓扑管线的**源头标准化与多形态制品转换器**。它将现场维护的物理连线工作簿 `p2p.xlsx`（`TAN*` / `OOB*` / `SPX*` 工作表）转化为下游配置渲染、LLDP 物理核线与 AIR 仿真所需的全部权威拓扑基准。
 
 - **上游调用方**：
   - **`DAY0-Prepare/11-load.py`**：在配置生成前序阶段调用本脚本生成 DOT、拆分 sidecar 与 `p2p-air.json`；
@@ -17,9 +17,11 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+三种前缀的连线共用同一表头和 DOT。管理线与计算网数据线的归属由下游核线按设备类型及物理口判定，工作表名称不决定网络。
+
 - **解决的核心工程问题**：
   1. **双行表头自动识别与端点状态严格分类**：依托 `ztp/tools/p2p_standardize.py` 自动定位 `Source` / `Dest` 区段及 `name` / `port` 列（拒绝静默回退旧固定列，除非显式传 `--legacy-columns`），精确识别双端真实物理链路以及 AIR 专用的合法单端标记 `unconnected`（未连接）与 `outbound`（外部出口），拦截拼写变体或残缺端点。
-  2. **全局一致的硬件端口拆分（Breakout）推断**：跨越工作簿所有 `TAN`/`OOB` 行（包含对端标为 `NA` 的预留拆分行）按 `设备 + 基础父口` 全局聚合全部观察到的子通道后缀，唯一推导 `1to1`、`1to2`、`1to4`、`1to8` 拆分模式，并生成带四重 SHA-256 血统绑定的 `<workbook>-splitter-profiles.json`。
+  2. **全局一致的硬件端口拆分（Breakout）推断**：跨越工作簿所有 `TAN`/`OOB`/`SPX` 行（包含对端标为 `NA` 的预留拆分行）按 `设备 + 基础父口` 全局聚合全部观察到的子通道后缀，唯一推导 `1to1`、`1to2`、`1to4`、`1to8` 拆分模式，并生成带四重 SHA-256 血统绑定的 `<workbook>-splitter-profiles.json`。
   3. **Production LLDPQ DOT 与 NVIDIA AIR 拓扑同步生成**：一次解析同时产出生产核线用 `*-lldpq.dot`、AIR 仿真用 `*-air.dot` 以及固定命名的 `99-output-p2p/p2p-air.json`（支持 `--mini` 小拓扑裁剪与 `03-air-topology-policy.json` 策略绑定）。
 - **运行环境**：macOS / Linux 工作站、Ubuntu Native 管理服务器或通用 Docker 容器内部（依赖 `openpyxl`）。
 
@@ -36,7 +38,7 @@
 ## 4. 核心逻辑与端到端执行流程
 
 1. **阶段 1 — 项目与规则源绑定**：定位显式 `--project` 或当前活动项目 `DAY0-Prepare/activate-project`，读取 `p2p.xlsx`、`04-device-aliases.csv` 与 `p2p-rules/{01-inventory.log,02-port-mapping.log,03-splitter.log}`。
-2. **阶段 2 — 工作表扫描与标准化提取**：遍历全部以 `TAN` 或 `OOB` 开头的工作表（自动跳过 `BasicData`、`Nodes`、`Summary` 等元数据表及无链路表头的辅助表），调用 `standardize_p2p_workbook(..., sheet_scope="eth")` 完成表头校验与链路提取。
+2. **阶段 2 — 工作表扫描与标准化提取**：遍历全部以 `TAN`、`OOB` 或 `SPX` 开头的工作表（自动跳过 `BasicData`、`Nodes`、`Summary` 等元数据表及无链路表头的辅助表），调用 `standardize_p2p_workbook(..., sheet_scope="eth")` 完成表头校验与链路提取。
 3. **阶段 3 — 全局拆分推断与端口映射**：汇总全部交换机父口子通道分布，推导 `1to2` / `1to4` / `1to8` profile，完成双端端口名转换与去重校验。
 4. **阶段 4 — 原子落盘 DOT、Splitter Sidecar 与 AIR JSON**：在临时文件渲染并通过校验后，原子替换写入 `<project>/99-output-p2p/` 下的 `*-lldpq.dot`、`*-splitter-profiles.json`、`*-air.dot`、`p2p-air.json` 与机柜位置索引。
 

@@ -1112,6 +1112,7 @@ class ImpactManifestTests(unittest.TestCase):
                 # 2026-11-07 (v3.1.1 WP-8, R-013): the template's new directory sentinels.
                 "DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/ethernet/.gitkeep",
+                "DAY0-Prepare/template/99-output-monitor/spectrumX/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/infiniband/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-info/.gitkeep",
@@ -1235,6 +1236,10 @@ class ImpactManifestTests(unittest.TestCase):
                 "firmware/README.md",
                 "image/README.md",
                 "DAY0-Prepare/template/intra-rack.xlsx",
+                "test_cases/fixtures/v3128/bcm-active.info.txt",
+                "test_cases/fixtures/v3128/bcm-passive.info.txt",
+                "test_cases/fixtures/v3128/cmsh-device-list-2312.txt",
+                "test_cases/fixtures/v3128/cmsh-device-list.txt",
             ],
             manifest["tracked_support"],
         )

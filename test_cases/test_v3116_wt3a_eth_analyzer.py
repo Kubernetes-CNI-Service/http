@@ -562,7 +562,7 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
                 ]),
                 # leaf10:swp1 sees leaf02 -> CONFIRMED_BOTH_SIDE
                 # leaf10:swp3 expected gpu-srv02:eth0, actually sees rogue-host:eth9 -> SW_LLDP_PRESENT (Miswired!)
-                # leaf10:swp4 is up without LLDP -> NO_LLDP (Miswired!)
+                # leaf10:swp4 is up without LLDP -> NO_LLDP (Unconfirmed)
                 "leaf10.info": _nv_show_interface_bytes([
                     ("swp1", "up", "leaf02", "swp1"),
                     ("swp3", "up", "rogue-host", "eth9"),
@@ -662,7 +662,7 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         undefined = _read_sheet_rows(report, "Undefined_Links")
         self.assertEqual(EXPECTED_UNDEFINED_HEADERS, undefined[0])
         self.assertNotIn("Expected_DstDevice_Alias", undefined[0])
-        self.assertEqual(3, len(undefined))
+        self.assertEqual(2, len(undefined))
         undef_by_iface = {row[3]: row for row in undefined[1:]}
         self.assertTrue(str(undef_by_iface["swp99"][0]).isdigit())
         self.assertEqual(
@@ -670,8 +670,11 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
              "local interface is Up but absent from the expected DOT"],
             undef_by_iface["swp99"][1:],
         )
-        self.assertEqual("leaf10", undef_by_iface["swp4"][2])
-        self.assertIn("gpu-srv03:eth0", undef_by_iface["swp4"][7])
+        pending = _read_sheet_rows(report, "Unconfirmed_Links")
+        self.assertEqual(EXPECTED_RESULT_HEADERS, pending[0])
+        self.assertEqual(2, len(pending))
+        self.assertEqual(["leaf10", "swp4"], pending[1][4:6])
+        self.assertIn("gpu-srv03:eth0", pending[1][15])
 
         # 5) Check Summary status counts (proving status_column=3 / row[3], NOT row[2]!)
         summary_rows = _read_sheet_rows(report, "Summary")
@@ -683,7 +686,8 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         self.assertEqual(1, summary_map["SW_LLDP_PRESENT"])
         self.assertEqual(1, summary_map["Down Links"])
         self.assertEqual(1, summary_map["DOWN"])
-        self.assertEqual(2, summary_map["Undefined Links"])
+        self.assertEqual(1, summary_map["Unconfirmed Links"])
+        self.assertEqual(1, summary_map["Undefined Links"])
         self.assertEqual("FAIL", summary_map["Validation Result"])
         # Alias CSV diagnostics with physical line numbers surfaced in warnings
         summary_notes = {str(r[0]): str(r[2]) for r in summary_rows[1:] if len(r) > 2}
@@ -1147,7 +1151,7 @@ class MutationFlipVerificationTests(unittest.TestCase):
             with mock.patch.object(
                 builder,
                 "result_rows",
-                side_effect=lambda items: [[i["link_type"], i["status"]] for i in items],
+                side_effect=lambda items, display_ids: [[i["link_type"], i["status"]] for i in items],
             ):
                 mut_xlsx = Path(tmp) / "mut-bad.xlsx"
                 builder.build(sample_payload, mut_xlsx)

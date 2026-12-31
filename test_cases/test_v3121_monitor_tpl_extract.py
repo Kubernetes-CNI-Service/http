@@ -294,7 +294,7 @@ def populate_full_monitor_fixture(ws: Path, *, symlink_generator: bool = True) -
         {"EXAMPLE-NVL-SW01.info": nv_info},
     )
 
-    spx_dir = mon / "ethernet/spx-link"
+    spx_dir = mon / "ethernet/eth_spx-link"
     spx_dir.mkdir(parents=True, exist_ok=True)
     (spx_dir / "20261130-2100.csv").write_text(
         "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"

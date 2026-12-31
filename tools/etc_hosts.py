@@ -169,7 +169,7 @@ _REPEATABLE_GROUP_COLUMNS = frozenset(
         "vni",
     }
 )
-_SHORT_ROW_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm"})
+_SHORT_ROW_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva"})
 
 
 def project_bound_master_rows(raw, expected_sha256):

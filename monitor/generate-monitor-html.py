@@ -27,6 +27,7 @@ import functools
 import hashlib
 import io
 import json
+from importlib import import_module
 import math
 import os
 import re
@@ -57,7 +58,7 @@ except ImportError:
     _link_id_ledger = None  # type: ignore[assignment]
 try:
     from switch_status_xlsx import (
-        DEFAULT_XLSX_HEADERS, _is_psu_only_health_reason, _resolve_nvl_ha_text,
+        DEFAULT_XLSX_HEADERS, _is_psu_only_health_reason, _resolve_nvl_ha_text, _plain_bgp_text,
         build_switch_xlsx_bytes, build_switch_xlsx_filename, format_switch_xlsx_row, is_sn2201_m_model,
     )
 except ImportError:
@@ -107,6 +108,7 @@ from project_contract import (
 )
 from ztp.tools.dynamic_air_inventory import dynamic_air_devices
 from device_identity import (
+    SPX_TYPES,
     AmbiguousNameError,
     normalize_mac,
     read_device_aliases,
@@ -143,7 +145,13 @@ IB_MON_DIR   = BASE_DIR / "infiniband"
 NV_MON_DIR   = BASE_DIR / "nvlink"
 ETH_INFO_DIR = ETH_MON_DIR / "eth-info"
 ETH_STATUS_DIR = ETH_MON_DIR / "eth-status"
-SPX_LINK_DIR = ETH_MON_DIR / "spx-link"
+BCM_STATUS_DIR = ETH_MON_DIR / "bcm-status"
+MINERVA_STATUS_DIR = BASE_DIR / "spectrumX/minerva-status"
+SPX_LINK_DIR = ETH_MON_DIR / "eth_spx-link"
+SPX_MON_DIR = BASE_DIR / "spectrumX"
+SPX_STATUS_DIR = SPX_MON_DIR / "spx-status"
+SPX_INFO_DIR = SPX_MON_DIR / "spx-info"
+COMPUTE_LINK_DIR = SPX_MON_DIR / "spx-link"
 IB_INFO_DIR  = IB_MON_DIR  / "ib-info"
 IB_STATUS_DIR = IB_MON_DIR / "ib-status"
 IBL_LINK_DIR = IB_MON_DIR  / "ib-link"
@@ -163,6 +171,7 @@ OUTPUT       = BASE_DIR / "monitor.html"
 LOG_FILE     = BASE_DIR / "generate-monitor.log"
 GENERATION_LOCK = BASE_DIR / ".generate-monitor-html.lock"
 DEVICES_CSV  = BASE_DIR / "02-devices_config.csv"
+SPX_LOG = DEVICES_CSV
 P2P_OUTPUT_DIR = BASE_DIR / "99-output-p2p"
 ZTP_STATUS_DIR = BASE_DIR / "ztp-status"
 ZTP_WATCH_STATE_NAME = ".ztp-monitor-watch-state.json"
@@ -508,7 +517,7 @@ def load_ztp_inventory(path: Optional[Path] = None) -> dict[str, dict[str, str]]
                             }
         production = [
             (hostname, value) for hostname, value in result.items()
-            if value.get("type") in {"eth", "eth_spx", "spx"}
+            if value.get("type") in {"eth", "eth_spx", *SPX_TYPES}
         ]
         for hostname, value in result.items():
             if value.get("type") != "air" or value.get("template"):
@@ -876,7 +885,7 @@ def load_ztp_status(directory: Optional[Path] = None, inventory: Optional[Path] 
         if not include_current_placeholders:
             break
         device_type = str(current.get("type") or "").casefold()
-        if device_type not in {"air", "eth", "eth_spx", "spx", "ib", "nvl"}:
+        if device_type not in {"air", "eth", "eth_spx", *SPX_TYPES, "ib", "nvl"}:
             continue
         environment = "air" if device_type == "air" else "production"
         if environment not in environments or hostname_key in seen_devices:
@@ -1084,7 +1093,7 @@ def ztp_completed(device: dict) -> bool:
         return False
     device_type = str(device.get("type") or "").strip().casefold()
     progress = device.get("progress")
-    if (device_type not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}
+    if (device_type not in {"eth", "eth_spx", *SPX_TYPES, "air", "ib", "nvl"}
             or not monitor_observation_allows_completion(device)
             or not isinstance(progress, dict)
             or progress.get("percent") != 100
@@ -1440,7 +1449,7 @@ def _render_ztp_device_row(device: dict, group_name: str, labels: dict, badge, e
             trigger_source, trigger_source_label, time_label, time_title, device_write_time, device_observed_time, *issue_text,
         ))).lower()
         reset_button = ""
-        if str(device.get("type") or "").casefold() in {"eth", "eth_spx", "spx", "air"}:
+        if str(device.get("type") or "").casefold() in {"eth", "eth_spx", *SPX_TYPES, "air"}:
             reset_button = f'<button class="manual-reset-button" type="button" disabled data-hostname="{escape(str(device.get("hostname", "")), quote=True)}" data-device-type="{escape(str(device.get("type", "")), quote=True)}" onclick="requestManualReset(this)">Manual Reset</button>'
         if is_unbound_identity:
             action_text = "Renew DHCP (Bind First)" if is_managed_discovery else "Manual ID Required"
@@ -1461,7 +1470,7 @@ def _render_ztp_device_row(device: dict, group_name: str, labels: dict, badge, e
             primary_action = "renew" if promotion_pending else "trigger"
             primary_label = "Renew DHCP/ZTP" if promotion_pending else "Manual ZTP"
             primary_handler = "requestManualRenew(this)" if promotion_pending else "requestManualZtp(this)"
-            renew_effective = "reset" if (promotion_pending and str(device.get("type") or "").casefold() in {"eth", "eth_spx", "spx", "air"} and dynamic_lease_ips) else "ztp"
+            renew_effective = "reset" if (promotion_pending and str(device.get("type") or "").casefold() in {"eth", "eth_spx", *SPX_TYPES, "air"} and dynamic_lease_ips) else "ztp"
             operation_html = (
                 f'<button class="manual-ztp-button" type="button" disabled data-manual-eligible="true" data-default-action="{primary_action}" data-renew-effective="{renew_effective}" '
                 f'data-hostname="{escape(str(device.get("hostname", "")), quote=True)}" data-device-type="{escape(str(device.get("type", "")), quote=True)}" onclick="{primary_handler}">{primary_label}</button>{reset_button}'
@@ -1537,7 +1546,7 @@ def read_host_csv(path: Path, types: set) -> list:
 
 # ZTP 报告只展示交换机：eth_jump 是跳板；server/server_mgmt 是管理服务器；
 # server_ufm 是 UFM，由 UFM 区块展示，不进 ZTP 报告（owner 2026-10-19..22）。
-ZTP_REPORT_EXCLUDED_TYPES = frozenset({"eth_jump", "server", "server_mgmt", "server_ufm"})
+ZTP_REPORT_EXCLUDED_TYPES = frozenset({"eth_jump", "server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva"})
 
 
 def ztp_report_excluded_hostnames(devices_csv: Path) -> set[str]:
@@ -1937,7 +1946,7 @@ def group_switches_by_role(switches: list[dict]) -> list[tuple[str, list[dict]]]
 # TOPOLOGY VALIDATION XLSX 解析
 # ══════════════════════════════════════════════════════════════════════════════
 
-_TOPOLOGY_SHEETS = domain_bundle_store.TOPOLOGY_FIVE_CATEGORIES
+_TOPOLOGY_SHEETS = domain_bundle_store.TOPOLOGY_CATEGORIES
 _IB_UNCHECKED_SHEET = domain_bundle_store.IB_UNCHECKED_CATEGORY
 _TOPOLOGY_FILTER_MODES = (("contains", "Contains"), ("not_contains", "Not Contains"), ("equals", "Equals"), ("not_equals", "Not Equals"), ("starts_with", "Starts With"), ("ends_with", "Ends With"), ("regex", "Regex Pattern"))
 
@@ -1956,13 +1965,53 @@ def find_topology_reports(directory: Path, network: str) -> list[Path]:
     """按修改时间倒序返回指定网络的全部验证报告。"""
     network_patterns = {
         "ethernet": ("*ethernet-topology-validation.xlsx",),
+        "spx": ("*-spx-topology-validation.xlsx",),
         "infiniband": ("*iblinkinfo*-topology-validation.xlsx", "*ibdiagnet*-topology-validation.xlsx", "*infiniband-topology-validation.xlsx"),
     }
     patterns = network_patterns.get(network)
     if patterns is None:
         raise ValueError(f"Unsupported topology network: {network}")
     candidates = {path for pattern in patterns for path in directory.glob(pattern) if path.is_file() and not path.name.startswith("~$")}
+    if candidates and network in {"ethernet", "spx"}:
+        candidates = _verified_lldp_reports(directory, candidates, "eth" if network == "ethernet" else "spx")
     return sorted(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
+
+
+def _verified_lldp_reports(directory, candidates, network):
+    """A newer file from the other network or a stale assignment is not a current report."""
+    project = directory.resolve().parent
+    if not (project / "02-devices_config.csv").is_file():
+        return candidates
+    from tools.project_contract import compute_eth_validation_provenance, validation_switch_networks
+    switches = validation_switch_networks(project)
+    mixed = "spx" in switches.values()
+    if network == "spx" and not mixed:
+        return []
+    book = project / "p2p.xlsx"
+    dot = directory / (book.resolve().stem + "-lldpq.dot")
+    if mixed:
+        try:
+            _eth_plan_matches(directory, book.resolve(strict=True))
+        except (OSError, ValueError, KeyError):
+            return []
+    analyzer = import_module("tools.lldp-analyze-tool.analyze_lldp")
+    expected = compute_eth_validation_provenance(
+        project_dir=project, network=network, dot=dot, switch_networks=switches)["report_properties"]
+    verified = []
+    for path in candidates:
+        if "-air-" in path.name:
+            if network == "eth":
+                verified.append(path)
+            continue
+        props = analyzer.read_eth_report_provenance(path, allow_legacy_sheets=True)
+        if not (props or {}).get("lldp_prov_network"):
+            if not mixed and network == "eth":
+                verified.append(path)
+            continue
+        if all(props.get(key) == expected[key] for key in (
+                "lldp_prov_network", "lldp_prov_rules_sha256", "lldp_prov_dot_sha256", "lldp_prov_p2p_sha256")):
+            verified.append(path)
+    return verified
 
 
 def load_latest_diagram(directory: Path, html_pattern: str) -> dict:
@@ -2057,7 +2106,7 @@ def ufm_report_collection(report_path: Path) -> str:
 
 
 def load_topology_validation(directory: Path, network: str, scope: str = "all") -> dict:
-    """Select latest AIR/Production validation reports and merge 5 canonical categories."""
+    """Select latest AIR/Production validation reports and merge report categories."""
     return domain_bundle_store.load_topology_validation_impl(
         directory, network, scope,
         find_reports_fn=find_topology_reports, selected_envs_fn=selected_environments,
@@ -2236,52 +2285,7 @@ def _fixed_width_value(
     return line[start:end].strip()
 
 
-def _parse_dash_columns(
-    lines: list[str] | tuple[str, ...] | str,
-) -> tuple[list[str], list[list[str]]]:
-    """Slice fixed-width CLI tables delimited by a `---` separator line.
-
-    Returns `(headers, rows)` where each column span starts at character `0` for
-    column 0 (or `dash_match.start()` for subsequent columns) and extends up to
-    the next column's `dash_match.start()` (with the final column extending to
-    end-of-line).  If no multi-column `---` separator follows a header line or
-    data rows cut mid-token across column boundaries (synthetic unaligned rows),
-    returns `([], [])` so callers can fall back cleanly.
-    """
-    seq = lines.splitlines() if isinstance(lines, str) else list(lines)
-    for idx in range(len(seq) - 1):
-        header_line = seq[idx]
-        sep_line = seq[idx + 1]
-        if not header_line.strip() or re.fullmatch(r"[-\s]+", header_line):
-            continue
-        if not re.fullmatch(r"\s*-+(?:\s+-+)+\s*", sep_line):
-            continue
-        dash_matches = list(re.finditer(r"-+", sep_line))
-        if len(dash_matches) < 2:
-            continue
-        spans: list[tuple[int, Optional[int]]] = [
-            (
-                0 if col_idx == 0 else dash_matches[col_idx].start(),
-                dash_matches[col_idx + 1].start() if col_idx + 1 < len(dash_matches) else None,
-            )
-            for col_idx in range(len(dash_matches))
-        ]
-        headers = [header_line[start:end].strip() for start, end in spans]
-        rows: list[list[str]] = []
-        for raw_line in seq[idx + 2:]:
-            stripped = raw_line.strip()
-            if re.fullmatch(r"={10,}", stripped) or re.match(r"^#\s*Collect complete\b", stripped, re.IGNORECASE):
-                break
-            if not stripped or re.fullmatch(r"[-\s]+", raw_line):
-                continue
-            if any(
-                0 < start < len(raw_line) and not raw_line[start - 1].isspace()
-                for start, _ in spans[1:]
-            ):
-                return [], []
-            rows.append([raw_line[start:end].strip() for start, end in spans])
-        return headers, rows
-    return [], []
+_parse_dash_columns = domain_bundle_store._parse_dash_columns
 
 
 def parse_evpn_multihoming_bonds(text: str) -> list[dict[str, object]]:
@@ -2491,41 +2495,7 @@ def convert_collect_time(
     return source_time.astimezone(DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def parse_disk_filesystems(text: str) -> dict[str, int]:
-    """解析 ``df -PT``，返回真实文件系统的 {挂载点: 使用率}。
-
-    根文件系统始终保留；其他 tmpfs、proc、sysfs 等内存/虚拟文件系统不属于
-    磁盘分区，因此不会进入 Switch Status。loop 设备通常是 snap、镜像或只读
-    挂载，也不作为设备磁盘容量展示。
-    """
-    pseudo_types = {
-        "tmpfs", "devtmpfs", "proc", "sysfs", "devpts", "cgroup",
-        "cgroup2", "securityfs", "pstore", "debugfs", "tracefs",
-        "configfs", "fusectl", "mqueue", "hugetlbfs", "ramfs",
-        "efivarfs", "squashfs", "nsfs", "autofs",
-    }
-    # Cumulus Linux mounts internal system images below /mnt. They are not
-    # operator-managed data partitions and only add noise to Disk Use.
-    hidden_mountpoints = {"/mnt/cl-etc", "/mnt/cl-system-2"}
-    result: dict[str, int] = {}
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) < 7 or parts[0].lower() == "filesystem":
-            continue
-        device = parts[0]
-        fs_type = parts[1].lower()
-        mountpoint = parts[-1]
-        use_match = re.fullmatch(r"(\d+)%", parts[-2])
-        if not use_match:
-            continue
-        if device.startswith("/dev/loop"):
-            continue
-        if mountpoint in hidden_mountpoints:
-            continue
-        if mountpoint != "/" and fs_type in pseudo_types:
-            continue
-        result[mountpoint] = int(use_match.group(1))
-    return result
+parse_disk_filesystems = domain_bundle_store.parse_disk_filesystems
 
 
 def parse_memory_use(text: str) -> Optional[float]:
@@ -2552,63 +2522,7 @@ def parse_memory_use(text: str) -> Optional[float]:
     return None
 
 
-def parse_transceiver_temperatures(
-    text: str,
-) -> dict[str, tuple[float, Optional[float]]]:
-    """解析模块当前温度及high alarm threshold，单位均为摄氏度。
-
-    detail输出为缩进的YAML风格文本。顶层键是模块名（例如 ``sw72``
-    或 ``swp1``），模块的 ``temperature`` 块内还有一个同名数值字段。
-    一个模块可能服务多个breakout接口，因此这里只保存模块到温度的映射，
-    接口展开由 ``transceiver_reading_for_interface`` 处理。
-    """
-    results: dict[str, tuple[float, Optional[float]]] = {}
-    module = ""
-    in_temperature = False
-    current: Optional[float] = None
-    high_threshold: Optional[float] = None
-
-    def save_reading() -> None:
-        if module and current is not None:
-            results[module.lower()] = (current, high_threshold)
-
-    for line in text.splitlines():
-        top = re.match(r"^(\S+):\s*$", line)
-        if top:
-            save_reading()
-            module = top.group(1)
-            in_temperature = False
-            current = None
-            high_threshold = None
-            continue
-        if not module:
-            continue
-        if re.match(r"^\s{2}temperature\s*:\s*$", line, re.IGNORECASE):
-            in_temperature = True
-            continue
-        if in_temperature:
-            value = re.match(
-                r"^\s{4,}temperature\s*:\s*([-+]?\d+(?:\.\d+)?)\s*(?:°?\s*C)?\s*$",
-                line,
-                re.IGNORECASE,
-            )
-            if value:
-                current = float(value.group(1))
-                continue
-            high = re.match(
-                r"^\s{4,}high-alarm-threshold\s*:\s*([-+]?\d+(?:\.\d+)?)\s*(?:°?\s*C)?\s*$",
-                line,
-                re.IGNORECASE,
-            )
-            if high:
-                high_threshold = float(high.group(1))
-                continue
-            elif line.strip() and len(line) - len(line.lstrip()) <= 2:
-                save_reading()
-                in_temperature = False
-
-    save_reading()
-    return results
+parse_transceiver_temperatures = domain_bundle_store.parse_transceiver_temperatures
 
 
 transceiver_module_for_interface = domain_bundle_store.transceiver_module_for_interface
@@ -2849,135 +2763,7 @@ def evaluate_interface_signal(
     return ("L", "sig-bad", tooltip) if has_low else (("?", "sig-unk", tooltip) if incomplete else ("N", "sig-ok", tooltip))
 
 
-def parse_inventory(text: str, *, is_nvl: bool = False) -> dict:
-    """
-    解析 nv show platform inventory，提取 PSU 和 FAN 状态。
-    表格格式：
-      Component   HW Version  Model  Serial  State  Type
-      PSU1        A3          ...    ...     ok     psu
-      PSU1/FAN1   ...         ...    ...     ok     fan
-      FAN1        ...         ...    ...     ok     fan
-    """
-    lines = text.splitlines()
-    header_index = None
-    header_kind = None
-    for index, line in enumerate(lines):
-        fields = line.split()
-        explicit_component_header = False
-        try:
-            component_index = fields.index("Component")
-            state_index = fields.index("State")
-            type_index = fields.index("Type")
-            explicit_component_header = component_index < state_index < type_index
-        except ValueError:
-            pass
-        unnamed_component_header = (
-            fields == ["HW", "Version", "Model", "Serial", "State", "Type"]
-            and index + 1 < len(lines)
-            and len(lines[index + 1].split()) == 6
-            and all(
-                re.fullmatch(r"-+", separator)
-                for separator in lines[index + 1].split()
-            )
-        )
-        if explicit_component_header or unnamed_component_header:
-            header_index = index
-            header_kind = "explicit" if explicit_component_header else "unnamed"
-            break
-
-    components = []
-    component_metadata = []
-    if header_index is not None:
-        dash_headers, dash_rows = _parse_dash_columns(lines[header_index:])
-        used_dash = False
-        if len(dash_headers) >= 5 and dash_rows:
-            lower_hdrs = [h.casefold() for h in dash_headers]
-            model_col = lower_hdrs.index("model") if "model" in lower_hdrs else len(dash_headers) - 4
-            serial_col = lower_hdrs.index("serial") if "serial" in lower_hdrs else len(dash_headers) - 3
-            state_col = lower_hdrs.index("state") if "state" in lower_hdrs else len(dash_headers) - 2
-            type_col = lower_hdrs.index("type") if "type" in lower_hdrs else len(dash_headers) - 1
-            if all(cells[state_col] and cells[type_col] for cells in dash_rows):
-                used_dash = True
-                for cells in dash_rows:
-                    name_val = cells[0]
-                    state_val = re.sub(r"\s+", " ", cells[state_col]).strip().casefold()
-                    type_val = cells[type_col].strip().casefold()
-                    if not name_val or type_val not in {"psu", "fan"} or not state_val:
-                        continue
-                    model_val = (cells[model_col].strip().casefold() if 0 <= model_col < len(cells) else "") or "n/a"
-                    serial_val = (cells[serial_col].strip().casefold() if 0 <= serial_col < len(cells) else "") or "n/a"
-                    components.append({
-                        "name": name_val,
-                        "type": type_val,
-                        "state": state_val,
-                    })
-                    component_metadata.append((model_val, serial_val))
-
-        if not used_dash:
-            for line in lines[header_index + 1:]:
-                if not line.strip() or re.match(r"^[-\s]+$", line):
-                    continue
-                fields = line.split()
-                if len(fields) < 6 or (header_kind == "unnamed" and len(fields) != 6):
-                    continue
-                type_value = fields[-1].casefold()
-                if (
-                    header_kind == "explicit"
-                    and len(fields) >= 7
-                    and fields[-3].casefold() == "not"
-                    and fields[-2].casefold() == "ok"
-                ):
-                    state_value = "not ok"
-                    model_value = fields[-5].casefold()
-                    serial_value = fields[-4].casefold()
-                else:
-                    state_value = fields[-2].casefold()
-                    model_value = fields[-4].casefold()
-                    serial_value = fields[-3].casefold()
-                if type_value not in {"psu", "fan"} or not state_value:
-                    continue
-                components.append({
-                    "name": fields[0],
-                    "type": type_value,
-                    "state": state_value,
-                })
-                component_metadata.append((model_value, serial_value))
-
-    identified_psu = any(
-        component["type"] == "psu" and (model != "n/a" or serial != "n/a")
-        for component, (model, serial) in zip(components, component_metadata)
-    )
-    if identified_psu:
-        for component, (model, serial) in zip(components, component_metadata):
-            if (
-                component["type"] == "psu"
-                and component["state"] == "ok"
-                and model == "n/a"
-                and serial == "n/a"
-            ):
-                component["state"] = "absent"
-
-    if is_nvl:
-        absent_states = {"n/a", "na", "absent", "not present", "not-present", "none", "-", "removed"}
-        for kind_name in ("psu", "fan"):
-            has_real = any(
-                comp["type"] == kind_name and (m != "n/a" or s != "n/a" or comp["state"] == "ok")
-                for comp, (m, s) in zip(components, component_metadata)
-            )
-            if not has_real:
-                kept_pairs = [
-                    (comp, meta)
-                    for comp, meta in zip(components, component_metadata)
-                    if not (comp["type"] == kind_name and comp["state"] in absent_states)
-                ]
-                components = [p[0] for p in kept_pairs]
-                component_metadata = [p[1] for p in kept_pairs]
-
-    counts = {"psu_ok": 0, "psu_fail": 0, "fan_ok": 0, "fan_fail": 0}
-    for component in components:
-        state_group = "ok" if component["state"] == "ok" else "fail"
-        counts[f'{component["type"]}_{state_group}'] += 1
-    return {"inventory_components": components, **counts}
+parse_inventory = domain_bundle_store.parse_inventory
 
 
 def parse_info_file(
@@ -3150,7 +2936,7 @@ def parse_info_file(
     # ── nv show interface ─────────────────────────────────────────────────────
     up = 0; total = 0; downs: list[str] = []
 
-    if info["sw_type"] == "ETH":
+    if info["sw_type"] in {"ETH", "SPX"}:
         # ETH 格式：Interface  Admin Status  Oper Status  ...
         #   swp1s0  up  up  400G  9216  swp  ...
         for line in secs.get("nv show interface", "").splitlines():
@@ -3183,7 +2969,7 @@ def parse_info_file(
     info["interfaces_down"]  = downs[:20]
     info["interfaces_down_all"] = downs[:256]
 
-    if info["sw_type"] == "ETH":
+    if info["sw_type"] in {"ETH", "SPX"}:
         # ── nv show vrf default router bgp neighbor ────────────────────────────
         # 格式：swp64s0  Border01  4200081001  established  8 days, ...
         bgp_est = 0
@@ -3357,6 +3143,9 @@ def correlate_ufm_unhealthy_ports(
 
 def render_bond_multihoming_summary(sw: dict, *, compact: bool = False) -> str:
     """Render unified HA column across UFM (Cluster HA), NVLink (NMX-C/T), and ETH (EVPN/MLAG Bond)."""
+    if sw.get("device_kind") == "bcm":
+        cls = "na" if sw.get("ha_ok") is None else ("i-ok" if sw["ha_ok"] else "i-warn")
+        return f'<span class="{cls}" title="{escape(sw.get("ha_detail") or "")}">{escape(sw.get("ha_summary") or "N/A")}</span>'
     if sw.get("device_kind") == "ufm":
         raw_sum = _ascii_ui(sw.get("ha_summary") or "Not Ready").strip() or "Not Ready"
         is_unready = raw_sum in {"Not Ready", "-"}
@@ -3370,7 +3159,7 @@ def render_bond_multihoming_summary(sw: dict, *, compact: bool = False) -> str:
         tip_parts = ([f"NMX: {legacy_st}"] if legacy_st in {"Yes", "No"} else []) + ([detail] if detail else [])
         tip_attr = f' title="{escape(" | ".join(tip_parts), quote=True)}"' if tip_parts else ""
         return f'<span class="{"i-ok" if ha_disp != "-" else "na"}"{tip_attr}>{escape(ha_disp)}</span>'
-    if sw.get("sw_type") != "ETH":
+    if sw.get("sw_type") not in {"ETH", "SPX"}:
         return '<span class="na">N/A</span>'
 
     summaries: list[str] = []
@@ -3415,17 +3204,19 @@ SWITCH_GROUP_BUTTONS: tuple[str, ...] = (
 )
 SWITCH_BUCKET_LABELS = {"ok": "OK", "notok": "NOT OK", "offline": "Offline"}
 SWITCH_FAMILIES: tuple[tuple[str, str, str], ...] = (
-    ("eth", "Ethernet", "ETH"), ("ib", "InfiniBand", "IB"), ("nvl", "NVLink", "NVL"),
+    ("eth", "Ethernet", "ETH"), ("spx", "SPX", "SPX"), ("ib", "InfiniBand", "IB"), ("nvl", "NVLink", "NVL"),
 )
 SWITCH_ENVIRONMENTS: tuple[tuple[str, str], ...] = (
     ("air", "AIR"), ("production", "Production"), ("unknown", "Unknown"),
 )
-_SWITCH_FAMILY_OF_TYPE = {"ETH": "eth", "IB": "ib", "UFM": "ib", "NVL": "nvl"}
+_SWITCH_FAMILY_OF_TYPE = {"ETH": "eth", "BCM": "eth", "MINERVA": "spx", "SPX": "spx", "IB": "ib", "UFM": "ib", "NVL": "nvl"}
 _ETH_CATEGORIES: list[tuple[str, str]] = [
     ("oob2",  "OOBofOOB"),
     ("oob",   "OOB / Border"),
+    ("bcm",   "BCM"),
     ("tan",   "TAN"),
-    ("spx",   "SPX"),
+    ("spx",   "Eth_SPX"),
+    ("ungrouped", "Ungrouped"),
 ]
 
 SWITCH_LIST_COLUMN_COUNT = 23
@@ -3436,6 +3227,7 @@ SWITCH_FAMILY_COLUMNS = domain_bundle_store.SWITCH_FAMILY_COLUMNS
 render_family_headers = domain_bundle_store.render_family_headers
 render_switch_column_picker = domain_bundle_store.render_switch_column_picker
 
+_SPX_CATEGORIES = [("minerva", "Minerva"), ("spx-leaf", "Leaf"), ("spx-spine", "Spine"), ("spx-unassigned", "Unassigned")]
 _IB_CATEGORIES: list[tuple[str, str]] = [
     ("ib-ufm", "UFM Servers"),
     ("ib-spine", "Spine"),
@@ -3513,7 +3305,7 @@ def is_reclassifiable_switch(sw: dict) -> bool:
 
 def allowed_reclass_targets(family: str, devices: Iterable[dict] = ()) -> list[dict[str, str]]:
     if family == "eth":
-        return [{"cat": k, "label": lbl} for k, lbl in _ETH_CATEGORIES]
+        return [{"cat": k, "label": lbl} for k, lbl in _ETH_CATEGORIES if k != "bcm"]
     if family == "ib":
         return [{"cat": k, "label": lbl} for k, lbl in _IB_CATEGORIES if k != "ib-ufm"]
     if family == "nvl":
@@ -3558,13 +3350,21 @@ def validate_manual_reclassification(hostname: str, target_group: str, target_ca
 def switch_status_subclass(sw: dict, family: str = "") -> Optional[tuple[str, str]]:
     """按 CSV 口径返回 (子类 key, 标题)；不在 CSV 的动态设备或 CSV 归不了类时为 None。
 
-    Ethernet 按 CSV template（spx 类型也归 SPX），InfiniBand 按主机名 Spine/Leaf，
+    Ethernet 按 CSV template，SPX 按显式类型优先，其次按短主机名，InfiniBand 按主机名 Spine/Leaf，
     UFM 归 InfiniBand/UFM，NVLink 按主机名 POD；采集数据和健康值不参与（指导 8.13）。
     """
     if sw.get("dynamic_dhcp"):
         return None
     family = family or _SWITCH_FAMILY_OF_TYPE.get(str(sw.get("sw_type") or ""), "")
     hostname = str(sw.get("hostname") or "")
+    if sw.get("device_kind") == "bcm":
+        return ("bcm", "BCM")
+    if sw.get("device_kind") == "minerva":
+        return ("minerva", "Minerva")
+    if family == "spx":
+        role = {"spx_leaf": "Leaf", "spx_spine": "Spine"}.get(str(sw.get("csv_type") or "").casefold())
+        role = role or infer_device_role(short_name(hostname))
+        return {"Leaf": _SPX_CATEGORIES[1], "Spine": _SPX_CATEGORIES[2]}.get(role, _SPX_CATEGORIES[3])
     if family == "ib":
         if sw.get("device_kind") == "ufm":
             return _IB_CATEGORIES[0]
@@ -3580,9 +3380,11 @@ def switch_status_subclass(sw: dict, family: str = "") -> Optional[tuple[str, st
         if template.startswith(("oob", "border")):
             return _ETH_CATEGORIES[1]
         if template.startswith("tan"):
-            return _ETH_CATEGORIES[2]
-        if "spx" in template or str(sw.get("csv_type") or "").casefold() == "spx":
             return _ETH_CATEGORIES[3]
+        if "spx" in template or str(sw.get("csv_type") or "").casefold() == "eth_spx":
+            return _ETH_CATEGORIES[4]
+        if template == "mini":
+            return _ETH_CATEGORIES[5]
     return None
 
 
@@ -3603,6 +3405,8 @@ def switch_status_categories(family: str, devices: list[dict]) -> list[tuple[str
     """本设备族子类的固定显示顺序（NVLink 的 POD 按名字自然序）。"""
     if family == "eth":
         return list(_ETH_CATEGORIES)
+    if family == "spx":
+        return list(_SPX_CATEGORIES)
     if family == "ib":
         return list(_IB_CATEGORIES)
     groups = {
@@ -3740,13 +3544,13 @@ def render_switch_status(
     targets: Optional[dict] = None, plans: Optional[dict] = None,
     rollup_map: Optional[Mapping[tuple[str, str], health_classifier.DeviceRollup]] = None,
     *,
-    omit_rows_over: Optional[int] = None,
+    spx_devices=(), omit_rows_over: Optional[int] = None,
 ) -> dict[str, object]:
     """Render Switch Status pie and list views from the shared switch_status_groups partition."""
     family_lists: list[tuple[str, str, list[dict]]] = [
         ("eth", env, list(eth_devices.get(env) or [])) for env, _ in SWITCH_ENVIRONMENTS
     ]
-    family_lists += [("ib", "production", list(ib_devices or [])),
+    family_lists += [("spx", "production", list(spx_devices)), ("ib", "production", list(ib_devices or [])),
                      ("nvl", "production", list(nv_devices or []))]
     groups, uncounted = switch_status_groups(family_lists)
     unbound_count = 0
@@ -3831,7 +3635,7 @@ def render_switch_status(
                     f'<tr class="lst-repeat-head" data-group="{group_id}" data-family="{group["family"]}">{fam_hdrs}</tr>'
                     + build_switch_list_html(
                         group["devices"], switch_status_categories(group["family"], group["devices"]),
-                        {"eth": "ETH", "ib": "IB", "nvl": "NVL"}[group["family"]], targets, plans, rollup_map,
+                        group["family"].upper(), targets, plans, rollup_map,
                     )
                 )
         if env_groups:
@@ -4104,7 +3908,7 @@ def load_version_targets(path: Optional[Path] = None) -> dict[str, dict[str, obj
     switches = _global_family_entries(data.get("switches"))
     servers = _global_family_entries(data.get("servers"))
     targets: dict[str, dict[str, object]] = {}
-    for family in ("eth", "ib", "nvl"):
+    for family in ("eth", "spx", "ib", "nvl"):
         version = _target_text(switches.get(family, {}).get("version"))
         if version:
             targets.setdefault(family, {})["sw"] = version
@@ -4142,7 +3946,7 @@ def compare_switch_versions(sw: dict, family: str, targets: Optional[dict]) -> d
     （Q-080）；CPLD 槽数或任一槽型号与包不对应是 mismatch，只注明、不计（指导 8.16）。
     """
     targets = targets or {}
-    if not targets:
+    if not targets or sw.get("device_kind") in {"bcm", "minerva"}:
         return {"available": False, "states": {}, "targets": {}, "diff": [], "unknown": []}
     is_ufm = sw.get("device_kind") == "ufm" or sw.get("sw_type") == "UFM"
     own = dict(targets.get("ufm" if is_ufm else family) or {})
@@ -4375,16 +4179,34 @@ def load_planned_ports(directory: Optional[Path] = None, p2p_input: Optional[Pat
     else:
         try:
             _eth_plan_matches(directory, current_p2p)
+            from tools.project_contract import validation_switch_networks
+            project = directory.resolve().parent
+            if "spx" in validation_switch_networks(project).values():
+                analyzer = import_module("tools.lldp-analyze-tool.analyze_lldp")
+                for network in ("eth", "spx"):
+                    endpoints = analyzer.network_plan_ports(project, dot, network)
+                    ports = {short_key(host): sorted(ifs) for host, ifs in endpoints.items()}
+                    result[network] = {
+                        "counts": {host: len(ifs) for host, ifs in ports.items()} or None,
+                        "ports": ports or None, "raw_ports": {h: sorted(v) for h, v in endpoints.items()} or None,
+                        "reason": f"DOT {dot.name}" if ports else f"No {network.upper()} planned links",
+                    }
+                return result
             eth_eps = _dot_endpoints(dot)
             eth_psets = planned_port_sets(eth_eps, "eth")
+            bcm_hosts = {short_key(host) for host in read_host_csv(project / "02-devices_config.csv", {"server_bcm"})}
             eth_raw_p: dict[str, set[str]] = {}
             for d_n, p_n in eth_eps:
                 if dk := str(d_n or "").strip().rstrip(".").casefold():
                     s_set = eth_raw_p.setdefault(dk, set())
-                    if _PLAN_PORT_PATTERNS["eth"].fullmatch(str(p_n).strip()):
-                        s_set.add(str(p_n).strip().casefold())
+                    port = str(p_n).strip().casefold()
+                    if port and short_key(dk) in bcm_hosts:
+                        eth_psets[short_key(dk)].add(port)
+                        s_set.add(port)
+                    elif _PLAN_PORT_PATTERNS["eth"].fullmatch(str(p_n).strip()):
+                        s_set.add(port)
             result["eth"] = {
-                "counts": planned_port_counts(eth_eps, "eth"),
+                "counts": {host: len(ifs) or None for host, ifs in eth_psets.items()},
                 "ports": {k: (sorted(v) if v is not None else None) for k, v in eth_psets.items()},
                 "raw_ports": {k: sorted(v) for k, v in eth_raw_p.items()},
                 "reason": f"DOT {dot.name}",
@@ -4684,6 +4506,8 @@ def _generate_missing_page_cvt(scope: str, *, owner_euid=None) -> Optional[str]:
 def planned_ports_for(sw: dict, family: str, plans: Optional[dict]) -> tuple[Optional[int], str]:
     """Return `(planned_count, reason)` for one switch or UFM server."""
     key = short_key(str(sw.get("hostname") or ""))
+    if sw.get("device_kind") == "minerva":
+        return None, "Minerva has no switch port plan"
     if sw.get("device_kind") == "ufm" or sw.get("sw_type") == "UFM":
         ufm_plan = (plans or {}).get("ufm")
         ufm_counts = ufm_plan.get("counts") if isinstance(ufm_plan, dict) else None
@@ -4876,6 +4700,10 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     serial    = escape(_ascii_ui(sw.get("serial") or "-"))
     model     = escape(_ascii_ui(sw["model"] or sw["system_type"] or "-"))
     version   = escape(_ascii_ui(sw["version"] or "-"))
+    ubuntu = domain_bundle_store.ubuntu_display(sw)
+    if ubuntu:
+        version = f'<span title="{escape(ubuntu.get("version_tip", ""))}">{version.replace(chr(10), "<br>")}</span>'
+        model += f'<br><small>Kernel {escape(ubuntu["kernel"])}</small>'
     bios_ver  = escape(_ascii_ui(sw.get("bios_version") or "-"))
     ssd_ver   = escape(_ascii_ui(sw.get("ssd_version") or "-"))
     differing = set(comparison["diff"])
@@ -4999,7 +4827,7 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         sw, family or _SWITCH_FAMILY_OF_TYPE.get(str(sw.get("sw_type") or ""), ""), plans,
     )
     eff_fam_key = family or _SWITCH_FAMILY_OF_TYPE.get(str(sw.get("sw_type") or ""), "")
-    plan_ports_map = ((plans or {}).get(eff_fam_key) or {}).get("ports") if eff_fam_key in {"eth", "ib"} else None
+    plan_ports_map = ((plans or {}).get(eff_fam_key) or {}).get("ports") if eff_fam_key in {"eth", "spx", "ib"} else None
     raw_dev_plan = plan_ports_map.get(short_key(str(sw.get("hostname") or ""))) if isinstance(plan_ports_map, dict) else None
     dev_plan_set = set(raw_dev_plan) if raw_dev_plan else None
     if sw["interfaces_total"]:
@@ -5026,8 +4854,9 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         i_title = f"Active {up}, Planned {planned_text}, Total {total}"
         if planned is None and plan_reason:
             i_title += f"\nPlan: {_ascii_ui(plan_reason)}"
-        if sw.get("ufm_interface_details"):
-            i_title += "\n" + "\n".join(_ascii_ui(line) for line in sw["ufm_interface_details"])
+        details = sw.get("server_interface_details") or sw.get("ufm_interface_details")
+        if details:
+            i_title += "\n" + "\n".join(_ascii_ui(line) for line in details)
         i_html = (f'<span class="if-a {i_cls}">{up}</span>'
                   f'<span class="if-pt">/{planned_text}/{total}</span>')
         if down_count:
@@ -5071,7 +4900,11 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     else:
         fan_html = "-"
 
-    if sw["sw_type"] == "ETH":
+    if ubuntu:
+        psu_html, fan_html, asic_temp, psu_temp = ("N/A" if val == "-" else val for val in (psu_html, fan_html, asic_temp, psu_temp))
+    if sw.get("device_kind") == "bcm":
+        bgp_html = f'<span title="{escape(ubuntu["managed_tip"])}">{escape(_plain_bgp_text(sw))}</span>'
+    elif sw["sw_type"] in {"ETH", "SPX"}:
         if sw["bgp_total"]:
             bgp_down = max(0, sw["bgp_total"] - sw["bgp_established"])
             bgp_cls  = "i-ok" if not bgp_down else "i-warn"
@@ -5297,12 +5130,6 @@ def build_switch_list_html(
 # ── Switch Status 5 态同源消费（.17 E4）+ XLSX 导出载荷（.17 E2）+ Bringup 只读看板（.20 BU2） ──
 
 _HISTORY_SCHEMA = "switch-device-history-v1"
-_STATUS_KIND_META = {
-    "eth": {"network": "ethernet", "sw_type": "ETH", "prod_types": {"eth", "eth_spx", "spx"}, "air_types": {"air"}},
-    "ib":  {"network": "infiniband", "sw_type": "IB", "prod_types": {"ib"}, "air_types": set()},
-    "ufm": {"network": "infiniband", "sw_type": "UFM", "prod_types": {"server_ufm"}, "air_types": set()},
-    "nvl": {"network": "nvlink", "sw_type": "NVL", "prod_types": {"nvl"}, "air_types": set()},
-}
 _SERIAL_PLACEHOLDERS = frozenset({
     "", "na", "n/a", "none", "null", "tbd", "-", "unknown",
     "not specified", "unspecified", "to be filled by o.e.m.", "default string",
@@ -5442,13 +5269,13 @@ def build_switch_xlsx_payload(
     scope: str = "all",
     gen_time_slug: str = "",
     plans: Optional[dict] = None,
-    row_facts: Optional[list] = None, version_targets: Optional[dict] = None,
+    spx_devices=(), row_facts: Optional[list] = None, version_targets: Optional[dict] = None,
 ) -> dict[str, object]:
     """Build structured 22-column Switch Status XLSX payload reusing the 5-state device lists."""
     eth_map = eth_devices or {}
     family_lists: list[tuple[str, str, list[dict]]] = [
         ("eth", env, list(eth_map.get(env) or [])) for env, _ in SWITCH_ENVIRONMENTS
-    ] + [("ib", "production", list(ib_devices or [])), ("nvl", "production", list(nv_devices or []))]
+    ] + [("spx", "production", list(spx_devices)), ("ib", "production", list(ib_devices or [])), ("nvl", "production", list(nv_devices or []))]
     groups, uncounted = switch_status_groups(family_lists)
     for env, _ in SWITCH_ENVIRONMENTS:
         uncounted[env].extend(list(eth_map.get(f"unbound_{env}") or []))
@@ -5601,11 +5428,13 @@ FLAPPING_WINDOW = timedelta(hours=24)
 
 FLAPPING_EVENT_MULTIPLIERS: dict[str, int] = {
     "spx": 2,
+    "spx_link": 2,
     "ibl": 1,
     "nvl": 1,
 }
 FLAPPING_COUNTER_HEADERS: dict[str, str] = {
     "spx": "Carrier-Transitions",
+    "spx_link": "Carrier-Transitions",
     "ibl": "Carrier-Down-Count",
     "nvl": "Link-Downed",
 }
@@ -5614,6 +5443,7 @@ LINK_PROBLEM_CATEGORIES: dict[str, tuple[tuple[str, str], ...]] = {
     "ibl": (("down", "Down"), ("ber", "High BER"), ("signal", "Bad Signal"), ("flap", "Flapping"), ("temp", "High Temp"), ("unhealthy", "Unhealthy")),
     "nvl": (("down", "Down"), ("ber", "High BER"), ("signal", "Bad Signal"), ("flap", "Flapping")),
 }
+LINK_PROBLEM_CATEGORIES["spx_link"] = LINK_PROBLEM_CATEGORIES["spx"]
 _SIGNAL_SORT_RANK = {"H/L": 0, "H": 1, "L": 2, "?": 3, "N": 4}
 _RENDERED_LINK_META_CACHE: dict[tuple[str, str], dict] = {}
 
@@ -6884,7 +6714,7 @@ def build_link_content(
 MONITOR_TEMPLATE_FILES = ("monitor_styles.css", "monitor_app.js", "monitor_shell.html")
 _JS_PLACEHOLDER_KEYS = ("__TPL_ZTP_SORT_STATUS_RANK__", "__TPL_MANUAL_ZTP_SCOPE_PROJECT__", "__TPL_PAGE_SOURCE_TIME_ZONE__", "__TPL_MIN_CONT_INTERVAL_MINUTES__", "__TPL_MIN_CONT_BACKUP_INTERVAL_MINUTES__", "__TPL_ZTP_HASH_KEYS__", "__TPL_ZTP_FILTER_STATUSES__", "__SWITCH_HASH_KEYS__", "__SWITCH_VIEWS__", "__SWITCH_GROUP_BUTTONS__", "__SWITCH_BUCKETS__", "__SWITCH_BUCKET_LABELS__", "__SWITCH_FAMILY_COLUMNS__", "__SWITCH_RECLASS_META__", "__MONITOR_LINK_META__", "__SWITCH_XLSX_PAYLOAD__", "__BRINGUP_PROGRESS__")
 _JS_PLACEHOLDER_RE = re.compile("|".join(re.escape(key) for key in _JS_PLACEHOLDER_KEYS))
-_SHELL_PLACEHOLDER_KEYS = ("{{MONITOR_STYLES}}", "{{MONITOR_APP_JS}}", "{{GEN_TIME}}", "{{ETH_COUNT}}", "{{IB_COUNT}}", "{{NV_COUNT}}", "{{UNBOUND_COUNT}}", "{{ETH_SOURCE_ESCAPED}}", "{{MIN_CONT_INTERVAL_MINUTES}}", "{{MAX_CONT_INTERVAL_MINUTES}}", "{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}", "{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}", "{{AUTO_REFRESH_ETH}}", "{{EXPORT_XLSX_DISABLED}}", "{{BRINGUP_PROGRESS_BOARD}}", "{{SWITCH_NOTICES_BLOCK}}", "{{SWITCH_PIES}}", "{{SWITCH_ROWS}}", "{{SPX_TS_STR}}", "{{SPX_SNAP_COUNT}}", "{{SPX_STATS_CHANGED}}", "{{SPX_STATS_NEW}}", "{{SPX_STATS_REMOVED}}", "{{SPX_STATS_SAME}}", "{{AUTO_REFRESH_SPX}}", "{{SPX_PROBLEM_BUTTONS}}", "{{SPX_SNAP_NOTE}}", "{{SPX_THEAD}}", "{{SPX_TBODY}}", "{{IBL_TS_STR}}", "{{IBL_SNAP_COUNT}}", "{{IBL_STATS_CHANGED}}", "{{IBL_STATS_NEW}}", "{{IBL_STATS_REMOVED}}", "{{IBL_STATS_SAME}}", "{{AUTO_REFRESH_IBL}}", "{{IBL_PROBLEM_BUTTONS}}", "{{IBL_SNAP_NOTE}}", "{{IBL_THEAD}}", "{{IBL_TBODY}}", "{{NVL_TS_STR}}", "{{NVL_SNAP_COUNT}}", "{{NVL_STATS_CHANGED}}", "{{NVL_STATS_NEW}}", "{{NVL_STATS_REMOVED}}", "{{NVL_STATS_SAME}}", "{{AUTO_REFRESH_NVL}}", "{{NVL_PROBLEM_BUTTONS}}", "{{NVL_SNAP_NOTE}}", "{{NVL_THEAD}}", "{{NVL_TBODY}}", "{{ZTP_PROJECT_ESCAPED}}", "{{ZTP_RELEASE_ID_ESCAPED}}", "{{ZTP_RELEASE_TIME_ESCAPED}}", "{{ZTP_UPDATE_SUMMARY_ESCAPED}}", "{{ZTP_SUMMARY}}", "{{AUTO_REFRESH_ZTP}}", "{{ZTP_WATCH_BANNER}}", "{{ZTP_ROWS}}", "{{ZTP_RUNTIME_DIAGNOSTICS}}", "{{ETHERNET_TOPOLOGY_PANEL}}", "{{INFINIBAND_TOPOLOGY_PANEL}}", "{{ETHERNET_DIAGRAM_PANEL}}", "{{AIR_DIAGRAM_PANEL}}")
+_SHELL_PLACEHOLDER_KEYS = ("{{SPX_NOTICE}}", "{{SPX_TOPOLOGY_PANEL}}", "{{COMPUTE_LINK_PANEL}}", "{{MONITOR_STYLES}}", "{{MONITOR_APP_JS}}", "{{GEN_TIME}}", "{{ETH_COUNT}}", "{{COMPUTE_COUNT}}", "{{IB_COUNT}}", "{{NV_COUNT}}", "{{UNBOUND_COUNT}}", "{{ETH_SOURCE_ESCAPED}}", "{{MIN_CONT_INTERVAL_MINUTES}}", "{{MAX_CONT_INTERVAL_MINUTES}}", "{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}", "{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}", "{{AUTO_REFRESH_ETH}}", "{{EXPORT_XLSX_DISABLED}}", "{{BRINGUP_PROGRESS_BOARD}}", "{{SWITCH_NOTICES_BLOCK}}", "{{SWITCH_PIES}}", "{{SWITCH_ROWS}}", "{{SPX_TS_STR}}", "{{SPX_SNAP_COUNT}}", "{{SPX_STATS_CHANGED}}", "{{SPX_STATS_NEW}}", "{{SPX_STATS_REMOVED}}", "{{SPX_STATS_SAME}}", "{{AUTO_REFRESH_SPX}}", "{{SPX_PROBLEM_BUTTONS}}", "{{SPX_SNAP_NOTE}}", "{{SPX_THEAD}}", "{{SPX_TBODY}}", "{{IBL_TS_STR}}", "{{IBL_SNAP_COUNT}}", "{{IBL_STATS_CHANGED}}", "{{IBL_STATS_NEW}}", "{{IBL_STATS_REMOVED}}", "{{IBL_STATS_SAME}}", "{{AUTO_REFRESH_IBL}}", "{{IBL_PROBLEM_BUTTONS}}", "{{IBL_SNAP_NOTE}}", "{{IBL_THEAD}}", "{{IBL_TBODY}}", "{{NVL_TS_STR}}", "{{NVL_SNAP_COUNT}}", "{{NVL_STATS_CHANGED}}", "{{NVL_STATS_NEW}}", "{{NVL_STATS_REMOVED}}", "{{NVL_STATS_SAME}}", "{{AUTO_REFRESH_NVL}}", "{{NVL_PROBLEM_BUTTONS}}", "{{NVL_SNAP_NOTE}}", "{{NVL_THEAD}}", "{{NVL_TBODY}}", "{{ZTP_PROJECT_ESCAPED}}", "{{ZTP_RELEASE_ID_ESCAPED}}", "{{ZTP_RELEASE_TIME_ESCAPED}}", "{{ZTP_UPDATE_SUMMARY_ESCAPED}}", "{{ZTP_SUMMARY}}", "{{AUTO_REFRESH_ZTP}}", "{{ZTP_WATCH_BANNER}}", "{{ZTP_ROWS}}", "{{ZTP_RUNTIME_DIAGNOSTICS}}", "{{ETHERNET_TOPOLOGY_PANEL}}", "{{INFINIBAND_TOPOLOGY_PANEL}}", "{{ETHERNET_DIAGRAM_PANEL}}", "{{AIR_DIAGRAM_PANEL}}")
 _SHELL_PLACEHOLDER_RE = re.compile("|".join(re.escape(key) for key in _SHELL_PLACEHOLDER_KEYS))
 
 
@@ -6923,7 +6753,7 @@ def _render_link_problem_buttons(domain: str, meta: dict[str, object]) -> str:
         f'<button id="{domain}-good-dev-btn" type="button" class="good-dev-btn" data-good-count="{good_cnt}" data-total-count="{total_cnt}" aria-pressed="false" title="All links healthy / total devices (including unverified devices)" onclick="{domain}.toggleGoodDevices()">Show Good ({good_cnt}/{total_cnt})</button>',
         *(f'<button id="{domain}-prob-{k}" type="button" class="down-btn prob-btn active" data-prob="{k}" aria-pressed="true" onclick="{domain}.toggleProblem(\'{k}\')">{escape(lbl)} ({int(counts.get(k, 0))})</button>' for k, lbl in LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])),
     ]
-    if domain in {"spx", "ibl"}:
+    if domain in {"spx", "spx_link", "ibl"}:
         buttons.append(f'<button id="{domain}-unused-btn" type="button" class="unused-btn" aria-pressed="false" title="Toggle switch ports absent from P2P topology table (hidden by default)" onclick="{domain}.toggleUnused()">Unused ({unused_cnt if meta.get("plan_available") else "Unknown"})</button>')
     buttons.append(f'<span id="{domain}-zero-issues-badge" class="link-zero-issues-badge{"" if union_cnt == 0 else " hidden"}">No Problem Ports (0)</span>')
     buttons.append(f'<button id="{domain}-collapse-dev-btn" type="button" class="link-collapse-btn" aria-pressed="false" title="Collapse or expand port rows for all currently visible devices" onclick="{domain}.toggleCollapseDevices()">Collapse Devices</button>')
@@ -6989,6 +6819,7 @@ def build_html(
     ibl_snap_count: int, nv_notice: str, nv_source: str, nv_count: int, nv_devices, nvl_thead: str, nvl_tbody: str,
     nvl_stats: dict, nvl_latest_ts: Optional[datetime], nvl_snap_count: int, ethernet_topology: dict,
     infiniband_topology: dict, ethernet_diagram: dict, air_diagram: dict, ztp_status: dict, *,
+    spx_devices=(), spx_topology=None, compute_link=None,
     version_targets: Optional[dict] = None, planned_ports: Optional[dict] = None,
     link_meta: Optional[dict] = None, bringup_progress: Optional[dict] = None,
     precomputed_xlsx_payload: Optional[dict] = None,
@@ -6996,6 +6827,9 @@ def build_html(
 ) -> str:
     now_local = datetime.now(DISPLAY_TZ)
     gen_time, gen_slug = now_local.strftime("%Y-%m-%d %H:%M:%S"), now_local.strftime("%Y%m%d-%H%M")
+    compute_link = compute_link or ("", "", dict.fromkeys(("changed","new","removed","same"), 0), None, 0, None)
+    compute_configured = any(s.get("sw_type") == "SPX" for s in spx_devices)
+    compute_ts = compute_link[3].strftime("%Y-%m-%d %H:%M") if compute_link[3] else "-"
     spx_ts_str = spx_latest_ts.strftime("%Y-%m-%d %H:%M") if spx_latest_ts else "-"
     ibl_ts_str = ibl_latest_ts.strftime("%Y-%m-%d %H:%M") if ibl_latest_ts else "-"
     nvl_ts_str = nvl_latest_ts.strftime("%Y-%m-%d %H:%M") if nvl_latest_ts else "-"
@@ -7023,20 +6857,20 @@ def build_html(
         )
     resolved_link_meta = {
         pfx: dict(((link_meta or {}).get(pfx) if isinstance(link_meta, dict) else None) or _RENDERED_LINK_META_CACHE.get((th_html, tb_html)) or _default_empty_link_meta(pfx))
-        for pfx, th_html, tb_html in (("spx", spx_thead, spx_tbody), ("ibl", ibl_thead, ibl_tbody), ("nvl", nvl_thead, nvl_tbody))
+        for pfx, th_html, tb_html in (("spx", spx_thead, spx_tbody), ("spx_link", compute_link[0], compute_link[1]), ("ibl", ibl_thead, ibl_tbody), ("nvl", nvl_thead, nvl_tbody))
     }
     rollup_by_env_host: dict[tuple[str, str], health_classifier.DeviceRollup] = dict(precomputed_rollup_map) if precomputed_rollup_map is not None else {}
     if precomputed_rollup_map is None and isinstance(link_meta, Mapping):
-        _build_switch_device_rollups(eth_devices or {}, ib_devices or [], nv_devices or [], version_targets=version_targets, link_meta_bundle=resolved_link_meta, rollup_map_out=rollup_by_env_host)
+        _build_switch_device_rollups(eth_devices or {}, ib_devices or [], nv_devices or [], spx_devices=spx_devices, version_targets=version_targets, link_meta_bundle=resolved_link_meta, rollup_map_out=rollup_by_env_host)
     switch_list_headers = render_family_headers("eth")
     switch_view = render_switch_status(
         eth_devices or {}, ib_devices or [], nv_devices or [], switch_list_headers, version_targets, planned_ports,
-        rollup_map=(rollup_by_env_host or None), omit_rows_over=domain_bundle_store.STATIC_HTML_ROW_CAP,
+        rollup_map=(rollup_by_env_host or None), spx_devices=spx_devices, omit_rows_over=domain_bundle_store.STATIC_HTML_ROW_CAP,
     )
     xlsx_payload = (
         {"filename": build_switch_xlsx_filename(ENVIRONMENT_SCOPE, gen_slug), "headers": precomputed_xlsx_payload["headers"], "rows": precomputed_xlsx_payload["rows"]}
         if precomputed_xlsx_payload is not None
-        else build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=ENVIRONMENT_SCOPE, gen_time_slug=gen_slug, plans=planned_ports)
+        else build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], spx_devices=spx_devices, scope=ENVIRONMENT_SCOPE, gen_time_slug=gen_slug, plans=planned_ports)
     )
     export_xlsx_disabled = "" if xlsx_payload["rows"] else " disabled"
     bringup_board_html = render_bringup_progress_board(bringup_progress)
@@ -7057,7 +6891,7 @@ def build_html(
     unbound_count = int(switch_view["unbound_count"])
 
     def auto_refresh_control(tab: str) -> str:
-        if tab in {"spx", "ibl", "nvl"}:
+        if tab in {"spx", "spx_link", "ibl", "nvl"}:
             return (
                 f'<label class="auto-refresh" data-refresh-tab="{tab}" title="Per-tab auto-refresh for this Link Monitor view (1-60 min)">'
                 '<input class="auto-refresh-toggle" type="checkbox" checked><span>Auto-Refresh</span>'
@@ -7090,9 +6924,23 @@ def build_html(
         "__BRINGUP_PROGRESS__": _json_for_script(bringup_progress if bringup_progress else {"available": False}),
     }
     rendered_js = _JS_PLACEHOLDER_RE.sub(lambda match: js_replacements[match.group(0)], app_js)
+    compute_template = shell_html.split("<!-- BEGIN Cumulus Link Monitor -->", 1)[1].split("<!-- END Cumulus Link Monitor -->", 1)[0].replace("spx", "spx_link")
+    compute_fields = {
+        "{{SPX_NOTICE}}": ("SPX not configured" if not compute_configured else
+                           "Awaiting SPX link collection" if not compute_link[3] else ""),
+        "{{SPX_TS_STR}}": compute_ts, "{{SPX_SNAP_COUNT}}": str(compute_link[4]),
+        **{"{{SPX_STATS_" + key.upper() + "}}": str(value) for key, value in compute_link[2].items()},
+        "{{AUTO_REFRESH_SPX}}": auto_refresh_control("spx_link"),
+        "{{SPX_PROBLEM_BUTTONS}}": _render_link_problem_buttons("spx_link", resolved_link_meta["spx_link"]),
+        "{{SPX_SNAP_NOTE}}": _render_link_snap_note(compute_ts, compute_link[4], resolved_link_meta["spx_link"]),
+        "{{SPX_THEAD}}": _ascii_ui(compute_link[0]), "{{SPX_TBODY}}": "",
+    }
     html_replacements = {
+        "{{COMPUTE_LINK_PANEL}}": _SHELL_PLACEHOLDER_RE.sub(lambda m: compute_fields[m.group(0)], compute_template),
+        "{{SPX_TOPOLOGY_PANEL}}": render_topology_panel(spx_topology or {"notice": "SPX not configured"}, "spx_val", "SPX"),
+        "{{SPX_NOTICE}}": "",
         "{{MONITOR_STYLES}}": styles_css, "{{MONITOR_APP_JS}}": rendered_js, "{{GEN_TIME}}": gen_time,
-        "{{ETH_COUNT}}": str(eth_count), "{{IB_COUNT}}": str(ib_count), "{{NV_COUNT}}": str(nv_count),
+        "{{ETH_COUNT}}": str(eth_count), "{{COMPUTE_COUNT}}": str(len(spx_devices)), "{{IB_COUNT}}": str(ib_count), "{{NV_COUNT}}": str(nv_count),
         "{{UNBOUND_COUNT}}": str(unbound_count), "{{ETH_SOURCE_ESCAPED}}": escape(_ascii_ui(eth_source)),
         "{{MIN_CONT_INTERVAL_MINUTES}}": str(MIN_CONTINUOUS_INTERVAL_MINUTES),
         "{{MAX_CONT_INTERVAL_MINUTES}}": str(MAX_CONTINUOUS_INTERVAL_MINUTES),
@@ -7298,7 +7146,17 @@ def _load_link_domain_section(
     if not link_dir.is_dir():
         log(f"[{log_tag}] Directory does not exist: {link_dir}")
         return _empty_ret(0)
-    dated = [(ts, p) for p in link_dir.glob("*.csv") if (ts := parse_snap_ts(p.stem)) is not None]
+    cache = _ACTIVE_L1_CACHE or domain_bundle_store.VerifiedSnapshotHtmlCache(None)
+    scoped = None
+    # AIR-only replay has no production inventory. The CSV parser already scopes AIR hosts.
+    if domain == "spx_link" or (domain == "spx" and ENVIRONMENT_SCOPE != "air"):
+        if not inv_hosts:
+            return _empty_ret()
+        scoped = domain_bundle_store.scoped_link_snapshots(
+            link_dir, inv_hosts, parse_snap_ts,
+            lambda p: _parse_link_csv_snap_fast(p, scope=ENVIRONMENT_SCOPE, cache=cache), log)
+    paths = scoped if scoped is not None else link_dir.glob("*.csv")
+    dated = [(ts, p) for p in paths if (ts := parse_snap_ts(p.stem)) is not None]
     max_ts = max((ts for ts, _ in dated), default=None)
     cutoff = (max_ts - timedelta(days=8)) if max_ts is not None else None
     eligible = [(ts, p) for ts, p in sorted(dated, key=lambda item: item[1].name, reverse=True) if cutoff is not None and ts >= cutoff]
@@ -7320,13 +7178,15 @@ def _load_link_domain_section(
     if not csv_paths:
         return _empty_ret(snap_count)
 
-    cache = _ACTIVE_L1_CACHE or domain_bundle_store.VerifiedSnapshotHtmlCache(None)
     raw_entries: list[tuple[datetime, Path, bytes, str]] = []
     for p in csv_paths:
         ts = parse_snap_ts(p.stem)
         if ts is None:
             continue
         try:
+            if scoped is not None:
+                raw_entries.append((ts, p, b"", scoped[p][2]))
+                continue
             rb = p.read_bytes()
             raw_entries.append((ts, p, rb, hashlib.sha256(rb).hexdigest()))
         except Exception as exc:
@@ -7355,7 +7215,7 @@ def _load_link_domain_section(
     snap_sha_by_path = {p: digest for _, p, _, digest in raw_entries}
     for ts, p, rb, p_sha in raw_entries:
         try:
-            _hdrs, data, _ = _parse_link_csv_snap_fast(p, scope=ENVIRONMENT_SCOPE, cache=cache, raw_bytes=rb, precomputed_sha256=p_sha)
+            _hdrs, data, _ = scoped[p] if scoped is not None else _parse_link_csv_snap_fast(p, scope=ENVIRONMENT_SCOPE, cache=cache, raw_bytes=rb, precomputed_sha256=p_sha)
             hdrs_by_path[p] = _hdrs
             snaps.append((ts, p, data))
         except Exception as exc:
@@ -7377,6 +7237,7 @@ def _load_link_domain_section(
         expected_inventory_hosts=inv_hosts, ber_threshold=eff_ber_thresh,
         omit_tbody_over=domain_bundle_store.STATIC_HTML_ROW_CAP,
     )
+    meta.update(snapshot_count=snap_count, snapshot_at=latest_ts.strftime("%Y-%m-%d %H:%M"), snapshot_stats=stats)
     meta["snapshot_lineage_sha256"] = hashlib.sha256("|".join(f"{p.name}:{snap_sha_by_path.get(p, '')}" for _, p, _ in valid_snaps).encode("utf-8")).hexdigest()
     meta["link_dependency_sha256"], meta["plan_available"], meta["plan_sha256"] = link_dep_sha, plan_avail, plan_sha
     inv_m = meta.get("inventory_match") if isinstance(meta.get("inventory_match"), Mapping) else {}
@@ -7481,14 +7342,14 @@ def _build_switch_device_rollups(
     eth_devices: Mapping[str, list[dict]],
     ib_devices: Iterable[dict],
     nv_devices: Iterable[dict],
-    *,
+    *, spx_devices=(),
     version_targets: Optional[dict],
     link_meta_bundle: Mapping[str, Mapping[str, object]],
     rollup_map_out: Optional[dict[tuple[str, str], health_classifier.DeviceRollup]] = None,
 ) -> list[health_classifier.DeviceRollup]:
     link_dr_by_env_host: dict[tuple[str, str], health_classifier.DeviceRollup] = {}
     link_dr_by_host: dict[str, health_classifier.DeviceRollup] = {}
-    for dom_k in ("spx", "ibl", "nvl"):
+    for dom_k in ("spx", "spx_link", "ibl", "nvl"):
         for ldr in ((link_meta_bundle.get(dom_k) or {}).get("device_rollups") or ()):  # type: ignore[union-attr]
             if isinstance(ldr, health_classifier.DeviceRollup):
                 ldr_env = "air" if is_air_hostname(ldr.hostname) else "production"
@@ -7501,6 +7362,7 @@ def _build_switch_device_rollups(
     rollups: list[health_classifier.DeviceRollup] = []
     all_sw_entries: list[tuple[str, str, dict]] = [
         *[("eth", env_k, sw) for env_k in ("air", "production") for sw in (eth_devices.get(env_k) or []) if isinstance(sw, dict)],
+        *[("spx", "production", sw) for sw in spx_devices if isinstance(sw, dict)],
         *[("ib", "production", sw) for sw in (ib_devices or []) if isinstance(sw, dict)],
         *[("nvl", "production", sw) for sw in (nv_devices or []) if isinstance(sw, dict)],
     ]
@@ -7510,7 +7372,7 @@ def _build_switch_device_rollups(
             continue
         csv_t = str(sw.get("csv_type") or "").strip().casefold()
         is_ufm = sw.get("device_kind") == "ufm"
-        link_app = False if is_ufm else (fam in {"ib", "nvl"} or csv_t in {"eth_spx", "spx"})
+        link_app = sw.get("device_kind") not in {"ufm", "bcm", "minerva"} and (fam in {"spx", "ib", "nvl"} or csv_t == "eth_spx")
         avail = str(sw.get("availability_state") or ("MISSING" if str(sw.get("health") or "").strip().casefold() == "missing" else "Online")).strip()
         avail_up = avail.upper()
         is_confirmed_offline = avail_up == "OFFLINE"
@@ -7701,7 +7563,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                         inventory.setdefault(hostname, {"hostname": str(device.get("hostname") or hostname), "type": "pending_eth", "template": str(device.get("template") or "default"), "eth0_ip": str(device.get("ip") or ""), "eth0_mac": str(device.get("mac") or ""), "dynamic_dhcp": "true"})
                     env_inv_by_env = {
                         "air": {h: v for h, v in inventory.items() if str(v.get("type") or "").strip().casefold() in {"air", "pending_eth"}},
-                        "production": {h: v for h, v in inventory.items() if str(v.get("type") or "").strip().casefold() in {"eth", "eth_spx", "spx", "pending_eth"}},
+                        "production": {h: v for h, v in inventory.items() if str(v.get("type") or "").strip().casefold() in {"eth", "eth_spx", "pending_eth"}},
                     }
                     eth_aliases = _load_optional_device_aliases(ETH_LOG)
                     rt_cum_by_skey = {short_key(n): d for n, d in rt_cum_meta.items() if short_key(n)}
@@ -7723,12 +7585,12 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                         hn_fold, hn_skey = str(switch.get("hostname") or "").casefold(), short_key(str(switch.get("hostname") or ""))
                         if (rt_dev := (rt_cum_meta.get(hn_fold) or rt_cum_by_skey.get(hn_skey))) is not None:
                             switch["dynamic_dhcp"], switch["management_ip"] = True, str(rt_dev.get("ip") or "")
-                    for environment, (inventory_path, device_types) in (("air", (ETH_LOG, {"air"})), ("production", (ETH_LOG, {"eth", "eth_spx", "spx"}))):
+                    for environment, (inventory_path, device_types) in (("air", (ETH_LOG, {"air"})), ("production", (ETH_LOG, {"eth", "eth_spx"}))):
                         if environment not in selected_environments(scope):
                             continue
                         archive_path = tar_paths.get(environment)
                         expected_hostnames = read_host_csv(inventory_path, device_types) if archive_path is not None else []
-                        if environment == "air" and (scope == "air" or archive_path is not None or bool(read_host_csv(ETH_LOG, {"air"})) or any(bool(d.get("ip")) for d in dyn_air_inv) or ("AIR" in (ztp_status.get("environment_updates") or {})) or not bool(read_host_csv(ETH_LOG, {"eth", "eth_spx", "spx", "ib", "nvl"}))):
+                        if environment == "air" and (scope == "air" or archive_path is not None or bool(read_host_csv(ETH_LOG, {"air"})) or any(bool(d.get("ip")) for d in dyn_air_inv) or ("AIR" in (ztp_status.get("environment_updates") or {})) or not bool(read_host_csv(ETH_LOG, {"eth", "eth_spx", *SPX_TYPES, "ib", "nvl"}))):
                             expected_hostnames.extend(str(d.get("hostname") or "") for d in dyn_air_inv if str(d.get("hostname") or "").strip())
                         expected_hostnames.extend(str(d.get("hostname") or "") for d in rt_cum_inv if ztp_environment(d) == environment and str(d.get("hostname") or "").strip())
                         if not expected_hostnames:
@@ -7790,7 +7652,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
             for environment in selected_environments(scope):
                 if e_devs.get(environment) or (environment == "air" and scope != "air"):
                     continue
-                allowed_eth_t = {"air"} if environment == "air" else {"eth", "eth_spx", "spx"}
+                allowed_eth_t = {"air"} if environment == "air" else {"eth", "eth_spx"}
                 uncollected_eth = []
                 for r in inv_rows_eth:
                     hn, rt = str(r.get("hostname") or "").strip(), str(r.get("type") or "").strip().casefold()
@@ -7806,7 +7668,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                     rend_skeys[environment] = {short_key(s["hostname"]) for s in uncollected_eth if short_key(s["hostname"])}
                     e_cnt += len(uncollected_eth)
         has_static_air = bool(ETH_LOG.is_file() and read_host_csv(ETH_LOG, {"air"}))
-        has_prod_switches = bool(ETH_LOG.is_file() and read_host_csv(ETH_LOG, {"eth", "eth_spx", "spx", "ib", "nvl"}))
+        has_prod_switches = bool(ETH_LOG.is_file() and read_host_csv(ETH_LOG, {"eth", "eth_spx", *SPX_TYPES, "ib", "nvl"}))
         air_env_active = (scope == "air" or bool(e_devs.get("air")) or has_static_air or any(bool(d.get("ip")) for d in dyn_air_inv) or any(ztp_environment(d) == "air" for d in rt_cum_inv) or ("AIR" in (ztp_status.get("environment_updates") or {})) or not has_prod_switches)
         rt_eth_cands = [(d, False) for d in rt_cum_inv] + ([(d, True) for d in dyn_air_inv] if air_env_active else [])
         for environment in selected_ztp_environments(scope):
@@ -7968,9 +7830,30 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
             ib_notice, ib_devices, ib_source, ib_count, ib_switch_infos, ib_transceiver_temps, ib_transceiver_signals, ib_transceiver_pn_fw, ib_link_unhealthy_by_host = f_ib.result()
             planned_ports = f_plan.result() if f_plan is not None else {}
 
-        eth_generation_reason = _generate_page_lldpq(scope, eth_devices) if convert_p2p else None
+        spx_devices = []
+        extra_status_dirs = []
+        if scope != "air":
+            inventory = _read_full_inventory_rows(DEVICES_CSV)
+            for kind, status_dir, group in (("bcm", BCM_STATUS_DIR, eth_devices["production"]),
+                                            ("minerva", MINERVA_STATUS_DIR, spx_devices),
+                                            ("spx", SPX_STATUS_DIR, spx_devices)):
+                if not any(row.get("type", "").casefold() in domain_bundle_store._STATUS_KIND_META[kind]["prod_types"] for row in inventory):
+                    continue
+                extra_status_dirs.append(status_dir)
+                devices, _, error = _load_status_slice(
+                    status_dir / f"{kind}-device-status.json", kind=kind, environment="production",
+                    inventory_path=DEVICES_CSV, log_tag=kind.upper(), status_dir_label=status_dir.name)
+                if error:
+                    eth_summary["error"] = eth_summary.get("error", "") + error
+                group.extend(devices or project_status_document_devices(None, inventory, kind=kind))
+        spx_switches = [s for s in spx_devices if s.get("sw_type") == "SPX"]
+        spx_online = [s for s in spx_switches if s.get("availability_state") == "Online"]
+        cumulus = dict(eth_devices, production=eth_devices.get("production", []) + spx_switches)
+        eth_generation_reason = _generate_page_lldpq(scope, cumulus) if convert_p2p else None
         ib_generation_reason = _generate_missing_page_cvt(scope) if convert_p2p else None
         version_targets = load_version_targets(GLOBAL_FILE)
+        if spx_switches and not version_targets.get("spx", {}).get("sw"):
+            eth_summary["notice"] = eth_summary.get("notice", "") + '<p class="link-notice">Missing SPX version target in switches[].spx.version</p>'
         if convert_p2p:
             planned_ports = load_planned_ports(P2P_OUTPUT_DIR, P2P_INPUT_LINK)
         if eth_generation_reason and planned_ports["eth"]["counts"] is None:
@@ -7978,7 +7861,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         if ib_generation_reason and planned_ports["ib"]["counts"] is None:
             planned_ports["ib"]["reason"] += f"; skipped conversion: {_ascii_ui(ib_generation_reason)}"
         for network, plan in planned_ports.items():
-            if network in {"eth", "ib"} and not convert_p2p and plan["counts"] is None:
+            if network in {"eth", "spx", "ib"} and not convert_p2p and plan["counts"] is None:
                 plan["reason"] += "; skipped conversion (--no-p2p-convert)"
             log(f"[PLAN-{network.upper()}] {plan['reason']}")
 
@@ -7987,11 +7870,18 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         eth_plan_blk, ib_plan_blk = planned_ports.get("eth") or {}, planned_ports.get("ib") or {}
         eth_p_map = eth_plan_blk.get("raw_ports") if eth_plan_blk.get("raw_ports") is not None else eth_plan_blk.get("ports")
         ib_p_map = ib_plan_blk.get("raw_ports") if ib_plan_blk.get("raw_ports") is not None else ib_plan_blk.get("ports")
-        spx_inv_hosts = read_host_csv(ETH_LOG, {"eth_spx", "spx"}) if ETH_LOG.is_file() else []
+        spx_inv_hosts = read_host_csv(DEVICES_CSV, {"eth_spx"}) if DEVICES_CSV.is_file() and scope != "air" else []
+        compute_plan = planned_ports.get("spx") or {}
         ib_inv_hosts = read_host_csv(IB_LOG, {"ib"}) if IB_LOG.is_file() else []
         def _load_topo_safe(net_name: str) -> dict:
             try:
+                if net_name == "spx" and not spx_switches:
+                    return {"notice": "SPX not configured"}
+                if net_name == "spx" and not compute_plan.get("counts"):
+                    return {"notice": "No SPX P2P plan available"}
                 rep = load_topology_validation(P2P_OUTPUT_DIR, net_name, scope=scope)
+                if net_name == "spx" and not rep.get("path"):
+                    rep["notice"] = "Awaiting SPX validation report"
                 log(f"[TOPOLOGY-{net_name.upper()}] {rep['source'] if rep.get('path') else 'No validation report found'}")
                 return rep
             except (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.ParseError) as exc:
@@ -8007,12 +7897,22 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
         with ThreadPoolExecutor(max_workers=2) as ex2:
             f_spx = links.submit(
-                _link_for_page, SPX_LINK_DIR, domain="spx", log_tag="SPX", empty_dir_label="spx-link/",
+                _link_for_page, SPX_LINK_DIR, domain="spx", log_tag="ETH_SPX", empty_dir_label="eth_spx-link/",
                 max_snaps=SPX_MAX_SNAPS, diff_hours=SPX_DIFF_HOURS, watch_fields=SPX_WATCH_FIELDS,
                 transceiver_temps=eth_transceiver_temps, transceiver_signals=eth_transceiver_signals,
                 transceiver_pn_fw=eth_transceiver_pn_fw, show_transceiver_temp=True,
                 planned_port_map=eth_p_map, switch_uptimes=eth_uptimes, expected_inventory_hosts=spx_inv_hosts,  # type: ignore[arg-type]
                 ber_threshold=ber_threshold, preencode_ctx=pre_ctx,
+            )
+            f_compute = links.submit(
+                _link_for_page, COMPUTE_LINK_DIR, domain="spx_link", log_tag="SPX", empty_dir_label="spectrumX/spx-link/",
+                max_snaps=SPX_MAX_SNAPS, diff_hours=SPX_DIFF_HOURS, watch_fields=SPX_WATCH_FIELDS,
+                transceiver_temps={s["hostname"]:s["transceiver_temps"] for s in spx_online if s.get("transceiver_temps")},
+                transceiver_signals={s["hostname"]:s["transceiver_signals"] for s in spx_online if s.get("transceiver_signals")},
+                transceiver_pn_fw=_collect_online_transceiver_pn_fw(spx_online, info_dir=SPX_INFO_DIR, cache=active_cache),
+                show_transceiver_temp=True, planned_port_map=compute_plan.get("raw_ports"),
+                switch_uptimes={s["hostname"]:s["uptime"] for s in spx_online if s.get("uptime")},
+                expected_inventory_hosts=[s["hostname"] for s in spx_switches], ber_threshold=ber_threshold, preencode_ctx=pre_ctx,
             )
             f_ibl = links.submit(
                 _link_for_page, IBL_LINK_DIR, domain="ibl", log_tag="IB-LINK", empty_dir_label="ib-link/",
@@ -8022,10 +7922,14 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                 show_transceiver_temp=True, planned_port_map=ib_p_map, switch_uptimes=ib_uptimes,  # type: ignore[arg-type]
                 expected_inventory_hosts=ib_inv_hosts, ber_threshold=ber_threshold, preencode_ctx=pre_ctx,
             ) if scope != "air" else None
+            f_stop = ex2.submit(_load_topo_safe, "spx")
             f_etop = ex2.submit(_load_topo_safe, "ethernet")
             f_itop = ex2.submit(_load_topo_safe, "infiniband") if scope != "air" else None
 
             spx_thead, spx_tbody, spx_stats, spx_latest_ts, spx_snap_count, spx_m = f_spx.result()
+            compute_link = f_compute.result()
+            if compute_link[-1] is not None:
+                link_meta_bundle["spx_link"] = compute_link[-1]
             if spx_m is not None:
                 link_meta_bundle["spx"] = spx_m
             if f_ibl is not None:
@@ -8037,7 +7941,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                 if nvl_m is not None:
                     link_meta_bundle["nvl"] = nvl_m
             topology_reports = {
-                "ethernet": f_etop.result(),
+                "ethernet": f_etop.result(), "spx": f_stop.result(),
                 "infiniband": f_itop.result() if f_itop is not None else {"path": None, "source": "(Not Selected)", "generated": "-", "result": "NO DATA", "summary": {}, "sections": [], "counts": {}, "sources": {}, "downloads": []},
             }
 
@@ -8074,12 +7978,12 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     row_facts: list[dict] = []
     xlsx_for_bundle = build_switch_xlsx_payload(
         eth_devices or {}, ib_devices or [], nv_devices or [], scope=scope, plans=planned_ports,
-        row_facts=row_facts, version_targets=version_targets,
+        spx_devices=spx_devices, row_facts=row_facts, version_targets=version_targets,
     )
     rollup_map: dict[tuple[str, str], health_classifier.DeviceRollup] = {}
     sw_rollups = _build_switch_device_rollups(
         eth_devices or {}, ib_devices or [], nv_devices or [],
-        version_targets=version_targets, link_meta_bundle=link_meta_bundle, rollup_map_out=rollup_map,
+        spx_devices=spx_devices, version_targets=version_targets, link_meta_bundle=link_meta_bundle, rollup_map_out=rollup_map,
     )
 
     t_before_html = time.monotonic()
@@ -8090,6 +7994,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         nv_notice, nv_source, nv_count, nv_devices,
         nvl_thead, nvl_tbody, nvl_stats, nvl_latest_ts, nvl_snap_count,
         topology_reports["ethernet"], topology_reports["infiniband"], ethernet_diagram, air_diagram, ztp_status,
+        spx_devices=spx_devices, spx_topology=topology_reports["spx"], compute_link=compute_link,
         version_targets=version_targets, planned_ports=planned_ports, link_meta=link_meta_bundle,
         bringup_progress=bringup_progress, precomputed_xlsx_payload=xlsx_for_bundle, precomputed_rollup_map=rollup_map,
     )
@@ -8100,9 +8005,10 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         monitor_dir=eff_mon_dir, project_dir=eff_proj_dir, project_name=eff_proj_name, scope=scope,
         templates_dir=TEMPLATES_DIR, base_shell_html=html, config_warnings=config_warnings,
         ztp_status=ztp_status, bringup_progress=bringup_progress, xlsx_payload={**xlsx_for_bundle, "row_facts": row_facts, "observed_at": _device_batch_utc([
-            *(sw for group in eth_devices.values() for sw in group), *ib_switch_infos, *nv_devices,
+            *(sw for group in eth_devices.values() for sw in group), *spx_devices, *ib_switch_infos, *nv_devices,
         ])},
         switch_device_rollups=sw_rollups, link_meta_bundle=link_meta_bundle,
+        spx_topology=topology_reports["spx"], compute_obs_at=compute_link[3].strftime("%Y-%m-%d %H:%M:%S") if compute_link[3] else None,
         spx_obs_at=(spx_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if spx_latest_ts else None),
         ibl_obs_at=(ibl_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if ibl_latest_ts else None),
         nvl_obs_at=(nvl_latest_ts.strftime("%Y-%m-%d %H:%M:%S") if nvl_latest_ts else None),
@@ -8110,7 +8016,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         ethernet_diagram=ethernet_diagram, air_diagram=air_diagram, global_file=GLOBAL_FILE,
         devices_csv=DEVICES_CSV, p2p_output_dir=P2P_OUTPUT_DIR, ztp_status_dir=ZTP_STATUS_DIR,
         eth_info_dir=ETH_INFO_DIR, ib_info_dir=IB_INFO_DIR, nv_info_dir=NV_INFO_DIR, ufm_info_dir=UFM_INFO_DIR,
-        planned_ports=planned_ports, ber_threshold=ber_threshold,
+        additional_status_dirs=extra_status_dirs, planned_ports=planned_ports, ber_threshold=ber_threshold,
         timezone_name=str(getattr(DISPLAY_TZ, "key", DISPLAY_TZ)),
         row_env_fn=topology_row_environment, row_sort_key_fn=air_first_row_key, ascii_fn=_ascii_ui,
         link_id_ledger_mod=_link_id_ledger, read_aliases_fn=read_device_aliases, cache=active_cache,

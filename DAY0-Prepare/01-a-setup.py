@@ -83,6 +83,7 @@ TOOLS_DIR    = os.path.join(HTTP_BASE, "tools")
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 from project_contract import (
+    validate_spx_templates, validate_spx_inventory, normalize_minerva_policy,
     SETUP_ZTP_MAPPINGS, SETUP_WORKSPACE_INPUT_MAPPINGS,
     PROJECT_FILES_LINK_DIRS, PROJECT_FILES_LINK_NAME, project_files_link_target,
     infra_log_root_lock, infra_log_pending_state_names,
@@ -285,7 +286,7 @@ def _reconcile_links(links):
         link_dir, name = os.path.split(link_path)
         shown = os.path.relpath(link_path, HTTP_BASE)
         current = os.readlink(link_path) if os.path.islink(link_path) else None
-        if current is None and name in {"ib.csv", "eth.csv", "nvsw.csv"} and os.path.isfile(link_path):
+        if current is None and name in {"ib.csv", "eth.csv", "nvsw.csv", "bcm.csv", "spx.csv", "minerva.csv"} and os.path.isfile(link_path):
             print(f"  [LOCAL] {link_path}")
             results.append("skipped")
             continue
@@ -1898,7 +1899,7 @@ def _validate_v2_mlag_project(global_path, csv_path):
             # The direct CSV validator owns the canonical width diagnostic.
             continue
         row_type = row[bidx["type"]].casefold() or "eth"
-        if row_type not in {"eth", "eth_spx", "spx"}:
+        if row_type not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
             continue
         hostname = row[bidx["hostname"]]
         if not hostname:
@@ -2199,7 +2200,7 @@ def _is_matching_production_air_pair(left_hostname, left_type,
     right_air = right_type == "air"
     if left_air == right_air:
         return False
-    production_types = {"eth", "eth_spx", "spx"}
+    production_types = {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}
     if left_air and right_type not in production_types:
         return False
     if right_air and left_type not in production_types:
@@ -2240,7 +2241,7 @@ def _is_matching_production_air_pair(left_hostname, left_type,
 
 
 # 设备 CSV type 列的取值集合
-_ETH_TYPES  = frozenset({"eth", "eth_spx", "spx"})
+_ETH_TYPES  = frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"})
 _NVOS_TYPES = frozenset({"ib", "nvl"})
 # server_mgmt 是 server 的新写法；server_ufm 只用前 7 列，由 ufm-setup-upgrade 读取（owner 2026-10-19）
 _SERVER_TYPES = frozenset({"server", "server_mgmt"})
@@ -2248,7 +2249,7 @@ _UFM_TYPES = frozenset({"server_ufm"})
 _AIR_TYPES = frozenset({"air"})
 _JUMP_TYPES = frozenset({"eth_jump"})
 _SUPPORTED_TYPES = (
-    _ETH_TYPES | _NVOS_TYPES | _SERVER_TYPES | _UFM_TYPES | _AIR_TYPES | _JUMP_TYPES
+    _ETH_TYPES | _NVOS_TYPES | _SERVER_TYPES | device_identity.MONITOR_SERVER_TYPES | _UFM_TYPES | _AIR_TYPES | _JUMP_TYPES
 )
 # 每个交换机族由哪些 type 构成；air 与 11-load 的 SWITCH_SCOPE_TYPES 一致算 eth 族。
 # eth_jump、server 类不属于任何族（I-023）。
@@ -2492,8 +2493,8 @@ def _validate_eth_csv(path):
                 # 确定设备类型（先于分网短名去重）
                 row_type = row[type_col].strip().lower() if (type_col is not None and len(row) > type_col) else "eth"
                 if row_type not in _SUPPORTED_TYPES:
-                    e(row_n, hn, f"type 无效：'{row_type}'（仅支持 eth/eth_spx/spx/ib/nvl/server/"
-                                 f"server_mgmt/server_ufm/air/eth_jump）")
+                    e(row_n, hn, f"type 无效：'{row_type}'（仅支持 eth/eth_spx/spx/spx_leaf/spx_spine/ib/nvl/server/"
+                                 f"server_mgmt/server_ufm/server_bcm/server_minerva/air/eth_jump）")
                     continue
 
                 hn_full = hn.casefold()
@@ -2597,6 +2598,15 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"eth1_mac 无效：'{jump_eth1_mac}'")
                     elif key_j1:
                         _record_env_mac("prod", key_j1, row_n, hn, "eth1_mac")
+                    continue
+
+                if row_type in device_identity.MONITOR_SERVER_TYPES:
+                    try:
+                        ipaddress.IPv4Address(eth0_ip_raw)
+                    except ValueError:
+                        e(row_n, hn, f"eth0_ip 无效（{row_type} 必填 IPv4）：'{eth0_ip_raw}'")
+                    if not _vna(eth0_mac) and not _eth_mac(eth0_mac):
+                        e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                     continue
 
                 if is_ufm:
@@ -3353,6 +3363,11 @@ def _validate_global_common(path):
                     normalize_issue_tracker_policy(data)
                 except ValueError as exc:
                     errors.append(f"  {exc}")
+            if "minerva" in mgmt_mapping:
+                try:
+                    normalize_minerva_policy(data)
+                except ValueError as exc:
+                    errors.append(f"  {exc}")
             if "bcm" in mgmt_mapping:
                 try:
                     normalize_bcm_policy(data)
@@ -3734,7 +3749,7 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
     csv_candidates = []
     csv_switches_by_net = {"eth": {}, "ib": {}, "nvl": {}}
     switch_types_to_net = {
-        "eth": "eth", "eth_spx": "eth", "spx": "eth",
+        "eth": "eth", "eth_spx": "eth", "spx": "eth", "spx_leaf": "eth", "spx_spine": "eth",
         "ib": "ib",
         "nvl": "nvl",
     }
@@ -4297,27 +4312,28 @@ def _validate_global_aaa_and_project_refs(global_data, proj_dir, families):
                     f"  {cred_name} 权限必须为 0600（当前 {oct(stat.S_IMODE(st.st_mode))}）"
                 )
 
-    # 5) bcm enabled 时核验客户端证书/私钥文件
-    try:
-        bcm_pol = normalize_bcm_policy(global_data)
-    except ValueError:
-        bcm_pol = None
-    if isinstance(bcm_pol, dict) and bcm_pol.get("status") == "enabled":
-        for attr, require_0600 in (("cert", False), ("key", True)):
-            fname = bcm_pol.get(attr)
-            if not fname:
-                continue
-            fpath = project_path / str(fname)
-            if not os.path.lexists(fpath):
-                warnings.append(f"  common.mgmt.bcm 已启用，但项目下尚未放置 {fname}")
-            else:
-                st = fpath.lstat()
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    errors.append(f"  BCM {attr} 文件 {fname} 必须是单硬链接普通文件")
-                elif require_0600 and (stat.S_IMODE(st.st_mode) & 0o077):
-                    errors.append(
-                        f"  BCM 私钥 {fname} 权限过宽（当前 {oct(stat.S_IMODE(st.st_mode))}，须为 0600）"
-                    )
+    # 5) Enabled server integrations use their own project credentials.
+    for service, normalize in (("bcm", normalize_bcm_policy), ("minerva", normalize_minerva_policy)):
+        try:
+            policy = normalize(global_data)
+        except ValueError:
+            policy = None
+        if isinstance(policy, dict) and policy.get("status") == "enabled":
+            for attr, require_0600 in (("cert", False), ("key", True)):
+                fname = policy.get(attr)
+                if not fname:
+                    continue
+                fpath = project_path / str(fname)
+                if not os.path.lexists(fpath):
+                    warnings.append(f"  common.mgmt.{service} 已启用，但项目下尚未放置 {fname}")
+                else:
+                    st = fpath.lstat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        errors.append(f"  {service.upper()} {attr} 文件 {fname} 必须是单硬链接普通文件")
+                    elif require_0600 and (stat.S_IMODE(st.st_mode) & 0o077):
+                        errors.append(
+                            f"  {service.upper()} 私钥 {fname} 权限过宽（当前 {oct(stat.S_IMODE(st.st_mode))}，须为 0600）"
+                        )
 
     return errors, warnings
 
@@ -4390,7 +4406,7 @@ def _read_devices_tolerant_for_validate(csv_path, schema_version):
 
 
 def _extract_cumulus_target_versions(global_data):
-    """提取 switches[].eth.version 与可选独立 switches[].spx.version（未配置 spx 时继承 eth 版本）。"""
+    """提取 switches[].eth.version 与可选独立 switches[].spx.version。"""
     if not isinstance(global_data, dict):
         return "", ""
     switches = global_data.get("switches", [])
@@ -4411,8 +4427,6 @@ def _extract_cumulus_target_versions(global_data):
             has_spx = True
             if cfg.get("version") is not None:
                 spx_ver = str(cfg["version"]).strip()
-    if not has_spx or not spx_ver:
-        spx_ver = eth_ver
     return eth_ver, spx_ver
 
 
@@ -4505,7 +4519,7 @@ def _validate_subnet_coverage_and_mixed_spx(
                         f"  行{dev.lineno} [{dev.hostname}] eth0_ip={dev.eth0_ip} "
                         f"是子网 {cov} 的网络地址或广播地址，不可用作交换机管理 IP"
                     )
-                if dev.type in {"eth", "eth_spx", "spx"} and dev.sn and not dev.eth0_mac:
+                if dev.type in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"} and dev.sn and not dev.eth0_mac:
                     s_info = parsed_subnets[matched_indices[0]]
                     if not s_info["has_valid_range"]:
                         errors.append(
@@ -4513,7 +4527,7 @@ def _validate_subnet_coverage_and_mixed_spx(
                             f"但所属子网 {s_info['shared_network']} ({cov}) 缺少有效的动态地址池 range"
                         )
 
-        if dev.type in {"eth", "eth_spx", "spx"}:
+        if dev.type in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}:
             for idx in matched_indices:
                 prod_cumulus_by_subnet[idx].append(dev)
 
@@ -4538,7 +4552,7 @@ def _validate_subnet_coverage_and_mixed_spx(
             if not members:
                 continue
             eth_hosts = [d for d in members if d.type in {"eth", "eth_spx"}]
-            spx_hosts = [d for d in members if d.type == "spx"]
+            spx_hosts = [d for d in members if d.type in device_identity.SPX_TYPES]
             sn_only_hosts = [d.hostname for d in members if d.sn and not d.eth0_mac]
             if eth_hosts and spx_hosts and sn_only_hosts:
                 s_info = parsed_subnets[idx]
@@ -4609,7 +4623,7 @@ def _extract_cumulus_yaml_sources(global_data) -> dict[str, str]:
                     eth_src = src_val
                 elif fam == "spx":
                     spx_src = src_val
-    return {"eth": eth_src, "spx": spx_src or eth_src}
+    return {"eth": eth_src, "spx": spx_src or "built-in"}
 
 
 def _validate_cumulus_template_and_lo_ip_for_validate(proj_dir, global_data, *, schema_version=2):
@@ -4621,11 +4635,16 @@ def _validate_cumulus_template_and_lo_ip_for_validate(proj_dir, global_data, *, 
     dev_rows = _read_devices_tolerant_for_validate(csv_path, schema_version)
     if not dev_rows:
         return errs
+    try:
+        validate_spx_templates(global_data, [(d.hostname, str(d.template or "").strip(), d.type)
+                                             for d in dev_rows if d.type in device_identity.SPX_TYPES])
+    except ValueError as exc:
+        errs.append(str(exc))
     yaml_sources = _extract_cumulus_yaml_sources(global_data)
     templates_dir = Path(ZTP) / "config/cumulus/template/03-templates-j2"
 
     for dev in dev_rows:
-        if dev.type not in {"eth", "eth_spx", "spx", "air"}:
+        if dev.type not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}:
             continue
         tmpl_val = str(dev.template or "").strip()
         if not tmpl_val or tmpl_val.casefold() in {"na", "n/a", "none", "null", "-"}:
@@ -4635,7 +4654,7 @@ def _validate_cumulus_template_and_lo_ip_for_validate(proj_dir, global_data, *, 
             continue
         if dev.type == "air" or tmpl_val == "mini":
             continue
-        fam_key = "spx" if dev.type == "spx" else "eth"
+        fam_key = "spx" if dev.type in device_identity.SPX_TYPES else "eth"
         if yaml_sources.get(fam_key, "built-in") == "built-in":
             if _cumulus_template_requires_lo_ip(templates_dir, tmpl_val):
                 lo_val = str(dev.lo_ip or "").strip()
@@ -4857,8 +4876,15 @@ def _validate_project(proj_dir, *, expected_r22_source=None):
         print(_c(RED, f"  [ERR] {exc}"))
         return False
 
-    # REQ24 同生产子网异版本 ETH+SPX 纯 SN 冲突硬门禁
     if global_data is not None and os.path.isfile(csv_path):
+        def check_spx(path):
+            try:
+                validate_spx_inventory(global_data, path)
+            except ValueError as exc:
+                return [str(exc)], []
+            return [], []
+        _run("SPX 版本和模板", csv_path, check_spx)
+        # REQ24 同生产子网异版本 ETH+SPX 纯 SN 冲突硬门禁
         _run(
             "REQ24 同子网异版本 ETH/SPX 纯 SN 门禁",
             csv_path,
@@ -5716,9 +5742,16 @@ def _setup_impl(proj_dir, *, server_delegated=False):
         from tools.inventory_subset import generated
         if legacy.is_file() and legacy.resolve() != (root / "02-devices_config.csv").resolve() and not generated(legacy):
             print(f"[WARN] {legacy} 为旧清单，正式 load 前请将手工范围移至操作目录")
-            refresh_classifications(root / "02-devices_config.csv", ("eth", "nvsw"))
+            refresh_classifications(root / "02-devices_config.csv", ("eth", "nvsw", "bcm", "spx", "minerva"), p2p_file=canonical_p2p)
         else:
             refresh_classifications(root / "02-devices_config.csv", p2p_file=canonical_p2p)
+    local_history = Path(HTTP_BASE) / "ethernet/monitor/spx-link"
+    if (Path(proj_dir) / "99-output-monitor/ethernet/spx-link").is_dir() or (
+            local_history.is_dir() and not local_history.is_symlink()
+            and (local_history.parent / "project-files").resolve() == Path(proj_dir).resolve()):
+        from monitor.tools.switch_collection_gate import migrate_link_history
+        migrated = migrate_link_history(Path(proj_dir), dry_run=_DRY_RUN)
+        print(f"[LINK] 历史快照按网络拆分 {migrated}")
     for d in OUTPUT_DIRS:
         path = os.path.join(proj_dir, d)
         if os.path.exists(path):
@@ -6212,7 +6245,7 @@ def inspect_active_project():
 
     def judge(link, text, kind):
         if (not os.path.islink(link) and os.path.isfile(link)
-                and os.path.basename(link) in {"ib.csv", "eth.csv", "nvsw.csv"}):
+                and os.path.basename(link) in {"ib.csv", "eth.csv", "nvsw.csv", "bcm.csv", "spx.csv", "minerva.csv"}):
             return "正确", "本地清单"
         if os.path.islink(link):
             actual = os.readlink(link)
@@ -6493,7 +6526,7 @@ def check_template():
     report = {"required": {}, "prepared": {}, "optional": {}}
     for row in SETUP_LINK_SPECS:
         if row.base == "project" and row.role in report:
-            role = "prepared" if row.target in {"p2p.xlsx", "eth.csv", "ib.csv", "nvsw.csv"} else row.role
+            role = "prepared" if row.target in {"p2p.xlsx", "eth.csv", "ib.csv", "nvsw.csv", "bcm.csv", "spx.csv", "minerva.csv"} else row.role
             path = os.path.join(TEMPLATE_DIR, row.target)
             report[role][row.target] = os.path.isdir(path) if row.kind == "dir" else os.path.isfile(path)
     return report

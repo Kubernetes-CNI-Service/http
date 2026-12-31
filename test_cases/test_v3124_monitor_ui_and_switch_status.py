@@ -672,8 +672,8 @@ class V3124JsInteractiveBehaviorsNodeTests(unittest.TestCase):
         )
         # #28: Collapsible per-platform passwords + shared fallback
         self.assertIn('<details class="yaml-backup-adv">', rendered)
-        self.assertIn("Optional Per-Platform Passwords (ETH / IB / NVL)", rendered)
-        for pw_id in ("yaml-backup-pw-eth", "yaml-backup-pw-ib", "yaml-backup-pw-nvl", "yaml-backup-password"):
+        self.assertIn("Optional Per-Platform Passwords (ETH, SPX, IB, NVLink)", rendered)
+        for pw_id in ("yaml-backup-pw-eth", "yaml-backup-pw-spx", "yaml-backup-pw-ib", "yaml-backup-pw-nvl", "yaml-backup-password"):
             self.assertIn(f'id="{pw_id}"', rendered)
 
         # #41: Good-device green button FIRST and Collapse Devices blue button LAST in SPX / IB / NVL
@@ -759,7 +759,8 @@ let autoRefreshCountdownTimer = null;
 let autoRefreshDeadline = 0;
 const AUTO_REFRESH_TABS = new Set(['ztp', 'eth', 'spx', 'ibl', 'nvl']);
 const LINK_REFRESH_TABS = new Set(['spx', 'ibl', 'nvl']);
-const TAB_NAMES = ['ztp', 'eth', 'etop', 'spx', 'itop', 'ibl', 'nvl', 'p2p', 'air'];
+const TAB_NAMES = ['ztp', 'eth', 'etop', 'spx', 'spx_val', 'spx_link', 'itop', 'ibl', 'nvl', 'p2p', 'air'];
+const TAB_HASHES = {{spx:'eth_spx', spx_val:'spx-val', spx_link:'spx-link'}};
 const autoRefreshSettings = {{ eth: {{ enabled: true, seconds: 15 }}, spx: {{ enabled: true, seconds: 600 }} }};
 const AUTO_REFRESH_KEY = 'ar';
 const ACTIVE_TAB_KEY = 'tab';

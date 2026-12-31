@@ -42,7 +42,7 @@ ZTP_PREFIX_RESERVED_SEGMENTS = frozenset({
     "optimize",
     "99-output-bringup",
     "99-output-monitor",
-    "eth-status",
+    "eth-status", "spx-status", "bcm-status", "minerva-status",
     "ib-status",
     "ufm-status",
     "nvsw-status",
@@ -482,7 +482,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
 </LocationMatch>
 
 # Defense-in-depth URL-space denials for private state, *-status, 99-output-bringup, rotated logs and CSV/YAML inputs.
-<LocationMatch "(?i)(?:^|/)(?:DAY0-Prepare|status|ztp-status|eth-status|ib-status|ufm-status|nvsw-status|99-output-monitor|99-output-bringup|99-output-ztp|99-output-infra|99-output-dhcp|99-output-backup|collected|infra-status|backup|optimize|config/(?:isc-dhcp-server|cumulus/template|nvos/template))(?:/|$)">
+<LocationMatch "(?i)(?:^|/)(?:DAY0-Prepare|status|ztp-status|eth-status|spx-status|bcm-status|minerva-status|ib-status|ufm-status|nvsw-status|99-output-monitor|99-output-bringup|99-output-ztp|99-output-infra|99-output-dhcp|99-output-backup|collected|infra-status|backup|optimize|config/(?:isc-dhcp-server|cumulus/template|nvos/template))(?:/|$)">
     Require all denied
 </LocationMatch>
 

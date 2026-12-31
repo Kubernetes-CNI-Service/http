@@ -43,6 +43,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shlex
 import shutil
@@ -351,6 +352,7 @@ def truncate_utf8(value: str, limit: int = 1024) -> str:
 def key_device_kind(label: str) -> str:
     return {
         "ETH": "Ethernet 交换机",
+        "SPX": "SPX 交换机",
         "IB": "InfiniBand 交换机",
         "NV": "NVLink 交换机",
         "UFM": "UFM 服务器",
@@ -502,7 +504,7 @@ Options:
                 Select collection category: all (default), device (sw-info.sh only),
                 link (sw-link.sh fast lane for SPX/IB/NVLink), or ufm_slow (UFM ibdiagnet slow lane).
   --device-type TYPE
-                Filter by CSV device type (eth, eth_spx, spx, ethernet, ib, server_ufm, nvl, air).
+                Filter by CSV device type (eth, eth_spx, spx, spx_leaf, spx_spine, server_minerva, ethernet, server_bcm, ib, server_ufm, nvl, air).
                 Legacy --type is accepted only through the cron.sh compatibility shim;
                 together with --type / --scope / --device-type, --devices matches kept rows.
   --devices LIST
@@ -547,7 +549,7 @@ def build_direct_parser() -> argparse.ArgumentParser:
         _cli_args.add_scope_arg(parser, choices=("auto", "prod", "air"), default=None)
         _cli_args.add_device_type_arg(
             parser,
-            choices=("ethernet", "eth", "eth_spx", "spx", "ib", "server_ufm", "nvl", "air"),
+            choices=("ethernet", "eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "server_minerva", "ib", "server_ufm", "server_bcm", "nvl", "air"),
             default=None,
         )
         _cli_args.add_devices_arg(parser)
@@ -565,9 +567,9 @@ def build_direct_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--network",
-        choices=("ethernet", "infiniband", "nvlink"),
+        choices=("ethernet", "spx", "infiniband", "nvlink"),
         default=None,
-        help="指定采集所属的网络通道目录。可选值：ethernet；infiniband；nvlink。默认按当前工作目录自动推断（默认回退 ethernet）。约束：与 --entry-path 同时给出时以 --entry-path 为准。",
+        help="指定采集所属的网络通道目录。可选值：ethernet；spx；infiniband；nvlink。默认按当前工作目录自动推断（默认回退 ethernet）。约束：与 --entry-path 同时给出时以 --entry-path 为准。",
     )
     parser.add_argument(
         "--air",
@@ -1071,6 +1073,11 @@ def stage_selected_static_inventory(
     if local is not None:
         from tools.inventory_subset import restrict_payload
         payload = restrict_payload(payload, local)
+    if area in {"ethernet", "spx"}:
+        directory = http_root / ("spectrumX" if area == "spx" else area) / "monitor"
+        if (directory / "project-files").is_dir():
+            from monitor.tools.switch_collection_gate import with_server_inventory
+            payload = with_server_inventory(directory, area, payload, effective=selected.effective_payload)
     outer_dir = Path(tempfile.gettempdir()).resolve(strict=True)
     outer_meta = outer_dir.lstat()
     if (
@@ -1202,6 +1209,14 @@ def ufm_interface_facts(text: str, vip: str) -> list[dict[str, str]]:
     collected = re.search(r"(?m)^Collect Time:[ \t]*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", parts[0])
     timestamp = collected[1].replace(" ", "T") if collected else ""
     sn = _normalize_observed_sn(serial[1]) if serial else ""
+    if not sn:
+        for cmd, body in zip(parts[1::2], parts[2::2]):
+            if cmd.strip() == "dmidecode -s system-serial-number" and body.strip():
+                sn = _normalize_observed_sn(body.strip().splitlines()[0])
+    physical = None
+    for cmd, body in zip(parts[1::2], parts[2::2]):
+        if cmd.strip() == "ls -d /sys/class/net/*/device":
+            physical = set(re.findall(r"(?m)^/sys/class/net/([^/\s]+)/device$", body))
     macs: dict[str, str] = {}
     addresses: dict[str, set[str]] = {}
     for cmd, body in zip(parts[1::2], parts[2::2]):
@@ -1213,7 +1228,12 @@ def ufm_interface_facts(text: str, vip: str) -> list[dict[str, str]]:
         elif cmd in {"ip -br link", "ip -br addr"}:
             for line in body.splitlines():
                 fields = line.split()
-                if len(fields) < 3 or not re.fullmatch(r"(?:eno|enp|ens|eth)\d+[a-z0-9]*", fields[0]):
+                if len(fields) < 3:
+                    continue
+                if physical is not None:
+                    if fields[0] not in physical:
+                        continue
+                elif not re.fullmatch(r"(?:eno|enp|ens|eth)\d+[a-z0-9]*", fields[0]):
                     continue
                 if cmd == "ip -br link":
                     macs[fields[0]] = fields[2].lower()
@@ -1238,10 +1258,17 @@ def ufm_interface_facts(text: str, vip: str) -> list[dict[str, str]]:
 
 
 def merge_ufm_interfaces(project: Path, nodes: Mapping[str, list[dict[str, str]]],
-                         log: Callable[[str], None]) -> None:
-    """Update missing UFM MACs. Preserve all other sources, comments and GUIDs."""
-    import device_identity
-    from fs_atomic import atomic_write_bytes
+                         log: Callable[[str], None], *, source: str = "ufm") -> None:
+    """Commit this host's own NIC facts after all SSH work has finished."""
+    from tools.fs_atomic import exclusive_flock
+    with exclusive_flock(project / ".04-host-interfaces.lock"):
+        _merge_host_interfaces(project, nodes, log, source)
+
+
+def _merge_host_interfaces(project, nodes, log, source):
+
+    from tools import device_identity
+    from tools.fs_atomic import atomic_write_bytes
 
     target = project / "04-host-interfaces.csv"
     if target.is_symlink():
@@ -1266,7 +1293,7 @@ def merge_ufm_interfaces(project: Path, nodes: Mapping[str, list[dict[str, str]]
             header = [x.strip().casefold() for x in row]
             if header not in (columns, columns[:-1]):
                 raise ValueError("unsupported 04-host-interfaces.csv header")
-        elif row[0].strip().casefold() == "ufm" and len(row) >= 4:
+        elif row[0].strip().casefold() == source and len(row) >= 4:
             key = (canonical(row[1].strip()).casefold(), row[3].strip().casefold())
             known[key] = (i, row)
     nl = "\r\n" if b"\r\n" in original else "\n"
@@ -1292,7 +1319,7 @@ def merge_ufm_interfaces(project: Path, nodes: Mapping[str, list[dict[str, str]]
                 old = device_identity.normalize_mac(row[4]) if len(row) > 4 else ""
                 if old:
                     if old != mac:
-                        log(f"[UFM] WARN: {host} {iface} retained MAC {old}, observed {mac}")
+                        log(f"[{source.upper()}] WARN: {host} {iface} retained MAC {old}, observed {mac}")
                     continue
                 row.extend([""] * (len(header) - len(row)))
                 for col in ("mac", "sn", "ip", "timestamp"):
@@ -1301,7 +1328,7 @@ def merge_ufm_interfaces(project: Path, nodes: Mapping[str, list[dict[str, str]]
                         row[pos] = fact[col]
                 lines[index] = encode(row)
             else:
-                record = dict(fact, source="ufm", hostname=host)
+                record = dict(fact, source=source, hostname=host)
                 row = [record.get(col, "") for col in header]
                 known[key] = (len(lines), row)
                 lines.append(encode(row))
@@ -1312,7 +1339,7 @@ def merge_ufm_interfaces(project: Path, nodes: Mapping[str, list[dict[str, str]]
         mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
         bom = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
         atomic_write_bytes(target, bom + "".join(lines).encode("utf-8"), mode=mode)
-        log(f"[UFM] {target.name}: {changed} interface MACs added")
+        log(f"[{source.upper()}] {target.name}: {changed} interface MACs added")
 
 
 
@@ -1380,6 +1407,10 @@ class CollectorRun:
         self.inventory_macs: dict[str, str] = {}
         self.inventory_sns: dict[str, str] = {}
 
+        self.server_kind = {"ethernet": "bcm", "spx": "minerva"}.get(self.area, "")
+        self.server_hosts: list[str] = []
+        self.bcm_pair = False
+        self.server_archive = ""
         self.eth_hosts: list[str] = []
         self.spx_hosts: list[str] = []
         self.ib_hosts: list[str] = []
@@ -1456,16 +1487,16 @@ class CollectorRun:
         if self.args.entry_path:
             abs_entry = Path(os.path.abspath(self.args.entry_path))
             base = abs_entry.parent.resolve()
-            area = base.parent.name
+            area = "spx" if base.parent.name == "spectrumX" else base.parent.name
             http_root = base.parent.parent
             return base, http_root, area, abs_entry.name
         if self.args.network_override:
             http_root = SCRIPT_PATH.resolve().parents[1]
             area = self.args.network_override
-            return (http_root / area / "monitor").resolve(), http_root, area, "collector-cron.py"
+            return (http_root / ("spectrumX" if area == "spx" else area) / "monitor").resolve(), http_root, area, "collector-cron.py"
         cwd = Path.cwd().resolve()
-        if cwd.name == "monitor" and cwd.parent.name in {"ethernet", "infiniband", "nvlink"}:
-            return cwd, cwd.parent.parent, cwd.parent.name, "collector-cron.py"
+        if cwd.name == "monitor" and cwd.parent.name in {"ethernet", "spectrumX", "infiniband", "nvlink"}:
+            return cwd, cwd.parent.parent, ("spx" if cwd.parent.name == "spectrumX" else cwd.parent.name), "collector-cron.py"
         http_root = SCRIPT_PATH.resolve().parents[1]
         return (http_root / "ethernet/monitor").resolve(), http_root, "ethernet", "collector-cron.py"
 
@@ -1729,7 +1760,7 @@ class CollectorRun:
                         raise SystemExit(1)
                     self.category = ctx_cat
 
-        if self.area not in {"ethernet", "infiniband", "nvlink"}:
+        if self.area not in {"ethernet", "spx", "infiniband", "nvlink"}:
             print(f"[ERROR] unsupported collector entrypoint area: {self.area}", file=sys.stderr)
             raise SystemExit(1)
 
@@ -1838,7 +1869,7 @@ class CollectorRun:
         if not pointer.is_dir():
             return self.base / name
         from tools.inventory_subset import output_path
-        target = name if name in {"99-output-p2p", "01-global.yaml"} else f"99-output-monitor/{self.area}/{name}"
+        target = name if name in {"99-output-p2p", "01-global.yaml"} else f"99-output-monitor/{self.base.parent.name}/{name}"
         return output_path(self.base, pointer.resolve(), name, target)
 
     def _ufm_project_inventory(self, project: Path) -> bool:
@@ -1849,7 +1880,7 @@ class CollectorRun:
         return (self.base / "ib.csv").resolve() == project / "02-devices_config.csv"
 
     def prepare_static_inventory(self) -> bool:
-        expected_name = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}.get(self.area, "")
+        expected_name = {"ethernet": "eth.csv", "spx": "spx.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}.get(self.area, "")
         inv = ""
         if expected_name and (self.base / "project-files").is_dir():
             from monitor.tools.switch_collection_gate import collector_inventory
@@ -1922,6 +1953,13 @@ class CollectorRun:
         return None
 
     def detect_eth_environment(self) -> bool:
+        if self.area == "spx":
+            if self.type_filter == "air" or self.args.scope_explicit == "air":
+                return False
+            self.collection_env = "prod"
+            if self.type_filter in {"auto", "prod"}:
+                self.type_filter = self.args.device_type_explicit or ""
+            return True
         prod_csv = Path(self.static_inventory_file) if self.static_inventory_file else self.base / "eth.csv"
         if self.area != "ethernet" or not prod_csv.is_file():
             return True
@@ -1938,7 +1976,7 @@ class CollectorRun:
             self.type_filter = self.args.device_type_explicit or "ethernet"
             self.collection_env = "prod"
             return True
-        if self.type_filter in {"eth", "eth_spx", "spx", "ethernet"} and self.args.scope_explicit != "auto":
+        if self.type_filter in {"eth", "eth_spx", "ethernet", "server_bcm"} and self.args.scope_explicit != "auto":
             self.collection_env = "prod"
             return True
         if self.type_filter == "auto":
@@ -2002,9 +2040,8 @@ class CollectorRun:
             return None
         try:
             plan = self.context_data.get("target_plan")
-            if not isinstance(plan, dict) or set(plan) != {
-                "eth", "spx", "ib", "nv", "dynamic_identities", "ufm"
-            }:
+            base_keys = {"eth", "spx", "ib", "nv", "dynamic_identities", "ufm"}
+            if not isinstance(plan, dict) or set(plan) not in (base_keys, base_keys | {"bcm", "minerva", "spx_switches"}):
                 raise ValueError("target plan shape mismatch")
             canonical_bytes = (
                 json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
@@ -2012,7 +2049,7 @@ class CollectorRun:
             if hashlib.sha256(canonical_bytes).hexdigest() != self.context_data.get("target_plan_sha256"):
                 raise ValueError("target plan digest mismatch")
             validated_lists: dict[str, list[str]] = {}
-            for key in ("eth", "spx", "ib", "nv", "dynamic_identities", "ufm"):
+            for key in plan:
                 rows = plan[key]
                 if not isinstance(rows, list) or len(rows) > 10000:
                     raise ValueError("invalid target plan rows")
@@ -2040,8 +2077,14 @@ class CollectorRun:
             if hashlib.sha256(inv_path.read_bytes()).hexdigest() != self.context_data.get("input_inventory_sha256"):
                 raise ValueError("frozen input inventory digest mismatch")
 
-            self.eth_hosts = validated_lists["eth"]
-            self.spx_hosts = validated_lists["spx"]
+            self.server_hosts = validated_lists.get(self.server_kind, [])
+            self.bcm_pair = len(validated_lists.get("bcm", [])) == 2
+            if self.area == "spx":
+                self.eth_hosts = list(validated_lists["spx_switches"])
+                self.spx_hosts = list(self.eth_hosts)
+            else:
+                self.eth_hosts = validated_lists["eth"]
+                self.spx_hosts = validated_lists["spx"]
             self.ib_hosts = validated_lists["ib"]
             self.nv_hosts = validated_lists["nv"]
             self.dynamic_identities = validated_lists["dynamic_identities"]
@@ -2246,7 +2289,7 @@ class CollectorRun:
         return True
 
     def parse_csv_hosts(self) -> bool:
-        expected_csv = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}.get(self.area, "")
+        expected_csv = {"ethernet": "eth.csv", "spx": "spx.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}.get(self.area, "")
         csv_file: Optional[Path] = None
         if expected_csv and self.static_inventory_binding:
             csv_file = self.base / expected_csv
@@ -2263,7 +2306,7 @@ class CollectorRun:
             return False
 
         csv_name = csv_file.name
-        mode_map = {"eth.csv": "eth", "ib.csv": "ib", "nvsw.csv": "nvl"}
+        mode_map = {"eth.csv": "eth", "spx.csv": "spx", "ib.csv": "ib", "nvsw.csv": "nvl"}
         if csv_name not in mode_map:
             self.log(f"[CSV] ERROR: unsupported CSV filename '{csv_name}' (expected eth.csv, ib.csv, or nvsw.csv)")
             return False
@@ -2299,7 +2342,8 @@ class CollectorRun:
 
         if self.type_filter:
             allowed_combos = {
-                ("eth", "ethernet"), ("eth", "eth"), ("eth", "eth_spx"), ("eth", "spx"), ("eth", "air"),
+                ("eth", "ethernet"), ("eth", "eth"), ("eth", "eth_spx"), ("eth", "air"), ("eth", "server_bcm"),
+                ("spx", "spx"), ("spx", "spx_leaf"), ("spx", "spx_spine"), ("spx", "server_minerva"),
                 ("ib", "ib"), ("ib", "server_ufm"),
                 ("nvl", "nvl"),
             }
@@ -2309,6 +2353,19 @@ class CollectorRun:
 
         # Validate REQ25 source_metadata row-width alignment if present via devices_csv helper.
         raw_text = Path(actual_csv).read_text(encoding="utf-8-sig", errors="replace")
+        if (self.server_kind and self.context_data is None and self.static_inventory_mode != "selected"
+                and self.type_filter != "air"
+                and ((self.base / "project-files").is_dir() or (self.base / f"{self.server_kind}.csv").is_file())):
+            from monitor.tools.switch_collection_gate import with_server_inventory
+            try:
+                raw_text = with_server_inventory(self.base, self.area, raw_text.encode()).decode()
+                merged = self._mktemp_file("collector-inventory-")
+                merged.write_text(raw_text, encoding="utf-8")
+                self.inventory_macs = load_inventory_macs_dict(merged)
+                self.inventory_sns = load_inventory_sns_dict(merged)
+            except (OSError, ValueError) as exc:
+                self.log(f"[CSV] ERROR: {exc}")
+                return False
         reader = csv.reader(io.StringIO(raw_text))
         raw_header = next(reader, None)
         if raw_header is None:
@@ -2345,7 +2402,7 @@ class CollectorRun:
                 continue
             fallback = ""
             prefix = cells[nc].strip() if nc is not None else ""
-            if mode == "eth" and t != "air" and target and target.lower() != "na":
+            if mode in {"eth", "spx"} and t != "air" and target and target.lower() != "na":
                 for col_idx, col_name in enumerate(lower_header):
                     if col_name != "svi_ip":
                         continue
@@ -2359,7 +2416,14 @@ class CollectorRun:
 
         bad_missing_ip = False
         flt = self.type_filter
+        self.bcm_pair = sum(row[1] == "server_bcm" for row in parsed_rows) == 2
         for h, t, target, fallback in parsed_rows:
+            if self.server_kind and t == f"server_{self.server_kind}" and flt in ("", "ethernet", t):
+                if not valid_host_entry(h, target):
+                    self.log(f"[CSV] ERROR: invalid {t} target {h}")
+                    return False
+                self.server_hosts.append(f"{h}|{target}")
+                continue
             if mode == "eth" and t == "air" and target in fallback_by_ip:
                 fallback = fallback_by_ip[target]
             if mode == "ib" and t == "server_ufm" and flt in ("", "server_ufm"):
@@ -2368,13 +2432,16 @@ class CollectorRun:
                     continue
                 self.ufm_hosts.append(f"{h}|{target}")
                 continue
-            if flt == "ethernet":
-                selected = t in {"eth", "eth_spx", "spx"}
+            if mode == "spx":
+                from tools.device_identity import SPX_TYPES
+                selected = t in SPX_TYPES and flt in ("", t)
+            elif flt == "ethernet":
+                selected = t in {"eth", "eth_spx"}
             elif flt != "":
                 selected = t == flt
             else:
                 selected = (
-                    (mode == "eth" and t in {"eth", "eth_spx", "spx"})
+                    (mode == "eth" and t in {"eth", "eth_spx"})
                     or (mode == "ib" and t == "ib")
                     or (mode == "nvl" and t == "nvl")
                 )
@@ -2385,10 +2452,9 @@ class CollectorRun:
                 bad_missing_ip = True
                 continue
             endpoint = f"{h}|{target}" + (f"|{fallback}" if fallback else "")
-            if mode == "eth":
-                if t in {"eth", "eth_spx", "spx", "air"}:
-                    self.eth_hosts.append(endpoint)
-                if t in {"eth_spx", "spx"}:
+            if mode in {"eth", "spx"}:
+                self.eth_hosts.append(endpoint)
+                if mode == "spx" or t == "eth_spx":
                     self.spx_hosts.append(endpoint)
             elif mode == "ib" and t == "ib":
                 self.ib_hosts.append(endpoint)
@@ -2406,11 +2472,11 @@ class CollectorRun:
             if not self.append_unbound_prod_cumulus_hosts(actual_csv):
                 return False
 
-        if mode == "eth":
-            sel_types = self.type_filter or "ethernet"
+        if mode in {"eth", "spx"}:
+            sel_types = self.type_filter or ("spx|spx_leaf|spx_spine" if mode == "spx" else "ethernet")
             if sel_types == "ethernet":
-                sel_types = "eth|eth_spx|spx"
-            selected_count = len(self.eth_hosts)
+                sel_types = "eth|eth_spx"
+            selected_count = len(self.eth_hosts) + len(self.server_hosts)
             self.log(
                 f"[CSV] {csv_name} selected type={sel_types}; loaded {selected_count} info host(s), "
                 f"{len(self.spx_hosts)} SPX link host(s)"
@@ -2473,7 +2539,7 @@ class CollectorRun:
             self.log("[CSV] ERROR: hostname_ranges module is unavailable")
             raise SystemExit(1)
 
-        lists = (self.eth_hosts, self.spx_hosts, self.ib_hosts, self.nv_hosts, self.ufm_hosts)
+        lists = (self.eth_hosts, self.spx_hosts, self.ib_hosts, self.nv_hosts, self.ufm_hosts, self.server_hosts)
         union_hosts = list(
             dict.fromkeys(row.split("|", 1)[0] for rows in lists for row in rows if row.strip())
         )
@@ -2483,6 +2549,7 @@ class CollectorRun:
             self.log(f"[CSV] ERROR: {exc}")
             raise SystemExit(2)
 
+        self.server_hosts = [r for r in self.server_hosts if r.split("|", 1)[0] in chosen]
         self.eth_hosts = [r for r in self.eth_hosts if r.split("|", 1)[0] in chosen]
         self.spx_hosts = [r for r in self.spx_hosts if r.split("|", 1)[0] in chosen]
         self.ib_hosts = [r for r in self.ib_hosts if r.split("|", 1)[0] in chosen]
@@ -2568,6 +2635,11 @@ class CollectorRun:
             "dynamic_identities": list(self.dynamic_identities),
             "ufm": list(self.ufm_hosts),
         }
+        if self.server_hosts or self.area == "spx":
+            plan.update(bcm=[], minerva=[], spx_switches=[])
+            plan[self.server_kind] = list(self.server_hosts)
+            if self.area == "spx":
+                plan.update(spx_switches=list(self.eth_hosts), eth=[], spx=[])
         line = (json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         try:
             view = memoryview(line)
@@ -2583,6 +2655,8 @@ class CollectorRun:
         """Apply `R25-17` / `R25-18` category target filtering (`all`, `device`, `link`, `ufm_slow`) and freeze `category_target_plan`."""
         scope = self.collection_env or ("air" if self.type_filter == "air" else "prod")
         slot = f"{self.area}/{scope}"
+        if self.category in {"link", "ufm_slow"}:
+            self.server_hosts = []
         if self.category == "ufm_slow":
             self.eth_hosts = []
             self.spx_hosts = []
@@ -2609,7 +2683,7 @@ class CollectorRun:
             self.ufm_hosts = []
         elif self.category == "link":
             # Link fast-lane: ONLY SPX / IB / NVLink switches (+ IB UFM REST snapshot); ordinary ETH / AIR excluded.
-            if self.area == "ethernet":
+            if self.area in {"ethernet", "spx"}:
                 if scope == "air":
                     self.eth_hosts = []
                     self.spx_hosts = []
@@ -2617,12 +2691,12 @@ class CollectorRun:
                     self.eth_hosts = []
         active_rows = (
             self.spx_hosts
-            if (self.area == "ethernet" and self.category == "link")
-            else (self.eth_hosts if self.area == "ethernet" else (self.ib_hosts if self.area == "infiniband" else self.nv_hosts))
+            if (self.area in {"ethernet", "spx"} and self.category == "link")
+            else (self.eth_hosts if self.area in {"ethernet", "spx"} else (self.ib_hosts if self.area == "infiniband" else self.nv_hosts))
         )
         seen_names: set[str] = set()
         cat_names: list[str] = []
-        for r in active_rows:
+        for r in [*active_rows, *self.server_hosts]:
             if not r.strip() or r.lstrip().startswith("#"):
                 continue
             nm = r.split("|", 1)[0].strip()
@@ -2630,7 +2704,7 @@ class CollectorRun:
                 seen_names.add(nm.casefold())
                 cat_names.append(nm)
         has_link = False if scope == "air" else (
-            bool(self.spx_hosts) if self.area == "ethernet" else bool(cat_names)
+            bool(self.spx_hosts) if self.area in {"ethernet", "spx"} else bool(cat_names)
         )
         applicable = bool(cat_names) and (self.category != "link" or has_link)
         self.category_target_plan = {
@@ -2657,7 +2731,7 @@ class CollectorRun:
             succeeded = 0
             for name in planned - failed:
                 need = {"link"} if self.category == "link" else {"info"}
-                if self.category == "all" and (self.area != "ethernet" or name in spx):
+                if self.category == "all" and (self.area not in {"ethernet", "spx"} or name in spx):
                     need.add("link")
                 succeeded += int(need <= self._received_devices.get(name,set()))
             count = len(failed)
@@ -2674,7 +2748,7 @@ class CollectorRun:
         source_lists = (
             (self.spx_hosts, self.ib_hosts, self.nv_hosts)
             if self.category == "link"
-            else (self.eth_hosts, self.ib_hosts, self.nv_hosts)
+            else (self.eth_hosts, self.ib_hosts, self.nv_hosts, self.server_hosts)
         )
         for rows in source_lists:
             for row in rows:
@@ -3505,7 +3579,10 @@ class CollectorRun:
         if (self.base / "project-files").is_dir():
             inventory = str(self.base / "project-files/02-devices_config.csv")
         if inventory and os.path.isfile(inventory):
-            allowed = {"air"} if env_scope == "air" else {"eth", "eth_spx", "spx"}
+            allowed = {"air"} if env_scope == "air" else {"eth", "eth_spx"}
+            if self.area == "spx":
+                from tools.device_identity import SPX_TYPES
+                allowed = SPX_TYPES
             try:
                 with open(inventory, encoding="utf-8-sig", newline="") as fh:
                     reader = csv.DictReader(fh)
@@ -3530,7 +3607,8 @@ class CollectorRun:
         collected_iso = now_local.isoformat()
         collected_epoch = now_local.astimezone(timezone.utc).timestamp()
         env_scope = self.collection_env or "prod"
-        planned = list(self.planned_devices)
+        servers = {row.partition("|")[0] for row in self.server_hosts}
+        planned = [name for name in self.planned_devices if name not in servers]
         collected = [
             row.split("|", 1)[0].strip()
             for row in self.eth_hosts
@@ -3598,10 +3676,11 @@ class CollectorRun:
         return True
 
     def persist_eth_plan_snapshot(self, stamp_label: str, archive_file: str = "") -> bool:
-        status_link = self.data_path("eth-status")
+        status_link = self.data_path("spx-status" if self.area == "spx" else "eth-status")
         if not status_link.is_dir():
             return True
-        planned = list(self.planned_devices)
+        servers = {row.partition("|")[0] for row in self.server_hosts}
+        planned = [name for name in self.planned_devices if name not in servers]
         if not planned:
             return True
         status_dir = status_link.resolve()
@@ -3776,15 +3855,95 @@ class CollectorRun:
             return False, None, 0
         return True, directory, count
 
+    def collect_servers(self) -> bool:
+        """Collect a Linux snapshot over a single, key-only connection per server."""
+        kind = self.server_kind
+        script = self.base / f"{kind}-info.sh"
+        destination = self.data_path(f"{kind}-info")
+        def unavailable(reason):
+            self.log(f"[{kind}] ERROR: {reason}")
+            for entry in self.server_hosts:
+                self.record_device_failure("collection", entry, reason)
+            return False
+
+        if not script.is_file() or not destination.is_dir():
+            return unavailable("missing collector or output directory")
+        directory = destination / _now_utc().strftime("%Y%m%d-%H%M")
+        try:
+            if os.path.lexists(f"{directory}.tar.gz"):
+                raise FileExistsError(f"{directory}.tar.gz")
+            directory.mkdir(mode=0o750)
+        except OSError as exc:
+            return unavailable(f"cannot create fresh server batch: {exc}")
+        paired = False
+        if kind == "bcm":
+            project_master = self.base / "project-files/02-devices_config.csv"
+            if project_master.is_file():
+                with project_master.open(encoding="utf-8-sig", newline="") as stream:
+                    paired = sum((row.get("type") or "").strip().casefold() == "server_bcm"
+                                 for row in csv.DictReader(stream)) == 2
+            else:
+                paired = self.bcm_pair
+        pair_arg = " --pair" if paired else ""
+        # Only read the freshly published file on success. No wildcard or stale-file fallback.
+        command = (
+            'set -eu; umask 077; mkdir -p monitor; d=$(mktemp -d monitor/.snapshot.XXXXXXXX); '
+            f'file="$d/{script.name}"; trap \'rm -f "$file"; rmdir "$d"\' EXIT; '
+            f'cat > "$file"; bash "$file"{pair_arg}; cat "monitor/$(hostname).info"'
+        )
+
+        def fetch(name, ip):
+            args = ["ssh", *self.ssh_opts, *UFM_ALIVE_OPTS, f"root@{ip}", command]
+            try:
+                with script.open("rb") as source:
+                    res = _run_cmd(args, stdin=source, timeout=self.ufm_wait)
+                if res.returncode:
+                    return res
+                text = res.stdout
+                # Keep managed node identities entirely outside the self-identity check.
+                local = text.partition("# Execute Command: cmsh")[0]
+                valid, reason = self._verify_ufm_candidate_identity(name, local)
+                if (not valid or not re.search(rf"(?im)^Server Type:\s*{kind}\s*$", text)
+                        or not re.search(r"(?m)^# Collect complete$", text)):
+                    return subprocess.CompletedProcess(args, 1, "", f"invalid {kind} snapshot: {reason}\n")
+                (directory / f"{name}.info").write_text(text, encoding="utf-8")
+                return res
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return subprocess.CompletedProcess(args, 1, "", f"{kind}: {type(exc).__name__}\n")
+
+        ok, successful = self.run_parallel_action(self.server_hosts, fetch)
+        if not successful or not ok:
+            if not successful:
+                directory.rmdir()
+            return ok
+        facts = {}
+        for row in successful:
+            name = row.partition("|")[0]
+            self._received_devices.setdefault(name.casefold(), set()).add("info")
+            facts[name] = ufm_interface_facts((directory / f"{name}.info").read_text(encoding="utf-8"), "")
+        if not self.archive_collection_dir(directory, f"[{kind}]"):
+            return False
+        self.server_archive = f"{directory}.tar.gz"
+        if not self.info_archive:
+            self.info_archive = self.server_archive
+        pointer = self.base / "project-files"
+        if pointer.is_dir():
+            try:
+                merge_ufm_interfaces(pointer.resolve(), facts, self.log, source=kind)
+            except (OSError, ValueError, csv.Error) as exc:
+                self.log(f"[{kind}] WARN: 04-host-interfaces.csv not updated: {exc}")
+        return True
+
     def collect_eth_info(self) -> bool:
         ts = f"{_now_utc().strftime('%Y%m%d-%H%M')}-{self.collection_env or 'prod'}"
         info_cat = "device" if self.category == "device" else "all"
+        label = "[SPX]" if self.area == "spx" else "[ETH]"
         ok, directory, count = self._run_switch_phase(
             "eth_hosts",
-            subdir="eth-info",
+            subdir="spx-info" if self.area == "spx" else "eth-info",
             ts=ts,
-            label="[ETH]",
-            log_pad="[ETH]",
+            label=label,
+            log_pad=label,
             script_path=self.base / "sw-info.sh",
             script_name="sw-info.sh",
             user=ETH_SSH_USER,
@@ -3797,24 +3956,25 @@ class CollectorRun:
             return ok
         if not self.write_eth_collection_json(directory / "collection.json", ts, count):
             return False
-        if not self.archive_collection_dir(directory, "[ETH]"):
+        if not self.archive_collection_dir(directory, label):
             return False
         self.eth_archive = f"{directory}.tar.gz"
         self.info_archive = self.eth_archive
         if not self.persist_eth_plan_snapshot(ts, self.eth_archive):
             return False
-        self.log(f"[ETH] done → {self.eth_archive}")
+        self.log(f"{label} done → {self.eth_archive}")
         return True
 
     def collect_spx_link(self) -> bool:
         ts = _now_utc().strftime("%Y%m%d-%H%M")
         link_cat = "link" if self.category == "link" else "all"
+        label = "[SPX]" if self.area == "spx" else "[ETH_SPX]"
         ok, directory, _count = self._run_switch_phase(
             "spx_hosts",
-            subdir="spx-link",
+            subdir="spx-link" if self.area == "spx" else "eth_spx-link",
             ts=ts,
-            label="[SPX]",
-            log_pad="[SPX]",
+            label=label,
+            log_pad=label,
             script_path=self.base / "sw-link.sh",
             script_name="sw-link.sh",
             user=ETH_SSH_USER,
@@ -3828,11 +3988,11 @@ class CollectorRun:
         csv_path = self.merge_link_files_to_csv(directory)
         if csv_path is None:
             return False
-        if not self.archive_collection_dir(directory, "[SPX]"):
+        if not self.archive_collection_dir(directory, label):
             return False
         self.link_archive = f"{directory}.tar.gz"
         self.link_csv = str(csv_path)
-        self.log(f"[SPX] done → {self.link_archive}  |  CSV → {self.link_csv}")
+        self.log(f"{label} done → {self.link_archive}  |  CSV → {self.link_csv}")
         return True
 
     def collect_ib_info(self) -> bool:
@@ -4067,7 +4227,7 @@ class CollectorRun:
             norm_target = name.strip().rstrip(".").casefold()
             configured_ufms = {
                 row.split("|", 1)[0].strip().rstrip(".").casefold()
-                for row in (*self.ufm_candidates, *self.ufm_hosts)
+                for row in (*self.ufm_candidates, *self.ufm_hosts, *self.server_hosts)
                 if row.strip() and not row.lstrip().startswith("#") and row.split("|", 1)[0].strip()
             }
             other_ufm_fqdns = {u for u in configured_ufms if u != norm_target and "." in u}
@@ -5217,11 +5377,24 @@ class CollectorRun:
             return False
         return True
 
-    def switch_status(self, kind: str, archive: str, planned_items_or_path: Sequence[str] | str) -> None:
+    def sync_bcm_without_switches(self) -> None:
+        """ETH's normal post-collector runs this once when it has a switch archive."""
+        if self.area != "ethernet" or self.eth_archive or not self.server_hosts:
+            return
+        project = self.base / "project-files"
+        post = self.base / "post-collect.py"
+        if not project.is_dir() or not post.is_file():
+            return
+        try:
+            runpy.run_path(str(post))["_maybe_sync_bcm_host_interfaces"](project.resolve())
+        except Exception as exc:
+            self.log(f"[BCM-SYNC] WARN: {exc}")
+
+    def switch_status(self, kind: str, archive: str, planned_items_or_path: Sequence[str] | str) -> bool:
         sw_script = self.http_root / "monitor/issue-tracker/switch-status.py"
         if not sw_script.is_file():
             self.log(f"[SWITCH-STATUS] WARNING: missing {sw_script}")
-            return
+            return False
         if isinstance(planned_items_or_path, (str, Path)) and str(planned_items_or_path):
             planned_path = Path(planned_items_or_path)
         else:
@@ -5241,6 +5414,7 @@ class CollectorRun:
                 self.log(line)
         if res.returncode != 0:
             self.log(f"[SWITCH-STATUS] WARNING: {kind} exited {res.returncode}")
+        return res.returncode == 0
 
     def _reclaim_status_dirs_to_project_owner(self) -> None:
         """Hand root-created status files back to the non-root project owner under Native systemd."""
@@ -5342,7 +5516,7 @@ class CollectorRun:
         candidates: list[Path] = []
         if os.path.lexists(mon_out):
             for rel in (
-                "ethernet/eth-status",
+                "spectrumX/spx-status", "spectrumX/issue-tracker", "ethernet/eth-status", "ethernet/bcm-status", "spectrumX/minerva-status",
                 "ethernet/issue-tracker",
                 "infiniband/ib-status",
                 "infiniband/ufm-status",
@@ -5352,7 +5526,7 @@ class CollectorRun:
                 "nvlink/issue-tracker",
             ):
                 candidates.append(mon_out / rel)
-        for status_name in ("eth-status", "ib-status", "ufm-status", "nvsw-status", "nvl-status"):
+        for status_name in ("eth-status", "spx-status", "ib-status", "ufm-status", "nvsw-status", "nvl-status", "bcm-status", "minerva-status"):
             link_cand = self.data_path(status_name)
             if os.path.lexists(link_cand):
                 try:
@@ -5928,13 +6102,14 @@ class CollectorRun:
                 self.ufm_candidates = list(self.ufm_hosts)
 
         key_prepare_failed = False
+        switch_label = "SPX" if self.area == "spx" else "ETH"
         if self.eth_hosts:
-            ok, self.eth_hosts = self.deploy_ssh_keys(self.eth_hosts, "ETH", ETH_SSH_USER, ETH_REMOTE_DIR)
+            ok, self.eth_hosts = self.deploy_ssh_keys(self.eth_hosts, switch_label, ETH_SSH_USER, ETH_REMOTE_DIR)
             if not ok:
                 key_prepare_failed = True
             self.spx_hosts = self.retain_prepared_hosts(self.spx_hosts, self.eth_hosts)
         elif self.spx_hosts and self.category == "link":
-            ok, self.spx_hosts = self.deploy_ssh_keys(self.spx_hosts, "ETH", ETH_SSH_USER, ETH_REMOTE_DIR)
+            ok, self.spx_hosts = self.deploy_ssh_keys(self.spx_hosts, switch_label, ETH_SSH_USER, ETH_REMOTE_DIR)
             if not ok:
                 key_prepare_failed = True
         if self.ib_hosts:
@@ -5978,7 +6153,7 @@ class CollectorRun:
             collection_failed = True
         if self.category in {"all", "link"} and self.spx_hosts and not self.collect_spx_link():
             collection_failed = True
-        if self.area == "ethernet" and self.category in {"all", "device"} and not self.eth_archive and self.planned_devices:
+        if self.area in {"ethernet", "spx"} and self.category in {"all", "device"} and not self.eth_archive and self.planned_devices:
             fail_ts = f"{_now_utc().strftime('%Y%m%d-%H%M')}-{self.collection_env or 'prod'}-failed"
             try:
                 self.persist_eth_plan_snapshot(fail_ts, "")
@@ -6005,6 +6180,9 @@ class CollectorRun:
         if self.category in {"all", "link"} and self.nv_hosts and not self.collect_nv_link():
             collection_failed = True
 
+        if self.server_hosts and not self.collect_servers():
+            collection_failed = True
+
         # Immediately freeze SSH device counts `(planned, succeeded, failed_count, failed_devices)` BEFORE any post-processing!
         frozen_payload, frozen_result_rc = self.freeze_device_collection_counts()
         self.progress("parse")
@@ -6020,10 +6198,15 @@ class CollectorRun:
         eth_publish_allowed = True
 
         # Domain 10: Switch status (runs BEFORE MONITOR-HTML so fresh statuses appear on first pass)
+        if self.server_hosts:
+            if not self.switch_status(self.server_kind, self.server_archive, self.server_hosts):
+                self.postprocess_status = "failed"
+                self.postprocess_errors.append(f"{self.server_kind} device status generation failed")
+            self.sync_bcm_without_switches()
         if env_scope == "prod":
             if self.category in {"all", "device"}:
                 if not self.eth_archive:
-                    self.switch_status("eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
+                    self.switch_status("spx" if self.area == "spx" else "eth", self.eth_archive, self.eth_durable_planned_file or self.planned_devices)
                 self.switch_status("ib", self.ib_info_archive, self.planned_devices)
                 self.switch_status("nvl", self.nv_info_archive, self.planned_devices)
             if self.ufm_candidates:
@@ -6031,6 +6214,7 @@ class CollectorRun:
                     self.switch_status("ufm", self.ufm_info_archive, self.ufm_candidates)
 
         if self.eth_archive:
+            network_label = "SPX" if self.area == "spx" else "ETH"
             self.progress("validate")
             eth_reports = self.data_path("99-output-p2p")
             if not eth_reports.is_dir():
@@ -6044,35 +6228,38 @@ class CollectorRun:
                 post_rc = self.with_report_writer(
                     eth_reports,
                     lambda: self.run_root_step(
-                        "ETH-CLOSED-LOOP",
+                        f"{network_label}-CLOSED-LOOP",
                         post_collect,
                         "--archive",
                         self.eth_archive,
                         post_env_flag,
                         env_scope,
                         "--no-p2p-convert",
+                        *(["--network", "spx"] if self.area == "spx" else []),
                     ),
                 )
                 if post_rc == 1:
-                    self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
+                    self.log(f"[{network_label}-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
                     self.postprocess_status = "failed"
-                    self.postprocess_errors.append("ETH validation report or monitor.html refresh failed")
+                    self.postprocess_errors.append(f"{network_label} validation report or monitor.html refresh failed")
             elif not post_collect.is_file():
-                self.log(f"[ETH-CLOSED-LOOP] ERROR: missing post-collection script: {post_collect}")
+                self.log(f"[{network_label}-CLOSED-LOOP] ERROR: missing post-collection script: {post_collect}")
                 self.postprocess_status = "failed"
-                self.postprocess_errors.append("ETH validation report or monitor.html refresh failed")
+                self.postprocess_errors.append(f"{network_label} validation report or monitor.html refresh failed")
             else:
-                if env_scope == "prod" and self.eth_archive_full_complete:
+                if self.area == "ethernet" and env_scope == "prod" and self.eth_archive_full_complete:
                     eth_publish_allowed = self._check_publish_every_cycles("eth", self.eth_archive)
                 post_args = [_python_bin(), str(post_collect), "--archive", self.eth_archive, post_env_flag, env_scope]
+                if self.area == "spx":
+                    post_args.extend(["--network", "spx"])
                 activity_context = bool(self.context_data is not None and "activity" in self.context_data)
                 if activity_context:
                     post_args.extend(["--worker-context-fd", "0"])
 
                 if (
-                    self.area == "ethernet"
+                    self.area in {"ethernet", "spx"}
                     and not activity_context
-                    and (self.data_path("eth-status")).is_dir()
+                    and (self.data_path("spx-status" if self.area == "spx" else "eth-status")).is_dir()
                     and eth_publish_allowed
                 ):
                     self.eth_post_dispatched_async = True
@@ -6110,11 +6297,11 @@ class CollectorRun:
 
                     post_rc = self.with_report_writer(eth_reports, _run_sync_eth)
                 if post_rc != 0:
-                    self.log("[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
+                    self.log(f"[{network_label}-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed")
                     self.postprocess_status = "failed"
-                    self.postprocess_errors.append("ETH validation report or monitor.html refresh failed")
+                    self.postprocess_errors.append(f"{network_label} validation report or monitor.html refresh failed")
 
-        elif self.info_archive or self.link_archive or self.ufm_collected:
+        elif self.info_archive or self.link_archive or self.ufm_collected or self.server_hosts:
             if self.ufm_ibdiag_archive:
                 self.ufm_ib_analysis = "failed"
                 if not post_collect.is_file():
@@ -6205,9 +6392,9 @@ class CollectorRun:
         is_subset_run = bool(
             self.device_selector.strip()
             or self.bringup_filtered_subset
-            or self.type_filter in {"server_ufm", "eth", "eth_spx", "spx"}
+            or self.type_filter in {"server_ufm", "server_bcm", "server_minerva", "eth", "eth_spx", "spx"}
         )
-        if env_scope == "prod" and not is_subset_run:
+        if self.area != "spx" and env_scope == "prod" and not is_subset_run:
             if (
                 self.eth_archive
                 and self.eth_archive_full_complete
@@ -6232,13 +6419,14 @@ class CollectorRun:
 
         # Domain 8: Retention cleanup & log rotation
         self.cleanup_data_dirs(
-            self.data_path("eth-info"),
-            self.data_path("spx-link"),
+            self.data_path("spx-info" if self.area == "spx" else "eth-info"),
+            self.data_path("spx-link" if self.area == "spx" else "eth_spx-link"),
             self.data_path("ib-info"),
             self.data_path("ib-link"),
             self.data_path("nvsw-info"),
             self.data_path("nvsw-link"),
             self.data_path("ufm-info"),
+            self.data_path("bcm-info"), self.data_path("minerva-info"),
             self.data_path("ufm-ibdiagnet"),
         )
         self.rotate_log(self.base / "cronjob.log")

@@ -62,6 +62,7 @@ PROJECT_FILES_LINK_DIRS: tuple[str, ...] = (
     "infra",
     "monitor/issue-tracker",
     "ethernet/monitor",
+    "spectrumX/monitor",
     "infiniband/monitor",
     "nvlink/monitor",
     "infiniband/bringup",
@@ -95,6 +96,8 @@ _YAML_FILE_SITE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _BCM_PATH = "common.mgmt.bcm"
 DEFAULT_BCM_CERT = "bcm-admin.pem"
 DEFAULT_BCM_KEY = "bcm-admin.key"
+DEFAULT_MINERVA_CERT = "minerva.pem"
+DEFAULT_MINERVA_KEY = "minerva.key"
 _BCM_CERT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:pem|crt|cer)$")
 _BCM_KEY_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:key|pem)$")
 HOST_INTERFACES_FILENAME = "04-host-interfaces.csv"
@@ -112,9 +115,10 @@ ETH_VALIDATION_PROVENANCE_SCHEMA = "eth-validation-provenance-v2"
 # bootstrap credential. The ordered tuple is operator-facing; the schema set
 # is intentionally separate so tests fail closed if a new switch family is
 # added without a credential path.
-SWITCH_SCHEMA_FAMILIES = frozenset({"eth", "ib", "nvl"})
-SWITCH_CREDENTIAL_FAMILY_ORDER = ("eth", "ib", "nvl")
+SWITCH_SCHEMA_FAMILIES = frozenset({"eth", "ib", "nvl", "spx"})
+SWITCH_CREDENTIAL_FAMILY_ORDER = ("eth", "ib", "nvl", "spx")
 SWITCH_CREDENTIAL_PATHS = MappingProxyType({
+    "spx": ("system", "aaa", "user", "cumulus", "hashed-password"),
     "eth": ("system", "aaa", "user", "cumulus", "hashed-password"),
     "ib": ("system", "aaa", "user", "admin", "password"),
     "nvl": ("system", "aaa", "user", "admin", "password"),
@@ -719,11 +723,15 @@ def validate_local_service_endpoint(
     return endpoint
 
 
-def collection_cycle_source_slots(scope: object) -> tuple[str, ...]:
+def collection_cycle_source_slots(scope: object, *, include_spx: bool = False) -> tuple[str, ...]:
     """Return the immutable ordered child slots for one exact scope."""
     if not isinstance(scope, str) or scope not in COLLECTION_CYCLE_SOURCE_SLOTS:
         raise ValueError("collection cycle scope must be air, prod, or all")
-    return COLLECTION_CYCLE_SOURCE_SLOTS[scope]
+    slots = COLLECTION_CYCLE_SOURCE_SLOTS[scope]
+    if include_spx and scope != "air":
+        pos = slots.index("ethernet/prod") + 1
+        return (*slots[:pos], "spx/prod", *slots[pos:])
+    return slots
 
 
 def canonical_collection_cycle_json(value: object) -> bytes:
@@ -985,7 +993,7 @@ def validate_collection_cycle_result(
 ) -> dict[str, object]:
     """Validate one exact schema-v2 child result against worker authority."""
     identity = validate_collection_cycle_identity(expected_identity)
-    if expected_slot not in collection_cycle_source_slots(identity["scope"]):
+    if expected_slot not in collection_cycle_source_slots(identity["scope"], include_spx=True):
         raise ValueError("expected collection source slot is outside scope")
     if not isinstance(payload, dict) or set(payload) != _COLLECTION_CYCLE_RESULT_KEYS:
         raise ValueError("collection cycle result has invalid keys")
@@ -1056,10 +1064,11 @@ def summarize_collection_cycle_results(
     results: object,
     *,
     html_annotation: object,
+    include_spx: bool = False,
 ) -> dict[str, object]:
     """Validate and canonically order raw child results, then qualify them."""
     validated_identity = validate_collection_cycle_identity(identity)
-    slots = collection_cycle_source_slots(validated_identity["scope"])
+    slots = collection_cycle_source_slots(validated_identity["scope"], include_spx=include_spx)
     if not isinstance(results, (list, tuple)) or len(results) != len(slots):
         raise ValueError("collection cycle result set does not match scope")
 
@@ -1307,7 +1316,8 @@ ANALYZER_OUTPUT_SPECS = (
 # feed SETUP_COLLECTION_LINKS (the worker's evidence walk) and Docker activation; the G14-2 *-status
 # directories are therefore a separate table section, never extra outputs here.
 NETWORK_MONITOR_SPECS = (
-    ("ethernet", "eth.csv", "eth-info", "spx-link"),
+    ("ethernet", "eth.csv", "eth-info", "eth_spx-link", "bcm-info"),
+    ("spectrumX", "spx.csv", "spx-info", "spx-link", "minerva-info"),
     # ufm-info / ufm-ibdiagnet: the UFM lane of the same cron.sh (infiniband/monitor/UFM-MONITOR.md).
     ("infiniband", "ib.csv", "ib-info", "ib-link", "ufm-info", "ufm-ibdiagnet"),
     ("nvlink", "nvsw.csv", "nvsw-info", "nvsw-link"),
@@ -1433,6 +1443,17 @@ SETUP_LINK_SPECS = (
                   note="G14-1 alias table; may not exist (R-018, I-033)"),
     SetupLinkSpec("nvlink/monitor/04-device-aliases.csv", "04-device-aliases.csv", "file", "optional",
                   note="G14-1 alias table; may not exist (R-018, I-033)"),
+    SetupLinkSpec("ethernet/monitor/bcm.csv", "bcm.csv", "file", "required", view="network-inventory", published=True),
+    SetupLinkSpec("spectrumX/monitor/minerva.csv", "minerva.csv", "file", "required", view="network-inventory", published=True),
+    SetupLinkSpec("spectrumX/02-devices_config.csv", "02-devices_config.csv", "file", "required"),
+    SetupLinkSpec("spectrumX/p2p.xlsx", "p2p.xlsx", "file", "required", view="p2p-input"),
+    SetupLinkSpec("spectrumX/01-global.yaml", "01-global.yaml", "file", "required"),
+    SetupLinkSpec("spectrumX/monitor/01-global.yaml", "01-global.yaml", "file", "required"),
+    SetupLinkSpec("spectrumX/monitor/99-output-p2p", "99-output-p2p", "dir", "prepared"),
+    SetupLinkSpec("spectrumX/monitor/04-device-aliases.csv", "04-device-aliases.csv", "file", "optional"),
+    SetupLinkSpec("ethernet/monitor/bcm-status", "99-output-monitor/ethernet/bcm-status", "dir", "prepared"),
+    SetupLinkSpec("spectrumX/monitor/spx-status", "99-output-monitor/spectrumX/spx-status", "dir", "prepared"),
+    SetupLinkSpec("spectrumX/monitor/minerva-status", "99-output-monitor/spectrumX/minerva-status", "dir", "prepared"),
     SetupLinkSpec("ethernet/monitor/eth-status", "99-output-monitor/ethernet/eth-status", "dir", "prepared",
                   note="G14-2 status directory"),
     SetupLinkSpec("infiniband/monitor/ib-status", "99-output-monitor/infiniband/ib-status", "dir", "prepared",
@@ -1457,7 +1478,7 @@ SHARED_LINK_SPECS = (
 )
 # The four real public-key directories; each holds one link per project key (R-016 §3.2, owner 2026-11-04).
 PUBLICKEY_DIRECTORIES = (
-    "ztp/config/publickey", "ethernet/publickey", "infiniband/publickey", "nvlink/publickey",
+    "ztp/config/publickey", "ethernet/publickey", "spectrumX/publickey", "infiniband/publickey", "nvlink/publickey",
 )
 # Git-tracked bridges beside bringup tools: not setup output (R-016 §3.1), yet packaging and sync keep
 # excluding them as the removed STATIC_SETUP_MANAGED_LINKS did.
@@ -1469,6 +1490,7 @@ TRACKED_SETUP_BRIDGES = (
 # settled by http dev 2026-11-08).  unsetup removes the leftover link; tar and sync never carry it.
 RETIRED_SETUP_LINKS = (
     "monitor/99-output-ufm",
+    "ethernet/monitor/spx-link",
     "tools/lldp-analyze-tool/99-output-p2p",
     "tools/lldp-analyze-tool/99-output-monitor",
     "tools/ibdiagnet-analyze-tool/99-output-p2p",
@@ -1725,12 +1747,12 @@ DEVICE_SOURCE_METADATA_COLUMNS = (
     "source_yaml_b64", "source_yaml_sha256", "source_fields_sha256",
 )
 DEVICE_CONFIG_METHOD_TYPES = {
-    "ztp": frozenset({"eth", "eth_spx", "spx", "ib", "nvl", "air"}),
+    "ztp": frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "ib", "nvl", "air"}),
     "initial-setup": frozenset({"ib"}),
     "deploy_infra": frozenset({"server", "server_mgmt"}),
 }
 DEVICE_DEFAULT_CONFIG_METHODS = {
-    "eth": "ztp", "eth_spx": "ztp", "spx": "ztp", "air": "ztp",
+    "eth": "ztp", "eth_spx": "ztp", "spx": "ztp", "spx_leaf": "ztp", "spx_spine": "ztp", "air": "ztp",
     "ib": "ztp", "nvl": "ztp", "server": "deploy_infra",
     "server_mgmt": "deploy_infra",
 }
@@ -2063,7 +2085,7 @@ def normalize_yaml_file_block(family: str, raw_block: object) -> dict[str, objec
         raise ValueError(f"{field_prefix} must be a mapping")
 
     allowed_sources = {"built-in", "fabricstudio", "external"} if fam in {"eth", "spx"} else {"built-in", "external"}
-    source = raw_block.get("source")
+    source = raw_block.get("source", "built-in" if fam == "spx" else None)
     if not isinstance(source, str) or source not in allowed_sources:
         raise ValueError(
             f"{field_prefix}.source must be one of {sorted(allowed_sources)} (got {source!r})"
@@ -2199,9 +2221,51 @@ def normalize_switch_yaml_file_policy(
     return by_family
 
 
+def validate_spx_inventory(document, path):
+    """Use the same SPX selection in setup and load, including commented inventories."""
+    if __package__:
+        from . import device_identity
+    else:
+        import device_identity
+    records = (cells for kind, _, _, cells in _iter_csv_records_skipping_comments(
+        Path(path).read_text(encoding="utf-8-sig")) if kind == "record")
+    header = [col.strip().casefold() for col in next(records, [])]
+    rows = []
+    for cells in records:
+        row = dict(zip(header, cells))
+        role = row.get("type", "").strip().casefold()
+        if role in device_identity.SPX_TYPES:
+            rows.append((row.get("hostname"), row.get("template", "").strip(), role))
+    validate_spx_templates(document, rows)
+
+
+def validate_spx_templates(document, rows):
+    """SPX is an independent configuration family, including in monitor-only projects."""
+    rows = list(rows)
+    if not rows:
+        return
+    section = next((item["spx"] for item in document.get("switches", ())
+                    if isinstance(item, dict) and "spx" in item), None)
+    version = section.get("version") if isinstance(section, dict) else None
+    if not re.fullmatch(r"[0-9]+([.-])[0-9]+\1[0-9]+", str(version or "").strip()):
+        raise ValueError(f"{rows[0][0]}: 必须独立指定有效的 switches.spx.version")
+    source = normalize_switch_yaml_file_policy(document, family="spx")["source"]
+    for hostname, template, *role in rows:
+        if (source == "built-in" or (source == "fabricstudio" and role and role[0] != "spx")) and template != "mini":
+            raise ValueError(f"{hostname}: switches.spx.yaml-file.source={source} 要求 template=mini")
+
+
 def normalize_bcm_policy(global_document: object) -> dict[str, object]:
     """Validate and normalize `common.mgmt.bcm` (`REQ26`)."""
-    path = _BCM_PATH
+    return _normalize_server_policy(global_document, "bcm", DEFAULT_BCM_CERT, DEFAULT_BCM_KEY)
+
+
+def normalize_minerva_policy(global_document: object) -> dict[str, object]:
+    return _normalize_server_policy(global_document, "minerva", DEFAULT_MINERVA_CERT, DEFAULT_MINERVA_KEY)
+
+
+def _normalize_server_policy(global_document, service, default_cert, default_key):
+    path = "common.mgmt." + service
     if not isinstance(global_document, dict):
         raise ValueError(f"{path}: global document must be a mapping")
     try:
@@ -2215,7 +2279,7 @@ def normalize_bcm_policy(global_document: object) -> dict[str, object]:
     mgmt = common.get("mgmt") if isinstance(common, dict) else None
     if mgmt is not None and not isinstance(mgmt, dict):
         raise ValueError(f"{path}: common.mgmt must be a mapping")
-    if not isinstance(mgmt, dict) or "bcm" not in mgmt:
+    if not isinstance(mgmt, dict) or service not in mgmt:
         return {
             "status": "disabled",
             "presence": "absent",
@@ -2227,7 +2291,7 @@ def normalize_bcm_policy(global_document: object) -> dict[str, object]:
 
     if schema_version != CURRENT_GLOBAL_SCHEMA_VERSION:
         raise ValueError(f"{path}: schema v1 documents forbid this block")
-    block = mgmt["bcm"]
+    block = mgmt[service]
     if not isinstance(block, dict):
         raise ValueError(f"{path}: block must be a mapping")
 
@@ -2268,8 +2332,8 @@ def normalize_bcm_policy(global_document: object) -> dict[str, object]:
         raise ValueError(f"{path}.endpoint is required when status is enabled")
 
     if status == "enabled":
-        cert = block.get("cert", DEFAULT_BCM_CERT)
-        key = block.get("key", DEFAULT_BCM_KEY)
+        cert = block.get("cert", default_cert)
+        key = block.get("key", default_key)
     else:
         cert = block.get("cert")
         key = block.get("key")
@@ -2845,7 +2909,7 @@ def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[
         if isinstance(mgmt, dict):
             stripped_mgmt = False
             mgmt_ops: dict[str, object] = {}
-            for mgmt_key in ("issue-tracker", "bcm", "execution-trace"):
+            for mgmt_key in ("issue-tracker", "bcm", "minerva", "execution-trace"):
                 if mgmt_key in mgmt:
                     mgmt_ops[mgmt_key] = mgmt.pop(mgmt_key)
                     stripped_mgmt = True
@@ -3032,8 +3096,29 @@ def _optional_input_state_and_sha256(
         os.close(fd)
 
 
+def validation_switch_networks(project_dir: Path | None) -> dict[str, str]:
+    """Return only the authoritative inventory membership used for cable ownership."""
+    if project_dir is None:
+        return {}
+    path = Path(project_dir) / "02-devices_config.csv"
+    if not path.is_file():
+        return {}
+    families = {"eth": "eth", "eth_spx": "eth", "spx": "spx",
+                "spx_leaf": "spx", "spx_spine": "spx"}
+    result = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            name = (row.get("hostname") or "").strip().casefold()
+            kind = (row.get("type") or "").strip().casefold()
+            if name and not name.startswith("#") and kind in families:
+                result[name] = families[kind]
+    return result
+
+
 def compute_eth_validation_provenance(
     *,
+    network: str = "eth",
+    switch_networks: Mapping[str, str] | None = None,
     archive: Path | str | None = None,
     archive_sha256: str | None = None,
     dot: Path | str | None = None,
@@ -3092,8 +3177,14 @@ def compute_eth_validation_provenance(
     )
     loc_state, loc_sha = _optional_input_state_and_sha256(location, location_sha256, field="location")
 
+    if network not in {"eth", "spx"}:
+        raise ValueError("expected network eth or spx")
+    if switch_networks is None:
+        switch_networks = validation_switch_networks(proj_path)
     rules_payload = {
-        "validation_rules_version": "v3.1.26-host-port",
+        "network": network,
+        "switch_networks": dict(sorted(switch_networks.items())),
+        "validation_rules_version": "v3.1.28-six-categories",
         "inventory": {"state": inv_state, "sha256": inv_sha},
         "port_mapping": {"state": pm_state, "sha256": pm_sha},
         "splitter": {"state": sp_state, "sha256": sp_sha},
@@ -3123,6 +3214,7 @@ def compute_eth_validation_provenance(
 
     report_properties = {
         "lldp_prov_schema": ETH_VALIDATION_PROVENANCE_SCHEMA,
+        "lldp_prov_network": network,
         "lldp_prov_archive_sha256": arch_sha,
         "lldp_prov_dot_sha256": dot_sha,
         "lldp_prov_p2p_sha256": p2p_sha,
@@ -4592,8 +4684,8 @@ def recheck_selected_dhcp_release(
 
 
 _SWITCH_SCOPE_COVERED_TYPES: Mapping[str, frozenset[str]] = MappingProxyType({
-    "all": frozenset({"eth", "eth_spx", "spx", "air", "ib", "nvl"}),
-    "eth": frozenset({"eth", "eth_spx", "spx", "air"}),
+    "all": frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}),
+    "eth": frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}),
     "ib": frozenset({"ib"}),
     "nvl": frozenset({"nvl"}),
 })
@@ -5713,7 +5805,7 @@ def release_inventory_for_csv(csv_path: Path) -> SelectedReleaseInventory | None
         if slot in {selected.source_path, selected.effective_path}:
             return True
         project = selected.source_path.parent
-        if slot.parent != project or slot.name not in {"eth.csv", "ib.csv", "nvsw.csv"}:
+        if slot.parent != project or slot.name not in {"eth.csv", "ib.csv", "nvsw.csv", "bcm.csv", "spx.csv", "minerva.csv"}:
             return False
         if __package__:
             from . import inventory_subset

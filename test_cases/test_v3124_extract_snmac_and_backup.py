@@ -15,7 +15,7 @@ Covers:
 2. `#28, #32, #34` `ztp/backup/yaml-collect.py`:
    - `64 MiB` `startup.yaml` limit (`> 100 KiB` succeeding end-to-end while small commands stay capped at `64 KiB`).
    - Passwordless `sudo -n` tried first before `sudo -S -p '' -- cat` fallback.
-   - `--passwords-json-fd FD` per-platform (`eth`/`ib`/`nvl`) passwords + early Web failure `[HTTP_ZTP_TASK_RESULT]` marker.
+   - `--passwords-json-fd FD` per-platform (`eth`/`spx`/`ib`/`nvl`) passwords + early Web failure `[HTTP_ZTP_TASK_RESULT]` marker.
    - `HTTP_BACKUP_MAX_WORKERS` (`64` default, clamped `1..128`), fast `socket.getaddrinfo` skip on
      unreachable/already-tried hostname fallback, single-SSH batched post-auth metadata read,
      and `root` (`euid=0`) compatibility + `fchown` on operator-owned `99-output-backup`.
@@ -924,7 +924,12 @@ class YamlCollectV3124Tests(unittest.TestCase):
         os.write(wfd2, json.dumps({"eth": "EthOnlyPw", "ib": "IbOnlyPw", "nvl": "NvlOnlyPw"}).encode("utf-8"))
         os.close(wfd2)
         parsed_pw = self.backup._read_passwords_json_fd(rfd2)
-        self.assertEqual({"eth": "EthOnlyPw", "ib": "IbOnlyPw", "nvl": "NvlOnlyPw"}, parsed_pw)
+        self.assertEqual({"eth": "EthOnlyPw", "spx": "", "ib": "IbOnlyPw", "nvl": "NvlOnlyPw"}, parsed_pw)
+        rfd3, wfd3 = os.pipe()
+        os.write(wfd3, json.dumps({"eth": "EthOnlyPw", "spx": "SpxOnlyPw"}).encode("utf-8"))
+        os.close(wfd3)
+        self.assertEqual({"eth": "EthOnlyPw", "spx": "SpxOnlyPw", "ib": "", "nvl": ""},
+                         self.backup._read_passwords_json_fd(rfd3))
         self.assertEqual(
             ("EthOnlyPw", "IbOnlyPw", "NvlOnlyPw"),
             self.backup._resolve_backup_passwords(1, 1, 1, None, platform_passwords=parsed_pw),

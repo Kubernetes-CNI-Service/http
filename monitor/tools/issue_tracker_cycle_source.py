@@ -137,7 +137,8 @@ def _read_completed_cycle_evidence(store):
             output.append(CycleEvidence(
                 cycle_id=identity["cycle_id"], sequence=sequence,
                 project_key=identity["project_key"], scope=identity["scope"],
-                source_slots=collection_cycle_source_slots(identity["scope"]),
+                source_slots=(tuple(row["source_slot"] for row in result["outcomes"])
+                              if result is not None else collection_cycle_source_slots(identity["scope"])),
                 qualifying=qualifying,
                 summary_sha256=(
                     None if summary is None

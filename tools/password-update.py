@@ -50,6 +50,7 @@ MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
 SECTION_ORDER = SWITCH_CREDENTIAL_FAMILY_ORDER
 HASH_METHODS = {
+    "spx": ("sha-512", "$6$", "SHA-512 crypt"),
     "eth": ("sha-512", "$6$", "SHA-512 crypt"),
     "ib": ("yescrypt", "$y$", "yescrypt"),
     "nvl": ("yescrypt", "$y$", "yescrypt"),
@@ -267,7 +268,7 @@ def locate_password_targets(
     targets: list[ScalarTarget] = []
     for section in selected:
         section_node = available[section]
-        if section == "eth":
+        if section in {"eth", "spx"}:
             targets.append(_credential_target(section, section_node))
         else:
             targets.append(_nvos_target(section, section_node))
@@ -1170,7 +1171,7 @@ def _passwords_for_sections(
         if len(sections) < 2:
             raise PasswordUpdateError("--same-password 只能用于同时选择多个系统")
         account_names = []
-        if "eth" in sections:
+        if {"eth", "spx"} & set(sections):
             account_names.append("cumulus")
         if {"ib", "nvl"} & set(sections):
             account_names.append("admin")
@@ -1180,11 +1181,12 @@ def _passwords_for_sections(
         return {section: password for section in sections}
 
     labels = {
+        "spx": "Cumulus (spx / SHA-512 crypt)",
         "eth": "Cumulus (eth / SHA-512 crypt)",
         "ib": "NVOS IB (ib / yescrypt)",
         "nvl": "NVOS NVLink (nvl / yescrypt)",
     }
-    accounts = {"eth": ("cumulus",), "ib": ("admin",), "nvl": ("admin",)}
+    accounts = {"spx": ("cumulus",), "eth": ("cumulus",), "ib": ("admin",), "nvl": ("admin",)}
     result: dict[str, str] = {}
     for section in sections:
         result[section] = _prompt_password(
@@ -1231,6 +1233,15 @@ def rotate_project_passwords(
         preflight_text = preflight.data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise PasswordUpdateError("01-global.yaml 必须是 UTF-8") from exc
+    if platform == "all":
+        try:
+            doc = yaml.safe_load(preflight_text)
+        except yaml.YAMLError as exc:
+            raise PasswordUpdateError(f"01-global.yaml YAML 语法错误: {exc}") from exc
+        if isinstance(doc, dict) and isinstance(doc.get("switches"), list) and any(
+                isinstance(item, dict) and isinstance(item.get("spx"), dict) and
+                "system" in item["spx"] for item in doc["switches"]):
+            sections = SECTION_ORDER
     locate_password_targets(preflight_text, sections=sections)
     validate_hash_backend(sections)
     password_reader = reader if reader is not None else getpass.getpass
@@ -1289,7 +1300,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("all", "cumulus", "eth", "spx", "ib", "nvl", "nvos"),
         default="all",
         help=(
-            "指定密码哈希更新平台范围。可选值：all（Cumulus+IB+NVLink 全部）、cumulus/eth/spx（Cumulus Linux 共享 eth AAA）、"
+            "指定密码哈希更新平台范围。可选值：all（Cumulus+IB+NVLink 全部）、cumulus/eth（Ethernet）、spx（独立 SPX）、"
             "ib（NVOS IB）、nvl（NVOS NVLink）、nvos（同时选择 IB 与 NVLink）。默认值：all。"
             "约束：单平台选择不可配合 --same-password。"
         ),
@@ -1315,10 +1326,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _sections_from_platform(platform: str) -> tuple[str, ...]:
     selections = {
-        "all": SECTION_ORDER,
+        "all": ("eth", "ib", "nvl"),
         "cumulus": ("eth",),
         "eth": ("eth",),
-        "spx": ("eth",),
+        "spx": ("spx",),
         "ib": ("ib",),
         "nvl": ("nvl",),
         "nvos": ("ib", "nvl"),

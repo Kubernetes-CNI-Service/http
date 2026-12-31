@@ -479,26 +479,26 @@ class Bf3FirmwareLldpAndNonBcmFallbackTests(unittest.TestCase):
         self.assertEqual("CONFIRMED_HOST_MAC", loose_matching["swp5"]["status"])
         self.assertEqual("su01-070", loose_matching["swp5"]["actual_peer_host"])
         self.assertEqual("WRONG_HOST_MAC", miswired["swp6"]["status"])
-        self.assertEqual("SW_LLDP_PRESENT", miswired["swp7"]["status"])
-        self.assertIn("host confirmed via BMC MAC, port unverified", miswired["swp7"]["detail"])
+        pending = {r["interface_a"]: r for r in payload["unconfirmed_links"]}
+        self.assertEqual("SW_LLDP_PRESENT", pending["swp7"]["status"])
+        self.assertIn("host confirmed via BMC MAC, port unverified", pending["swp7"]["detail"])
 
         # Rule 1e: Ambiguous BMC MAC across multiple hosts -> SW_LLDP_PRESENT
-        self.assertEqual("SW_LLDP_PRESENT", miswired["swp8"]["status"])
-        self.assertIn("ambiguous BMC MAC across multiple hosts", miswired["swp8"]["detail"])
+        self.assertEqual("SW_LLDP_PRESENT", pending["swp8"]["status"])
+        self.assertIn("ambiguous BMC MAC across multiple hosts", pending["swp8"]["detail"])
 
         # Its own unique PF MAC is sufficient even when the BMC MAC was filtered.
         self.assertEqual("dup-host-a", loose_matching["swp13"]["actual_peer_host"])
         self.assertEqual("enP22s22f0np0", loose_matching["swp13"]["actual_peer_port"])
 
         # A hostname and MAC Port ID alone cannot prove a named interface.
-        pending = {r["interface_a"]: r for r in payload["undefined_links"]}
         for port in ("swp9", "swp10"):
             self.assertNotIn(port, matching)
             self.assertNotIn(port, loose_matching)
             self.assertIn("lacks a verified LLDP interface", pending[port]["detail"])
 
         # Rule 2 negative guards
-        self.assertEqual("SW_LLDP_PRESENT", miswired["swp11"]["status"])
+        self.assertEqual("SW_LLDP_PRESENT", pending["swp11"]["status"])
         self.assertEqual("WRONG_HOST_MAC", miswired["swp12"]["status"])
 
         # Direct unit check on expected_peer_matches for BF3 pf_mac+16 & Rule 2
@@ -1423,8 +1423,9 @@ class IntraRackLoadFreeWildcardAndBf3OobTests(unittest.TestCase):
         self.assertEqual("su05-999", w_by_ap[("oob-leaf014", "swp47")]["actual_peer_host"])
         self.assertEqual("CONFIRMED_SW_SIDE", m_by_ap[("oob-leaf015", "swp28")]["status"])
         self.assertEqual("CONFIRMED_HOST_MAC", lm_by_ap[("hs-leaf01", "swp1")]["status"])
-        self.assertEqual("SW_LLDP_PRESENT", w_by_ap[("hs-leaf01", "swp2")]["status"])
-        self.assertEqual("SW_LLDP_PRESENT", w_by_ap[("hs-leaf01", "swp6")]["status"])
+        pending = {(r["device_a"], r["interface_a"]): r for r in payload1["unconfirmed_links"]}
+        self.assertEqual("SW_LLDP_PRESENT", pending[("hs-leaf01", "swp2")]["status"])
+        self.assertEqual("SW_LLDP_PRESENT", pending[("hs-leaf01", "swp6")]["status"])
 
         run2 = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
         self.assertIn("[SKIPPED]", run2.stdout)

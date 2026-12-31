@@ -232,7 +232,7 @@ def _setup_full_9domain_workspace(base: Path, *, project_name: str = "site-v3125
 
     for d in (
         out_mon / "ethernet/eth-info",
-        out_mon / "ethernet/spx-link",
+        out_mon / "ethernet/eth_spx-link",
         out_mon / "infiniband/ib-info",
         out_mon / "infiniband/ib-link",
         out_mon / "infiniband/ufm-info",
@@ -322,7 +322,7 @@ def _setup_full_9domain_workspace(base: Path, *, project_name: str = "site-v3125
     _write_tar_gz(out_mon / "infiniband/ib-info/20261225-0100.tar.gz", {"ib-spine01.info": info_body.replace("ETH", "IB")})
     _write_tar_gz(out_mon / "nvlink/nvsw-info/20261225-0100.tar.gz", {"nvl-r01rack01-sw01.info": info_body.replace("ETH", "NVLINK")})
 
-    (out_mon / "ethernet/spx-link/20261225-0100.csv").write_text(
+    (out_mon / "ethernet/eth_spx-link/20261225-0100.csv").write_text(
         "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
         "spx-leaf01,swp1s0,1E-254,0,0,2026-12-25,01:00:00.935,0,0,0,up,gpu-node01,eth0\n",
         encoding="utf-8",
@@ -397,7 +397,7 @@ class GenerateMonitorHtmlBundleAndUnifiedColumnsTests(unittest.TestCase):
     def test_full_9_domain_summary_mdb1_bins_generation_parity_and_r25_32_33_35(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wt25-1d-9dom-", dir=_temp_root_dir()) as td:
             _http_root, mon_dir, proj_dir = _setup_full_9domain_workspace(Path(td))
-            spx_csv_path = proj_dir / "99-output-monitor/ethernet/spx-link/20261225-0100.csv"
+            spx_csv_path = proj_dir / "99-output-monitor/ethernet/eth_spx-link/20261225-0100.csv"
             spx_csv_before = spx_csv_path.read_bytes()
 
             staged_page = _load_script_module("wt25_1d_run_page", mon_dir / "generate-monitor-html.py")
@@ -816,7 +816,7 @@ class VerifiedSha256CacheInvalidationTests(unittest.TestCase):
             for dom in dbs.CANONICAL_DOMAINS:
                 self.assertEqual(sum1["domains"][dom]["content_sha256"], sum2["domains"][dom]["content_sha256"], dom)
             log_txt = (mon_dir / "generate-monitor.log").read_text(encoding="utf-8")
-            self.assertIn("cache_hits=ztp,bringup,switch_status,spx,ibl,nvl,eth_val,ib_val,topology", log_txt)
+            self.assertIn("cache_hits=ztp,bringup,switch_status,spx,ibl,nvl,spx_link,eth_val,ib_val,spx_val,topology", log_txt)
 
             # 3) Overwrite IB Link CSV with SAME filename, SAME byte size, and SAME `st_mtime_ns` (`up` -> `dn`? Use `1E-254` -> `9E-012` same 6 bytes!):
             ib_csv = proj_dir / "99-output-monitor/infiniband/ib-link/20261225-0100.csv"
@@ -1143,7 +1143,7 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
                 encoding="utf-8",
             )
             # SPX Link CSV: `swp1s0` up (planned), `swp2s0` down (unplanned), `swp3s0` up (unplanned)
-            (out_mon / "ethernet/spx-link/20261225-0100.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261225-0100.csv").write_text(
                 "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
                 "spx-leaf01,swp1s0,1E-254,0,0,2026-12-25,01:00:00,0,0,0,up,gpu-node01,eth0\n"
                 "spx-leaf01,swp2s0,1E-254,0,0,2026-12-25,01:00:00,0,0,0,down,gpu-node01,eth1\n"
@@ -1317,13 +1317,13 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
                 {"mgmt-leaf001.info": ok_info, "oob-good01.info": ok_info},
             )
             _write_tar_gz(out_mon / "infiniband/ib-info/20261227-0900.tar.gz", {"ib-leaf01.info": ok_info.replace("ETH", "IB")})
-            (out_mon / "ethernet/spx-link/20261225-0100.csv").unlink()
+            (out_mon / "ethernet/eth_spx-link/20261225-0100.csv").unlink()
             (out_mon / "infiniband/ib-link/20261225-0100.csv").unlink()
             # Production `mgmt-leaf001` has a DOWN SPX link port. Device columns remain OK.
             # `ib-leaf01` has no link ports but a complete device sample.
             # `nvlsw-r01rack01-sw01` is MISSING -> Unverified (verdict=3, is_good=0);
             # `air-leaf01` & `oob-good01` are ordinary non-link Good switches -> Good (verdict=0, is_good=1)!
-            (out_mon / "ethernet/spx-link/20261227-0900.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261227-0900.csv").write_text(
                 "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions\n"
                 "mgmt-leaf001,swp1,down,1.5E-254,0,0\n",
                 encoding="utf-8",
@@ -1457,7 +1457,7 @@ class CodexR27R28WorkflowRegressionTests(unittest.TestCase):
             (out_mon / "ethernet/eth-info/20261225-0100-prod.tar.gz").unlink()
             (out_mon / "infiniband/ib-info/20261225-0100.tar.gz").unlink()
 
-            (out_mon / "ethernet/spx-link/20261225-0100.csv").write_text(
+            (out_mon / "ethernet/eth_spx-link/20261225-0100.csv").write_text(
                 "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface\n"
                 "spx-leaf01,swp1s0,1E-254,0,0,2026-12-28,02:00:00,0,0,0,up,gpu01,eth0\n"
                 "spx-leaf01,swp2s0,1E-254,0,0,2026-12-28,02:00:00,0,0,0,up,gpu02,eth0\n"

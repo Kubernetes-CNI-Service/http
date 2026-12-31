@@ -12,7 +12,7 @@ from typing import Optional, Union
 def unknown_inventory_comments(names, csv_types):
     """Offer a rule to the operator, never to the matcher. Only 01 grants a type."""
     sections = {"ib": "IB-SW", "nvl": "NVL-SW", "eth": "Eth-SW",
-                "eth_spx": "Eth-SW", "spx": "Eth-SW", "air": "Eth-SW", "server_ufm": "ufm"}
+                "eth_spx": "Eth-SW", "spx": "Eth-SW", "spx_leaf": "Eth-SW", "spx_spine": "Eth-SW", "air": "Eth-SW", "server_ufm": "ufm"}
     rows = []
     for host in sorted(set(names)):
         key = host.casefold().rstrip(".")

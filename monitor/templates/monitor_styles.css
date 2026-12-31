@@ -821,7 +821,8 @@ tr.grp-hidden { display: none; }
 .topo-loose-chip { background: #cffafe; color: #0e7490; }
 .topo-miswired { background: #fff3cd; color: #7a5500; }
 .topo-missing, .topo-down { background: #fdecea; color: #7f1d1d; }
-.topo-undefined { background: #e7f1ff; color: #174f8a; }
+.link-notice:not(:empty) { padding: 12px 16px; background: #f0f4f8; color: #465a6d; }
+.topo-unconfirmed, .topo-undefined { background: #e7f1ff; color: #174f8a; }
 .topo-plane-faulty { background: #fae8ff; color: #86198f; }
 .topo-download { text-decoration: none; display: inline-block; }
 .topo-toolbar {

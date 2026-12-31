@@ -17,6 +17,8 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+选择 `template=mini` 的交换机先按所属网络和版本生成管理配置。内置来源可以直接使用。第三方候选在副本中合入管理项并验证，保留原始业务输入。若第三方生成失败，查看 `99-output-ztp/mini/` 和日志，上次发布保持有效。管理配置本身不提供业务转发。 旧 NVOS 的空模板与 NA 仍可读取。
+
 - **解决的核心工程问题**：
   1. **基于软链目录后缀的 `--branch ib` 自动路由**：脚本通过 `SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))` 保留软链所在的逻辑路径 `.../ztp/config/nvos/template`；`_parse_branch()` 检测到后缀为 `/config/nvos/template` 时自动启用 **`branch = "ib"`**，同时切换专属 CLI 解析器与输出根目录 `99-output-ib_nvl/`。
   2. **零 Jinja2 依赖的结构化字典直构合成（IB + NVLink 双族隔离生成）**：不同于 Cumulus 复杂的 EVPN/BGP Jinja2 模板渲染，IB 与 NVLink 交换机的数据面拓扑分别由 UFM OpenSM 与 NMX-Controller 动态编排，因此 NVOS ZTP YAML 聚焦于确定性的管理平面（`eth0`/`eth1` 地址与网关、`lo` 默认控制面入向 IPv4/IPv6 ACL）与系统平面（主机名、AAA 口令哈希、SSH 公钥、NTP、DNS、时区、ZTP 状态），直接通过 Python 结构化字典构建并按 `ib`、`nvl` 分目录独立校验与原子落盘。

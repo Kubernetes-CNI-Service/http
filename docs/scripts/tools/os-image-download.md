@@ -14,6 +14,8 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+计算网三种类型 `spx_leaf`、`spx_spine` 和 `spx` 使用独立的 `switches[].spx.version`。Ethernet 的 `eth_spx` 使用 ETH 版本。缺少计算网版本时先完善配置再检查对应镜像。
+
 - **解决的核心工程问题**：
   1. **部署前零副作用缺包盘点（`--check`）**：不发起任何网络请求、不创建暂存目录、不修改任何文件，对照项目 `01-global.yaml` 与 `02-devices_config.csv` 实际启用的设备家族（`eth`、`spx`、`ib`、`nvl`、`ufm`），逐项核查 `<HTTP_ROOT>/image/` 或项目目录中是否已有合规镜像（校验非 `0` 字节占位、单硬链、交换机 `.bin` 具备 `#!/bin/sh` 头且 `>= 1 MiB`、UFM `.tar` 具备合法 tar 头），并提示站点清单是否已登记对应版本来源；
   2. **需要许可/登录制品的安全本地导入（`--import`）**：对于需人工登录官网或签署 EULA 获取的镜像包，先复制到管理服务器临时路径，再通过 `--import` 校验原文件名精确匹配、校验文件头与流式复制期间文件未变，在全局部署锁内无覆盖（`renameat2` `RENAME_NOREPLACE` / `os.link`）发布至 `<HTTP_ROOT>/image/` 并记入私有 `0600` 台账 `/var/lib/http-ztp-images/records.jsonl`；

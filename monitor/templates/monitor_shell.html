@@ -24,7 +24,9 @@
   <button class="tab"        onclick="switchTab('ztp')">ZTP Status</button>
   <button class="tab"        onclick="switchTab('eth')">Switch Status</button>
   <button class="tab"        onclick="switchTab('etop')">Eth Link Validation</button>
-  <button class="tab"        onclick="switchTab('spx')">SPX Link Monitor</button>
+  <button class="tab"        onclick="switchTab('spx')">Eth_SPX Link Monitor</button>
+  <button class="tab"        onclick="switchTab('spx_val')">SPX Link Validation</button>
+  <button class="tab"        onclick="switchTab('spx_link')">SPX Link Monitor</button>
   <button class="tab"        onclick="switchTab('itop')">IB Link Validation</button>
   <button class="tab"        onclick="switchTab('ibl')">IB Link Monitor</button>
   <button class="tab"        onclick="switchTab('nvl')">NVLink Monitor</button>
@@ -37,6 +39,8 @@
   <div id="eth-toolbar">
     <span class="eth-meta">
       ETH: <strong>{{ETH_COUNT}}</strong>
+      &nbsp;|&nbsp;
+      SPX: <strong>{{COMPUTE_COUNT}}</strong>
       &nbsp;|&nbsp;
       IB: <strong>{{IB_COUNT}}</strong>
       &nbsp;|&nbsp;
@@ -103,10 +107,13 @@
       <strong id="yaml-backup-dialog-title">Backup Config</strong>
       <small>Click <strong>Start</strong> directly to run passwordless SSH-key / <code>sudo -n</code> backup, or expand optional per-platform passwords below if needed.</small>
       <details class="yaml-backup-adv">
-        <summary>Optional Per-Platform Passwords (ETH / IB / NVL)</summary>
+        <summary>Optional Per-Platform Passwords (ETH, SPX, IB, NVLink)</summary>
         <div class="yaml-backup-adv-grid">
           <label>ETH Password (<code>cumulus</code>)
             <input id="yaml-backup-pw-eth" type="password" autocomplete="off" maxlength="256" placeholder="Optional ETH cumulus password">
+          </label>
+          <label>SPX Password (<code>cumulus</code>)
+            <input id="yaml-backup-pw-spx" type="password" autocomplete="off" maxlength="256" placeholder="Optional SPX cumulus password">
           </label>
           <label>IB Password (<code>admin</code>)
             <input id="yaml-backup-pw-ib" type="password" autocomplete="off" maxlength="256" placeholder="Optional IB admin password">
@@ -114,7 +121,7 @@
           <label>NVL Password (<code>admin</code>)
             <input id="yaml-backup-pw-nvl" type="password" autocomplete="off" maxlength="256" placeholder="Optional NVL admin password">
           </label>
-          <label>Shared Switch Password (Fallback)
+          <label>Shared Switch Password (Fallback for ETH, IB and NVLink only)
             <input id="yaml-backup-password" type="password" autocomplete="current-password" maxlength="256" placeholder="Optional shared fallback password">
           </label>
         </div>
@@ -154,11 +161,16 @@
         <div><span id="auto-status-config" class="auto-cat-status">Paused</span></div>
       </div>
       <details id="auto-config-passwords-details" class="yaml-backup-adv">
-        <summary>Optional Config Passwords (ETH / SPX &middot; IB &middot; NVLink &mdash; RAM Only)</summary>
+        <summary>Optional Backup Passwords (ETH &middot; SPX &middot; IB &middot; NVLink &mdash; RAM Only)</summary>
         <div class="yaml-backup-adv-grid">
-          <label>ETH / SPX (<code>cumulus</code>)
+          <small>Backup only. Device and Link collection use SSH keys.</small>
+          <label>ETH (<code>cumulus</code>)
             <input id="auto-pw-eth" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing RAM password">
             <span id="auto-cred-status-eth" class="auto-cred-badge">No password in memory</span>
+          </label>
+          <label>SPX (<code>cumulus</code>)
+            <input id="auto-pw-spx" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing RAM password">
+            <span id="auto-cred-status-spx" class="auto-cred-badge">No password in memory</span>
           </label>
           <label>IB (<code>admin</code>)
             <input id="auto-pw-ib" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing RAM password">
@@ -172,7 +184,11 @@
       </details>
       <menu>
         <button id="auto-cancel-btn" type="button" onclick="closeAutoScheduleDialog()">Cancel</button>
-        <button id="auto-clear-pw-btn" type="button" onclick="requestAutoScheduleClearPasswords()">Clear Passwords</button>
+        <select id="auto-clear-platform" aria-label="Passwords to clear">
+          <option value="">All networks</option><option value="eth">ETH</option><option value="spx">SPX</option>
+          <option value="ib">IB</option><option value="nvl">NVLink</option>
+        </select>
+        <button id="auto-clear-pw-btn" type="button" onclick="requestAutoScheduleClearPasswords(document.getElementById('auto-clear-platform').value)">Clear Passwords</button>
         <button id="auto-stop-btn" type="button" onclick="stopAutoScheduleSelected()" disabled>Stop</button>
         <button id="auto-apply-btn" type="submit" disabled>Apply</button>
       </menu>
@@ -199,12 +215,13 @@
   </div>
 </div>
 
-<!-- === Tab 2: SPX Link Monitor === -->
+<!-- BEGIN Cumulus Link Monitor -->
 <div id="panel-spx" class="panel">
+  <div id="spx-notice" class="link-notice">{{SPX_NOTICE}}</div>
   <div id="spx-topbar" class="link-topbar">
     <span class="link-meta">
       Latest Snapshot: <strong>{{SPX_TS_STR}}</strong>
-      &nbsp;|&nbsp; {{SPX_SNAP_COUNT}} snapshots (last 7d)
+      &nbsp;|&nbsp; <span class="snap-count">{{SPX_SNAP_COUNT}}</span> snapshots (last 7d)
     </span>
     <span class="bdg bdg-chg" onclick="spx.filterBadge('chg')">{{SPX_STATS_CHANGED}} Changed</span>
     <span class="bdg bdg-new" onclick="spx.filterBadge('new')">{{SPX_STATS_NEW}} New</span>
@@ -242,7 +259,11 @@
   </div>
 </div>
 
-<!-- === Tab 3: IB Link Monitor === -->
+<!-- END Cumulus Link Monitor -->
+{{SPX_TOPOLOGY_PANEL}}
+{{COMPUTE_LINK_PANEL}}
+
+<!-- === IB Link Monitor === -->
 <div id="panel-ibl" class="panel">
   <div id="ibl-topbar" class="link-topbar">
     <span class="link-meta">

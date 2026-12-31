@@ -67,7 +67,7 @@ RECEIPT_ACTION = "nv config replace <latest-hostname.yaml>; nv config apply -y; 
 # budget; receipt bytes are rejected and retained, never truncated.
 METHOD_RECEIPT_MAX_BYTES = 16384
 METHOD_EXECUTORS = {
-    "ztp_monitor_cycle": ("ztp", frozenset({"eth", "eth_spx", "spx", "air", "ib", "nvl"})),
+    "ztp_monitor_cycle": ("ztp", frozenset({"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"})),
     "initial_setup_managed": ("initial-setup", frozenset({"ib"})),
 }
 METHOD_COMMON_FIELDS = {
@@ -773,7 +773,7 @@ def decode_receipt(raw):
             or type(value["generation"]) is not int
             or not 1 <= value["generation"] <= MAX_GENERATION
             or not isinstance(value["type"], str)
-            or value["type"] not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}
+            or value["type"] not in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}
             or value["trigger_source"] not in SOURCES):
         raise AuthorityError("closed completion receipt schema mismatch")
     for name, pattern in (("hostname", HOST), ("operation_id", IDENTIFIER),

@@ -4,7 +4,7 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`ethernet/monitor/cron.sh` 是以太网监控域（覆盖 `eth`、`eth_spx`、独立 `spx` 与 `air`）的**轻量级无分支 Bash 兼容转发壳（5-Line Thin Exec Wrapper）**。自 `v3.1.22`（`ARCH-B2`）将三网采集逻辑统一收编至 Python 编排器后，本脚本与 `infiniband/monitor/cron.sh`、`nvlink/monitor/cron.sh` 保持完全同构，承担历史入口兼容与网络域自动声明职责。
+`ethernet/monitor/cron.sh` 是以太网监控域（覆盖 `eth`、`eth_spx`、`server_bcm` 与 `air`）的**轻量级无分支 Bash 兼容转发壳（5-Line Thin Exec Wrapper）**。自 `v3.1.22`（`ARCH-B2`）将四网采集逻辑统一收编至 Python 编排器后，本脚本与 `infiniband/monitor/cron.sh`、`nvlink/monitor/cron.sh` 保持完全同构，承担历史入口兼容与网络域自动声明职责。
 
 - **上游调用方**：
   - **操作员人工 CLI**：在管理服务器或通用容器内习惯性执行 `bash ethernet/monitor/cron.sh --scope prod [--devices <expr>]` 触发以太网全量或局部重采；
@@ -14,9 +14,11 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+Ethernet 的 Link 只采集 eth_spx。BCM 由独立清单 `bcm.csv` 参加 Device。独立计算网使用 [SPX 入口](../../spectrumX/monitor/cron.md)。
+
 - **解决的核心工程问题**：
   1. **消除非交互/定时任务极简 `PATH` 导致的工具缺失**：在入口第 2 行显式追加 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`，确保无论从交互 Shell、systemd worker 还是受限 cron 环境启动，`ssh`、`scp`、`tar`、`runuser` 等系统二进制始终可被下游定位。
-  2. **注入精确入口路径实现自动网络域路由**：将 `${BASH_SOURCE[0]}` 通过 `--entry-path` 传给 `collector-cron.py`，使编排器无需用户额外记忆 `--network ethernet`，自动绑定 `ethernet/monitor/` 下的项目软链、设备清单与输出目录（`eth-info/`、`spx-link/`、`eth-status/`）。
+  2. **注入精确入口路径实现自动网络域路由**：将 `${BASH_SOURCE[0]}` 通过 `--entry-path` 传给 `collector-cron.py`，使编排器无需用户额外记忆 `--network ethernet`，自动绑定 `ethernet/monitor/` 下的项目软链、设备清单与输出目录（`eth-info/`、`eth_spx-link/`、`eth-status/`）。
   3. **100% 透传退出码、信号与文件描述符**：使用 `exec` 与 `"$@"` 原样保留全部命令行参数、已继承锁/凭据文件描述符（如 `--preheld-lock-fd`、`--credentials-fd`）及进程 PID，确保父进程信号投递与退出码判断完全透明。
 - **运行环境**：Ubuntu Native 管理服务器或 Ubuntu 24.04 通用 Docker 容器内部。
 
@@ -41,7 +43,7 @@
   - `--devices <EXPR>`：指定 1～N 台以太网交换机执行局部快速重采（如 `eth-leaf-0[1-2]`，标记 `subset: true`，与全量展示平滑合并且硬阻断在线关单）；
   - `--wait-lock`、`--credentials-fd <FD>`、`-h, --help`。
 - **关联输入源**：`ethernet/monitor/{01-global.yaml,02-devices_config.csv,04-device-aliases.csv}` 及活动项目下的 `04-host-interfaces.csv`、`99-output-p2p/*-lldpq.dot`。
-- **关联输出产物**：`<project>/99-output-monitor/ethernet/{eth-info,spx-link,eth-status,issue-tracker}/` 及刷新后的 `/monitor/monitor.html`。
+- **关联输出产物**：`<project>/99-output-monitor/ethernet/{eth-info,eth_spx-link,eth-status,issue-tracker}/` 及刷新后的 `/monitor/monitor.html`。
 
 ## 6. 安全边界、幂等性与排障要点
 

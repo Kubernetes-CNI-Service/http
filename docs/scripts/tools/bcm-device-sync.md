@@ -15,6 +15,8 @@
 
 ## 2. 核心职责、运行环境与适用场景
 
+`source` 按去除首尾空白后的值处理，非空正式来源可以使用 `data`、`site-import` 等标记。同步只管理自己的 bcm 行。全量更新时保留总表中 `server_bcm` 节点自身的接口。SSH 主机采集与 BCM REST 同步分别配置。
+
 - **解决的核心工程问题**：
   1. **双源接入（在线双向 mTLS REST v2 + 多格式离线文件导入）**：既支持按项目 `01-global.yaml` 的 `common.mgmt.bcm` 配置与项目目录内客户端证书/私钥向 `https://<headnode>:8081/rest/v2/entities/Device` 发起在线 mTLS 拉取，也支持在网络隔离或工作站环境通过 `--from-file` 离线解析保存的 BCM REST v2 JSON、终端会话捕获日志（自动用 `JSONDecoder.raw_decode` 从混杂终端文本中提取最后一个有效 `Device` 实体数组）或 8 或 9 列 CSV 文件；
   2. **100% 保护手工/辅助采集行（`source=manual`）**：对账合并时严格隔离 `source=manual`（如由 `helper-host-info-collect.py` 采集或人工维护的非 BCM 节点）与 `source=bcm` 行，全量 BCM 快照更新只增删改 `source=bcm` 行，手工行原样保留；

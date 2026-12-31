@@ -626,7 +626,7 @@ class BackupSetupProjectRulesAndMonitorAirTests(unittest.TestCase):
             ib_info = root / "ib-info"
             ufm_info = root / "ufm-info"
             nv_info = root / "nvsw-info"
-            spx_link = root / "spx-link"
+            spx_link = root / "eth_spx-link"
             for d in (eth_info, ib_info, ufm_info, nv_info, spx_link):
                 d.mkdir()
 

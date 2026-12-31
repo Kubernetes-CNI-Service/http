@@ -1,7 +1,7 @@
 // -- Auto-Refresh (Status + Link Monitor tabs) --
-const TAB_NAMES = ['ztp','eth','etop','spx','itop','ibl','nvl','p2p','air'];
-const AUTO_REFRESH_TABS = new Set(['ztp','eth','spx','ibl','nvl']);
-const LINK_REFRESH_TABS = new Set(['spx', 'ibl', 'nvl']);
+const TAB_NAMES = ['ztp','eth','etop','spx','spx_val','spx_link','itop','ibl','nvl','p2p','air'];
+const AUTO_REFRESH_TABS = new Set(['ztp','eth','spx','spx_link','ibl','nvl']);
+const LINK_REFRESH_TABS = new Set(['spx', 'spx_link', 'ibl', 'nvl']);
 const AUTO_REFRESH_KEY = 'network-monitor:auto-refresh';
 const LINK_REFRESH_MIGRATED_KEY = 'network-monitor:auto-refresh-v3117-migrated';
 const ACTIVE_TAB_KEY = 'network-monitor:active-tab';
@@ -305,10 +305,11 @@ function activeTabName() {
   return document.querySelector('.panel.active')?.id.replace(/^panel-/, '') || 'ztp';
 }
 
+const TAB_HASHES = {spx:'eth_spx', spx_link:'spx-link', spx_val:'spx-val'};
 function tabFromLocation() {
   // The Switch Status filters follow the tab name after '?' (R-027 V2).
   const value = window.location.hash.replace(/^#/, '').split('?')[0].trim().toLowerCase();
-  return TAB_NAMES.includes(value) ? value : '';
+  return Object.keys(TAB_HASHES).find(k => TAB_HASHES[k] === value) || (TAB_NAMES.includes(value) ? value : '');
 }
 
 let _initialPageHeadSig = null;
@@ -345,7 +346,7 @@ function reloadActiveTab() {
   const forceReload = Boolean(arguments[0]);
   const tab = activeTabName();
   storageSet(ACTIVE_TAB_KEY, tab);
-  const target = '#' + tab
+  const target = '#' + (TAB_HASHES[tab] || tab)
     + (tab === 'eth' ? switchHashSuffix() : tab === 'ztp' ? ztpHashSuffix() : '');
   if (window.location.hash !== target)
     window.history.replaceState(null, '', window.location.pathname + window.location.search + target);
@@ -829,6 +830,7 @@ async function pollSwitchCollection() {
 
 const YAML_BACKUP_PLATFORM_PW_SPECS = [
   ['yaml-backup-pw-eth', 'eth_password'],
+  ['yaml-backup-pw-spx', 'spx_password'],
   ['yaml-backup-pw-ib', 'ib_password'],
   ['yaml-backup-pw-nvl', 'nvl_password'],
 ];
@@ -1316,6 +1318,7 @@ async function pollContinuousBackup() {
 const AUTO_SCHEDULE_CATEGORIES = ['device', 'link', 'config'];
 const AUTO_SCHEDULE_PW_SLOTS = [
   ['auto-pw-eth', 'eth', 'eth_password'],
+  ['auto-pw-spx', 'spx', 'spx_password'],
   ['auto-pw-ib', 'ib', 'ib_password'],
   ['auto-pw-nvl', 'nvl', 'nvl_password'],
 ];
@@ -1324,7 +1327,7 @@ let _autoScheduleProcessAlive = null;
 const _autoDraftDirty = new Set();
 
 function clearAutoSchedulePasswordInputs() {
-  ['auto-pw-eth', 'auto-pw-ib', 'auto-pw-nvl'].forEach(id => {
+  AUTO_SCHEDULE_PW_SLOTS.forEach(([id]) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
@@ -1671,10 +1674,17 @@ async function stopAutoScheduleSelected() {
   await postAutoScheduleAction('auto_schedule_stop', { selected_categories });
 }
 
-async function requestAutoScheduleClearPasswords() {
-  clearAutoSchedulePasswordInputs();
+async function requestAutoScheduleClearPasswords(platform = '') {
+  if (platform) {
+    const target = AUTO_SCHEDULE_PW_SLOTS.find(([, slot]) => slot === platform);
+    if (!target) return;
+    const input = document.getElementById(target[0]);
+    if (input) input.value = '';
+  } else {
+    clearAutoSchedulePasswordInputs();
+  }
   await postAutoScheduleAction('auto_schedule_clear_passwords', {
-    platforms: ['eth', 'ib', 'nvl'],
+    platforms: platform ? [platform] : AUTO_SCHEDULE_PW_SLOTS.map(([,slot]) => slot),
   });
 }
 
@@ -1799,7 +1809,7 @@ function resetManualZtpRow(hostname, deviceState = {}, force = false) {
     row.querySelector('.manual-ztp-button')?.dataset?.deviceType || ''
   ).toLowerCase();
   const directCumulusBootstrap = !isReset
-    && ['', 'eth', 'eth_spx', 'spx', 'air'].includes(deviceType);
+    && ['', 'eth', 'eth_spx', 'spx', 'spx_leaf', 'spx_spine', 'air'].includes(deviceType);
   // A reset intentionally uses baseline=0/expected=1.  Therefore the old
   // report's round 1 does not prove progress.  Keep the waiting overlay until
   // the rendered report carries this reset's accepted cycle marker; from that
@@ -2363,7 +2373,7 @@ function switchTab(name, persist = true) {
   if (persist) {
     storageSet(ACTIVE_TAB_KEY, name);
     window.history.replaceState(
-      null, '', window.location.pathname + window.location.search + '#' + name
+      null, '', window.location.pathname + window.location.search + '#' + (TAB_HASHES[name] || name)
         + (name === 'eth' ? switchHashSuffix() : name === 'ztp' ? ztpHashSuffix() : '')
     );
   }
@@ -2713,7 +2723,7 @@ function resetTopologyFilters(prefix) {
 function toggleTopologyCategory(catRow) {
   if (!catRow) return;
   const panel = catRow.closest('.panel');
-  const pfx = panel?.id === 'panel-itop' ? 'itop-topo' : 'etop-topo';
+  const pfx = (panel?.id || 'panel-etop').slice(6) + '-topo';
   if (typeof _toggleTopologyCategoryV25 === 'function' && _toggleTopologyCategoryV25(pfx, catRow)) {
     return;
   }
@@ -3073,7 +3083,9 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
     let cat = '';
     if (!isUncounted) {
       const famLow = secPart.toLowerCase();
-      if (famLow.includes('infiniband') || famLow === 'ib') {
+      if (famLow === 'spx') {
+        family = 'spx'; famLabel = 'SPX';
+      } else if (famLow.includes('infiniband') || famLow === 'ib') {
         family = 'ib'; famLabel = 'InfiniBand';
       } else if (famLow.includes('nvlink') || famLow === 'nvl') {
         family = 'nvl'; famLabel = 'NVLink';
@@ -3127,6 +3139,37 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
       }
       gEntry.cats.get(cat).items.push(item);
     }
+  });
+
+  // Keep the clickable server and switch slices aligned with the refreshed status rows.
+  document.querySelectorAll('figure.pie').forEach(fig => {
+    const {group, cat, label} = fig.dataset;
+    const items = envMap.get(group?.split('-')[0])?.groups.get(group)?.cats.get(cat)?.items || [];
+    fig.hidden = !items.length;
+    if (!items.length) return;
+    const counts = {ok:0, notok:0, offline:0};
+    items.forEach(item => counts[item.bucket]++);
+    if (SWITCH_BUCKETS.every(k => String(counts[k]) === fig.dataset[k])) return;
+    SWITCH_BUCKETS.forEach(k => { fig.dataset[k] = String(counts[k]); });
+    fig.dataset.total = String(items.length);
+    fig.classList.toggle('pie-alert', !!(counts.notok || counts.offline));
+    const caption = fig.querySelector('figcaption'), total = fig.querySelector('.pie-total');
+    if (caption) caption.textContent = label + ' (' + items.length + ')';
+    if (total) total.textContent = String(items.length);
+    const present = SWITCH_BUCKETS.filter(k => counts[k]);
+    const segments = fig.querySelector('g'), legend = fig.querySelector('.pie-legend');
+    let offset = 0;
+    if (segments) segments.innerHTML = present.map(k => {
+      const length = counts[k] / items.length;
+      const attrs = present.length === 1 ? '' : ' pathLength="1" stroke-dasharray="' + length + ' ' +
+        (1-length) + '" stroke-dashoffset="' + (-offset) + '"';
+      offset += length;
+      return '<circle class="pie-seg pie-' + k + '" data-bucket="' + k +
+        '" cx="60" cy="60" r="42" onclick="selectPieSlice(this)"' + attrs + '><title>' +
+        SWITCH_BUCKET_LABELS[k] + ' ' + counts[k] + '</title></circle>';
+    }).join('');
+    if (legend) legend.innerHTML = present.map(k => '<span class="pie-num pie-' + k +
+      '" data-bucket="' + k + '" onclick="selectPieSlice(this)">' + counts[k] + '</span>').join('');
   });
 
   const renderItemRow = item => {
@@ -3194,7 +3237,9 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
     const usage = (pair, col, path = '') => pair ? span(pair[1], pair[0], path) : _swEsc(text(col));
     const ratio = (col, tip = '') => {
       const value = text(col);
+      if (col === 'BGP' && f.server === 'bcm') return span('managed-nodes', value, f.managed_tip);
       if (col === 'HA') {
+        if (f.server && f.ha_ok == null) return span('na', value, tip);
         if (value === '-' || value === 'N/A' || value === 'Not Ready') return span('na', value);
         const bonds = Array.from(value.matchAll(/(EVPN|MLAG)\s+(\d+)\/(\d+)/gi));
         if (bonds.length) return bonds.map(([label, , up, total]) =>
@@ -3240,8 +3285,8 @@ function _populateSwitchShadowFromBundle(bObj, shadow) {
     const byKey = {
       hostname: `<td class="lst-hn${hnCls}"${hnTitle}>${_swEsc(item.hn)}</td>`,
       serial: `<td class="lst-num">${snTxt}</td>`,
-      model: `<td class="lst-model">${_swEsc(cellAt(item.vals, 'Model', '-'))}</td>`,
-      sw_version: `<td class="lst-num">${version('sw', text('SW Version'))}</td>`,
+      model: `<td class="lst-model">${_swEsc(cellAt(item.vals, 'Model', '-'))}${f.kernel ? '<br><small>Kernel ' + _swEsc(f.kernel) + '</small>' : ''}</td>`,
+      sw_version: `<td class="lst-num">${f.server ? span('server-version', text('SW Version'), f.version_tip).replace('\n','<br>') : version('sw', text('SW Version'))}</td>`,
       bios_version: `<td class="lst-num">${version('bios', text('BIOS Version'))}</td>`,
       ssd_version: `<td class="lst-num">${version('ssd', text('SSD Version'))}</td>`,
       cpld_version: slots('cpld', f.cpld),
@@ -3400,7 +3445,7 @@ function _ensureSwitchShadowBody() {
   lstBody.innerHTML = '';
   _switchShadowBody = shadow;
   _bindSwitchScrollOnce();
-  ['eth', 'ib', 'nvl'].forEach(fam => applyFamilyColumns(fam));
+  ['eth', 'spx', 'ib', 'nvl'].forEach(fam => applyFamilyColumns(fam));
   return _switchShadowBody;
 }
 
@@ -4109,7 +4154,7 @@ function resetSwitchColumns(button) {
 }
 
 function initSwitchColumnPickers() {
-  ['eth', 'ib', 'nvl'].forEach(family => applyFamilyColumns(family));
+  ['eth', 'spx', 'ib', 'nvl'].forEach(family => applyFamilyColumns(family));
   document.addEventListener('click', event => {
     document.querySelectorAll('details.sw-col-picker[open]').forEach(picker => {
       if (!picker.contains(event.target)) picker.removeAttribute('open');
@@ -4291,7 +4336,7 @@ function applyManualReclassifications() {
     const next = catRow.nextElementSibling;
     if (!next || !next.classList.contains('lst-row')) catRow.remove();
   });
-  ['eth', 'ib', 'nvl'].forEach(family => applyFamilyColumns(family));
+  ['eth', 'spx', 'ib', 'nvl'].forEach(family => applyFamilyColumns(family));
 }
 
 function initSwitchStatus() {
@@ -6006,6 +6051,35 @@ function _v25ApplyLinkBundleFilters(pfx, spec, syncGoodBtnFn) {
   const panel = document.getElementById('panel-' + pfx);
   if (!tbody || !tbl) return;
 
+  if (panel && panel._linkSnapshot !== bObj && bObj.snapshot_stats) {
+    panel._linkSnapshot = bObj;
+    const top = document.getElementById(pfx + '-topbar');
+    const stamp = top?.querySelector('.link-meta strong');
+    if (stamp) {
+      stamp.textContent = bObj.snapshot_at;
+      convertDisplayedTimes(stamp);
+    }
+    const count = top?.querySelector('.snap-count');
+    if (count) count.textContent = String(bObj.snapshot_count);
+    const note = document.getElementById(pfx + '-snap-note');
+    if (note) {
+      const span = bObj.flap_span_text ? ' | Flapping span ' + bObj.flap_span_text : '';
+      note.textContent = 'Snapshot: ' + bObj.snapshot_at + ' (' + bObj.snapshot_count + ' total' + span + ')';
+      convertDisplayedTimes(note);
+    }
+    for (const [cls, field, label] of [['chg','changed','Changed'], ['new','new','New'], ['rm','removed','Removed'], ['same','same','Unchanged']]) {
+      const badge = top?.querySelector('.bdg-' + cls);
+      if (badge) badge.textContent = String(bObj.snapshot_stats[field] || 0) + ' ' + label;
+    }
+    for (const [key, n] of Object.entries(bObj.problem_counts || {})) {
+      const btn = document.getElementById(pfx + '-prob-' + key);
+      if (btn) btn.textContent = btn.textContent.replace(/\(\d+\)$/, '(' + n + ')');
+    }
+    const notice = document.getElementById(pfx + '-notice');
+    if (notice && pfx === 'spx_link') {
+      notice.textContent = !bObj.devices.count ? 'SPX not configured' : bObj.snapshot_count ? '' : 'Awaiting SPX link collection';
+    }
+  }
   const frontHdrs = bObj.headers?.front_headers || [];
   const diffHdrs = bObj.headers?.diff_headers || [];
   const colCount = Math.max(1, frontHdrs.length + diffHdrs.length);
@@ -6333,9 +6407,11 @@ function _v25BuildLinkExportCsv(bObj, mode, viewSpec) {
 }
 
 // -- Link Validation v3.1.25 Bundle Engine --
+const _TOPO_ATTENTION = ['miswired', 'down', 'unconfirmed', 'undefined', 'unchecked'];
 const _topoExpandedCategories = {
-  'etop-topo': new Set(['miswired', 'down', 'undefined', 'unchecked']),
-  'itop-topo': new Set(['miswired', 'down', 'undefined', 'unchecked']),
+  'etop-topo': new Set(_TOPO_ATTENTION),
+  'spx_val-topo': new Set(_TOPO_ATTENTION),
+  'itop-topo': new Set(_TOPO_ATTENTION),
 };
 
 function _topoSlug(cat) {
@@ -6344,21 +6420,22 @@ function _topoSlug(cat) {
   if (c === 'loose_matching_links' || c === 'loose_match') return 'loose_matching';
   if (c === 'matching_links') return 'matching';
   if (c === 'miswired_links') return 'miswired';
+  if (c === 'unconfirmed_links') return 'unconfirmed';
   if (c === 'undefined_links') return 'undefined';
   if (c === 'unchecked_links') return 'unchecked';
   return c;
 }
 
-const _TOPO_CAT_ORDER = ['matching', 'loose_matching', 'miswired', 'down', 'undefined', 'unchecked'];
+const _TOPO_CAT_ORDER = ['matching', 'loose_matching', ..._TOPO_ATTENTION];
 
 function getTopologyDisplayPlan(prefix) {
-  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const dom = _TAB_TO_BUNDLE_DOMAIN[prefix.split('-')[0]];
   const bObj = RefreshCoordinator.getBundle(dom);
   if (!bObj || !bObj.rows) {
     return { matchedRows: [], hiddenLooseHitCount: 0, hiddenMatchingHitCount: 0, headers: [] };
   }
   const s = idx => bObj.strings[idx] || '';
-  const expanded = _topoExpandedCategories[prefix] || new Set(['miswired', 'down', 'undefined', 'unchecked']);
+  const expanded = _topoExpandedCategories[prefix] || new Set(_TOPO_ATTENTION);
   const searchInput = document.getElementById(prefix + '-search');
   const q = String(searchInput?.value || '').trim();
   const panel = document.getElementById('panel-' + prefix.split('-')[0]);
@@ -6436,18 +6513,18 @@ function getTopologyDisplayPlan(prefix) {
 }
 
 function _revealTopologyMatchedGood(prefix) {
-  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
+  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(_TOPO_ATTENTION));
   set.add('loose_matching');
   set.add('matching');
   _filterTopologyWithBundleV25(prefix);
 }
 
 function _filterTopologyWithBundleV25(prefix) {
-  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const dom = _TAB_TO_BUNDLE_DOMAIN[prefix.split('-')[0]];
   if (typeof RefreshCoordinator !== 'undefined' && (RefreshCoordinator.isAuthHalted() || RefreshCoordinator.isDomainEmptyOrNa(dom))) {
     const panelEmpty = document.getElementById('panel-' + prefix.split('-')[0]);
     if (panelEmpty) panelEmpty.querySelectorAll('tbody').forEach(tb => { tb.innerHTML = ''; });
-    const oldBatch = dom === 'eth_val' && document.getElementById('etop-device-lldp');
+    const oldBatch = document.getElementById(prefix.split('-')[0] + '-device-lldp');
     if (oldBatch) oldBatch.textContent = 'Unavailable';
     return true;
   }
@@ -6482,10 +6559,68 @@ function _filterTopologyWithBundleV25(prefix) {
       downloads.appendChild(link);
     }
   }
-  const batch = dom === 'eth_val' && document.getElementById('etop-device-lldp');
+  const batch = document.getElementById(prefix.split('-')[0] + '-device-lldp');
   if (batch) {
     batch.textContent = bObj.eth_device_observed_at || 'Unavailable';
     convertDisplayedTimes(batch);
+  }
+  // A fresh report can introduce the sixth sheet without reloading the shell.
+  if (panel._validationReport !== bObj) {
+    panel._validationReport = bObj;
+    const content = panel.querySelector('.topo-content');
+    if (content) {
+      const pending = content.querySelector('.topo-no-data');
+      if (pending) {
+        pending.hidden = !!bObj.rows.count;
+        if (bObj.notice) pending.textContent = bObj.notice;
+      } else if (bObj.notice) {
+        const note = document.createElement('div');
+        note.className = 'topo-no-data';
+        note.textContent = bObj.notice;
+        content.appendChild(note);
+      }
+      if (bObj.rows.count && !content.querySelector('tbody')) {
+        const modes = document.getElementById(prefix + '-search-mode')?.innerHTML || '';
+        const cols = bObj.headers.map((h, i) => '<th><div class="topo-col-filter-wrap">' +
+          '<select class="topo-col-mode" data-col="' + i + '" aria-label="Filter mode">' + modes + '</select>' +
+          '<input class="topo-col-filter" data-col="' + i + '" placeholder="Filter; !exclude..." aria-label="Filter ' +
+          escapeHtml(h) + '"></div></th>').join('');
+        content.innerHTML = '<div class="topo-table-wrap"><table class="topo-tbl"><thead><tr>' +
+          bObj.headers.map(h => '<th>' + escapeHtml(h) + '</th>').join('') + '</tr><tr class="topo-filter-row">' +
+          cols + '</tr></thead><tbody></tbody></table></div>';
+        content.querySelectorAll('input,select').forEach(el =>
+          el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', () => filterTopology(prefix)));
+      }
+    }
+    const category = document.getElementById(prefix + '-category');
+    const hasPending = Object.hasOwn(bObj.counts || {}, 'Unconfirmed');
+    for (const [root, key, tag] of [[panel, 'data-total', 'span'], [category, 'value', 'option']]) {
+      const old = root?.querySelector('[' + key + '="unconfirmed"]');
+      const before = root?.querySelector('[' + key + '="undefined"]');
+      if (!hasPending && old) {
+        if (root === category && category.value === 'unconfirmed') category.value = 'all';
+        old.remove();
+      } else if (hasPending && !old && before) {
+        const item = document.createElement(tag);
+        if (tag === 'span') item.className = 'topo-count topo-unconfirmed';
+        item.setAttribute(key, 'unconfirmed');
+        item.textContent = 'Unconfirmed';
+        before.parentNode.insertBefore(item, before);
+      }
+    }
+    const status = document.getElementById(prefix + '-status');
+    if (status && bObj.rows.status_s) {
+      const previous = status.value;
+      const statuses = [...new Set(bObj.rows.status_s.map(i => bObj.strings[i]).filter(Boolean))].sort();
+      status.innerHTML = '<option value="all">All</option>' + statuses.map(st =>
+        '<option value="' + escapeHtml(st.toLowerCase()) + '">' + escapeHtml(st) + '</option>').join('');
+      status.value = statuses.some(st => st.toLowerCase() === previous) ? previous : 'all';
+    }
+    const result = panel.querySelector('.topo-result');
+    if (result) {
+      result.textContent = bObj.result || 'NO DATA';
+      result.className = 'topo-result ' + (bObj.result === 'FAIL' ? 'topo-fail' : bObj.result === 'PASS' ? 'topo-pass' : 'topo-unknown');
+    }
   }
   const plan = getTopologyDisplayPlan(prefix);
   // Report totals include collapsed and filtered-out rows.
@@ -6636,10 +6771,10 @@ function _filterTopologyWithBundleV25(prefix) {
 }
 
 function _toggleTopologyCategoryV25(prefix, catRow) {
-  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const dom = _TAB_TO_BUNDLE_DOMAIN[prefix.split('-')[0]];
   if (!RefreshCoordinator.getBundle(dom)) return false;
   const slug = _topoSlug(catRow?.dataset?.category || '');
-  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']));
+  const set = _topoExpandedCategories[prefix] || (_topoExpandedCategories[prefix] = new Set(_TOPO_ATTENTION));
   const select = document.getElementById(prefix + '-category');
   if (select && select.value !== 'all') select.value = 'all';
   if (catRow.getAttribute('aria-expanded') === 'true') set.delete(slug); else set.add(slug);
@@ -6648,20 +6783,24 @@ function _toggleTopologyCategoryV25(prefix, catRow) {
 }
 
 function _resetTopologyViewState(prefix) {
-  _topoExpandedCategories[prefix] = new Set(['miswired', 'down', 'undefined', 'unchecked']);
+  _topoExpandedCategories[prefix] = new Set(_TOPO_ATTENTION);
 }
 
 function buildTopologyCsvText(prefix, mode = 'attention') {
-  const dom = prefix.startsWith('itop') ? 'ib_val' : 'eth_val';
+  const dom = _TAB_TO_BUNDLE_DOMAIN[prefix.split('-')[0]];
   const bObj = RefreshCoordinator.getBundle(dom);
   if (!bObj || !bObj.rows) return '';
   const s = idx => bObj.strings[idx] || '';
   const hdrs = bObj.headers || [];
   const lines = [hdrs.map(sanitizeCsvCell).join(',')];
+  if (mode === 'current') {
+    for (const row of getTopologyDisplayPlan(prefix).matchedRows) lines.push(row.cells.map(sanitizeCsvCell).join(','));
+    return '\ufeff' + lines.join('\r\n');
+  }
   for (let i = 0; i < bObj.rows.count; i++) {
     const slug = _topoSlug(s(bObj.rows.category_s[i]));
     if (mode === 'loose' && slug !== 'loose_matching') continue;
-    if (mode === 'attention' && !['miswired', 'down', 'undefined', 'unchecked'].includes(slug)) continue;
+    if (mode === 'attention' && !_TOPO_ATTENTION.includes(slug)) continue;
     const cells = (bObj.rows.cells_s[i] || []).map(x => s(x));
     lines.push(cells.map(sanitizeCsvCell).join(','));
   }
@@ -6685,6 +6824,8 @@ const _TAB_TO_BUNDLE_DOMAIN = {
   eth: 'switch_status',
   etop: 'eth_val',
   spx: 'spx',
+  spx_val: 'spx_val',
+  spx_link: 'spx_link',
   itop: 'ib_val',
   ibl: 'ibl',
   nvl: 'nvl',
@@ -6696,13 +6837,13 @@ function _unmountInactivePanelTables(activeTab) {
   if (activeTab !== 'eth' && typeof _syncSwitchViewportToDom === 'function') {
     _syncSwitchViewportToDom(activeTab);
   }
-  for (const dom of ['spx', 'ibl', 'nvl']) {
+  for (const dom of ['spx', 'spx_link', 'ibl', 'nvl']) {
     if (dom !== activeTab && RefreshCoordinator.getBundle(dom)) {
       const tb = document.getElementById(dom + '-tbody');
       if (tb) tb.innerHTML = '';
     }
   }
-  for (const [tab, dom] of [['etop', 'eth_val'], ['itop', 'ib_val']]) {
+  for (const [tab, dom] of [['etop', 'eth_val'], ['spx_val', 'spx_val'], ['itop', 'ib_val']]) {
     if (tab !== activeTab && RefreshCoordinator.getBundle(dom)) {
       const p = document.getElementById('panel-' + tab);
       if (p) p.querySelectorAll('tbody').forEach(tb => { tb.innerHTML = ''; });
@@ -6769,15 +6910,13 @@ function _remountActivePanelTable(activeTab) {
     const swBundle = RefreshCoordinator.getBundle('switch_status');
     if (swBundle) _applySwitchStatusBundleToDom(swBundle);
     else if (typeof _syncSwitchViewportToDom === 'function') _syncSwitchViewportToDom('eth');
-  } else if (activeTab === 'spx' || activeTab === 'ibl' || activeTab === 'nvl') {
+  } else if (LINK_REFRESH_TABS.has(activeTab)) {
     if (RefreshCoordinator.getBundle(activeTab)) {
-      const ctx = activeTab === 'spx' ? spx : (activeTab === 'ibl' ? ibl : nvl);
+      const ctx = linkContexts[activeTab];
       ctx.applyFilters();
     }
-  } else if (activeTab === 'etop') {
-    if (RefreshCoordinator.getBundle('eth_val')) _filterTopologyWithBundleV25('etop-topo');
-  } else if (activeTab === 'itop') {
-    if (RefreshCoordinator.getBundle('ib_val')) _filterTopologyWithBundleV25('itop-topo');
+  } else if (['etop', 'spx_val', 'itop'].includes(activeTab)) {
+    if (RefreshCoordinator.getBundle(_TAB_TO_BUNDLE_DOMAIN[activeTab])) _filterTopologyWithBundleV25(activeTab + '-topo');
   } else if (activeTab === 'ztp') {
     if (typeof filterZtpStatus === 'function') filterZtpStatus();
   }
@@ -6877,7 +7016,7 @@ const RefreshCoordinator = (() => {
   }
 
   function syncExportControls(dom, enabled) {
-    const tab = dom === 'switch_status' ? 'eth' : dom;
+    const tab = Object.keys(_TAB_TO_BUNDLE_DOMAIN).find(k => _TAB_TO_BUNDLE_DOMAIN[k] === dom) || dom;
     document.querySelectorAll('#panel-' + tab + ' .dl-btn').forEach(btn => {
       btn.disabled = !enabled || authHalted;
     });
@@ -6910,7 +7049,7 @@ const RefreshCoordinator = (() => {
     }
     const tab = Object.keys(_TAB_TO_BUNDLE_DOMAIN).find(key => _TAB_TO_BUNDLE_DOMAIN[key] === dom);
     if (tab) document.querySelectorAll('#panel-' + tab + ' tbody').forEach(tb => { tb.innerHTML = ''; });
-    if (['spx', 'ibl', 'nvl'].includes(dom)) {
+    if (['spx', 'spx_link', 'ibl', 'nvl'].includes(dom)) {
       const body = document.getElementById(dom + '-tbody');
       if (body) body.innerHTML = '';
       delete MONITOR_LINK_META[dom];
@@ -6976,7 +7115,7 @@ const RefreshCoordinator = (() => {
         header.textContent = 'Generated: ' + sumDoc.published_at;
         convertDisplayedTimes(header);
       }
-      if (active === 'eth_val' || active === 'ib_val') {
+      if (active === 'eth_val' || active === 'spx_val' || active === 'ib_val') {
         const stamp = document.getElementById(activeTabName() + '-generated');
         if (stamp && adopted.observed_at) {
           stamp.textContent = adopted.observed_at;
@@ -6984,7 +7123,7 @@ const RefreshCoordinator = (() => {
         }
       }
     }
-    for (const dom of ['spx', 'ibl', 'nvl']) {
+    for (const dom of ['spx', 'spx_link', 'ibl', 'nvl']) {
       const info = sumDoc?.domains?.[dom];
       if (!info?.observed_at || domainShaMap.get(dom) !== info.content_sha256 || staleDomains.has(dom)) continue;
       const el = document.querySelector(`#${dom}-topbar .link-meta`);
@@ -7194,6 +7333,8 @@ const RefreshCoordinator = (() => {
 const spx = makeCtx('spx');
 const ibl = makeCtx('ibl');
 const nvl = makeCtx('nvl');
+const spx_link = makeCtx('spx_link');
+const linkContexts = {spx, spx_link, ibl, nvl};
 
 function restoreSortState() {
   const state = readSortState();
@@ -7207,6 +7348,7 @@ function restoreSortState() {
       sortZtpStatus(ztp.column, ztp.kind, ztp.direction, false);
   }
   spx.restoreSort(state.spx);
+  spx_link.restoreSort(state.spx_link);
   ibl.restoreSort(state.ibl);
   nvl.restoreSort(state.nvl);
 }
@@ -7216,6 +7358,7 @@ function srt(th, col) {
   const panel = th.closest('.panel');
   if (panel && panel.id === 'panel-ibl') ibl.srt(th, col);
   else if (panel && panel.id === 'panel-nvl') nvl.srt(th, col);
+  else if (panel && panel.id === 'panel-spx_link') spx_link.srt(th, col);
   else spx.srt(th, col);
 }
 
@@ -7284,19 +7427,17 @@ function ensurePanelReady(name) {
       const hdr = document.getElementById('ztp-tbl')?.tHead?.rows[0]?.cells[sortSt.column];
       if (hdr?.dataset.sortKind === sortSt.kind) sortZtpStatus(sortSt.column, sortSt.kind, sortSt.direction, false);
     }
-  } else if (name === 'spx' || name === 'ibl' || name === 'nvl') {
+  } else if (LINK_REFRESH_TABS.has(name)) {
     if (typeof RefreshCoordinator === 'undefined' || !RefreshCoordinator.isDomainEmptyOrNa(name)) {
       hydrateDeferredTbody(document.getElementById(name + '-tbody'));
     }
-    const ctx = name === 'spx' ? spx : (name === 'ibl' ? ibl : nvl);
+    const ctx = linkContexts[name];
     ctx.initCollapse();
     ctx.restoreSort(readSortState()[name]);
     ctx.restoreSessionState();
     ctx.applyFilters();
-  } else if (name === 'etop') {
-    filterTopology('etop-topo');
-  } else if (name === 'itop') {
-    filterTopology('itop-topo');
+  } else if (['etop','spx_val','itop'].includes(name)) {
+    filterTopology(name + '-topo');
   }
   const savedCollapse = loadCollapseState();
   panel.querySelectorAll(COLLAPSE_TOGGLE_SELECTOR).forEach(el => {
@@ -7304,8 +7445,8 @@ function ensurePanelReady(name) {
     if (key && savedCollapse[key] && !isCollapseElementClosed(el)) el.click();
   });
   if (name === 'eth') syncGroupLeafCollapseButtons();
-  if (name === 'spx' || name === 'ibl' || name === 'nvl') {
-    const ctx = name === 'spx' ? spx : (name === 'ibl' ? ibl : nvl);
+  if (LINK_REFRESH_TABS.has(name)) {
+    const ctx = linkContexts[name];
     ctx.syncCollapseDevicesButton();
   }
 }

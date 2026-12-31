@@ -172,6 +172,9 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
         patterns = location_patterns(rendered_boundary("/home/operator/http"))
         self.assertEqual(5, len(patterns))
         denied = (
+            "/monitor/spectrumX/spx-status/spx-device-status.json",
+            "/monitor/ethernet/bcm-status/bcm-device-status.json",
+            "/monitor/spectrumX/minerva-status/minerva-device-status.json",
             "/DAY0-Prepare/11-load.py",
             "/day0-prepare/project/01-global.yaml",
             "/monitor/status/manual-ztp.status.json",
@@ -229,6 +232,7 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
             "/monitor/99-output-p2p/demo-lldpq.html",
             "/monitor/99-output-p2p/demo-air.html",
             "/monitor/99-output-p2p/demo-topology-validation.xlsx",
+            "/monitor/99-output-p2p/demo-prod-spx-topology-validation.xlsx",
             "/ztp/ztp-bootstrap_oob.sh",
             "/ztp/ztp-bootstrap_oobofoob.sh",
             "/ztp/ztp.json",

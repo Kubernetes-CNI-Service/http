@@ -675,6 +675,7 @@ class AnalyzeLldpBf3ShortAliasAndSummaryTests(unittest.TestCase):
         # Conflicting bmc_mac on swp6 must NOT be promoted to CONFIRMED_HOST_MAC
         self.assertIn("swp6", miswired)
         self.assertEqual("SW_LLDP_PRESENT", miswired["swp6"]["status"])
+        self.assertIn("su03-999", miswired["swp6"]["detail"])
 
     def test_single_member_bond_keeps_exact_fdb_match_with_extra_unknown_mac(self):
         a = self.analyzer
@@ -702,6 +703,11 @@ class AnalyzeLldpBf3ShortAliasAndSummaryTests(unittest.TestCase):
         self.assertNotEqual("CONFIRMED_HOST_MAC", check([unknown]).status)
         self.assertNotEqual("CONFIRMED_HOST_MAC", check([unknown, expected_mac], members=2).status)
         self.assertEqual("WRONG_HOST_MAC", check([expected_mac, other]).status)
+        conflict = check([expected_mac, other], port=expected_mac)
+        self.assertEqual("WRONG_HOST_MAC", conflict.status)
+        self.assertIn(other, conflict.detail)
+        self.assertIn(unknown, check([expected_mac, unknown], port=expected_mac).detail)
+        self.assertEqual("unconfirmed_links", check([unknown]).category)
         self.assertNotEqual("CONFIRMED_HOST_MAC", check([expected_mac, unknown], port="eth9").status)
 
     def test_mac_port_without_registered_evidence_cannot_confirm_a_peer(self) -> None:

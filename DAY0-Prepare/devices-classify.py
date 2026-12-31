@@ -12,7 +12,8 @@ def main():
     parser = cli_args.create_parser(description=__doc__)
     parser.add_argument("--input-file", type=Path, default=HERE / "activate-project" / inv.MASTER,
                         help="设备总表，默认使用活动项目的 02-devices_config.csv")
-    parser.add_argument("--output-types", default="eth,ib,nvsw", help="逗号分隔的 eth、ib、nvsw，默认全部")
+    parser.add_argument("--output-types", default=",".join(inv.NETWORK_TYPES),
+                        help="逗号分隔，默认全部：" + ",".join(inv.NETWORK_TYPES))
     args = parser.parse_args()
     exec_trace.activate_for_script_cli(__file__, project_hint=args.input_file.parent)
     try:

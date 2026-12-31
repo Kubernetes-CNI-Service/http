@@ -37,7 +37,8 @@ from test_cases.test_collection_v2_emitter_contract import EMITTER
 from tools.project_contract import (pointer_link_target, setup_collection_link_hop,
                                     summarize_collection_cycle_results)
 
-OUTPUTS = {"ethernet": ("eth-info", "spx-link"), "infiniband": ("ib-info", "ib-link"),
+OUTPUTS = {"ethernet": ("eth-info", "eth_spx-link", "bcm-info"),
+           "spectrumX": ("spx-info", "spx-link", "minerva-info"), "infiniband": ("ib-info", "ib-link"),
            "nvlink": ("nvsw-info", "nvsw-link")}
 
 

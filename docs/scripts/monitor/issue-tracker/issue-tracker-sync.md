@@ -12,7 +12,7 @@
 - **上游权威输入源**：
   - **ETH 链路核线完成点 B**：`<project>/99-output-monitor/ethernet/eth-status/latest-b.json`（`eth-post-collect-b-v1`）→ 校验血统后投影为 `ethernet/issue-tracker/eth-lldpq.json`；
   - **IB 链路核线完成点 B**：`<project>/99-output-monitor/infiniband/ib-status/latest-b.json`（`ib-post-collect-b-v1`）→ 校验血统后投影为 `infiniband/issue-tracker/ib-cvt.json`；
-  - **三网交换机与 UFM 状态汇总**：[`switch-status.py`](switch-status.md) 生成的 `{eth,ib,ufm,nvl}-switch-status.json`（`switch-status-v1`）。
+  - **四网交换机与 UFM 状态汇总**：[`switch-status.py`](switch-status.md) 生成的 `{eth,ib,ufm,nvl}-switch-status.json`（`switch-status-v1`）。
 
 ## 2. 核心职责、运行环境与适用场景
 

@@ -242,12 +242,13 @@ def _extract_global_expected_hashes(global_data: Mapping[str, object], family: s
         if isinstance(v, Mapping)
     }
     section_cfg = by_fam.get(family)
-    if family == "spx" and (section_cfg is None or "system" not in section_cfg):
-        section_cfg = by_fam.get("eth")
     if not isinstance(section_cfg, Mapping):
         raise SpxIntegrationError(f"01-global.yaml 缺少 switches.{family} 配置段")
 
     sys_cfg = section_cfg.get("system")
+    if family == "spx":
+        common = global_data.get("common", {}).get("switch", {}).get("system", {})
+        sys_cfg = _deep_merge_dict(common, sys_cfg or {})
     aaa = sys_cfg.get("aaa") if isinstance(sys_cfg, Mapping) else None
     users = aaa.get("user") if isinstance(aaa, Mapping) else None
     if not isinstance(users, Mapping):

@@ -37,6 +37,7 @@ import sys
 from typing import Iterable, Optional, Sequence
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 
 import yaml
 
@@ -471,28 +472,30 @@ def _load_incoming_from_file(
     return bcm_entities_to_rows(entities), True, False
 
 
-def _resolve_project_credential_file(project_dir: Path, filename: str, label: str) -> Path:
+def _resolve_project_credential_file(project_dir: Path, filename: str, label: str, service: str = "BCM") -> Path:
     proj_canon = project_dir.resolve(strict=True)
     candidate = project_dir / filename
     try:
         st = candidate.lstat()
     except FileNotFoundError as exc:
-        raise BcmSyncError(f"缺少项目 BCM {label} 文件：{candidate}") from exc
+        raise BcmSyncError(f"缺少项目 {service} {label} 文件：{candidate}") from exc
     if stat.S_ISLNK(st.st_mode):
-        raise BcmSyncError(f"拒绝软链接形式的 BCM {label} 文件：{candidate}")
+        raise BcmSyncError(f"拒绝软链接形式的 {service} {label} 文件：{candidate}")
     if not stat.S_ISREG(st.st_mode):
-        raise BcmSyncError(f"BCM {label} 路径不是普通文件：{candidate}")
+        raise BcmSyncError(f"{service} {label} 路径不是普通文件：{candidate}")
     resolved = candidate.resolve(strict=True)
     if resolved.parent != proj_canon:
-        raise BcmSyncError(f"BCM {label} 文件必须直接位于项目目录内：{candidate}")
+        raise BcmSyncError(f"{service} {label} 文件必须直接位于项目目录内：{candidate}")
     return resolved
 
 
-def _build_bcm_ssl_context(project_dir: Path, policy: dict[str, object]) -> ssl.SSLContext:
+def _build_bcm_ssl_context(project_dir: Path, policy: dict[str, object], *, service: str = "BCM") -> ssl.SSLContext:
+    if service == "Minerva" and not (policy.get("cert") and policy.get("key")):
+        raise BcmSyncError("Minerva client credentials are missing")
     cert_name = str(policy.get("cert") or project_contract.DEFAULT_BCM_CERT)
     key_name = str(policy.get("key") or project_contract.DEFAULT_BCM_KEY)
-    cert_path = _resolve_project_credential_file(project_dir, cert_name, "cert")
-    key_path = _resolve_project_credential_file(project_dir, key_name, "key")
+    cert_path = _resolve_project_credential_file(project_dir, cert_name, "cert", service)
+    key_path = _resolve_project_credential_file(project_dir, key_name, "key", service)
 
     verify_tls = policy.get("verify_tls", False)
     if verify_tls is False:
@@ -502,7 +505,7 @@ def _build_bcm_ssl_context(project_dir: Path, policy: dict[str, object]) -> ssl.
     elif verify_tls is True:
         ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
     elif isinstance(verify_tls, str):
-        ca_path = _resolve_project_credential_file(project_dir, verify_tls, "CA verify_tls")
+        ca_path = _resolve_project_credential_file(project_dir, verify_tls, "CA verify_tls", service)
         ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca_path))
     else:
         raise BcmSyncError(f"无效的 common.mgmt.bcm.verify_tls 配置：{verify_tls!r}")
@@ -510,8 +513,26 @@ def _build_bcm_ssl_context(project_dir: Path, policy: dict[str, object]) -> ssl.
     try:
         ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     except (OSError, ssl.SSLError) as exc:
-        raise BcmSyncError(f"加载 BCM 客户端证书/私钥失败（{cert_path.name} / {key_path.name}）：{exc}") from exc
+        raise BcmSyncError(f"加载 {service} 客户端证书/私钥失败（{cert_path.name} / {key_path.name}）：{exc}") from exc
     return ctx
+
+
+def query_minerva(project_dir: Path, confirmed_path: str) -> object:
+    """Use only an explicitly confirmed read-only route. No production route has been assigned yet."""
+    doc = yaml.safe_load((project_dir / "01-global.yaml").read_text(encoding="utf-8-sig"))
+    policy = project_contract.normalize_minerva_policy(doc)
+    if policy["status"] != "enabled":
+        return None
+    if not confirmed_path.startswith("/") or confirmed_path.startswith("//"):
+        raise BcmSyncError("Minerva requires a confirmed relative API path")
+    url = str(policy["endpoint"]).rstrip("/") + confirmed_path
+    try:
+        ctx = _build_bcm_ssl_context(project_dir, policy, service="Minerva")
+        request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        with urllib.request.urlopen(request, context=ctx, timeout=int(policy.get("timeout", 30))) as response:
+            return json.loads(response.read(16 * 1024 * 1024))
+    except (OSError, urllib.error.URLError, ValueError) as exc:
+        raise BcmSyncError(f"Minerva read failed ({type(exc).__name__})") from exc
 
 
 def _fetch_online_bcm_rows(project_dir: Path) -> list[HostInterfaceRow]:
@@ -573,6 +594,7 @@ def reconcile_host_interfaces(
     *,
     full_bcm_snapshot: bool,
     now_iso: str,
+    local_bcm_hosts: frozenset[str] = frozenset(),
 ) -> tuple[list[HostInterfaceRow], dict[str, int]]:
     """Reconcile incoming rows with existing CSV rows preserving first-seen `timestamp`, non-`bcm` rows & existing non-empty `guid`."""
     non_bcm_by_key: dict[tuple[str, str, str], HostInterfaceRow] = {}
@@ -661,7 +683,13 @@ def reconcile_host_interfaces(
                 )
                 updated += 1
 
-    removed = len(set(bcm_by_key) - seen_bcm_keys) if full_bcm_snapshot else 0
+    # A remote managed-device snapshot does not own the head nodes' local NICs.
+    if full_bcm_snapshot:
+        for key, row in bcm_by_key.items():
+            if key not in seen_bcm_keys and device_identity.normalize_alias_token(row.hostname) in local_bcm_hosts:
+                next_bcm[key] = row
+                unchanged += 1
+    removed = len(set(bcm_by_key) - set(next_bcm)) if full_bcm_snapshot else 0
     if not full_bcm_snapshot:
         unchanged += len(set(bcm_by_key) - seen_bcm_keys)
 
@@ -762,6 +790,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _local_bcm_hosts(project: Path) -> frozenset[str]:
+    path = project / "02-devices_config.csv"
+    if not path.exists():
+        return frozenset()
+    aliases = device_identity.read_device_aliases(project / "04-device-aliases.csv")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        names = {device_identity.normalize_alias_token(row["hostname"])
+                 for row in csv.DictReader(stream) if (row.get("type") or "").strip().casefold() == "server_bcm"}
+    names.update(aliases.alias_to_canonical.get(n, n) for n in list(names))
+    names.update(alias for alias, name in aliases.alias_to_canonical.items() if name in names)
+    return frozenset(names)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -790,16 +831,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if os.path.lexists(target_csv) and target_csv.is_symlink():
             raise BcmSyncError(f"拒绝软链接目标文件：{target_csv}")
 
-        existing_rows: list[HostInterfaceRow] = []
-        existing_has_guid_col = False
-        target_existed = target_csv.is_file()
-        if target_existed:
-            existing_rows, existing_has_guid_col = _parse_host_interfaces_csv_with_meta(
-                target_csv.read_text(encoding="utf-8", errors="replace"),
-                source_label=str(target_csv),
-                allow_sim_sources=eff_allow_sim,
-            )
-
         incoming_has_guid_col = False
         if args.from_file is not None:
             incoming_rows, full_snapshot, incoming_has_guid_col = _load_incoming_from_file(
@@ -812,33 +843,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             full_snapshot = True
             mode = "online-mtls"
 
-        now_iso = _utc_now_iso()
-        merged_rows, stats = reconcile_host_interfaces(
-            existing_rows,
-            incoming_rows,
-            full_bcm_snapshot=full_snapshot,
-            now_iso=now_iso,
-        )
-        include_guid_header = (
-            existing_has_guid_col
-            or incoming_has_guid_col
-            or any(bool(r.guid) for r in merged_rows)
-        )
-        header_upgraded = target_existed and not existing_has_guid_col and include_guid_header
-        has_effective_change = (stats["added"] + stats["updated"] + stats["removed"]) > 0 or header_upgraded
-        should_write = has_effective_change or (not target_existed and len(merged_rows) > 0)
+        # Wait for the network outside the shared UFM/BCM/Minerva write lock.
+        with nullcontext() if args.dry_run else fs_atomic.exclusive_flock(project_dir / ".04-host-interfaces.lock"):
+            if target_csv.is_symlink():
+                raise BcmSyncError(f"拒绝软链接目标文件：{target_csv}")
+            existing_rows: list[HostInterfaceRow] = []
+            existing_has_guid_col = False
+            target_existed = target_csv.is_file()
+            if target_existed:
+                existing_rows, existing_has_guid_col = _parse_host_interfaces_csv_with_meta(
+                    target_csv.read_text(encoding="utf-8", errors="replace"),
+                    source_label=str(target_csv),
+                    allow_sim_sources=eff_allow_sim,
+                )
 
-        wrote_file = False
-        if should_write and not args.dry_run:
-            rendered = render_host_interfaces_csv(merged_rows, include_guid=include_guid_header)
-            fs_atomic.atomic_write_text(target_csv, rendered, encoding="utf-8", mode=0o644)
-            wrote_file = True
+            now_iso = _utc_now_iso()
+            merged_rows, stats = reconcile_host_interfaces(
+                existing_rows,
+                incoming_rows,
+                full_bcm_snapshot=full_snapshot,
+                now_iso=now_iso,
+                local_bcm_hosts=_local_bcm_hosts(project_dir) if full_snapshot else frozenset(),
+            )
+            include_guid_header = (
+                existing_has_guid_col
+                or incoming_has_guid_col
+                or any(bool(r.guid) for r in merged_rows)
+            )
+            header_upgraded = target_existed and not existing_has_guid_col and include_guid_header
+            has_effective_change = (stats["added"] + stats["updated"] + stats["removed"]) > 0 or header_upgraded
+            should_write = has_effective_change or (not target_existed and len(merged_rows) > 0)
 
-        file_sha = (
-            hashlib.sha256(target_csv.read_bytes()).hexdigest()
-            if target_csv.is_file()
-            else None
-        )
+            wrote_file = False
+            if should_write and not args.dry_run:
+                rendered = render_host_interfaces_csv(merged_rows, include_guid=include_guid_header)
+                fs_atomic.atomic_write_text(target_csv, rendered, encoding="utf-8", mode=0o644)
+                wrote_file = True
+
+            file_sha = (
+                hashlib.sha256(target_csv.read_bytes()).hexdigest()
+                if target_csv.is_file()
+                else None
+            )
         summary_payload = {
             "schema_version": 1,
             "mode": mode,

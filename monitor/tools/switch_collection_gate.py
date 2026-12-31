@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import csv
+import io
 import fcntl
 import json
 import math
@@ -34,9 +36,9 @@ YAML_BACKUP_STATE_NAME = ".yaml-backup-cooldown.json"
 YAML_BACKUP_LOCK_NAME = ".yaml-backup-cooldown.lock"
 COLLECTION_KEYS_BY_SCOPE = {
     "air": ("air-ethernet",),
-    "prod": ("prod-ethernet", "prod-infiniband", "prod-nvlink"),
+    "prod": ("prod-ethernet", "prod-spx", "prod-infiniband", "prod-nvlink"),
     "all": (
-        "air-ethernet", "prod-ethernet", "prod-infiniband", "prod-nvlink",
+        "air-ethernet", "prod-ethernet", "prod-spx", "prod-infiniband", "prod-nvlink",
     ),
 }
 VALID_COLLECTION_KEYS = frozenset(
@@ -180,9 +182,109 @@ def _legacy_schema1_devices_lines(project_dir: Path, devices: Path) -> Optional[
         return None
 
 
+def migrate_link_history(project: Path, *, dry_run: bool = False) -> dict[str, int]:
+    """Split legacy CSV batches once, retaining original files and unique per-port ownership."""
+    from tools import device_identity, fs_atomic
+
+    root = project / "99-output-monitor"
+    old = root / "ethernet/spx-link"
+    counts = {"eth_spx": 0, "spx": 0, "skipped": 0}
+    sources = [old]
+    if project.parent.name == "DAY0-Prepare":
+        local = project.parent.parent / "ethernet/monitor"
+        legacy = local / "spx-link"
+        if (legacy.is_dir() and not legacy.is_symlink() and not local.is_symlink()
+                and (local / "project-files").resolve() == project.resolve()):
+            sources.append(legacy)
+    if not any(path.is_dir() for path in sources):
+        return counts
+    if any(path.is_symlink() for path in (root, root / "ethernet", old, root / "spectrumX")):
+        raise ValueError(f"unsafe legacy link directory: {old}")
+    aliases = device_identity.read_device_aliases(project / "04-device-aliases.csv")
+    names = {}
+    shorts = {}
+    with (project / "02-devices_config.csv").open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            name = (row.get("hostname") or "").strip()
+            kind = (row.get("type") or "").strip().casefold()
+            if not name or name.startswith("#"):
+                continue
+            key = device_identity.normalize_alias_token(name)
+            names[key] = (name, kind) if key not in names else None
+            shorts.setdefault(device_identity.short_key(name), set()).add(key)
+
+    paths = {"eth_spx": root / "ethernet/eth_spx-link", "spx": root / "spectrumX/spx-link"}
+    batches = {batch.name: batch for source in sources for batch in source.glob("????????-????.csv")}
+    for batch in sorted(batches.values()):
+        if batch.is_symlink() or not batch.is_file():
+            continue
+        try:
+            datetime.strptime(batch.stem, "%Y%m%d-%H%M")
+        except ValueError:
+            continue
+        rows = {"eth_spx": [], "spx": []}
+        seen = set()
+        assigned = {}
+        for network, path in paths.items():
+            previous = path / "history" / batch.name
+            if any(p.is_symlink() for p in (path, previous.parent, previous)):
+                raise ValueError(f"unsafe link history path: {previous}")
+            if previous.is_file():
+                with previous.open(encoding="utf-8-sig", newline="") as prior:
+                    for record in csv.DictReader(prior):
+                        fields = {str(k).strip().casefold(): v for k, v in record.items()}
+                        key = device_identity.normalize_alias_token(fields["hostname"])
+                        identity = (aliases.alias_to_canonical.get(key, key), fields["interface"].strip().casefold())
+                        assigned[identity] = network
+        with batch.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream)
+            header = next(reader, [])
+            cols = [x.strip().casefold() for x in header]
+            if "hostname" not in cols or "interface" not in cols:
+                counts["skipped"] += 1
+                continue
+            host, port = cols.index("hostname"), cols.index("interface")
+            for row in reader:
+                if len(row) != len(header):
+                    counts["skipped"] += 1
+                    continue
+                key = device_identity.normalize_alias_token(row[host])
+                if key not in names:
+                    key = aliases.alias_to_canonical.get(key, key)
+                if key not in names and "." not in key and len(shorts.get(key, ())) == 1:
+                    key = next(iter(shorts[key]))
+                owner = names.get(key)
+                identity = (key, row[port].strip().casefold())
+                if (not owner or not identity[1] or identity in seen
+                        or owner[1] not in device_identity.SPX_TYPES | {"eth_spx"}):
+                    counts["skipped"] += 1
+                    continue
+                network = "eth_spx" if owner[1] == "eth_spx" else "spx"
+                if assigned.get(identity, network) != network:
+                    counts["skipped"] += 1
+                    continue
+                row[host] = owner[0]
+                seen.add(identity)
+                rows[network].append(row)
+                counts[network] += 1
+        if dry_run:
+            continue
+        for network, selected in rows.items():
+            destination = paths[network] / "history" / batch.name
+            if not selected or destination.exists():
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            out = io.StringIO(newline="")
+            csv.writer(out, lineterminator="\n").writerows([header, *selected])
+            fs_atomic.atomic_write_text(destination, out.getvalue())
+    if counts["skipped"]:
+        print(f"[Link history] {counts['skipped']} unresolved or duplicate rows retained in original files", file=sys.stderr)
+    return counts
+
+
 def collector_inventory(directory: Path, area: str) -> tuple[Path, Path | None]:
     """Return the network inventory and, for a local selector, its project master."""
-    name = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}[area]
+    name = {"ethernet": "eth.csv", "spx": "spx.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}[area]
     pointer = directory / "project-files"
     if not pointer.is_dir():
         if pointer.is_symlink() or pointer.exists():
@@ -197,7 +299,43 @@ def collector_inventory(directory: Path, area: str) -> tuple[Path, Path | None]:
     return selected, project / inventory_subset.MASTER if selected.parent == directory else None
 
 
-def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, ...]]:
+def with_server_inventory(directory: Path, area: str, payload: bytes, *, effective: bytes | None = None) -> bytes:
+    """Attach the independently selected Ubuntu rows before the worker freezes this lane."""
+    kind = {"ethernet": "bcm", "spx": "minerva"}.get(area)
+    if not kind:
+        return payload
+    name = f"{kind}.csv"
+    pointer = directory / "project-files"
+    if pointer.is_dir():
+        from tools import inventory_subset
+        source = inventory_subset.network_path(directory, pointer.resolve(), name)
+    else:
+        source = directory / name
+        if not source.is_file():
+            return payload
+    raw = list(csv.reader(io.StringIO(payload.decode("utf-8-sig"))))
+    if effective is not None:
+        if source.parent == directory and pointer.is_dir():
+            effective = inventory_subset.restrict_payload(effective, source)
+        servers = list(csv.reader(io.StringIO(effective.decode("utf-8-sig"))))
+    else:
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            servers = list(csv.reader(stream))
+    if not raw or not servers or raw[0] != servers[0]:
+        raise ValueError(f"{source}: incompatible inventory header")
+    idx = raw[0].index("type")
+    def is_server(row):
+        return len(row) > idx and row[idx].strip().casefold() == f"server_{kind}"
+    selected = [row for row in servers[1:] if is_server(row)]
+    remaining = [row for row in raw if not is_server(row)]
+    if not selected and len(remaining) == len(raw):
+        return payload
+    out = io.StringIO(newline="")
+    csv.writer(out, lineterminator="\n").writerows(remaining + selected)
+    return out.getvalue().encode("utf-8")
+
+
+def project_inventory_targets(project: str, scope: str, *, include_servers: bool = True) -> Optional[tuple[str, ...]]:
     """Return collector-eligible inventory hostnames, excluding jump transports.
 
     ``None`` is reserved for synthetic/test identities whose inventory is not
@@ -207,11 +345,13 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
     """
     allowed = {
         "air": frozenset(("air",)),
-        "prod": frozenset(("eth", "eth_spx", "spx", "ib", "nvl")),
-        "all": frozenset(("air", "eth", "eth_spx", "spx", "ib", "nvl")),
+        "prod": frozenset(("eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "server_bcm", "server_minerva", "ib", "nvl")),
+        "all": frozenset(("air", "eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "server_bcm", "server_minerva", "ib", "nvl")),
     }
     try:
         accepted = allowed[scope]
+        if not include_servers:
+            accepted = accepted - {"server_bcm", "server_minerva"}
     except KeyError as exc:
         raise CollectionGateError(f"invalid collection scope: {scope}") from exc
     project_dir = Path(project)
@@ -269,7 +409,8 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
         # Published mini/AIR scope comes from the effective parent, not a raw projection.
         from tools import inventory_subset
         try:
-            for name in ("eth.csv", "ib.csv", "nvsw.csv"):
+            for name in inventory_subset.NETWORK_TYPES:
+                name += ".csv"
                 inventory_subset.network_path(project_dir, project_dir, name)
         except (ValueError, OSError) as exc:
             raise CollectionGateError(str(exc)) from exc

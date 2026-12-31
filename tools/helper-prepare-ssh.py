@@ -12,17 +12,19 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from tools import cli_args, hostname_ranges
+from tools import cli_args, hostname_ranges, device_identity
 
-USERS = dict(eth="cumulus", eth_spx="cumulus", spx="cumulus", eth_jump="cumulus",
+USERS = dict(eth="cumulus", eth_spx="cumulus", spx="cumulus", spx_leaf="cumulus", spx_spine="cumulus", eth_jump="cumulus",
              ib="admin", nvl="admin")
 OPTIONS = ["-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
            "-o", "NumberOfPasswordPrompts=1"]
 
 
-def targets(path, kind, devices):
+def targets(path, kind, devices, *, groups=None):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         rows = [r for r in csv.DictReader(stream) if r["type"].strip() in USERS]
+    if groups is not None:
+        groups.update({r["hostname"].strip(): device_identity.monitoring_network(r["type"]) for r in rows})
     names = [r["hostname"].strip() for r in rows]
     if devices:
         names = hostname_ranges.select(hostname_ranges.parse_selector(devices), names)
@@ -66,15 +68,16 @@ def main():
     parser.add_argument("--device-type", choices=sorted(USERS), help="只准备指定类型的交换机")
     parser.add_argument("--devices", help="主机名、通配符或编号范围，逗号分隔")
     parser.add_argument("--jobs", type=int, default=8, help="正整数，并发上限，默认 8")
-    parser.add_argument("--per-device", action="store_true", help="每台分别提示密码，默认按登录账号共用")
+    parser.add_argument("--per-device", action="store_true", help="每台分别提示密码，默认按网络和登录账号分组")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     project = HERE / "project-files"
     local = Path.cwd() / "02-devices_config.csv"
     try:
+        groups = {}
         nodes = targets(args.devices_file or (local if local.exists() else project / local.name),
-                        args.device_type, args.devices)
+                        args.device_type, args.devices, groups=groups)
         if not nodes:
             parser.error("无匹配交换机")
         key = (project / "mgmt-server.pub").read_text().strip()
@@ -92,7 +95,7 @@ def main():
                 needed.append(node)
         passwords, tasks = {}, []
         for node in needed:
-            group = node[0] if args.per_device else node[1]
+            group = node[0] if args.per_device else f"{groups[node[0]]} ({node[1]})"
             if group not in passwords:
                 passwords[group] = getpass(f"{group} SSH password: ")
             tasks.append((node, pool.submit(install, node, key, passwords[group])))

@@ -93,9 +93,24 @@ TYPES = {
         "family": "ETH",
         "info_dir": "eth-info",
         "status_dir": "eth-status",
-        "inventory": {"eth", "eth_spx", "spx"},
+        "inventory": {"eth", "eth_spx"},
         "air_inventory": {"air"},
         "ufm": False,
+    },
+    "spx": {
+        "network": "spectrumX", "domain": "spx", "family": "SPX",
+        "info_dir": "spx-info", "status_dir": "spx-status",
+        "inventory": {"spx", "spx_leaf", "spx_spine"}, "air_inventory": set(), "ufm": False,
+    },
+    "bcm": {
+        "network": "ethernet", "domain": "eth", "family": "BCM",
+        "info_dir": "bcm-info", "status_dir": "bcm-status",
+        "inventory": {"server_bcm"}, "air_inventory": set(), "ufm": False,
+    },
+    "minerva": {
+        "network": "spectrumX", "domain": "spx", "family": "MINERVA",
+        "info_dir": "minerva-info", "status_dir": "minerva-status",
+        "inventory": {"server_minerva"}, "air_inventory": set(), "ufm": False,
     },
     "ib": {
         "network": "infiniband",
@@ -132,7 +147,7 @@ FORMULA_COLUMNS = ("RU", "Model")                     # the sheet looks them up 
 # Compute by type: IB, NVLink, the separate SPX network and the UFMs. eth and eth_spx are inband/OOB switches
 # (ethernet/monitor/README.md), named by their Cumulus template families: border*, oob*, oobofoob* -> OOB,
 # tan* -> Inband (ztp/config/cumulus/template/03-templates-j2/).
-COMPUTE_TYPES = {"ib", "nvl", "spx", "server_ufm"}
+COMPUTE_TYPES = {"ib", "nvl", "spx", "spx_leaf", "spx_spine", "server_ufm", "server_minerva"}
 FABRIC_PREFIXES = (("OOB", ("border", "oob")), ("Inband", ("tan",)), ("Storage", ("storage",)))
 PAGE_RED_WITHOUT_THRESHOLD_C = 85.0                  # generate-monitor-html.py temperature_status_class
 UFM_HA_ROLES = {
@@ -582,9 +597,12 @@ def _replacement_record_scope(rec: object) -> tuple[set[str] | None, str | None]
 
     if raw_csv_type == "air":
         return {"eth"}, "air"
-    if raw_dev_type in {"eth", "ib", "ufm", "nvl"}:
+    if raw_dev_type in TYPES:
         return {raw_dev_type}, (eff_env or ("prod" if raw_csv_type else None))
-    if raw_csv_type in {"eth", "eth_spx", "spx", "eth_jump"}:
+    for kind in ("spx", "bcm", "minerva"):
+        if raw_csv_type in TYPES[kind]["inventory"]:
+            return {kind}, (eff_env or "prod")
+    if raw_csv_type in {"eth", "eth_spx", "eth_jump"}:
         return {"eth"}, (eff_env or "prod")
     if raw_csv_type == "ib":
         return {"ib"}, (eff_env or "prod")
@@ -593,7 +611,9 @@ def _replacement_record_scope(rec: object) -> tuple[set[str] | None, str | None]
     if raw_csv_type == "nvl":
         return {"nvl"}, (eff_env or "prod")
     if raw_net in {"eth", "ethernet"}:
-        return {"eth"}, eff_env
+        return {"eth", "bcm"}, eff_env
+    if raw_net in {"spx", "spectrumx"}:
+        return {"spx", "minerva"}, eff_env
     if raw_net in {"nvl", "nvlink"}:
         return {"nvl"}, eff_env
     if raw_net in {"ib", "infiniband"}:
@@ -1517,10 +1537,96 @@ def device_issues(info: dict, *, ufm: bool) -> list[dict]:
 def newest_archive(parser, directory: Path, kind: str, *, environment: str = "prod") -> Path | None:
     if not directory.is_dir():
         return None
-    if kind == "eth":
+    if kind in {"eth", "spx"}:
         key = "air" if environment == "air" else "production"
         return parser.find_latest_eth_tars(directory).get(key)
     return parser.find_latest_tar(directory)
+
+
+def managed_node_counts(content: str) -> dict | None:
+    """Read cmsh fixed-width columns. Empty Category is not an IP or a device class."""
+    if "# Command failed:" in content:
+        return None
+    lines = content.splitlines()
+    for index, header in enumerate(lines[:-1]):
+        if "Category" not in header or "Status" not in header:
+            continue
+        columns = {header[m.start():m.end()].strip(): slice(m.start(), m.end())
+                   for m in re.finditer(r"-{2,}", lines[index + 1])}
+        if {"Category", "Status"} <= columns.keys():
+            break
+    else:
+        return None
+    groups = {}
+    for line in lines[index + 2:]:
+        category = line[columns["Category"]].strip()
+        if not category:
+            continue
+        group = groups.setdefault(category, {"up": 0, "total": 0})
+        group["total"] += 1
+        if re.match(r"\s*\[\s*UP\s*\]", line[columns["Status"]]):
+            group["up"] += 1
+    return {"up": sum(g["up"] for g in groups.values()),
+            "total": sum(g["total"] for g in groups.values()), "categories": groups}
+
+
+def bcm_ha_status(content: str) -> tuple[str, bool | None]:
+    role = "Unknown"
+    match = re.search(r"(?im)^\s*Node Status:\s*running in (active|passive)\b", content)
+    if match:
+        role = match[1].title()
+    if re.search(r"\bFAILED\b", content, re.I):
+        return role, False
+    directions = {}
+    current = None
+    for line in content.splitlines():
+        hosts = re.match(r"\s*([\w.-]+)\*?\s*->\s*([\w.-]+)\*?", line)
+        if hosts:
+            current = hosts.groups()
+            directions[current] = set()
+        check = re.fullmatch(r"\s*(mysql|ping|status)\s+\[\s*OK\s*\]\s*", line)
+        if current and check:
+            directions[current].add(check[1])
+    if (len(directions) == 2 and all(len(checks) == 3 for checks in directions.values())
+            and all((b, a) in directions for a, b in directions) and "# Command failed:" not in content):
+        return role, True
+    return role, None
+
+
+def parse_server_info(parser, name: str, text: str, when, family: str) -> dict:
+    # The common Linux sections follow the UFM format. Discard UFM-only service and HA defaults.
+    sections = parser.split_sections(text)
+    def value(cmd):
+        raw = sections.get(cmd, "").strip()
+        return "" if "# Command failed:" in raw else raw
+
+    def field(cmd, pattern):
+        match = re.search(pattern, value(cmd), re.M)
+        return match[1] if match else ""
+
+    info = parser.parse_ufm_info_file(name, text, when)
+    ubuntu = (field("lsb_release -a", r"^Release:\s*([\d.]+)")
+              or field("cat /etc/os-release", r"""^VERSION_ID=["']?([\d.]+)"""))
+    info.update(device_kind=family.lower(), sw_type=family,
+                version=f"Ubuntu: {ubuntu or 'N/A'}", ubuntu_version=ubuntu,
+                kernel_version=value("uname -r"), version_source="",
+                ha_summary="", ha_ok=None, ha_detail="", ha_role="",
+                server_interface_details=info.pop("ufm_interface_details", []))
+    info.pop("ufm_release", None)
+    for key in ("serial", "model", "system_type", "bios_version", "uptime"):
+        if "# Command failed:" in str(info.get(key, "")):
+            info[key] = ""
+    info["health"] = "warning" if info["psu_fail"] or info["fan_fail"] else "ok"
+    if family == "BCM":
+        release = field("cat /etc/cm-install-release", r"^release:\s*([\d.]+)")
+        nodes = sections.get("cmsh -c 'device;list'", "")
+        counts = managed_node_counts(nodes)
+        info.update(bcm_version=release, version=f"BCM: {release or 'N/A'}\n{info['version']}",
+                    managed_nodes=counts, managed_nodes_error="" if counts is not None else
+                    ("cmsh command failed" if "# Command failed:" in nodes else "Missing cmsh Category/Status columns"))
+        info["ha_detail"] = sections.get("cmha status", "").strip()
+        info["ha_role"], info["ha_ok"] = bcm_ha_status(info["ha_detail"])
+    return info
 
 
 def collected(parser, archive: Path, *, ufm: bool, family: str = "") -> tuple[list[dict], datetime | None]:
@@ -1530,10 +1636,14 @@ def collected(parser, archive: Path, *, ufm: bool, family: str = "") -> tuple[li
         texts = parser.extract_info_files(archive)
         devices = []
         for name, text in sorted(texts.items()):
-            if ufm:
+            if family in {"BCM", "MINERVA"}:
+                parsed = parse_server_info(parser, name, text, when, family)
+            elif ufm:
                 parsed = parser.parse_ufm_info_file(name, text, when)
             elif supports_family and family:
-                parsed = parser.parse_info_file(name, text, when, family=family)
+                parsed = parser.parse_info_file(name, text, when, family="ETH" if family == "SPX" else family)
+                if family == "SPX":
+                    parsed["sw_type"] = "SPX"
             else:
                 parsed = parser.parse_info_file(name, text, when)
             if not ufm:
@@ -1859,7 +1969,7 @@ def _scoped_inventory_names(inventory: list[dict], *, domain: str, environment: 
         if raw_type == "air":
             continue
         try:
-            row_domain = identity.device_network_from_type(raw_type)
+            row_domain = identity.monitoring_network(raw_type)
         except ValueError:
             continue
         if row_domain == domain:
@@ -2377,6 +2487,19 @@ def build_bundle(
         if archive is not None
         else ([], None)
     )
+    if kind == "bcm":
+        failed = any(node["ha_ok"] is False for node in devices)
+        for node in devices:
+            if len(of_type) != 2:
+                node.update(ha_role="", ha_summary="", ha_ok=None, ha_detail="")
+                continue
+            if failed:
+                if node["ha_ok"] is not False:
+                    node["ha_detail"] += "\nPeer reported FAILED"
+                node["ha_ok"] = False
+            health = {True: "OK", False: "FAILED", None: "Unknown"}[node["ha_ok"]]
+            node["ha_summary"] = (f"{node['ha_role']} / {health}"
+                                  if node["ha_role"] != "Unknown" else health)
     archive_sha256 = _sha256_file(archive) if archive is not None else None
     archive_name = archive.name if archive is not None else None
 
@@ -3030,7 +3153,7 @@ def _normalize_device_type_choices(raw_types: Iterable[str] | None) -> list[str]
         return None
     normalized: list[str] = []
     for item in raw_types:
-        mapped = "ufm" if item == "server_ufm" else item
+        mapped = item.removeprefix("server_")
         if mapped not in normalized:
             normalized.append(mapped)
     return normalized
@@ -3043,7 +3166,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     except (ImportError, InputError):
         cli_args = None
 
-    allowed_device_types = ("eth", "ib", "ufm", "server_ufm", "nvl")
+    allowed_device_types = (*TYPES, "server_ufm", "server_bcm", "server_minerva")
     desc = __doc__.split("\n\n", 1)[0]
     if cli_args is not None:
         parser = cli_args.create_parser(description=desc)
@@ -3051,7 +3174,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         dev_help = cli_args.format_param_help(
             cli_args.CLI_PARAMETER_SPECS["device_type"],
             choices=allowed_device_types,
-            help_extra="可重复传入多次以指定多个类别（server_ufm 等价于 ufm）；未传时默认处理全部四类（eth/ib/ufm/nvl）。",
+            help_extra="可重复传入多次以指定多个类别（server_ufm 等价于 ufm）；未传时默认处理全部类型。",
         )
         parser.add_argument(
             "--device-type",

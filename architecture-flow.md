@@ -1,8 +1,8 @@
-# HTTP-ZTP v3.1.27 全景系统架构与端到端数据/控制流规范
+# HTTP-ZTP v3.1.28 全景系统架构与端到端数据/控制流规范
 
-> 导航入口：[服务器总览与可视化架构页 (`index.html`)](index.html) · [离线完整版部署与运维手册 (`user-manual.html`)](user-manual.html) · [54 篇可执行功能脚本深度详解总索引 (`docs/scripts/README.md`)](docs/scripts/README.md)
+> 导航入口：[服务器总览与可视化架构页 (`index.html`)](index.html) · [离线完整版部署与运维手册 (`user-manual.html`)](user-manual.html) · [60 篇可执行功能脚本深度详解总索引 (`docs/scripts/README.md`)](docs/scripts/README.md)
 
-本文档以 **`DAY0-Prepare/11-load.py`（`load` 全链路总控编排与零断流发布中枢）** 为核心坐标，完整刻画仓库内全部 **54 个面向操作员的可执行脚本**、**静态模板与规则底座**、**`DAY0-Prepare/<project>/` 项目输入与共享介质**、**10 类 `99-output-*` 运行产物目录** 以及 **Day-0 / Day-1 / Day-2 全生命周期闭环（含 `v3.1.27` 轨道 A 纯监控 0s 免 `load` 直通与轨道 B `< 2s` 20 位封存换机微发布）** 的数据流与控制流边界。文档中出现的每一个可执行脚本均带有指向 `docs/scripts/` 下 6 章节深度规范文档的超链接，点击即可查阅其内部状态机、锁契约、CLI 参数与排障细节。
+本文档以 **`DAY0-Prepare/11-load.py`（`load` 全链路总控编排与零断流发布中枢）** 为核心坐标，完整刻画仓库内全部 **60 个面向操作员的可执行脚本**、**静态模板与规则底座**、**`DAY0-Prepare/<project>/` 项目输入与共享介质**、**10 类 `99-output-*` 运行产物目录** 以及 **Day-0 / Day-1 / Day-2 全生命周期闭环（含 `v3.1.28` 轨道 A 纯监控 0s 免 `load` 直通与轨道 B `< 2s` 20 位封存换机微发布）** 的数据流与控制流边界。文档中出现的每一个可执行脚本均带有指向 `docs/scripts/` 下 6 章节深度规范文档的超链接，点击即可查阅其内部状态机、锁契约、CLI 参数与排障细节。
 
 ---
 
@@ -23,7 +23,7 @@
 <a id="overview-diagrams"></a>
 ## 1. 全景核心架构图（Mermaid 流程图 + 分层 ASCII 全景框图）
 
-监控生成器并行读取三网快照与核线结果，在发布锁外建立九个数据分块。页面先读内嵌快照，在线轮询摘要，只在当前域需要更新时拉取新分块。加载完成前再次核对会话和序号，避免迟到响应覆盖新数据。虚拟列表只挂载视口附近的行，CSV 与 XLSX 从已安装的数据分块导出。`ufm_slow` 的链路轮次、尝试序号和计数均通过校验后才推进发布序号。
+监控生成器并行读取四网快照与核线结果，在发布锁外建立十一个数据分块。页面先读内嵌快照，在线轮询摘要，只在当前域需要更新时拉取新分块。加载完成前再次核对会话和序号，避免迟到响应覆盖新数据。虚拟列表只挂载视口附近的行，CSV 与 XLSX 从已安装的数据分块导出。`ufm_slow` 的链路轮次、尝试序号和计数均通过校验后才推进发布序号。
 
 Linux 原生管理机以 root 启用系统 DHCP 时，切换前须确认 `/etc/dhcp/dhcpd.conf` 可读、`dhcpd` 与 `systemctl` 可用且 `isc-dhcp-server` 正在运行。预检或重载失败时保留原 `current`，排除故障后重新执行并核对服务状态。
 
@@ -59,7 +59,7 @@ flowchart TB
             direction LR
             S1["Step 1: 输入门禁与摘要核验<br/>--expected-input-digest 双重校验<br/>管理公钥校验与注入"]
             S2["Step 2: P2P 拓扑与验证基准转换<br/>b-xlsx_to_dot.py + p2p-to-validation.py<br/>──▶ 99-output-p2p/"]
-            S3["Step 3: 三网设备 YAML 渲染合成<br/>cumulus &amp; nvos 90-c2-generate_configs.py<br/>──▶ 99-output-eth/ &amp; 99-output-ib_nvl/"]
+            S3["Step 3: 四网设备 YAML 渲染合成<br/>cumulus &amp; nvos 90-c2-generate_configs.py<br/>──▶ 99-output-eth/ &amp; 99-output-ib_nvl/"]
             S4["Step 4: 身份映射与防篡改侧车切换<br/>cumulus &amp; nvos d-hostname2mac.py<br/>&lt;mac&gt;.yaml / sn-&lt;SN&gt;.yaml + .id/.mode/.spx<br/>原子切换 latest_yaml"]
             S5["Step 5: DHCP 生成与单 IP 租约门禁<br/>c1-generate_dhcp.py (6-Option 指纹)<br/>+ dhcp_lease_audit.py ──▶ 99-output-dhcp/"]
             S6["Step 6: 原子提交与零断流保活发布<br/>提交 99-output-ztp/current-release.json<br/>Apache 动态白名单保活 + DHCP 重载<br/>拉起采集 Worker / 12-ztp-monitor.py + /etc/hosts"]
@@ -90,10 +90,10 @@ flowchart TB
     end
 
     %% ==================== 下游第 2 层：持续采集、核线分析与监控工单 ====================
-    subgraph D2["下游第 2 层：三网与 UFM 持续采集、核线分析、监控大盘与在线工单同步 (Monitoring & Issue Tracker)"]
+    subgraph D2["下游第 2 层：四网与 UFM、BCM、Minerva 持续采集、核线分析、监控大盘与在线工单同步 (Monitoring & Issue Tracker)"]
         direction LR
-        COL["monitor/collector-cron.py (+ ethernet/monitor/cron.sh)<br/>COL-ID-GUARD 三级身份守卫<br/>+ ufm_rest_snapshot.py (6-REST / Telemetry / 日志)<br/>──▶ 99-output-monitor/"]
-        ANA["{ethernet,infiniband,nvlink}/monitor/post-collect.py<br/>──▶ lldp-analyze-tool &amp; ibdiagnet-analyze-tool<br/>──▶ switch-status.py (三口径 Unhealthy Port + 换机截止线)"]
+        COL["monitor/collector-cron.py (+ ethernet/monitor/cron.sh 与 spectrumX/monitor/cron.sh)<br/>COL-ID-GUARD 三级身份守卫<br/>+ ufm_rest_snapshot.py (6-REST / Telemetry / 日志)<br/>──▶ 99-output-monitor/"]
+        ANA["{ethernet,spectrumX,infiniband,nvlink}/monitor/post-collect.py<br/>──▶ lldp-analyze-tool &amp; ibdiagnet-analyze-tool<br/>──▶ switch-status.py (三口径 Unhealthy Port + 换机截止线)"]
         RENDER_SYNC["monitor/generate-monitor-html.py ──▶ monitor/monitor.html<br/>monitor/issue-tracker/issue-tracker-sync.py ──▶ Google Sheets"]
         COL --> ANA --> RENDER_SYNC
     end
@@ -128,7 +128,7 @@ flowchart TB
 
 ```text
 ========================================================================================================================
-                        HTTP-ZTP v3.1.27 全景系统架构与数据/控制流图（以 DAY0-Prepare/11-load.py 为中枢）
+                        HTTP-ZTP v3.1.28 全景系统架构与数据/控制流图（以 DAY0-Prepare/11-load.py 为中枢）
 ========================================================================================================================
 
   ┌──────────────────────────────────────────────────────┐   ┌──────────────────────────────────────────────────────┐
@@ -193,7 +193,7 @@ flowchart TB
   │   └─ ztp/manual-ztp.py · ztp/manual-reset.py         │   │   COL-ID-GUARD 三级身份核验 + ufm_rest_snapshot.py   │
   │ • IB 交换机与 UFM HA 一站式编排:                     │   │   ──▶ 99-output-monitor/                             │
   │   ├─ infiniband/bringup/bringup.py                   │   │ • 后处理与核线状态汇总:                              │
-  │   │   (99-output-bringup/device-state.json v2)       │   │   ├─ {ethernet,infiniband,nvlink}/monitor/           │
+  │   │   (99-output-bringup/device-state.json v2)       │   │   ├─ {ethernet,spectrumX,infiniband,nvlink}/monitor/           │
   │   ├─ xdr-initial-setup/initial-setup.py              │   │   │   post-collect.py ──▶ lldp / ibdiagnet 分析器    │
   │   │   (辅助: helper-prepare-eth-jump.sh)             │   │   └─ monitor/issue-tracker/switch-status.py          │
   │   ├─ xdr-upgrade/upgrade.py (BIOS_AUTO 四字段复读)   │   │      (三口径 Unhealthy Port + 换机 effective_at 截止)│
@@ -290,7 +290,8 @@ flowchart TB
 2. **Step 2 — P2P 拓扑与标准验证工作簿转换（产出 `99-output-p2p/`）**
    - 调起 [`ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py`](docs/scripts/ztp/config/cumulus/template/P2P/b-xlsx_to_dot.md)：将 `p2p.xlsx` 转换为以太网 LLDPQ `.dot`、端口一分二/一分四拆分描述 sidecar、AIR `.dot` 与 `p2p-air.json`；
    - 调起 [`ztp/config/nvos/template/P2P/p2p-to-validation.py`](docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md)：纯标准库解析 `p2p.xlsx` 中的 CL/CS 工作表，生成带输入血统摘要的 InfiniBand / NVLink `*-cvt.xlsx` 标准验证工作簿。
-3. **Step 3 — 三网交换机配置渲染与合成（产出 `99-output-eth/` 与 `99-output-ib_nvl/`）**
+3. **Step 3 — 四网交换机配置渲染与合成（产出 `99-output-eth/` 与 `99-output-ib_nvl/`）**
+   - 显式 `template=mini` 时按网络和版本生成本机管理配置。内置来源可直接使用，第三方来源先合并到副本并通过校验再发布。失败时保留 `99-output-ztp/mini/` 中的最小配置及上次有效发布。SPX 来源省略时独立采用 built-in。单次外部导入默认 ETH，SPX 需显式选择 `--import-network spx`。
    - 调起 [`ztp/config/cumulus/template/90-c2-generate_configs.py`](docs/scripts/ztp/config/cumulus/template/90-c2-generate_configs.md)：按 `built-in`（Jinja2 + P2P 端口描述）、`fabricstudio`（零修改 Fabric Studio 引擎 + 受管底座合并）或 `external`（`import-configs/` 双盐验密保真导入）生成 ETH / SPX / AIR NVUE YAML 至 `99-output-eth/`；
    - 调起软链入口 [`ztp/config/nvos/template/90-c2-generate_configs.py`](docs/scripts/ztp/config/nvos/template/90-c2-generate_configs.md)：自动路由至 `--branch ib`，生成 IB / NVLink 结构化配置至 `99-output-ib_nvl/`。
 4. **Step 4 — 设备身份映射、防篡改侧车签发与 `latest_yaml` 原子切换**
@@ -317,7 +318,7 @@ flowchart TB
 <a id="downstream-1-provisioning"></a>
 ## 5. 下游第 1 层 — 自动 ZTP 与 IB / NVLink / UFM 开局升级平面（Provisioning & Bringup）
 
-`11-load.py` 提交 `current-release.json` 并就绪 Apache / DHCP 后，三网交换机与 UFM 控制节点进入自动化开局与多跳固件升级闭环（共 **11 个可执行脚本**）：
+`11-load.py` 提交 `current-release.json` 并就绪 Apache / DHCP 后，四网交换机与 UFM 控制节点进入自动化开局与多跳固件升级闭环（共 **11 个可执行脚本**）：
 
 ### 5.1 自动 ZTP 进度追踪与受控人工重置/重入（3 个）
 - [`DAY0-Prepare/12-ztp-monitor.py`](docs/scripts/DAY0-Prepare/12-ztp-monitor.md)：增量解析 DHCP 6-Option 指纹日志、Apache 访问日志、设备 SSH 探活与完成回执，借助 `ztp_event_timeline.py` 输出每台设备的**六阶段 ZTP 时间线**、重启等待热感知状态及未知/未认领 MAC/SN 队列（写入 `monitor/ztp-status` 供大盘 `#panel-ztp` 实时消费）。
@@ -341,16 +342,19 @@ flowchart TB
 <a id="downstream-2-monitoring"></a>
 ## 6. 下游第 2 层 — 持续采集、核线分析、监控面板与在线工单同步平面（Monitoring & Issue Tracker）
 
-开局过程中与投产运行后，监控核线流水线按周期或按 Web 控制按钮触发，持续验证物理布线、光模块收发光功率、端口健康度与设备身份一致性（共 **5 个可执行脚本** + 内部后处理与分析器）：
+开局过程中与投产运行后，监控核线流水线按周期或按 Web 控制按钮触发，持续验证物理布线、光模块收发光功率、端口健康度与设备身份一致性（含管理端入口、设备端探针和后处理分析器）：
 
-1. **三网与 UFM 统一快速采集（产出 `99-output-monitor/`）**
+1. **四网与 UFM、BCM、Minerva 统一快速采集（产出 `99-output-monitor/`）**
    - [`monitor/collector-cron.py`](docs/scripts/monitor/collector-cron.md)（以及以太网兼容转发壳 [`ethernet/monitor/cron.sh`](docs/scripts/ethernet/monitor/cron.md)）：统一调度 ETH / SPX / AIR、IB、NVLink 交换机与 UFM 节点并发采集（支持 `--scope`、`--device-type`、`--devices` 单台/局部重采）。
    - **`COL-ID-GUARD` 三级身份守卫**：采集包落盘合入前严格比对实机 `eth0` MAC、硬件 `SN` 与主机名，一旦发现张冠李戴立即打标隔离并输出 `[ETH0-MAC-MISMATCH]`、`[SN-MISMATCH]` 或 `[HOSTNAME-MISMATCH]`，严禁脏快照污染正常设备状态；后台 `nohup` 采集前二次复核 UFM VIP 角色。
    - **IB 采集与接口表**　[采集器](docs/scripts/monitor/collector-cron.md) 并行启动 UFM 和交换机，ibdiagnet 依据上轮结果调整 15 至 60 分钟上限。UFM 节点身份核验和归档成功后才增量登记接口到活动项目。ETH 核线按来源排除重复 MAC，IB 保留独立 GUID 校验。页面只读报告，Down 中明确缺测的行单独显示 NO DATA。
    - **UFM 全量观测快照（`ufm_rest_snapshot.py`）**：同步归档 UFM 6 类 REST API 资源、主备 Telemetry CSV 快照及关键运行日志至 `99-output-monitor/infiniband/{ufm-info,ufm-ibdiagnet}/`。
+   - **独立计算网**　`eth`、`eth_spx` 使用 Ethernet 版本和采集路径。显式 `spx_leaf`、`spx_spine` 及原有 `spx` 保留各自类型，统一使用 `switches[].spx.version` 和 `spectrumX/monitor/`。两个网络分别写入 `ethernet/eth_spx-link/` 和 `spectrumX/spx-link/`。首次升级由清单分类过程按归属拆分旧历史，原目录只读保留。页面 `#eth_spx` 绑定 `spx` 数据域，旧 `#spx` 仍兼容。计算网的 `#spx-val` 和 `#spx-link` 分别绑定 `spx_val`、`spx_link`。
+   - **管理节点**　`server_bcm` 与 `server_minerva` 分别生成 `bcm.csv`、`minerva.csv`，Device 通过 SSH 采集独立快照。Switch Status 将 BCM 计入 Ethernet，Minerva 计入 SPX。两类服务器不参与交换机升级、链路或 YAML 备份。备份按 ETH、SPX、IB、NVLink 独立取用凭据。
 2. **分网后处理、LLDP / ibdiagnet 拓扑核线与状态聚合**
-   - 采集完成后自动触发 `{ethernet,infiniband,nvlink}/monitor/post-collect.py`，调用 `tools/lldp-analyze-tool`（结合 `99-output-p2p/`、`04-device-aliases.csv` 与 `04-host-interfaces.csv`）及 `tools/ibdiagnet-analyze-tool`（结合 `*-cvt.xlsx`）产出 22 列（`分类` + 21 列）全文本拓扑核线 `.xlsx` / `.json` 报告与 `Fix_Group` / `Suggested_Action` 修复建议。
-   - [`monitor/issue-tracker/switch-status.py`](docs/scripts/monitor/issue-tracker/switch-status.md)：执行全局 1 对 1 唯一快照认领，汇总三网交换机与 UFM 运行版本、温度/漏液告警、光功率 `Bad Signal`、**`FB10-D1` 三口径 `Unhealthy Port`**，并按精确 FQDN 遵守 `device_lifecycle.py` 写入的换机历史 `effective_at` 截止线生成工单候选行。
+   - ETH 与 SPX 读取同一份 TAN、OOB 和 SPX 规划，按物理线归属生成各自的 XLSX。SPX 管理线由 ETH 负责。设备网络映射进入报告输入摘要，改变归属后重算两份报告。新报告在 Down 和 Undefined 之间列出 Unconfirmed，保留原始证据。旧报告仍使用原始分类。
+   - 采集完成后自动触发 `{ethernet,spectrumX,infiniband,nvlink}/monitor/post-collect.py`，调用 `tools/lldp-analyze-tool`（结合 `99-output-p2p/`、`04-device-aliases.csv` 与 `04-host-interfaces.csv`）及 `tools/ibdiagnet-analyze-tool`（结合 `*-cvt.xlsx`）产出 22 列（`分类` + 21 列）全文本拓扑核线 `.xlsx` / `.json` 报告与 `Fix_Group` / `Suggested_Action` 修复建议。
+   - [`monitor/issue-tracker/switch-status.py`](docs/scripts/monitor/issue-tracker/switch-status.md)：执行全局 1 对 1 唯一快照认领，汇总四网交换机和适用服务器的运行版本、温度/漏液告警、光功率 `Bad Signal`、**`FB10-D1` 三口径 `Unhealthy Port`**，并按精确 FQDN 遵守 `device_lifecycle.py` 写入的换机历史 `effective_at` 截止线生成工单候选行。
 3. **双出口呈现：单页离线监控大盘与在线 Google Sheets 工单同步**
    - [`monitor/generate-monitor-html.py`](docs/scripts/monitor/generate-monitor-html.md)：锁外构建无自指纯数据 `MDB1`（`deflate-raw`）分块，经共享根 `.summary-publish.lock` 原子发布自包含单页 `monitor/monitor.html`（`<= 8 MiB`）与增量轮询摘要 `monitor/data/summary.json`（`<= 8 KiB`）及 `monitor/data/<dom>-<sha16>.bin`。
    - [`monitor/issue-tracker/issue-tracker-sync.py`](docs/scripts/monitor/issue-tracker/issue-tracker-sync.md)：基于项目内 `0600` `cre.json` 与 `cabletracker-v3.0` 虚拟环境，将合格采集与核线结果无损增量同步至在线 Google Sheet 三张业务工作表。
@@ -404,15 +408,15 @@ flowchart TB
 ---
 
 <a id="all-50-scripts-matrix"></a>
-在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。
+在正式 load 进入 setup 后，先确认本轮 P2P 及项目，再生成 eth.csv、ib.csv、nvsw.csv、bcm.csv、spx.csv、minerva.csv，随后启用本次项目。操作员手工修改 02-devices_config.csv 后可执行 `python3 DAY0-Prepare/devices-classify.py` 更新分类。旧版指向总表的分类链接由真实文件替代。发现独立手工清单时，先保留副本并移至相应脚本工作目录。保留显式项目和有效发布范围。
 
 显式路径优先。手工限定范围时，在操作目录放置经总表校验的对应 CSV。缺项从 project-files 读同名分类表。不要删除或覆写项目总表及其兼容链接。分类脚本仅把本网络管理上联在分类副本中标为 eth_jump。管理连接由 P2P 决定，支持别名，NVSwitch 还可使用项目机柜模板。初始化按跳板规则登录，--direct-access 指定直连。常规升级和采集直接连接目标设备。
 
 以太网后处理先发布设备状态，再触发页面更新。核线完成后检查报告是否已被采用。Diagram 在服务器预生成 SVG。部署时核对 Apache 允许图形、镜像及固件，且拒绝项目私有输入。
 
-## 9. 全仓 54 个可执行功能脚本流水线归属速查总表
+## 9. 全仓 60 个可执行功能脚本流水线归属速查总表
 
-下表按端到端架构层次完整索引全部 **54 个面向操作员开放的受支持可执行脚本**（点击文档链接直达对应 6 章节深度规范）：
+下表按端到端架构层次完整索引全部 **60 个面向操作员开放的受支持可执行脚本**（点击文档链接直达对应 6 章节深度规范）：
 
 | 序号 | 所属架构层 | 脚本路径 | 入口形态 | 深度说明文档 | 在 `11-load.py` 全景流中的角色定位 |
 |---:|---|---|---|---|---|
@@ -435,38 +439,44 @@ flowchart TB
 | 17 | 上游准备 | `tools/os-image-download.py` | 独立脚本 | [`os-image-download.md`](docs/scripts/tools/os-image-download.md) | 在 `11-load.py` 前只读核查（`--check`）、导入（`--import`）或受控获取交换机 OS `.bin` 镜像。 |
 | 18 | 横切审计 | `tools/load-record.py` | 独立脚本 | [`load-record.md`](docs/scripts/tools/load-record.md) | 无锁只读查询最近一次 Native `11-load.py` 提交回执与活动项目匹配状态。 |
 | 19 | 横切审计 | `tools/generation_report.py` | 独立脚本 | [`generation_report.md`](docs/scripts/tools/generation_report.md) | 只读输出 `11-load.py` 当前发布代次对外注入的管理公钥指纹报告。 |
-| 19c | 运维准备 | `DAY0-Prepare/devices-classify.py` | 独立脚本 | [DAY0-Prepare/devices-classify.md](docs/scripts/DAY0-Prepare/devices-classify.md) | 按总表及管理连线生成网络分类表 |
-| 19d | 运维准备 | `tools/helper-prepare-ssh.py` | 独立脚本 | [tools/helper-prepare-ssh.md](docs/scripts/tools/helper-prepare-ssh.md) | 为选中的交换机准备并验证 SSH 公钥登录 |
-| 19b | 资产回填 | `tools/helper-extract-snmac.py` | 独立脚本 | [`helper-extract-snmac.md`](docs/scripts/tools/helper-extract-snmac.md) | 从四网监控 `.info` 归档及备份 CSV 提取硬件 `sn`/`eth0_mac`/`eth1_mac` 并安全对账回填 `02-devices_config.csv`。 |
-| 19c | 横切辅助 | `tools/helper-nv-verify.py` | `helper-*` 辅助 | [`helper-nv-verify.md`](docs/scripts/tools/helper-nv-verify.md) | 现场交换机只读 NVUE 文本/`-o json` 双格式字段对账、并发耗时对比与 `--probe-batch` 探针。 |
-| 20 | 横切辅助 | `tools/helper-info-collect.py` | `helper-*` 辅助 | [`helper-info-collect.md`](docs/scripts/tools/helper-info-collect.md) | 人工按同目录 `.sh` 清单对交换机与服务器批量执行只读现场信息抓取。 |
-| 21 | 下游 ZTP | `ztp/manual-ztp.py` | 独立脚本 | [`manual-ztp.md`](docs/scripts/ztp/manual-ztp.md) | 先只读比对在线交换机 `nv config show` 差异，确认后受控触发手工 ZTP 或配置替换。 |
-| 22 | 下游 ZTP | `ztp/manual-reset.py` | 独立脚本 | [`manual-reset.md`](docs/scripts/ztp/manual-reset.md) | 按 Cumulus / NVOS 家族受控执行恢复出厂/ZTP 重置以重新进入自动开局。 |
-| 23 | 备份对比 | `ztp/backup/yaml-collect.py` | 独立脚本 | [`yaml-collect.md`](docs/scripts/ztp/backup/yaml-collect.md) | 并行 SSH 强核验身份并备份实机 `startup.yaml`、MAC 与硬件 SN 至 `99-output-backup/`。 |
-| 24 | 中枢流水线（Step 4） | `ztp/config/cumulus/d-hostname2mac.py` | 独立脚本 | [`cumulus/d-hostname2mac.md`](docs/scripts/ztp/config/cumulus/d-hostname2mac.md) | 被 `11-load.py` 调用，为 Cumulus YAML 建立 `<mac>`/`sn-<SN>` 链接与 `.id`/`.mode`/`.spx` 侧车并切换 `latest_yaml`。 |
-| 25 | 中枢流水线（Step 4） | `ztp/config/nvos/d-hostname2mac.py` | 软链入口 | [`nvos/d-hostname2mac.md`](docs/scripts/ztp/config/nvos/d-hostname2mac.md) | 被 `11-load.py` 调用，为 IB / NVLink NVOS YAML 建立身份链接与 `.id` 侧车并合并切换 `99-output-ib_nvl/latest`。 |
-| 26 | 中枢流水线（Step 3） | `ztp/config/cumulus/template/90-c2-generate_configs.py` | 独立脚本 | [`cumulus/.../90-c2-generate_configs.md`](docs/scripts/ztp/config/cumulus/template/90-c2-generate_configs.md) | 被 `11-load.py` 调用，三源（内置 J2 / Fabric Studio / 外部导入）生成 `99-output-eth/` NVUE YAML。 |
-| 27 | 中枢流水线（Step 3） | `ztp/config/nvos/template/90-c2-generate_configs.py` | 软链入口 | [`nvos/.../90-c2-generate_configs.md`](docs/scripts/ztp/config/nvos/template/90-c2-generate_configs.md) | 被 `11-load.py` 调用，自动路由 `--branch ib` 生成 `99-output-ib_nvl/` NVOS 结构化 YAML。 |
-| 28 | 中枢流水线（Step 2） | `ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py` | 独立脚本 | [`b-xlsx_to_dot.md`](docs/scripts/ztp/config/cumulus/template/P2P/b-xlsx_to_dot.md) | 被 `11-load.py` 与 `topology_refresh.py` 调用，将 `p2p.xlsx` 转为 LLDPQ/AIR DOT、拆分描述与 `p2p-air.json`。 |
-| 29 | 中枢流水线（Step 2） | `ztp/config/nvos/template/P2P/p2p-to-validation.py` | 独立脚本 | [`p2p-to-validation.md`](docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md) | 被 `11-load.py` 与 `topology_refresh.py` 调用，将 `p2p.xlsx` CL/CS 表转为带血统摘要的 IB/NVL CVT 工作簿。 |
-| 30 | 中枢流水线（Step 5） | `ztp/config/isc-dhcp-server/c1-generate_dhcp.py` | 独立脚本 | [`c1-generate_dhcp.md`](docs/scripts/ztp/config/isc-dhcp-server/c1-generate_dhcp.md) | 被 `11-load.py` 调用，生成 `dhcpd.conf`、`dhcpd_*.hosts` 与 6-Option 指纹日志配置。 |
-| 31 | 备份对比 | `ztp/optimize/feedback.py` | 独立脚本 | [`feedback.md`](docs/scripts/ztp/optimize/feedback.md) | 对比项目 CSV、生成 YAML 与 `99-output-backup/` 实机备份一致性并导出差异报告或修正 CSV。 |
-| 32 | 下游开局（IB/UFM） | `infiniband/bringup/bringup.py` | 独立脚本 | [`bringup.md`](docs/scripts/infiniband/bringup/bringup.md) | IB 交换机与 UFM HA 一站式开局升级总编排器（维护 `99-output-bringup/device-state.json` v2）。 |
-| 33 | 下游开局（IB） | `infiniband/bringup/xdr-initial-setup/initial-setup.py` | 独立脚本 | [`xdr-initial-setup/initial-setup.md`](docs/scripts/infiniband/bringup/xdr-initial-setup/initial-setup.md) | IB（及 NVLink）交换机跳板 EUI-64 / 直连管理网初始化与 `replace` 整份配置替换。 |
-| 34 | 下游辅助（IB） | `infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh` | `helper-*` 辅助 | [`helper-prepare-eth-jump.md`](docs/scripts/infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.md) | 人工准备以太网 OOB 跳板交换机 SSH 公钥与 `PATH` 环境辅助脚本。 |
-| 35 | 下游升级（IB） | `infiniband/bringup/xdr-upgrade/upgrade.py` | 独立脚本 | [`xdr-upgrade/upgrade.md`](docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md) | IB 交换机车队级多跳 OS / BIOS（`BIOS_AUTO` 四字段复读）/ CPLD 金丝雀升级引擎。 |
-| 36 | 下游开局（UFM） | `infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py` | 独立脚本 | [`ufm-setup-upgrade.md`](docs/scripts/infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.md) | UFM Enterprise HA 双机网络/IPMI 初始化、集群组建与版本升级工具。 |
-| 37 | 下游开局（NVLink） | `nvlink/bringup/initial-setup/initial-setup.py` | 软链入口 | [`nvlink/.../initial-setup.md`](docs/scripts/nvlink/bringup/initial-setup/initial-setup.md) | GB200 NVLink 交换机（`type=nvl`）管理网初始化软链入口（适配 NVOS 25.02+ 语法）。 |
-| 38 | 下游升级（NVLink） | `nvlink/bringup/upgrade/upgrade.py` | 软链入口 | [`nvlink/.../upgrade.md`](docs/scripts/nvlink/bringup/upgrade/upgrade.md) | GB200 NVLink 固件升级入口（同机柜 `Intra-Rack` 1 拖 8 SCP 接力 + `CPLD1` + `readonly-firmware.json`）。 |
-| 39 | 下游控制面（NVLink） | `nvlink/bringup/nmx-setup/nmx-setup.py` | 独立脚本 | [`nmx-setup.md`](docs/scripts/nvlink/bringup/nmx-setup/nmx-setup.md) | 机柜级 NMX-Controller / NMX-Telemetry 自动发现、防双主核验与物理首台 `fm_config` 启用。 |
-| 40 | 下游监控 | `ethernet/monitor/cron.sh` | 独立脚本 | [`ethernet/monitor/cron.md`](docs/scripts/ethernet/monitor/cron.md) | 以太网监控采集兼容转发壳，补齐系统 `PATH` 并 `exec` 移交 `monitor/collector-cron.py`。 |
-| 41 | 上游准备（辅助） | `ethernet/monitor/helper-host-info-collect.py` | `helper-*` 辅助 | [`helper-host-info-collect.md`](docs/scripts/ethernet/monitor/helper-host-info-collect.md) | 非 BCM 纳管主机网卡、Bond 与序列号只读辅助采集工具（产出 8 列 `source=manual` CSV）。 |
-| 42 | 下游监控 | `monitor/collector-cron.py` | 独立脚本 | [`collector-cron.md`](docs/scripts/monitor/collector-cron.md) | 三网与 UFM 统一采集编排器（`COL-ID-GUARD` 身份守卫 + UFM 6-REST/Telemetry 快照 → `99-output-monitor/`）。 |
-| 43 | 下游监控 | `monitor/generate-monitor-html.py` | 独立脚本 | [`generate-monitor-html.md`](docs/scripts/monitor/generate-monitor-html.md) | 聚合三网状态、核线报告、光功率、UFM 不健康端口与 ZTP 时间线，渲染离线 `monitor/monitor.html`。 |
-| 44 | 下游监控 | `monitor/issue-tracker/switch-status.py` | 独立脚本 | [`switch-status.md`](docs/scripts/monitor/issue-tracker/switch-status.md) | 1 对 1 快照认领、聚合三口径 `Unhealthy Port` 并按换机截止线维护设备健康汇总与工单候选行。 |
-| 45 | 下游工单 | `monitor/issue-tracker/issue-tracker-sync.py` | 独立脚本 | [`issue-tracker-sync.md`](docs/scripts/monitor/issue-tracker/issue-tracker-sync.md) | 基于 `cre.json` 与 `cabletracker-v3.0` 将合格采集与核线结果无损增量同步至在线 Google Sheets。 |
-| 46 | 上游基础设施 | `infra/infra-setup.py` | 独立脚本 | [`infra-setup.md`](docs/scripts/infra/infra-setup.md) | Native 管理机（`--mgmt`）与客户端初始化、Apache 动态 `Alias` 白名单与双角色鉴权配置（亦被 `11-load.py` 调用）。 |
-| 47 | 上游基础设施 | `infra/deps.py` | 独立脚本 | [`deps.md`](docs/scripts/infra/deps.md) | 基于 `infra/dependencies.json` 哈希锁检查与安装 `cabletracker` / `ibsw-upgrade` 双虚拟环境。 |
-| 48 | 上游基础设施 | `infra/deploy_infra.py` | 独立脚本 | [`deploy_infra.md`](docs/scripts/infra/deploy_infra.md) | 渲染 `infra-runtime.conf` 并批量向 CSV `type=server` 客户端推送执行基础设施初始化。 |
-| 49 | 上游基础设施 | `infra/check_infra.py` | 独立脚本 | [`check_infra.md`](docs/scripts/infra/check_infra.md) | 只读收集并汇总管理机与 CSV `type=server` 节点的软件、服务与基础设施日志状态。 |
-| 50 | 收尾卸载 | `infra/infra-teardown.sh` | 独立脚本 | [`infra-teardown.md`](docs/scripts/infra/infra-teardown.md) | 按 `infra-setup.py` 安装记录安全回滚受管配置与软件包。 |
+| 20 | 运维准备 | `DAY0-Prepare/devices-classify.py` | 独立脚本 | [DAY0-Prepare/devices-classify.md](docs/scripts/DAY0-Prepare/devices-classify.md) | 按总表及管理连线生成网络分类表 |
+| 21 | 运维准备 | `tools/helper-prepare-ssh.py` | 独立脚本 | [tools/helper-prepare-ssh.md](docs/scripts/tools/helper-prepare-ssh.md) | 为选中的交换机准备并验证 SSH 公钥登录 |
+| 22 | 资产回填 | `tools/helper-extract-snmac.py` | 独立脚本 | [`helper-extract-snmac.md`](docs/scripts/tools/helper-extract-snmac.md) | 从四网监控 `.info` 归档及备份 CSV 提取硬件 `sn`/`eth0_mac`/`eth1_mac` 并安全对账回填 `02-devices_config.csv`。 |
+| 23 | 横切辅助 | `tools/helper-nv-verify.py` | `helper-*` 辅助 | [`helper-nv-verify.md`](docs/scripts/tools/helper-nv-verify.md) | 现场交换机只读 NVUE 文本/`-o json` 双格式字段对账、并发耗时对比与 `--probe-batch` 探针。 |
+| 24 | 横切辅助 | `tools/helper-info-collect.py` | `helper-*` 辅助 | [`helper-info-collect.md`](docs/scripts/tools/helper-info-collect.md) | 人工按同目录 `.sh` 清单对交换机与服务器批量执行只读现场信息抓取。 |
+| 25 | 下游 ZTP | `ztp/manual-ztp.py` | 独立脚本 | [`manual-ztp.md`](docs/scripts/ztp/manual-ztp.md) | 先只读比对在线交换机 `nv config show` 差异，确认后受控触发手工 ZTP 或配置替换。 |
+| 26 | 下游 ZTP | `ztp/manual-reset.py` | 独立脚本 | [`manual-reset.md`](docs/scripts/ztp/manual-reset.md) | 按 Cumulus / NVOS 家族受控执行恢复出厂/ZTP 重置以重新进入自动开局。 |
+| 27 | 备份对比 | `ztp/backup/yaml-collect.py` | 独立脚本 | [`yaml-collect.md`](docs/scripts/ztp/backup/yaml-collect.md) | 并行 SSH 强核验身份并备份实机 `startup.yaml`、MAC 与硬件 SN 至 `99-output-backup/`。 |
+| 28 | 中枢流水线（Step 4） | `ztp/config/cumulus/d-hostname2mac.py` | 独立脚本 | [`cumulus/d-hostname2mac.md`](docs/scripts/ztp/config/cumulus/d-hostname2mac.md) | 被 `11-load.py` 调用，为 Cumulus YAML 建立 `<mac>`/`sn-<SN>` 链接与 `.id`/`.mode`/`.spx` 侧车并切换 `latest_yaml`。 |
+| 29 | 中枢流水线（Step 4） | `ztp/config/nvos/d-hostname2mac.py` | 软链入口 | [`nvos/d-hostname2mac.md`](docs/scripts/ztp/config/nvos/d-hostname2mac.md) | 被 `11-load.py` 调用，为 IB / NVLink NVOS YAML 建立身份链接与 `.id` 侧车并合并切换 `99-output-ib_nvl/latest`。 |
+| 30 | 中枢流水线（Step 3） | `ztp/config/cumulus/template/90-c2-generate_configs.py` | 独立脚本 | [`cumulus/.../90-c2-generate_configs.md`](docs/scripts/ztp/config/cumulus/template/90-c2-generate_configs.md) | 被 `11-load.py` 调用，三源（内置 J2 / Fabric Studio / 外部导入）生成 `99-output-eth/` NVUE YAML。 |
+| 31 | 中枢流水线（Step 3） | `ztp/config/nvos/template/90-c2-generate_configs.py` | 软链入口 | [`nvos/.../90-c2-generate_configs.md`](docs/scripts/ztp/config/nvos/template/90-c2-generate_configs.md) | 被 `11-load.py` 调用，自动路由 `--branch ib` 生成 `99-output-ib_nvl/` NVOS 结构化 YAML。 |
+| 32 | 中枢流水线（Step 2） | `ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py` | 独立脚本 | [`b-xlsx_to_dot.md`](docs/scripts/ztp/config/cumulus/template/P2P/b-xlsx_to_dot.md) | 被 `11-load.py` 与 `topology_refresh.py` 调用，将 `p2p.xlsx` 转为 LLDPQ/AIR DOT、拆分描述与 `p2p-air.json`。 |
+| 33 | 中枢流水线（Step 2） | `ztp/config/nvos/template/P2P/p2p-to-validation.py` | 独立脚本 | [`p2p-to-validation.md`](docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md) | 被 `11-load.py` 与 `topology_refresh.py` 调用，将 `p2p.xlsx` CL/CS 表转为带血统摘要的 IB/NVL CVT 工作簿。 |
+| 34 | 中枢流水线（Step 5） | `ztp/config/isc-dhcp-server/c1-generate_dhcp.py` | 独立脚本 | [`c1-generate_dhcp.md`](docs/scripts/ztp/config/isc-dhcp-server/c1-generate_dhcp.md) | 被 `11-load.py` 调用，生成 `dhcpd.conf`、`dhcpd_*.hosts` 与 6-Option 指纹日志配置。 |
+| 35 | 备份对比 | `ztp/optimize/feedback.py` | 独立脚本 | [`feedback.md`](docs/scripts/ztp/optimize/feedback.md) | 对比项目 CSV、生成 YAML 与 `99-output-backup/` 实机备份一致性并导出差异报告或修正 CSV。 |
+| 36 | 下游开局（IB/UFM） | `infiniband/bringup/bringup.py` | 独立脚本 | [`bringup.md`](docs/scripts/infiniband/bringup/bringup.md) | IB 交换机与 UFM HA 一站式开局升级总编排器（维护 `99-output-bringup/device-state.json` v2）。 |
+| 37 | 下游开局（IB） | `infiniband/bringup/xdr-initial-setup/initial-setup.py` | 独立脚本 | [`xdr-initial-setup/initial-setup.md`](docs/scripts/infiniband/bringup/xdr-initial-setup/initial-setup.md) | IB（及 NVLink）交换机跳板 EUI-64 / 直连管理网初始化与 `replace` 整份配置替换。 |
+| 38 | 下游辅助（IB） | `infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh` | `helper-*` 辅助 | [`helper-prepare-eth-jump.md`](docs/scripts/infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.md) | 人工准备以太网 OOB 跳板交换机 SSH 公钥与 `PATH` 环境辅助脚本。 |
+| 39 | 下游升级（IB） | `infiniband/bringup/xdr-upgrade/upgrade.py` | 独立脚本 | [`xdr-upgrade/upgrade.md`](docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md) | IB 交换机车队级多跳 OS / BIOS（`BIOS_AUTO` 四字段复读）/ CPLD 金丝雀升级引擎。 |
+| 40 | 下游开局（UFM） | `infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py` | 独立脚本 | [`ufm-setup-upgrade.md`](docs/scripts/infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.md) | UFM Enterprise HA 双机网络/IPMI 初始化、集群组建与版本升级工具。 |
+| 41 | 下游开局（NVLink） | `nvlink/bringup/initial-setup/initial-setup.py` | 软链入口 | [`nvlink/.../initial-setup.md`](docs/scripts/nvlink/bringup/initial-setup/initial-setup.md) | GB200 NVLink 交换机（`type=nvl`）管理网初始化软链入口（适配 NVOS 25.02+ 语法）。 |
+| 42 | 下游升级（NVLink） | `nvlink/bringup/upgrade/upgrade.py` | 软链入口 | [`nvlink/.../upgrade.md`](docs/scripts/nvlink/bringup/upgrade/upgrade.md) | GB200 NVLink 固件升级入口（同机柜 `Intra-Rack` 1 拖 8 SCP 接力 + `CPLD1` + `readonly-firmware.json`）。 |
+| 43 | 下游控制面（NVLink） | `nvlink/bringup/nmx-setup/nmx-setup.py` | 独立脚本 | [`nmx-setup.md`](docs/scripts/nvlink/bringup/nmx-setup/nmx-setup.md) | 机柜级 NMX-Controller / NMX-Telemetry 自动发现、防双主核验与物理首台 `fm_config` 启用。 |
+| 44 | 下游监控 | `ethernet/monitor/cron.sh` | 独立脚本 | [`ethernet/monitor/cron.md`](docs/scripts/ethernet/monitor/cron.md) | 以太网监控采集兼容转发壳，补齐系统 `PATH` 并 `exec` 移交 `monitor/collector-cron.py`。 |
+| 45 | 上游准备（辅助） | `ethernet/monitor/helper-host-info-collect.py` | `helper-*` 辅助 | [`helper-host-info-collect.md`](docs/scripts/ethernet/monitor/helper-host-info-collect.md) | 非 BCM 纳管主机网卡、Bond 与序列号只读辅助采集工具（产出 8 列 `source=manual` CSV）。 |
+| 46 | 下游监控 | `monitor/collector-cron.py` | 独立脚本 | [`collector-cron.md`](docs/scripts/monitor/collector-cron.md) | 四网与 UFM、BCM、Minerva 统一采集编排器（`COL-ID-GUARD` 身份守卫 + UFM 6-REST/Telemetry 快照 → `99-output-monitor/`）。 |
+| 47 | 下游监控 | `monitor/generate-monitor-html.py` | 独立脚本 | [`generate-monitor-html.md`](docs/scripts/monitor/generate-monitor-html.md) | 聚合四网状态、核线报告、光功率、UFM 不健康端口与 ZTP 时间线，渲染离线 `monitor/monitor.html`。 |
+| 48 | 下游监控 | `monitor/issue-tracker/switch-status.py` | 独立脚本 | [`switch-status.md`](docs/scripts/monitor/issue-tracker/switch-status.md) | 1 对 1 快照认领、聚合三口径 `Unhealthy Port` 并按换机截止线维护设备健康汇总与工单候选行。 |
+| 49 | 下游工单 | `monitor/issue-tracker/issue-tracker-sync.py` | 独立脚本 | [`issue-tracker-sync.md`](docs/scripts/monitor/issue-tracker/issue-tracker-sync.md) | 基于 `cre.json` 与 `cabletracker-v3.0` 将合格采集与核线结果无损增量同步至在线 Google Sheets。 |
+| 50 | 上游基础设施 | `infra/infra-setup.py` | 独立脚本 | [`infra-setup.md`](docs/scripts/infra/infra-setup.md) | Native 管理机（`--mgmt`）与客户端初始化、Apache 动态 `Alias` 白名单与双角色鉴权配置（亦被 `11-load.py` 调用）。 |
+| 51 | 上游基础设施 | `infra/deps.py` | 独立脚本 | [`deps.md`](docs/scripts/infra/deps.md) | 基于 `infra/dependencies.json` 哈希锁检查与安装 `cabletracker` / `ibsw-upgrade` 双虚拟环境。 |
+| 52 | 上游基础设施 | `infra/deploy_infra.py` | 独立脚本 | [`deploy_infra.md`](docs/scripts/infra/deploy_infra.md) | 渲染 `infra-runtime.conf` 并批量向 CSV `type=server` 客户端推送执行基础设施初始化。 |
+| 53 | 上游基础设施 | `infra/check_infra.py` | 独立脚本 | [`check_infra.md`](docs/scripts/infra/check_infra.md) | 只读收集并汇总管理机与 CSV `type=server` 节点的软件、服务与基础设施日志状态。 |
+| 54 | 收尾卸载 | `infra/infra-teardown.sh` | 独立脚本 | [`infra-teardown.md`](docs/scripts/infra/infra-teardown.md) | 按 `infra-setup.py` 安装记录安全回滚受管配置与软件包。 |
+| 55 | 下游监控 | `ethernet/monitor/bcm-info.sh` | 独立脚本 | [`ethernet/monitor/bcm-info.md`](docs/scripts/ethernet/monitor/bcm-info.md) | 采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。 |
+| 56 | 下游监控 | `spectrumX/monitor/cron.sh` | 软链入口 | [`spectrumX/monitor/cron.md`](docs/scripts/spectrumX/monitor/cron.md) | 按独立 SPX 清单调度 Device 和 Link 采集。 |
+| 57 | 下游监控 | `spectrumX/monitor/sw-info.sh` | 软链入口 | [`spectrumX/monitor/sw-info.md`](docs/scripts/spectrumX/monitor/sw-info.md) | 读取 SPX 交换机的软硬件状态、端口与邻居信息。 |
+| 58 | 下游监控 | `spectrumX/monitor/sw-link.sh` | 软链入口 | [`spectrumX/monitor/sw-link.md`](docs/scripts/spectrumX/monitor/sw-link.md) | 采集 SPX 端口链路状态和计数器。 |
+| 59 | 下游监控 | `spectrumX/monitor/minerva-info.sh` | 软链入口 | [`spectrumX/monitor/minerva-info.md`](docs/scripts/spectrumX/monitor/minerva-info.md) | 采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。 |
+| 60 | 下游监控 | `spectrumX/monitor/post-collect.py` | 软链入口 | [`spectrumX/monitor/post-collect.md`](docs/scripts/spectrumX/monitor/post-collect.md) | 从 SPX 归档生成独立核线报告和状态记录。 |

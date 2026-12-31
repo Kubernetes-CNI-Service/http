@@ -992,7 +992,7 @@ def _apply_plans_to_child_dir(
         new_stems_set = set(new_stems)
 
         spx_payload: bytes | None = None
-        if family == "cumulus" and str(p.dev_row.type).casefold() in {"eth_spx", "spx"}:
+        if family == "cumulus" and str(p.dev_row.type).casefold() in {"eth_spx", "spx", "spx_leaf", "spx_spine"}:
             spx_payload = f"{p.dev_row.type}\n".encode("ascii")
             for ost in old_stems:
                 old_spx = target_dir / f"{ost}.spx"

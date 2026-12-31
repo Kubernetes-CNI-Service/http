@@ -51,6 +51,10 @@ DEVICE_TYPE_TO_NETWORK: Mapping[str, str] = MappingProxyType({
     "eth": "eth",
     "eth_spx": "eth",
     "spx": "eth",
+    "spx_leaf": "eth",
+    "spx_spine": "eth",
+    "server_bcm": "eth",
+    "server_minerva": "eth",
     "air": "eth",
     "eth_jump": "eth",
     "ib": "ib",
@@ -300,6 +304,17 @@ def _normalize_network(network: str) -> str:
     if net not in VALID_NETWORKS:
         raise ValueError(f"invalid network: {network!r}")
     return net
+
+
+SPX_TYPES = frozenset({"spx", "spx_leaf", "spx_spine"})
+MONITOR_SERVER_TYPES = frozenset({"server_bcm", "server_minerva"})
+
+
+def monitoring_network(device_type: str) -> str:
+    """Collector domain. Preserve the existing Cumulus identity namespace."""
+    if device_type.strip().casefold() in SPX_TYPES | {"server_minerva"}:
+        return "spx"
+    return device_network_from_type(device_type)
 
 
 def device_network_from_type(device_type: str) -> str:

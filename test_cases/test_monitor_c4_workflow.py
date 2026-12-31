@@ -85,7 +85,7 @@ def page_paths(page, project):
         NV_LOG=project / "02-devices_config.csv",
         ETH_MON_DIR=output / "ethernet", IB_MON_DIR=output / "infiniband",
         NV_MON_DIR=output / "nvlink",
-        ETH_INFO_DIR=output / "ethernet/eth-info", SPX_LINK_DIR=output / "ethernet/spx-link",
+        ETH_INFO_DIR=output / "ethernet/eth-info", SPX_LINK_DIR=output / "ethernet/eth_spx-link",
         IB_INFO_DIR=output / "infiniband/ib-info", IBL_LINK_DIR=output / "infiniband/ib-link",
         UFM_INFO_DIR=output / "infiniband/ufm-info", NV_INFO_DIR=output / "nvlink/nvsw-info",
         NVL_LINK_DIR=output / "nvlink/nvsw-link",

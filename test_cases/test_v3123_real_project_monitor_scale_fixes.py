@@ -632,7 +632,7 @@ class TopologyRefreshIsolationAndProvenanceTests(unittest.TestCase):
                 for sub in (
                     "99-output-monitor/ethernet/eth-info",
                     "99-output-monitor/ethernet/eth-status",
-                    "99-output-monitor/ethernet/spx-link",
+                    "99-output-monitor/ethernet/eth_spx-link",
                     "99-output-monitor/infiniband/ib-info",
                     "99-output-monitor/infiniband/ib-status",
                     "99-output-monitor/infiniband/ib-link",
@@ -1177,7 +1177,7 @@ class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
         from datetime import datetime, timedelta
         import re as _re
 
-        self.assertEqual({"spx": 2, "ibl": 1, "nvl": 1}, self.page.FLAPPING_EVENT_MULTIPLIERS)
+        self.assertEqual({"spx": 2, "spx_link": 2, "ibl": 1, "nvl": 1}, self.page.FLAPPING_EVENT_MULTIPLIERS)
 
         # Isolate each rule cleanly on IB (`ib-leaf01` uptime=30d, `ib-leaf02` uptime=2d, `ib-unplanned` absent from P2P):
         #  - ib-leaf01:sw1p1: multi-interval oscillation (10 -> 11 -> 12 in 24h) -> FLAP (Rule 1 only)

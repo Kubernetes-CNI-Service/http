@@ -401,7 +401,7 @@ class WorkerParallelP2pBackupAndOperatorTests(unittest.TestCase):
                 sent_datagrams.append(payload)
                 return len(payload)
 
-        body = "action=yaml_backup&password=sharedPw1&eth_password=ethPw2&ib_password=ibPw3"
+        body = "action=yaml_backup&password=sharedPw1&eth_password=ethPw2&spx_password=spxPw4&ib_password=ibPw3"
         cgi_env = {
             "REQUEST_METHOD": "POST",
             "CONTROL_REQUIRE_AUTH": "1",
@@ -434,7 +434,7 @@ class WorkerParallelP2pBackupAndOperatorTests(unittest.TestCase):
         decoded = self.worker.decode_yaml_backup_request(sent_datagrams[0])
         self.assertEqual("yaml_backup", decoded["action"])
         self.assertEqual(
-            {"eth": "ethPw2", "ib": "ibPw3", "nvl": "sharedPw1"},
+            {"eth": "ethPw2", "spx": "spxPw4", "ib": "ibPw3", "nvl": "sharedPw1"},
             decoded["passwords"],
         )
 
@@ -500,7 +500,7 @@ class WorkerParallelP2pBackupAndOperatorTests(unittest.TestCase):
             self.assertEqual("prod", cmd_multi[cmd_multi.index("--scope") + 1])
             self.assertIn("--passwords-json-fd", cmd_multi)
             self.assertNotIn("--password-fd", cmd_multi)
-            self.assertEqual({"eth": "ethPw2", "ib": "ibPw3", "nvl": "sharedPw1"}, json.loads(raw_multi.decode("utf-8")))
+            self.assertEqual({"eth": "ethPw2", "spx": "spxPw4", "ib": "ibPw3", "nvl": "sharedPw1"}, json.loads(raw_multi.decode("utf-8")))
 
             cmd_single, raw_single, _env2 = captured_calls[1]
             self.assertEqual("prod", cmd_single[cmd_single.index("--scope") + 1])

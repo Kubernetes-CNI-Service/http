@@ -236,7 +236,8 @@
         "test_cases.test_v3124_load_home_acl_and_perms",
         "test_cases.test_v3125_lifecycle_diff_and_hotfix",
         "test_cases.test_v3127_inventory",
-        "test_cases.test_v3127_operations"
+        "test_cases.test_v3127_operations",
+        "test_cases.test_v3128_inputs"
       ]
     },
     {
@@ -407,7 +408,11 @@
         "test_cases.test_v3126_tools_project_output",
         "test_cases.test_v3126_monitor_page_workflow",
         "test_cases.test_v3125_viewport_sort_filter_export",
-        "test_cases.test_v3125_joint_multifreq_workflow"
+        "test_cases.test_v3125_joint_multifreq_workflow",
+        "test_cases.test_v3128_passwords",
+        "test_cases.test_v3128_collection",
+        "test_cases.test_v3128_validation",
+        "test_cases.test_v3128_pages"
       ]
     },
     {
@@ -653,6 +658,7 @@
     "tools/ibdiagnet-analyze-tool/config/port_profiles.csv",
     "DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/ethernet/.gitkeep",
+    "DAY0-Prepare/template/99-output-monitor/spectrumX/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/infiniband/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-info/.gitkeep",
@@ -774,7 +780,11 @@
     "apps/README.md",
     "firmware/README.md",
     "image/README.md",
-    "DAY0-Prepare/template/intra-rack.xlsx"
+    "DAY0-Prepare/template/intra-rack.xlsx",
+    "test_cases/fixtures/v3128/bcm-active.info.txt",
+    "test_cases/fixtures/v3128/bcm-passive.info.txt",
+    "test_cases/fixtures/v3128/cmsh-device-list-2312.txt",
+    "test_cases/fixtures/v3128/cmsh-device-list.txt"
   ],
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": "DAY0-Prepare/01-a-setup.py",
@@ -787,6 +797,7 @@
     "docker/healthcheck.py": "docker/healthcheck.py",
     "ethernet/bringup/bringup.py": "infiniband/bringup/bringup.py",
     "ethernet/monitor/analyze-tool": "tools/lldp-analyze-tool/analyze_lldp.py",
+    "ethernet/monitor/bcm-info.sh": "ethernet/monitor/bcm-info.sh",
     "ethernet/monitor/cron.sh": "ethernet/monitor/cron.sh",
     "ethernet/monitor/helper-host-info-collect.py": "ethernet/monitor/helper-host-info-collect.py",
     "ethernet/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
@@ -857,6 +868,11 @@
     "nvlink/monitor/post-collect.py": "nvlink/monitor/post-collect.py",
     "nvlink/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "nvlink/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
+    "spectrumX/monitor/cron.sh": "ethernet/monitor/cron.sh",
+    "spectrumX/monitor/minerva-info.sh": "ethernet/monitor/bcm-info.sh",
+    "spectrumX/monitor/post-collect.py": "ethernet/monitor/post-collect.py",
+    "spectrumX/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
+    "spectrumX/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
     "tools/_package_common.py": "tools/_package_common.py",
     "tools/bcm-device-sync.py": "tools/bcm-device-sync.py",
     "tools/bringup_family_ibsw.py": "tools/bringup_family_ibsw.py",
@@ -1054,6 +1070,103 @@
     "ztp/tools/ztp_event_timeline.py": "ztp/tools/ztp_event_timeline.py"
   },
   "test_rules": [
+    {
+      "id": "v3128_inputs_direct",
+      "tests": [
+        "test_cases.test_v3128_inputs"
+      ],
+      "paths": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/devices-classify.py",
+        "tools/devices_csv.py",
+        "tools/device_identity.py",
+        "tools/project_contract.py",
+        "tools/inventory_subset.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/tools/spx_integration.py",
+        "tools/ntpb_eth_merge.py",
+        "tools/etc_hosts.py",
+        "tools/collect-ztp-diagnostics.py",
+        "ztp/tools/ztp_event_timeline.py",
+        "ztp/manual-ztp.py",
+        "ztp/tools/config_sync_authority.py",
+        "ztp/tools/environment_probe.py",
+        "ztp/tools/topology_rules.py"
+      ]
+    },
+    {
+      "id": "v3128_passwords_direct",
+      "tests": [
+        "test_cases.test_v3128_passwords"
+      ],
+      "paths": [
+        "monitor/switch-collection-control.cgi",
+        "monitor/tools/auto_schedule_contract.py",
+        "ztp/backup/yaml-collect.py"
+      ]
+    },
+    {
+      "id": "v3128_collection_direct",
+      "tests": [
+        "test_cases.test_v3128_collection"
+      ],
+      "paths": [
+        "ethernet/monitor/bcm-info.sh",
+        "spectrumX/monitor/minerva-info.sh",
+        "spectrumX/monitor/cron.sh",
+        "spectrumX/monitor/sw-info.sh",
+        "spectrumX/monitor/sw-link.sh",
+        "monitor/collector-cron.py",
+        "monitor/switch-collection-worker.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/tools/switch_collection_gate.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "tools/bcm-device-sync.py",
+        "tools/project_contract.py",
+        "tools/_package_common.py",
+        "tools/tar-for-download.py",
+        "tools/helper-extract-snmac.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/tools/issue_tracker_cycle_source.py"
+      ]
+    },
+    {
+      "id": "v3128_validation_direct",
+      "tests": [
+        "test_cases.test_v3128_validation"
+      ],
+      "paths": [
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "tools/topology_refresh.py",
+        "ztp/tools/ib_topology_provenance.py",
+        "ztp/tools/p2p_standardize.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "monitor/tools/alias_extractor.py",
+        "monitor/tools/link_id_ledger.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "ethernet/monitor/post-collect.py",
+        "spectrumX/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py"
+      ]
+    },
+    {
+      "id": "v3128_pages_direct",
+      "tests": [
+        "test_cases.test_v3128_pages"
+      ],
+      "paths": [
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/tools/switch_status_xlsx.py",
+        "monitor/tools/domain_bundle_store.py"
+      ]
+    },
     {
       "id": "v3127_operations_direct",
       "paths": [
@@ -4136,6 +4249,103 @@
     }
   ],
   "workflows": [
+    {
+      "id": "v3128_inputs_workflow",
+      "tests": [
+        "test_cases.test_v3128_inputs"
+      ],
+      "members": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/devices-classify.py",
+        "tools/devices_csv.py",
+        "tools/device_identity.py",
+        "tools/project_contract.py",
+        "tools/inventory_subset.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/tools/spx_integration.py",
+        "tools/ntpb_eth_merge.py",
+        "tools/etc_hosts.py",
+        "tools/collect-ztp-diagnostics.py",
+        "ztp/tools/ztp_event_timeline.py",
+        "ztp/manual-ztp.py",
+        "ztp/tools/config_sync_authority.py",
+        "ztp/tools/environment_probe.py",
+        "ztp/tools/topology_rules.py"
+      ]
+    },
+    {
+      "id": "v3128_passwords_workflow",
+      "tests": [
+        "test_cases.test_v3128_passwords"
+      ],
+      "members": [
+        "monitor/switch-collection-control.cgi",
+        "monitor/tools/auto_schedule_contract.py",
+        "ztp/backup/yaml-collect.py"
+      ]
+    },
+    {
+      "id": "v3128_collection_workflow",
+      "tests": [
+        "test_cases.test_v3128_collection"
+      ],
+      "members": [
+        "ethernet/monitor/bcm-info.sh",
+        "spectrumX/monitor/minerva-info.sh",
+        "spectrumX/monitor/cron.sh",
+        "spectrumX/monitor/sw-info.sh",
+        "spectrumX/monitor/sw-link.sh",
+        "monitor/collector-cron.py",
+        "monitor/switch-collection-worker.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/tools/switch_collection_gate.py",
+        "monitor/tools/collection_v2_emitter.py",
+        "tools/bcm-device-sync.py",
+        "tools/project_contract.py",
+        "tools/_package_common.py",
+        "tools/tar-for-download.py",
+        "tools/helper-extract-snmac.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/tools/issue_tracker_cycle_source.py"
+      ]
+    },
+    {
+      "id": "v3128_validation_workflow",
+      "tests": [
+        "test_cases.test_v3128_validation"
+      ],
+      "members": [
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "tools/topology_refresh.py",
+        "ztp/tools/ib_topology_provenance.py",
+        "ztp/tools/p2p_standardize.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "monitor/tools/alias_extractor.py",
+        "monitor/tools/link_id_ledger.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "ethernet/monitor/post-collect.py",
+        "spectrumX/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py"
+      ]
+    },
+    {
+      "id": "v3128_pages_workflow",
+      "tests": [
+        "test_cases.test_v3128_pages"
+      ],
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/tools/switch_status_xlsx.py",
+        "monitor/tools/domain_bundle_store.py"
+      ]
+    },
     {
       "id": "v3127_operations_workflow",
       "members": [
@@ -8642,6 +8852,18 @@
       ],
       "tests": [
         "test_cases.test_v3122_spx_dualhash"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/v3128/bcm-active.info.txt",
+        "test_cases/fixtures/v3128/bcm-passive.info.txt",
+        "test_cases/fixtures/v3128/cmsh-device-list-2312.txt",
+        "test_cases/fixtures/v3128/cmsh-device-list.txt"
+      ],
+      "tests": [
+        "test_cases.test_v3128_collection",
+        "test_cases.test_v3128_pages"
       ]
     }
   ]

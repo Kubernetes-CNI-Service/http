@@ -46,7 +46,7 @@ def _cvt_role_set_ok(roles) -> bool:
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 REQUIRED_IB_REPORT_SHEETS = frozenset({"Summary", "Missing_Links", "Miswired_Links"})
 BASE_IB_REPORT_SHEETS = frozenset({"Summary", "Miswired_Links"})
-IB_VALIDATION_RULES_VERSION = "ib-validation-rules-v3.1.26-host-port"
+IB_VALIDATION_RULES_VERSION = "ib-validation-rules-v3.1.28-six-categories"
 WORKBOOK_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
@@ -531,8 +531,7 @@ def _read_xlsx_sheet_rows_from_zip(archive: zipfile.ZipFile, target_sheet: str) 
     return rows_out
 
 
-def _check_report_sheets(report: Path) -> None:
-    loose_header_missing = False
+def _check_report_sheets(report: Path, *, require_current: bool = False) -> None:
     try:
         with _bound_parent(report) as parent_fd:
             before = os.stat(report.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -554,10 +553,11 @@ def _check_report_sheets(report: Path) -> None:
                         sheet.attrib.get("name", "")
                         for sheet in workbook.findall(f"{WORKBOOK_NS}sheets/{WORKBOOK_NS}sheet")
                     ]
-                    if "Down_Links" in sheet_names and "Missing_Links" not in sheet_names and "Loose_Matching_Links" in sheet_names:
-                        rows_loose = _read_xlsx_sheet_rows_from_zip(archive, "Loose_Matching_Links")
-                        if not rows_loose or not any(str(c).strip() for c in rows_loose[0]):
-                            loose_header_missing = True
+                    for name in ("Loose_Matching_Links", "Unconfirmed_Links"):
+                        if name in sheet_names:
+                            rows = _read_xlsx_sheet_rows_from_zip(archive, name)
+                            if not rows or not any(str(c).strip() for c in rows[0]):
+                                raise ProvenanceError(f"IB report {name} sheet is missing its header row")
                 after_fd = os.fstat(report_stream.fileno())
                 after_name = os.stat(report.name, dir_fd=parent_fd, follow_symlinks=False)
                 for current in (after_fd, after_name):
@@ -582,8 +582,10 @@ def _check_report_sheets(report: Path) -> None:
     if "Down_Links" in sheet_set:
         if "Loose_Matching_Links" not in sheet_set:
             raise ProvenanceError("IB report with Down_Links is missing required sheet: ['Loose_Matching_Links']")
-        if loose_header_missing:
-            raise ProvenanceError("IB report Loose_Matching_Links sheet is missing its header row")
+    if require_current:
+        missing = {"Matching_Links", "Down_Links", "Unconfirmed_Links", "Undefined_Links"} - sheet_set
+        if missing:
+            raise ProvenanceError(f"IB report is missing current validation sheets: {sorted(missing)}")
 
 
 def capture_sources(sources: Mapping[str, Path]) -> dict[str, dict[str, str]]:
@@ -1012,7 +1014,7 @@ def write_report_provenance(
     eff_sim = _effective_allow_sim_sources(allow_sim_sources)
     with _bound_parent(report) as parent_fd:
         cvt_record = read_cvt_provenance(cvt)
-        _check_report_sheets(report)
+        _check_report_sheets(report, require_current=True)
         inputs = capture_report_inputs(actual, profile)
         host_guid = capture_host_interfaces_guid_summary(
             cvt,
@@ -1084,7 +1086,7 @@ def read_report_provenance(
     if recorded_host_guid is not None:
         _check_host_guid_summary_shape(recorded_host_guid)
     _same_file_identity(record["report"], "report")
-    _check_report_sheets(report)
+    _check_report_sheets(report, require_current=True)
     if _identity(report)["resolved_path"] != record["report"]["resolved_path"]:
         raise ProvenanceError("report provenance belongs to another path")
     cvt_identity = record["cvt"]

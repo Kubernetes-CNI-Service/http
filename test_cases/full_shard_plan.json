@@ -18,7 +18,8 @@
     "v3124_close_rederivation": "v3.1.24 Close (t1039u + t1047u): preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, all 6 split-case parent modules, and frozen phase_b wq quiet list; rebalanced 17 phase_a modules from heavy lanes (w3=2743.9s, w2=2678.7s, w0=2586.3s, w7=2579.3s) and water-filled 9 new test_v3124_* modules (108.7s) across w0..w7 using v3.1.23 measured per-unit wall-clock weights so predicted w0..w7 lanes converge to 2455.0s..2456.1s (spread 1.15s).",
     "v3125_close_rederivation": "v3.1.25 Close: distributed 8 new phase_a test_v3125_* modules evenly (1 per lane across w0..w7), preserving test_ufm_setup_upgrade#0/7..#6/7 7-way slicing and frozen phase_b wq quiet list.",
     "v3127_close_rederivation": "Move the bounded bootstrap fetch module to the existing serial lane after repeated concurrent timeouts. Keep every prior quiet unit, all eight lanes, deadlines and coverage.",
-    "v3126_close_rederivation": "v3.1.26 extends existing test modules in their assigned lanes. No new module, phase B selection, timeout or skip changes."
+    "v3126_close_rederivation": "v3.1.26 extends existing test modules in their assigned lanes. No new module, phase B selection, timeout or skip changes.",
+    "v3128_inputs": "Add five v3.1.28 contract modules on separate parallel lanes. Preserve serial lane, slices and deadlines."
   },
   "lane_deadline_seconds": 9000,
   "phase_a": [
@@ -88,7 +89,8 @@
         "test_cases.test_v3123_ufm_obs_unhealthy_port",
         "test_cases.test_v3124_extract_snmac_and_backup",
         "test_cases.test_v3125_mk25a_health_and_summary",
-        "test_cases.test_v3127_inventory"
+        "test_cases.test_v3127_inventory",
+        "test_cases.test_v3128_inputs"
       ]
     },
     {
@@ -161,7 +163,8 @@
         "test_cases.test_v3124_lldp_bf3_asu_and_refresh",
         "test_cases.test_v3124_load_home_acl_and_perms",
         "test_cases.test_v3125_switch_json_collectors_and_cron",
-        "test_cases.test_v3127_operations"
+        "test_cases.test_v3127_operations",
+        "test_cases.test_v3128_passwords"
       ]
     },
     {
@@ -193,7 +196,8 @@
         "test_cases.test_v3121_bringup_cli_workflow",
         "test_cases.test_v3122_mk_project_loader",
         "test_cases.test_v3123_fb13_lifecycle_load_unload",
-        "test_cases.test_v3125_json_collectors_and_normalizer"
+        "test_cases.test_v3125_json_collectors_and_normalizer",
+        "test_cases.test_v3128_collection"
       ]
     },
     {
@@ -249,7 +253,8 @@
         "test_cases.test_v3116_wt2b1_day0_pkg",
         "test_cases.test_v3121_mk_bringup_state",
         "test_cases.test_v3122_hotfix_doctor_download",
-        "test_cases.test_v3125_auto_scheduler_and_ram_auth"
+        "test_cases.test_v3125_auto_scheduler_and_ram_auth",
+        "test_cases.test_v3128_validation"
       ]
     },
     {
@@ -308,7 +313,8 @@
         "test_cases.test_v3123_bringup_reentry_trace",
         "test_cases.test_v3123_ufm_obs_collector",
         "test_cases.test_v3123_ztp_timeline_unassociated",
-        "test_cases.test_v3125_deflate_bundle_and_incremental_ui"
+        "test_cases.test_v3125_deflate_bundle_and_incremental_ui",
+        "test_cases.test_v3128_pages"
       ]
     },
     {

@@ -138,7 +138,7 @@ SWITCH_COLUMNS = (
     "Replacement SN", "Replacement ETH0 MAC", "Remark \n(Partner)", "Remark\n(NV)",
 )
 SWITCH_KINDS = {
-    "eth": {"network": "ethernet", "info_dir": "eth-info", "status_dir": "eth-status", "inventory": {"eth", "eth_spx", "spx"}},
+    "eth": {"network": "ethernet", "info_dir": "eth-info", "status_dir": "eth-status", "inventory": {"eth", "eth_spx"}},
     "ib": {"network": "infiniband", "info_dir": "ib-info", "status_dir": "ib-status", "inventory": {"ib"}},
     "ufm": {"network": "infiniband", "info_dir": "ufm-info", "status_dir": "ufm-status", "inventory": {"server_ufm"}},
     "nvl": {"network": "nvlink", "info_dir": "nvsw-info", "status_dir": "nvsw-status", "inventory": {"nvl"}},
@@ -912,6 +912,9 @@ def read_validation_workbook_links(workbook_path: Path, *, domain: str = "auto")
                 else ([], [])
             )
             _, miswired_rows = _read_xlsx_sheet_dicts(zf, "Miswired_Links") if "Miswired_Links" in sheet_set else ([], [])
+            _, unconfirmed_rows = (
+                _read_xlsx_sheet_dicts(zf, "Unconfirmed_Links") if "Unconfirmed_Links" in sheet_set else ([], [])
+            )
             _, undefined_rows = _read_xlsx_sheet_dicts(zf, "Undefined_Links") if "Undefined_Links" in sheet_set else ([], [])
     except SyncError:
         raise
@@ -958,8 +961,9 @@ def read_validation_workbook_links(workbook_path: Path, *, domain: str = "auto")
         "physical_down_links": physical_down_rows,
         "unverified_gap_links": unverified_gap_rows,
         "miswired_links": miswired_canonical,
+        "unconfirmed_links": unconfirmed_rows,
         "undefined_links": undefined_rows,
-        # Loose_Matching_Links and unverified gaps NEVER enter fault_ticket_rows!
+        # Only explicit miswires and physical Down are fault candidates.
         "fault_ticket_rows": [*miswired_canonical, *physical_down_rows],
     }
 
@@ -1016,6 +1020,12 @@ def lldpq_document(payload: dict, collected_at: float) -> dict:
         raise StepError("LLDP analysis result has conflicting down_links and missing_links lists")
     down_group = payload["down_links"] if has_down else payload["missing_links"]
     records.extend(down_group)
+    pending = payload.get("unconfirmed_links", [])
+    if not isinstance(pending, list) or any(
+        not isinstance(row, dict) or row.get("status") not in {"NO_LLDP", "SW_LLDP_PRESENT"} for row in pending
+    ):
+        raise StepError("LLDP analysis result has invalid unconfirmed_links")
+    records.extend(pending)
 
     rows = sorted((lldpq_row(record) for record in records),
                   key=lambda row: (row["local_device"].casefold(), row["local_port"],
@@ -2454,31 +2464,27 @@ def _cell_str(row: Sequence[object], idx: int) -> str:
 
 
 def _load_inventory_host_kinds(project: Path) -> dict[str, str]:
-    """Map `hostname.casefold() -> kind ('eth'|'ib'|'ufm'|'nvl')` from `02-devices_config.csv` when present."""
+    """Keep known out-of-scope hosts out of both issue creation and automatic closure."""
     csv_path = project / "02-devices_config.csv"
     if not csv_path.is_file():
         return {}
+    from tools.device_identity import SPX_TYPES
+    kind_by_type = {dtype: kind for kind, spec in SWITCH_KINDS.items() for dtype in spec["inventory"]}
+    kind_by_type.update(dict.fromkeys(SPX_TYPES, "spx"))
+    kind_by_type.update(server_bcm="bcm", server_minerva="minerva")
     mapping: dict[str, str] = {}
     try:
         from tools import devices_csv
-        for row in devices_csv.read_columns(csv_path, columns=("hostname", "type")):
-            dtype = row.type.strip().casefold()
-            for kind, spec in SWITCH_KINDS.items():
-                if dtype in spec["inventory"]:
-                    mapping[row.hostname.strip().casefold()] = kind
-                    break
+        rows = [(row.hostname, row.type) for row in devices_csv.read_columns(csv_path, columns=("hostname", "type"))]
     except Exception:
         import csv
         with csv_path.open(encoding="utf-8-sig", newline="") as handle:
-            for raw in csv.DictReader(handle):
-                host = str(raw.get("hostname") or "").strip().casefold()
-                dtype = str(raw.get("type") or "").strip().casefold()
-                if not host or host.startswith("#"):
-                    continue
-                for kind, spec in SWITCH_KINDS.items():
-                    if dtype in spec["inventory"]:
-                        mapping[host] = kind
-                        break
+            rows = [(row.get("hostname") or "", row.get("type") or "") for row in csv.DictReader(handle)]
+    for name, dtype in rows:
+        host = name.strip().casefold()
+        kind = kind_by_type.get(dtype.strip().casefold())
+        if host and not host.startswith("#") and kind:
+            mapping[host] = kind
     return mapping
 
 
@@ -2607,7 +2613,7 @@ def plan_eth_ib_switch_updates(
             if not isinstance(item, dict):
                 continue
             h_raw = str(item.get("Host Name") or "").strip()
-            if not h_raw:
+            if not h_raw or host_kinds.get(h_raw.casefold(), kind) != kind:
                 continue
             desired_by_host[h_raw.casefold()] = {k: str(v or "").strip() for k, v in item.items()}
 

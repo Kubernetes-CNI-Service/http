@@ -153,11 +153,11 @@ class ImageInventorySelectionTests(unittest.TestCase):
                 self.assertIn("关闭", text)
 
     def test_enabled_spx_selects_own_version_only_for_real_spx_rows(self):
-        for kind in ("eth_spx", "spx", "eth", "ib"):
+        for kind in ("eth_spx", "spx", "spx_leaf", "spx_spine", "eth", "ib"):
             with self.subTest(kind=kind):
                 self.csv(kind)
                 rc, text = self.invoke("spx", enabled=True)
-                selected = kind in {"eth_spx", "spx"}
+                selected = kind in {"spx", "spx_leaf", "spx_spine"}
                 self.assertEqual("5.99.8" in text, selected)
                 self.assertEqual(rc == 0, not selected)  # a requested but unprepared OS is not ready
                 self.assertNotIn("5.12.0", text)
@@ -184,6 +184,13 @@ class ImageInventorySelectionTests(unittest.TestCase):
             with self.subTest(kind=kind, only="eth"):
                 self.csv(kind)
                 current = load.load_device_types(self.project / "02-devices_config.csv", 1)
+                if kind == "spx":
+                    with self.assertRaisesRegex(load.LoadError, "spx.version"):
+                        load.expected_images(SimpleNamespace(versions={"eth":"5.12.0"}), current)
+                    self.assertEqual({"spx":"cumulus-linux-5.12.0-mlx-amd64.bin"},
+                                     load.expected_images(SimpleNamespace(versions={"eth":"5.12.0","spx":"5.12.0"}), current))
+                    self.assertNotIn("5.12.0", self.invoke("eth", enabled=True)[1])
+                    continue
                 actual = load.expected_images(SimpleNamespace(versions={"eth": "5.12.0"}), current)
                 rc, text = self.invoke("eth", enabled=True)
                 self.assertNotEqual(rc, 0)  # the ETH package is required but missing
@@ -192,7 +199,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
     def test_eth_uses_load_device_types_and_switch_or_deployment_scope(self):
         self.declarations('spx: {version: {not: a-version}}')  # off: not interpreted
         for kind, options, selected in (
-            ("eth", (), True), ("eth_spx", (), True), ("spx", (), True), ("ib", (), False),
+            ("eth", (), True), ("eth_spx", (), True), ("spx", (), False), ("ib", (), False),
             ("eth", ("--switch", "ib"), False), ("air", ("--prod",), False),
             ("air", ("--air",), True), ("ib", ("--all-declared",), True),
         ):
@@ -207,8 +214,9 @@ class ImageInventorySelectionTests(unittest.TestCase):
         self.csv("eth_spx")
         rc, text = self.invoke("eth", "--component-type", "spx", enabled=True)
         self.assertNotEqual(rc, 0)
-        self.assertIn("switches.spx.version 未声明", text)
+        self.assertNotIn("switches.spx.version 未声明", text)
         self.assertEqual(text.count("cumulus-linux-5.12.0-mlx-amd64.bin"), 1)
+        self.csv("spx")
         rc, text = self.invoke("spx", enabled=True)
         self.assertNotEqual(rc, 0)
         self.assertIn("未声明", text)
@@ -755,10 +763,10 @@ class LocalStagingTests(unittest.TestCase):
                 (project/"01-global.yaml").write_text(json.dumps(doc))
                 policy.write_text(json.dumps({"enabled":{"spx":True,"ufm":True},"spx":{"5.99.8":{"file":name}}}))
                 args=["--all-declared"] if case=="all" else ["--component-type","eth","--component-type","spx"]
-                # A separate ETH row keeps ETH applicable even when SPX is valid.
-                if case=="duplicate":
+                # Independent SPX targets exercise the declared-version gates. ETH_SPX stays on ETH.
+                if case=="joint":
                     with (project/"02-devices_config.csv").open("a") as f:
-                        f.write("other,eth,leaf,192.0.2.11,24,,,,,,\n")
+                        f.write("other,spx_leaf,mini,192.0.2.11,24,,,,,,\n")
                 capture=io.StringIO()
                 with mock.patch.object(TOOL,"HTTP_ROOT",http), mock.patch.object(TOOL,"STATE_ROOT",state), \
                         mock.patch.object(os,"geteuid",return_value=0), mock.patch("socket.socket",side_effect=AssertionError("offline only")), \

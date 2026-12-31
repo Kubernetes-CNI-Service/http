@@ -4,10 +4,10 @@
 
 ## 1. 在整个项目中的位置与上下游关系
 
-`monitor/issue-tracker/switch-status.py` 是连接「三网原始采集包」与「监控大盘设备历史 + 在线 Google Sheet `ETH&IB Switch` 故障工单表」的**状态持久化与硬件故障分级汇总核心枢纽**。
+`monitor/issue-tracker/switch-status.py` 是连接「四网原始采集包」与「监控大盘设备历史 + 在线 Google Sheet `ETH&IB Switch` 故障工单表」的**状态持久化与硬件故障分级汇总核心枢纽**。
 
 - **上游调用方**：
-  - **[`monitor/collector-cron.py`](../collector-cron.md)**：每轮三网采集后传入当轮精确归档 `--archive <tar.gz>`（或 `--no-archive`）与计划列表 `--planned <file>` 调用本脚本；
+  - **[`monitor/collector-cron.py`](../collector-cron.md)**：每轮四网采集后传入当轮精确归档 `--archive <tar.gz>`（或 `--no-archive`）与计划列表 `--planned <file>` 调用本脚本；
   - **`tools/topology_refresh.py`**：在免 `sudo` 拓扑/状态热刷新时重算最新设备状态与双文件同代 `generation`；
   - **`tools/device_lifecycle.py`**：在 DOA/RMA 换机清障第 4 步中调用本模块的换机重置接口，按精确完整域名重置旧备件在线缓存并建立 `effective_at` 历史截止线。
 - **下游消费方**：
@@ -15,6 +15,8 @@
   - **[`monitor/issue-tracker/issue-tracker-sync.py`](issue-tracker-sync.md)**：读取生产环境 `<type>-switch-status.json`（`switch-status-v1`）的 21 列标准候选行，增量同步至在线 Google Sheet 的 `ETH&IB Switch` 工作表。
 
 ## 2. 核心职责、运行环境与适用场景
+
+独立计算网从 `spectrumX/spx-info` 投影到 `spx-status`。服务器状态分别存入 `ethernet/bcm-status` 和 `spectrumX/minerva-status`。BCM 的本机接口与 cmsh 受管节点独立统计。双机 HA 显示本机 Active 或 Passive 角色及健康结论。服务器缺少交换机 BGP、端口规划或目标版本不会触发对应告警。
 
 - **解决的核心工程问题**：
   1. **S8 设备级持久状态机（严格区分 `Never collected` 与 `Offline`）**：为清单内全部设备（含零故障健康设备）维护 `<type>-device-status.json`，持久化 `first_success_at`、`last_success_at`、最近一次有效结构化快照与独立 `current_attempt`；采集失败或掉线绝不覆盖上次成功快照或推进 `last_success_at`，且仅当 `(project, network, environment)` 与权威硬件身份（`SN` / 管理 `MAC`）匹配时才允许继承历史。
@@ -26,7 +28,7 @@
 ## 3. 脚本自身架构与核心数据结构
 
 1. **四大设备种类映射表 `TYPES`**：
-   - `eth`（`ethernet/eth-info` → `eth-status`，纳管生产 `eth`/`eth_spx`/`spx` 及独立 `air` 历史）、`ib`（`infiniband/ib-info` → `ib-status`）、`ufm`（`infiniband/ufm-info` → `ufm-status`，纳管 `server_ufm`）、`nvl`（`nvlink/nvsw-info` → `nvsw-status`，纳管 `nvl`）；注意 AIR 仿真设备仅维护本地状态历史，绝不进入在线 Issue Tracker 候选行。
+   - `eth`（`ethernet/eth-info` → `eth-status`，纳管生产 `eth`/`eth_spx` 及独立 `air` 历史）、`ib`（`infiniband/ib-info` → `ib-status`）、`ufm`（`infiniband/ufm-info` → `ufm-status`，纳管 `server_ufm`）、`nvl`（`nvlink/nvsw-info` → `nvsw-status`，纳管 `nvl`）；注意 AIR 仿真设备仅维护本地状态历史，绝不进入在线 Issue Tracker 候选行。
 2. **双输出同代绑定契约（`BundleGenerationMismatchError` 防护）**：
    - 每次更新同一 `kind` 时生成统一的 `generation` 标识，同时原子写入 `99-output-monitor/<network>/<status_dir>/<kind>-device-status.json`（`switch-device-history-v1`）与 `99-output-monitor/<network>/issue-tracker/<kind>-switch-status.json`（`switch-status-v1`），保证前端大盘与工单同步器看到完全一致的同一代状态。
 
@@ -41,7 +43,7 @@
 
 - **命令行参数**：
   - `--project-dir <DIR>`：指定 DAY0 项目目录；
-  - `--device-type eth|ib|ufm|nvl ...`：指定处理一个或多个设备类别（省略时自动处理全部四类）；
+  - `--device-type eth|spx|bcm|minerva|ib|ufm|nvl ...`：指定处理一个或多个设备类别（省略时处理全部适用类别）；
   - `--scope prod|air`：指定环境范围（默认 `prod`）；
   - `--archive <TAR_GZ>` | `--no-archive`：绑定单轮采集的精确归档包或声明本轮无成功归档（须配合单一 `--device-type`）；
   - `--planned <FILE>`：传入采集器出发前计划采集的设备列表文件，使中途掉线未回包的设备准确记为未采集告警。

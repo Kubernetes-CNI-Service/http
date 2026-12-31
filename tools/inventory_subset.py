@@ -8,7 +8,7 @@ an empty list means consistent.  The rule is the owner's (需求文档 R-016, ow
   every column is equal; the host-name column itself is then compared as written, so a case change is
   reported;
 - the only allowed difference: type eth_jump in the subset where the master has an Ethernet type
-  (eth, eth_spx, spx; not air; P3b point 10, the same set as setup's _ETH_TYPES);
+  (eth, eth_spx; not air; P3b point 10, the same set as setup's _ETH_TYPES);
 - cells are compared after trimming surrounding blanks only; eth0_mac and eth1_mac are compared after
   tools/device_identity.normalize_mac (an unrecognised MAC is a difference); other MAC-like columns
   such as bond_mac are compared as text;
@@ -33,13 +33,13 @@ from pathlib import Path
 from typing import Union
 
 try:
-    from tools.device_identity import normalize_mac
+    from tools.device_identity import normalize_mac, SPX_TYPES
     from tools.devices_csv import REGISTERED_EXTENSION_COLUMNS
 except ModuleNotFoundError:
-    from device_identity import normalize_mac  # type: ignore[no-redef]
+    from device_identity import normalize_mac, SPX_TYPES  # type: ignore[no-redef]
     from devices_csv import REGISTERED_EXTENSION_COLUMNS  # type: ignore[no-redef]
 
-ETHERNET_TYPES = frozenset({"eth", "eth_spx", "spx"})
+ETHERNET_TYPES = frozenset({"eth", "eth_spx"})
 JUMP_TYPE = "eth_jump"
 MAC_COLUMNS = frozenset({"eth0_mac", "eth1_mac"})
 HEADER, NOT_IN_MASTER, DUPLICATE, VALUE, TYPE_NOT_ALLOWED = (
@@ -111,7 +111,7 @@ def compare(subset_path: Union[str, Path], master_path: Union[str, Path]) -> lis
             column = columns[index] if index < len(columns) else f"#{index + 1}"
             found = VALUE
             if index == kind and mine == JUMP_TYPE:
-                if theirs in ETHERNET_TYPES:
+                if theirs in ETHERNET_TYPES | SPX_TYPES:  # pre-split manual IB/NVL jump selections
                     continue
                 found = TYPE_NOT_ALLOWED
             elif index < len(header) and header[index] in MAC_COLUMNS:
@@ -141,7 +141,8 @@ import tempfile
 
 MASTER = "02-devices_config.csv"
 NETWORK_TYPES = {"eth": ETHERNET_TYPES | {"air"}, "ib": {"ib", "server_ufm", JUMP_TYPE},
-                 "nvsw": {"nvl", JUMP_TYPE}}
+                 "nvsw": {"nvl", JUMP_TYPE}, "bcm": {"server_bcm"},
+                 "spx": SPX_TYPES, "minerva": {"server_minerva"}}
 RECORD = ".devices-classified.json"
 
 
@@ -283,7 +284,7 @@ def _write(path, payload, owner):
 
 def _published_peers(path):
     """Reuse the last verified management endpoints for MAC/SN-only updates."""
-    if path.stem == "eth" or not generated(path):
+    if path.stem not in {"ib", "nvsw"} or not generated(path):
         return set()
     with path.open(encoding="utf-8-sig", newline="") as stream:
         return {r["hostname"].strip().casefold() for r in csv.DictReader(stream)
@@ -295,7 +296,7 @@ def refresh_classifications(master, types=None, *, dry_run=False, p2p_file=None,
     project = master.parent
     types = tuple(NETWORK_TYPES if types is None else types)
     if not types or set(types) - NETWORK_TYPES.keys():
-        raise ValueError("output-types: eth,ib,nvsw")
+        raise ValueError("output-types: " + ",".join(NETWORK_TYPES))
     jumps = ({key: _published_peers(project / (key + ".csv")) for key in types}
              if identity_only else None)
     data = _projections(master, types, p2p_file=p2p_file, jumps=jumps)
@@ -328,6 +329,12 @@ def validate_local(path: Path, project: Path) -> None:
     master = project / MASTER
     if not master.is_file() or not path.is_file() or path.is_symlink() or len(_rows(path)) < 2:
         raise ValueError(f"{path}: missing master or empty local inventory")
+    if path.stem in NETWORK_TYPES:
+        records = _rows(path)
+        kind = [cell.casefold() for cell in records[0][1]].index("type")
+        for line, values in records[1:]:
+            if kind >= len(values) or values[kind].casefold() not in NETWORK_TYPES[path.stem]:
+                raise ValueError(f"{path}:{line}: type outside {path.stem} inventory")
     errors = compare(path, master)
     if errors:
         e = errors[0]

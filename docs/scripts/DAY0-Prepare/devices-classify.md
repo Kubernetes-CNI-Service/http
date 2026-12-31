@@ -12,7 +12,7 @@
 
 ## 3. 脚本自身架构与核心数据结构
 
-保留表头和原字段。eth.csv 包含以太网设备和 AIR。ib.csv 包含 IB 设备与 UFM。nvsw.csv 包含 NVSwitch。显式 eth_jump 在两张管理清单中共享。
+保留表头和原字段。eth.csv 包含 eth、eth_spx 和 AIR。spx.csv 包含 spx、spx_leaf、spx_spine，保留原始类型。bcm.csv、minerva.csv 分别仅含 server_bcm、server_minerva。ib.csv 包含 IB 设备与 UFM。nvsw.csv 包含 NVSwitch。显式 eth_jump 在两张管理清单中共享。
 
 ## 4. 核心逻辑与端到端执行流程
 
@@ -20,11 +20,11 @@
 
 ## 5. 命令行参数、输入源与输出产物契约
 
---input-file 指定总表。--output-types 取 eth、ib、nvsw 或逗号分隔的组合。省略时生成全部三张表。输出与总表同目录，.devices-classified.json 记录生成结果摘要。
+--input-file 指定总表。--output-types 取 eth、ib、nvsw、bcm、spx、minerva 或逗号分隔的组合。省略时生成全部六张表。输出与总表同目录，.devices-classified.json 记录生成结果摘要。
 
 ## 6. 安全边界、幂等性与排障要点
 
-不会改写总表。手工操作范围放在操作目录，勿编辑生成表。旧项目独立清单先备份和核对再迁移。执行追踪使用 exec_trace。
+不会改写总表。手工操作范围放在操作目录，勿编辑生成表。旧项目独立清单先备份和核对再迁移。执行追踪使用 exec_trace。升级时先核对原 ethernet/spx-link 中的数据。旧快照按主机所属网络拆分到 ethernet/eth_spx-link/history 与 spectrumX/spx-link/history，保留原始数据。
 
 ```bash
 python3 -B DAY0-Prepare/devices-classify.py --output-types ib,nvsw

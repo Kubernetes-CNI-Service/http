@@ -1,0 +1,8 @@
+Type             Hostname (key)            MAC                Category         IP               Network          Status
+---------------- ------------------------- ------------------ ---------------- ---------------- ---------------- --------------------------------
+HeadNode         example01                 02:00:00:00:02:01                   192.0.2.1        example          [   UP   ]
+PhysicalNode     example02                 02:00:00:00:02:02  gb300            192.0.2.2        example          [   UP   ], health check failed+
+PhysicalNode     example03                 02:00:00:00:02:03  gb300            192.0.2.3        example          [  DOWN  ], pingable
+PhysicalNode     example04                 02:00:00:00:02:04  gb300pod2        192.0.2.4        example          [   UP   ], leak:critical, heal+
+PhysicalNode     example05                 02:00:00:00:02:05  dgx              192.0.2.5        example          [  DOWN  ]
+Switch           example06                 02:00:00:00:02:06                   192.0.2.6        example          [   UP   ]

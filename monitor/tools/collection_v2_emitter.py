@@ -46,7 +46,8 @@ PREFIX = "[HTTP_ZTP_TASK_RESULT] "
 ROLE_NAMES = ("info_archive", "link_archive", "link_csv")
 VALID_CATEGORIES = ("all", "device", "link")
 SOURCE = {
-    "ethernet": ("eth-info", "spx-link", "spx-link"),
+    "ethernet": ("eth-info", "eth_spx-link", "eth_spx-link"),
+    "spx": ("spx-info", "spx-link", "spx-link"),
     "infiniband": ("ib-info", "ib-link", "ib-link"),
     "nvlink": ("nvsw-info", "nvsw-link", "nvsw-link"),
 }
@@ -65,10 +66,11 @@ def digest(content: bytes) -> dict[str, object]:
 def regular_member(path: Path, area: str, stem: str, suffix: str, *, project_key: str | None = None) -> tuple[str, bytes]:
     relative = path.relative_to(ROOT).as_posix()
     pure = PurePosixPath(relative)
-    if path.parent != ROOT / area / "monitor" / stem:
+    folder = "spectrumX" if area == "spx" else area
+    if path.parent != ROOT / folder / "monitor" / stem:
         project = active_project_dir(ROOT)
         if (project is None or project_key != collection_cycle_project_key(str(project))
-                or path.parent != project / "99-output-monitor" / area / stem):
+                or path.parent != project / "99-output-monitor" / folder / stem):
             raise ValueError("collection artifact does not belong to the active cycle project")
     if (pure.is_absolute() or str(pure) != relative
             or any(part in {"", ".", ".."} for part in relative.split("/"))
@@ -96,7 +98,8 @@ def inventory_selection(
         raise ValueError("frozen inventory schema is invalid")
     area, scope = slot.split("/", 1)
     selected_types = {
-        "ethernet": {"air"} if scope == "air" else {"eth", "eth_spx", "spx"},
+        "ethernet": {"air"} if scope == "air" else {"eth", "eth_spx", "server_bcm"},
+        "spx": {"spx", "spx_leaf", "spx_spine", "server_minerva"},
         "infiniband": {"ib"}, "nvlink": {"nvl"},
     }[area]
     selected = [row for row in rows if row["type"].strip().lower() in selected_types]
@@ -108,13 +111,13 @@ def inventory_selection(
     spx_names = tuple(
         row["hostname"].strip()
         for row in selected
-        if row["type"].strip().lower() in {"eth_spx", "spx"}
+        if row["type"].strip().lower() in {"eth_spx", "spx", "spx_leaf", "spx_spine"}
     )
-    link_selected = False if scope == "air" else (area != "ethernet" or bool(spx_names))
+    link_selected = False if scope == "air" else (area not in {"ethernet", "spx"} or bool(spx_names))
     if cat == "link":
         if scope == "air":
             return (), False
-        if area == "ethernet":
+        if area in {"ethernet", "spx"}:
             return spx_names, bool(spx_names)
         return names, True
     return names, link_selected
@@ -295,7 +298,7 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         raise ValueError("collection category is invalid")
     identity = validate_collection_cycle_identity(context["identity"])
     slot = context["source_slot"]
-    if slot not in {"ethernet/air", "ethernet/prod", "infiniband/prod", "nvlink/prod"}:
+    if slot not in {"ethernet/air", "ethernet/prod", "spx/prod", "infiniband/prod", "nvlink/prod"}:
         raise ValueError("collection source slot is invalid")
     area, scope = slot.split("/", 1)
     if scope != identity["scope"] and identity["scope"] != "all":
@@ -326,15 +329,18 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
     ufm_targets: tuple[str, ...] = ()
     if "target_plan" in context:
         plan = context["target_plan"]
-        if not isinstance(plan, dict) or set(plan) != {
-            "eth", "spx", "ib", "nv", "dynamic_identities", "ufm"
-        } or digest(canonical(plan))["sha256"] != context["target_plan_sha256"]:
+        base_keys = {"eth", "spx", "ib", "nv", "dynamic_identities", "ufm"}
+        if not isinstance(plan, dict) or set(plan) not in (
+            base_keys, base_keys | {"bcm", "minerva", "spx_switches"}
+        ) or digest(canonical(plan))["sha256"] != context["target_plan_sha256"]:
             raise ValueError("frozen target plan is invalid")
         # UFM rows (owner 2026-10-21) only ride on the infiniband slot and never count as devices.
         if not isinstance(plan["ufm"], list) or (area != "infiniband" and plan["ufm"]):
             raise ValueError("frozen target plan UFM rows are invalid")
-        active_key = {"ethernet": "eth", "infiniband": "ib", "nvlink": "nv"}[area]
+        active_key = {"ethernet": "eth", "spx": "spx_switches", "infiniband": "ib", "nvlink": "nv"}[area]
         entries = plan[active_key]
+        if area in {"ethernet", "spx"} and scope == "prod":
+            entries = entries + plan.get("bcm" if area == "ethernet" else "minerva", [])
         if not isinstance(entries, list) or any(not isinstance(row, str) or "|" not in row
                                                  for row in entries):
             raise ValueError("frozen target plan entries are invalid")
@@ -343,14 +349,14 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
                 or len(set(name.casefold() for name in all_plan_selected)) != len(all_plan_selected)
                 or not set(static_all_selected).issubset(set(all_plan_selected))):
             raise ValueError("frozen target plan disagrees with static inventory")
-        plan_link_selected = False if scope == "air" else (area != "ethernet" or bool(plan["spx"]))
-        if area == "ethernet" and static_all_link != plan_link_selected:
+        plan_link_selected = False if scope == "air" else bool(plan["spx"] if area == "ethernet" else plan[active_key])
+        if area in {"ethernet", "spx"} and static_all_link != plan_link_selected:
             raise ValueError("frozen target plan link applicability changed")
         if eff_category == "link":
             if scope == "air":
                 selected, link_selected = (), False
-            elif area == "ethernet":
-                spx_entries = plan["spx"]
+            elif area in {"ethernet", "spx"}:
+                spx_entries = plan["spx" if area == "ethernet" else active_key]
                 if not isinstance(spx_entries, list) or any(
                     not isinstance(row, str) or "|" not in row for row in spx_entries
                 ):
@@ -397,8 +403,11 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
         if supplied[index] is None:
             raise ValueError("required archive or CSV is missing")
         suffix = ".csv" if index == 2 else ".tar.gz"
+        stem = SOURCE[area][index]
+        if index == 0 and "target_plan" in context and not plan[active_key]:
+            stem = "bcm-info" if area == "ethernet" else "minerva-info"
         relative, content = regular_member(
-            supplied[index], area, SOURCE[area][index], suffix, project_key=identity["project_key"],
+            supplied[index], area, stem, suffix, project_key=identity["project_key"],
         )
         raw_role_contents[index] = content
         base_roles.append({"role": role, "state": "present", "relative_path": relative,
@@ -597,7 +606,7 @@ def _publication_parent(
         or parts[5:7] != ("switch_collection", "artifacts")
         or re.fullmatch(r"[0-9]{20}", parts[7]) is None
         or parts[8] not in {
-            "ethernet-air", "ethernet-prod", "infiniband-prod", "nvlink-prod"
+            "ethernet-air", "ethernet-prod", "spx-prod", "infiniband-prod", "nvlink-prod"
         }
     ):
         raise ValueError("collection sidecar slot is not canonical")

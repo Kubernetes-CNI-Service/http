@@ -80,12 +80,12 @@ DHCP_RELEASE_MANIFEST = (
 )
 AIR_TOPOLOGY_POLICY_NAME = "03-air-topology-policy.json"
 MINI_AIR_DEVICES_NAME = "04-air-mini-devices.txt"
-SUPPORTED_TYPES = {"eth", "eth_spx", "spx", "air", "ib", "nvl"}
+SUPPORTED_TYPES = {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"}
 # Rows that are never ZTP/reset targets: server_mgmt is the new spelling of
 # server; server_ufm is a UFM appliance that fills only the first seven columns
 # (owner 2026-10-19..22); eth_jump is transport only.
-NON_SWITCH_TYPES = {"server", "server_mgmt", "server_ufm", "eth_jump"}
-ETHERNET_TYPES = {"eth", "eth_spx", "spx", "air"}
+NON_SWITCH_TYPES = {"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva", "eth_jump"}
+ETHERNET_TYPES = {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air"}
 SAFE_HOSTNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 SAFE_OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,511}$")
 CUMULUS_PROFILES = {"oob", "oobofoob", "none"}
@@ -682,8 +682,10 @@ def type_matches(device_type: str, requested: str) -> bool:
         return True
     if requested == "prod":
         return device_type != "air"
+    if requested == "spx":
+        return device_type in device_identity.SPX_TYPES
     if requested == "ethernet":
-        return device_type in {"eth", "eth_spx", "spx"}
+        return device_type in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}
     return device_type == requested
 
 
@@ -3291,7 +3293,7 @@ def parser(operation: str = "ztp", *, locked_reset: bool = False) -> argparse.Ar
     )
     cli_args.add_device_type_arg(
         result,
-        choices=("eth", "eth_spx", "spx", "ib", "nvl", "air"),
+        choices=("eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "ib", "nvl", "air"),
         default=None,
         dest="device_type",
     )
@@ -3299,7 +3301,7 @@ def parser(operation: str = "ztp", *, locked_reset: bool = False) -> argparse.Ar
         "--type",
         dest="legacy_type",
         default=None,
-        choices=("all", "prod", "air", "ethernet", "eth", "eth_spx", "spx", "ib", "nvl"),
+        choices=("all", "prod", "air", "ethernet", "eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "ib", "nvl"),
         help=argparse.SUPPRESS,
     )
     cli_args.add_yes_arg(result)

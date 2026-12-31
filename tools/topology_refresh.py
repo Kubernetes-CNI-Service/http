@@ -517,7 +517,9 @@ def _resolve_effective_scope(
 
     # Auto-detect from project inventory and existing release/topology state
     has_prod = any(
-        d.type in {"eth", "eth_spx", "spx", "ib", "server_ufm", "nvl"} for d in ctx.devices
+        d.type in device_identity.SPX_TYPES or d.type in {
+            "eth", "eth_spx", "ib", "server_ufm", "nvl", "server_bcm", "server_minerva"
+        } for d in ctx.devices
     )
     has_air = any(d.type == "air" for d in ctx.devices) or (
         (ctx.project_dir / "99-output-p2p/p2p-air.json").is_file()
@@ -560,15 +562,10 @@ def _inspect_workbook_sheet_kinds(workbook_path: Path) -> tuple[bool, bool, list
         "dc floor layout", "nodes", "server profile",
         "summary", "readme", "cover",
     }
-    has_ib = any(
-        CL_CS_SHEET_RE.search(n) and n.strip().casefold() not in metadata_names
-        for n in names
-    )
-    has_eth = any(
-        not CL_CS_SHEET_RE.search(n) and n.strip().casefold() not in metadata_names
-        for n in names
-    )
-    return has_eth, has_ib, names
+    candidates = [n for n in names if n.strip().casefold() not in metadata_names]
+    ib_names = [n for n in candidates
+                if not n.strip().upper().startswith("SPX") and CL_CS_SHEET_RE.search(n)]
+    return len(ib_names) < len(candidates), bool(ib_names), names
 
 
 def _operator_safe_publication_owner(target: Path, parent: Path) -> tuple[int, int, int]:
@@ -1130,7 +1127,7 @@ def ensure_project_p2p_converted(
         return False
 
     net_cf = str(network or "all").strip().casefold()
-    want_eth = net_cf in {"eth", "ethernet", "all"}
+    want_eth = net_cf in {"eth", "ethernet", "spx", "all"}
     want_ib = net_cf in {"ib", "infiniband", "all"}
     eth_conv_path = eff_root / "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"
     ib_conv_path = eff_root / "ztp/config/nvos/template/P2P/p2p-to-validation.py"
@@ -1507,7 +1504,7 @@ def _evaluate_config_drift(
     )
     has_eth_switches = (
         isinstance(components, Mapping) and "cumulus" in components
-    ) or any(d.type in {"eth", "eth_spx", "spx", "air"} for d in ctx.devices)
+    ) or any(d.type in device_identity.SPX_TYPES or d.type in {"eth", "eth_spx", "air"} for d in ctx.devices)
 
     if release_p2p_sha and current_p2p_sha and current_p2p_sha != release_p2p_sha and has_eth_switches:
         if not baseline_eth_artifacts or post_eth_artifacts != baseline_eth_artifacts:
@@ -1669,7 +1666,7 @@ def _capture_frozen_input_snapshot(
         )
 
     arch_sigs: dict[str, list[dict[str, str]]] = {}
-    for dom in ("eth", "ib", "nvl"):
+    for dom in ("eth", "spx", "ib", "nvl"):
         dom_list: list[dict[str, str]] = []
         for env_name, arch_p in target_archives.get(dom, ()):
             res_arch = arch_p.resolve(strict=True)
@@ -1831,19 +1828,28 @@ def _discover_validation_targets(
     target_envs: Sequence[str],
 ) -> tuple[dict[str, list[tuple[str, Path]]], dict[str, Path]]:
     project_dir = ctx.project_dir
-    targets: dict[str, list[tuple[str, Path]]] = {"eth": [], "ib": [], "nvl": []}
+    targets: dict[str, list[tuple[str, Path]]] = {"eth": [], "spx": [], "ib": [], "nvl": []}
 
     eth_post_script = http_root / "ethernet/monitor/post-collect.py"
     eth_info_dir = project_dir / "99-output-monitor/ethernet/eth-info"
     eth_status_dir = project_dir / "99-output-monitor/ethernet/eth-status"
-    if eth_post_script.is_file() and eth_info_dir.is_dir():
+    spx_root = project_dir / "99-output-monitor/spectrumX"
+    if eth_post_script.is_file():
         eth_mod = _load_script_module("_http_dyn1_eth_post", eth_post_script)
-        for env_name in target_envs:
-            try:
-                newest_arch, _inf_env = eth_mod.discover_newest_eth_archive(eth_info_dir, env_name)
-            except ValueError:
+        for network, directory in (("eth", eth_info_dir), ("spx", spx_root / "spx-info")):
+            if not directory.is_dir():
                 continue
-            targets["eth"].append((env_name, newest_arch))
+            if network == "spx":
+                if "spx" not in project_contract.validation_switch_networks(project_dir).values():
+                    continue
+            for env_name in target_envs:
+                if network == "spx" and env_name != "prod":
+                    continue
+                try:
+                    newest_arch, _inf_env = eth_mod.discover_newest_eth_archive(directory, env_name)
+                except ValueError:
+                    continue
+                targets[network].append((env_name, newest_arch))
 
     ib_post_script = http_root / "infiniband/monitor/post-collect.py"
     ib_arch_dir = project_dir / "99-output-monitor/infiniband/ufm-ibdiagnet"
@@ -1881,6 +1887,7 @@ def _discover_validation_targets(
 
     status_dirs = {
         "eth": eth_status_dir,
+        "spx": spx_root / "spx-status",
         "ib": ib_status_dir,
         "nvl": nvl_status_dir,
     }
@@ -1913,9 +1920,10 @@ def _refresh_local_validation_reports(
         dom_errs: list[str] = []
         st_dir = status_dirs[dom]
         for env_name, arch_path in discovered_targets.get(dom, ()):
-            if dom == "eth":
+            if dom in {"eth", "spx"}:
                 cmd = [
                     sys.executable, "-B", str(eth_post_script),
+                    *(["--network", "spx"] if dom == "spx" else []),
                     "--archive", str(arch_path),
                     "--scope", env_name,
                     "--project-dir", str(project_dir),
@@ -1962,8 +1970,8 @@ def _refresh_local_validation_reports(
             })
         return dom_reports, dom_traces, ("; ".join(dom_errs) if dom_errs else None)
 
-    reports: dict[str, list[dict[str, object]]] = {"eth": [], "ib": [], "nvl": []}
-    active_domains = [d for d in ("eth", "ib", "nvl") if discovered_targets.get(d)]
+    reports: dict[str, list[dict[str, object]]] = {"eth": [], "spx": [], "ib": [], "nvl": []}
+    active_domains = [d for d in ("eth", "spx", "ib", "nvl") if discovered_targets.get(d)]
     if not active_domains:
         if defer_raise:
             return reports, [], {}, True
@@ -1973,7 +1981,7 @@ def _refresh_local_validation_reports(
     failed_errors: dict[str, str] = {}
     all_traces: list[dict[str, object]] = []
 
-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="topo-refresh") as pool:
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="topo-refresh") as pool:
         future_by_dom = {dom: pool.submit(_run_domain, dom) for dom in active_domains}
         for dom in active_domains:
             fut = future_by_dom[dom]
@@ -2005,7 +2013,7 @@ def _refresh_local_validation_reports(
     if not all_rc_zero:
         err_summary = "; ".join(f"{d}: {msg}" for d, msg in failed_errors.items())
         raise PartialRefreshError(
-            f"[partial_refresh_failed] 三网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
+            f"[partial_refresh_failed] 多网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
             failed_domains=list(failed_errors),
             succeeded_domains=succeeded_domains,
             reason="domain_post_collect_failed",
@@ -2187,7 +2195,14 @@ def _refresh_monitor_html(
         "NV_MON_DIR": nvl_mon,
         "ETH_INFO_DIR": eth_mon / "eth-info",
         "ETH_STATUS_DIR": eth_mon / "eth-status",
-        "SPX_LINK_DIR": eth_mon / "spx-link",
+        "SPX_LINK_DIR": eth_mon / "eth_spx-link",
+        "SPX_LOG": dev_csv,
+        "SPX_MON_DIR": mon_out_root / "spectrumX",
+        "SPX_STATUS_DIR": mon_out_root / "spectrumX/spx-status",
+        "SPX_INFO_DIR": mon_out_root / "spectrumX/spx-info",
+        "COMPUTE_LINK_DIR": mon_out_root / "spectrumX/spx-link",
+        "BCM_STATUS_DIR": eth_mon / "bcm-status",
+        "MINERVA_STATUS_DIR": mon_out_root / "spectrumX/minerva-status",
         "IB_INFO_DIR": ib_mon / "ib-info",
         "IB_STATUS_DIR": ib_mon / "ib-status",
         "IBL_LINK_DIR": ib_mon / "ib-link",
@@ -2198,6 +2213,9 @@ def _refresh_monitor_html(
         "NVL_LINK_DIR": nvl_mon / "nvsw-link",
         "_DEFAULT_STATUS_DIRS": {
             "eth": eth_mon / "eth-status",
+            "spx": mon_out_root / "spectrumX/spx-status",
+            "bcm": eth_mon / "bcm-status",
+            "minerva": mon_out_root / "spectrumX/minerva-status",
             "ib": ib_mon / "ib-status",
             "ufm": ib_mon / "ufm-status",
             "nvl": nvl_status,
@@ -2303,7 +2321,7 @@ def run_topology_refresh(
             downgrade_report_lock()
 
             with _trace_stage("recompute_validation_reports", scope=effective_scope):
-                _emit_progress(as_json, 3, 4, "冻结输入快照并三网并行重算验证报告 (--topology-only)...")
+                _emit_progress(as_json, 3, 4, "冻结输入快照并多网并行重算验证报告 (--topology-only)...")
                 join_result = _refresh_local_validation_reports(
                     ctx=ctx,
                     http_root=root,
@@ -2332,7 +2350,7 @@ def run_topology_refresh(
                 if failed_errors or not all_rc_zero:
                     err_summary = "; ".join(f"{d}: {msg}" for d, msg in failed_errors.items())
                     raise PartialRefreshError(
-                        f"[partial_refresh_failed] 三网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
+                        f"[partial_refresh_failed] 多网并行验证重算部分失败（成功={succeeded_domains}, 失败={list(failed_errors)}）：{err_summary}",
                         failed_domains=list(failed_errors),
                         succeeded_domains=succeeded_domains,
                         reason="domain_post_collect_failed",
@@ -2363,7 +2381,7 @@ def run_topology_refresh(
                     "生成面板期间检测到项目输入被并发修改：monitor.html/域包可能已写出而 "
                     "active-topology-snapshot.json 已阻断提交并保留上一代，请待输入稳定后重新执行 topology_refresh.py",
                     failed_domains=[],
-                    succeeded_domains=[d for d in ("eth", "ib", "nvl") if validation_reports.get(d)],
+                    succeeded_domains=[d for d in ("eth", "spx", "ib", "nvl") if validation_reports.get(d)],
                     reason="stale_or_mutated_during_html_refresh",
                     risk_flag="stale_or_mutated_during_html_refresh",
                     html_published_before_abort=(html_path is not None),
@@ -2429,7 +2447,7 @@ def run_topology_refresh(
                 sys.stdout.write(f"  - Location JSON: {topo_artifacts['location_json']['path']}\n")  # type: ignore[index]
             sys.stdout.write(
                 f"  - Reports      : eth={len(validation_reports['eth'])}, "
-                f"ib={len(validation_reports['ib'])}, nvl={len(validation_reports['nvl'])}\n"
+                f"spx={len(validation_reports.get('spx', ()))}, ib={len(validation_reports['ib'])}, nvl={len(validation_reports['nvl'])}\n"
             )
             if html_path is not None:
                 sys.stdout.write(f"  - Monitor HTML : {html_path}\n")
@@ -2501,7 +2519,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "允许启用 04-host-interfaces.csv 中的 oem_lom_sim / *_sim 仿真来源行并透传 HTTP_ALLOW_SIM_SOURCES=1 给子进程。 "
             "取值格式：布尔开关（无参数值）。 "
-            "默认行为：默认关闭，生产预检与三网重算严格拒绝仿真来源。 "
+            "默认行为：默认关闭，生产预检与多网重算严格拒绝仿真来源。 "
             "约束：仅用于离线仿真测试环境，严禁在生产物理环境启用。"
         ),
     )

@@ -1,11 +1,11 @@
-# 用户可执行功能脚本详细说明（54 篇总索引）
+# 用户可执行功能脚本详细说明（60 篇总索引）
 
 - 全景架构与数据流图：[以 `11-load.py` 为核心的全链路架构与数据流规范 (`architecture-flow.md`)](../../architecture-flow.md) · [首页可视化架构总览 (`index.html`)](../../index.html)
 - 部署与运维操作手册：[离线完整版用户手册 (`user-manual.html`)](../../user-manual.html) · [第 7 章 CLI 速查索引](../../user-manual.html#sec-cli-reference)
 
 ## 文档定位与统一结构
 
-本目录覆盖 `v3.1.27` 面向操作员开放的全部 **54** 个受支持可执行脚本（横跨 **9** 个模块域，已剔除仅供内部 `import` 的私有公共库与开发期测试脚本）。与侧重场景闭环与命令速查的 [`user-manual.html`](../../user-manual.html) 互补，每篇脚本说明统一按以下 **6 个标准章节** 展开深度技术说明：
+本目录覆盖 `v3.1.28` 面向操作员开放的全部 **60** 个受支持可执行脚本（横跨 **10** 个模块域，已剔除仅供内部 `import` 的私有公共库与开发期测试脚本）。与侧重场景闭环与命令速查的 [`user-manual.html`](../../user-manual.html) 互补，每篇脚本说明统一按以下 **6 个标准章节** 展开深度技术说明：
 
 1. **在整个项目中的位置与上下游关系**（触发方、调用链、互斥锁与共享模块依赖）
 2. **核心职责、运行环境与适用场景**（工作站 / Native 管理机 / Ubuntu 24.04 通用 Docker / 软链入口路由或 `helper-*` 辅助定位）
@@ -17,12 +17,12 @@
 > **全仓统一 CLI、软链接入口与执行追踪黑匣子契约（`D-01` / `D-03`）**：
 > - **参数契约（`D-01`）**：全部操作员入口统一启用 `allow_abbrev=False`（禁止前缀缩写猜测），并统一退役/拒绝历史冗余 `-v` / `--verbose` 参数（传入即返回退出码 `2`）。
 > - **执行追踪黑匣子（`D-03`）**：除 `helper-*` 辅助脚本外的全部非 `helper-` 受管生产 Python 脚本统一内置 [`tools/exec_trace.py`](tools/exec_trace.md)（`install_entrypoint_trace`）可重入黑匣子支持，默认 `off` 零写入开销，开启 `HTTP_TRACE`、`.trace-mode` 或 `01-global.yaml` `common.mgmt.execution-trace` 后自动采集脱敏运行轨迹、阶段耗时与崩溃现场。
-> - **软链入口**：表中标注 **「软链入口」** 的 4 个脚本（`ztp/config/nvos/d-hostname2mac.py`、`ztp/config/nvos/template/90-c2-generate_configs.py`、`nvlink/bringup/initial-setup/initial-setup.py`、`nvlink/bringup/upgrade/upgrade.py`）通过 `sys.argv[0]` / 未解析路径自动识别网络家族（`ib` / `nvl`），其独立文档重点剖析软链路由机制及与主入口的参数/行为差异。
+> - **软链入口**：表中标注 **「软链入口」** 的 9 个脚本（`spectrumX/monitor/` 下的 5 个入口及 `ztp/config/nvos/d-hostname2mac.py`、`ztp/config/nvos/template/90-c2-generate_configs.py`、`nvlink/bringup/initial-setup/initial-setup.py`、`nvlink/bringup/upgrade/upgrade.py`）通过 `sys.argv[0]` / 未解析路径自动识别对应的网络和采集任务，其独立文档重点剖析软链路由机制及与主入口的参数/行为差异。
 > - **`helper-*` 辅助脚本**：以 `helper-` 开头的 4 个脚本（`tools/helper-info-collect.py`、`tools/helper-nv-verify.py`、`infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh`、`ethernet/monitor/helper-host-info-collect.py`）为纯人工准备或只读采证小工具，不被任何自动部署/监控流程调用，不挂载 `exec_trace`，也不改写受管项目输入或运行台账。
 
 ---
 
-## 1. `DAY0-Prepare/` — 项目初始化、配置发布与生命周期（5 篇）
+## 1. `DAY0-Prepare/` — 项目初始化、配置发布与生命周期（6 篇）
 
 | 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
 |---|---|---|---|
@@ -31,6 +31,7 @@
 | `DAY0-Prepare/11-load.py` | 独立脚本 | [`DAY0-Prepare/11-load.md`](DAY0-Prepare/11-load.md) | 统一配置生成、`--diff` 复合差异预览（保留 `--host-role`/`--p2p-file`）、单 IP 租约门禁、Apache 零断流发布与 `--replace-device`（`--new-mac`/`--from-csv`/`--intent`）转发。 |
 | `DAY0-Prepare/12-ztp-monitor.py` | 独立脚本 | [`DAY0-Prepare/12-ztp-monitor.md`](DAY0-Prepare/12-ztp-monitor.md) | 增量关联 DHCP 六项 Option 指纹、Apache 访问与设备回执，输出单机 ZTP 时间线、热感知状态与未认领队列。 |
 | `DAY0-Prepare/13-unload.py` | 独立脚本 | [`DAY0-Prepare/13-unload.md`](DAY0-Prepare/13-unload.md) | 安全停止并卸除 `11-load.py` 创建的 Native/容器内受管运行态服务（纯监控禁用 DHCP 时绝不触碰宿主外部活动 DHCP），完整保留项目数据。 |
+| `DAY0-Prepare/devices-classify.py` | 独立脚本 | [DAY0-Prepare/devices-classify.md](DAY0-Prepare/devices-classify.md) | 按总表及管理连线生成网络分类表 |
 
 ---
 
@@ -42,7 +43,7 @@
 
 ---
 
-## 3. `tools/` — Day-2 运维、诊断、备份与资产同步（16 篇）
+## 3. `tools/` — Day-2 运维、诊断、备份与资产同步（17 篇）
 
 | 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
 |---|---|---|---|
@@ -59,7 +60,6 @@
 | `tools/os-image-download.py` | 独立脚本 | [`tools/os-image-download.md`](tools/os-image-download.md) | 按站点获准清单只读核查（`--check`）、本地导入（`--import`）或受控获取缺失交换机 OS 镜像（不触发 load/升级）。 |
 | `tools/load-record.py` | 独立脚本 | [`tools/load-record.md`](tools/load-record.md) | 无锁只读查询最近一次 Native `11-load.py` 成功回执与当前活动项目的匹配状态。 |
 | `tools/generation_report.py` | 独立脚本 | [`tools/generation_report.md`](tools/generation_report.md) | 只读输出当前项目发布代次实际注入并对外发布的管理公钥报告。 |
-| `DAY0-Prepare/devices-classify.py` | 独立脚本 | [DAY0-Prepare/devices-classify.md](DAY0-Prepare/devices-classify.md) | 按总表及管理连线生成网络分类表 |
 | `tools/helper-prepare-ssh.py` | 独立脚本 | [tools/helper-prepare-ssh.md](tools/helper-prepare-ssh.md) | 为选中的交换机准备并验证 SSH 公钥登录 |
 | `tools/helper-extract-snmac.py` | 独立脚本 | [`tools/helper-extract-snmac.md`](tools/helper-extract-snmac.md) | 从四网监控 `.info` 归档及备份 CSV 自动提取硬件 `sn`、`eth0_mac`、`eth1_mac` 并安全对账回填 `02-devices_config.csv`。 |
 | `tools/helper-nv-verify.py` | `helper-*` 辅助脚本 | [`tools/helper-nv-verify.md`](tools/helper-nv-verify.md) | 现场交换机只读 NVUE 文本与 `-o json` 双格式对账、车队耗时对比及 `--probe-batch` 批量命令验证工具。 |
@@ -107,27 +107,40 @@
 
 ---
 
-## 7. `ethernet/` — 以太网监控转发壳与非 BCM 主机采集（2 篇）
+## 7. `ethernet/` — 以太网监控与 BCM 节点采集（3 篇）
 
 | 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
 |---|---|---|---|
-| `ethernet/monitor/cron.sh` | 独立脚本 | [`ethernet/monitor/cron.md`](ethernet/monitor/cron.md) | 以太网（ETH / SPX / AIR）监控采集兼容转发壳，补齐系统 `PATH` 并 `exec` 移交统一编排器 `monitor/collector-cron.py`。 |
+| `ethernet/monitor/bcm-info.sh` | 独立脚本 | [`ethernet/monitor/bcm-info.md`](ethernet/monitor/bcm-info.md) | 采集 BCM 管理节点的 Ubuntu 健康、双版本、HA 和受管设备统计。 |
+| `ethernet/monitor/cron.sh` | 独立脚本 | [`ethernet/monitor/cron.md`](ethernet/monitor/cron.md) | 以太网（ETH / Eth_SPX / AIR）监控采集兼容转发壳，补齐系统 `PATH` 并 `exec` 移交统一编排器 `monitor/collector-cron.py`。 |
 | `ethernet/monitor/helper-host-info-collect.py` | `helper-*` 辅助脚本 | [`ethernet/monitor/helper-host-info-collect.md`](ethernet/monitor/helper-host-info-collect.md) | 非 BCM 纳管 CPU/管理主机网卡、Bond 与序列号只读辅助采集工具（输出标准 8 列 `source=manual` CSV）。 |
 
 ---
 
-## 8. `monitor/` — 三网统一采集、大盘渲染与在线工单同步（4 篇）
+## 8. `spectrumX/` — 独立 SPX 计算网与 Minerva 节点（5 篇）
+
+| 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
+|---|---|---|---|
+| `spectrumX/monitor/cron.sh` | 软链入口 | [`spectrumX/monitor/cron.md`](spectrumX/monitor/cron.md) | 按独立 SPX 清单调度 Device 和 Link 采集。 |
+| `spectrumX/monitor/sw-info.sh` | 软链入口 | [`spectrumX/monitor/sw-info.md`](spectrumX/monitor/sw-info.md) | 读取 SPX 交换机的软硬件状态、端口与邻居信息。 |
+| `spectrumX/monitor/sw-link.sh` | 软链入口 | [`spectrumX/monitor/sw-link.md`](spectrumX/monitor/sw-link.md) | 采集 SPX 端口链路状态和计数器。 |
+| `spectrumX/monitor/minerva-info.sh` | 软链入口 | [`spectrumX/monitor/minerva-info.md`](spectrumX/monitor/minerva-info.md) | 采集 Minerva 节点的 Ubuntu 版本、资源和物理接口。 |
+| `spectrumX/monitor/post-collect.py` | 软链入口 | [`spectrumX/monitor/post-collect.md`](spectrumX/monitor/post-collect.md) | 从 SPX 归档生成独立核线报告和状态记录。 |
+
+---
+
+## 9. `monitor/` — 四网统一采集、大盘渲染与在线工单同步（4 篇）
 
 | 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
 |---|---|---|---|
 | `monitor/collector-cron.py` | 独立脚本 | [`monitor/collector-cron.md`](monitor/collector-cron.md) | ETH / IB / NVLink / UFM 统一采集编排器（15s/10s 快速取回、`COL-ID-GUARD` 严格头部身份核验 + `nohup` 前 VIP 复核、UFM 全量观测归档与 `--devices` 局部重采）。 |
 | `monitor/generate-monitor-html.py` | 独立脚本 | [`monitor/generate-monitor-html.md`](monitor/generate-monitor-html.md) | 锁外构建无自指纯数据 `MDB1` 分块并经 `.summary-publish.lock` 原子发布自包含 `monitor.html`（`<= 8 MiB`）与增量摘要 `data/summary.json`（`<= 8 KiB`）。 |
-| `monitor/issue-tracker/switch-status.py` | 独立脚本 | [`monitor/issue-tracker/switch-status.md`](monitor/issue-tracker/switch-status.md) | 汇总三网交换机与 UFM 健康状态、全局 1 对 1 唯一快照认领、聚合 `FB10-D1` 三口径 `Unhealthy Port` 并按精确 FQDN 维护换机历史截止线与工单候选行。 |
+| `monitor/issue-tracker/switch-status.py` | 独立脚本 | [`monitor/issue-tracker/switch-status.md`](monitor/issue-tracker/switch-status.md) | 汇总四网交换机与 UFM 健康状态、全局 1 对 1 唯一快照认领、聚合 `FB10-D1` 三口径 `Unhealthy Port` 并按精确 FQDN 维护换机历史截止线与工单候选行。 |
 | `monitor/issue-tracker/issue-tracker-sync.py` | 独立脚本 | [`monitor/issue-tracker/issue-tracker-sync.md`](monitor/issue-tracker/issue-tracker-sync.md) | 基于 `cre.json` 与 `cabletracker-v3.0` 将全量合格采集结果无损增量同步至在线 Google Sheet 三张目标业务表。 |
 
 ---
 
-## 9. `infra/` — 管理端与受管服务器基础设施部署与校验（5 篇）
+## 10. `infra/` — 管理端与受管服务器基础设施部署与校验（5 篇）
 
 | 脚本路径 | 入口形态 | 详细架构与流程文档 | 核心职责摘要 |
 |---|---|---|---|

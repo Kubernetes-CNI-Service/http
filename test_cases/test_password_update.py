@@ -524,7 +524,19 @@ class PasswordUpdateDirectTests(unittest.TestCase):
             hasher.call_args_list,
         )
 
-    def test_platform_selection_exposes_three_independent_system_types(self):
+    def test_spx_only_changes_the_independent_credential(self):
+        self.assertEqual(("spx",), PASSWORD_UPDATE._sections_from_platform("spx"))
+        doc = {"switches": [{family:{"system":{"aaa":{"user":{"cumulus":{
+            "hashed-password": CUMULUS_HASH}}}}}} for family in ("eth", "spx")]}
+        text = yaml.safe_dump(doc)
+        targets = PASSWORD_UPDATE.locate_password_targets(text, sections=("spx",))
+        self.assertEqual(["spx"], [t.section for t in targets])
+        self.assertGreater(targets[0].node.start_mark.index, text.index("spx:"))
+        doc["switches"][1]["spx"]["system"]["aaa"]["user"]["cumulus"]["hashed-password"] = "*"
+        self.assertEqual(("spx",), LOAD.find_placeholder_password_sections(doc, switch_scope="eth"))
+        self.assertEqual((), LOAD.find_placeholder_password_sections(doc, switch_scope="ib"))
+
+    def test_platform_selection_preserves_legacy_projects(self):
         self.assertEqual(("eth", "ib", "nvl"), PASSWORD_UPDATE._sections_from_platform("all"))
         self.assertEqual(("eth",), PASSWORD_UPDATE._sections_from_platform("cumulus"))
         self.assertEqual(("ib",), PASSWORD_UPDATE._sections_from_platform("ib"))

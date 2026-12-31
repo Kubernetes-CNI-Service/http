@@ -99,13 +99,15 @@ _ASKPASS_DIR_IDENTITY = None
 _AUTH_MODES = {}
 _AUTH_LOCK = Lock()
 _PLATFORM_AUTH_HALTED = {}
-_PLATFORM_PW_VERIFIED = {"eth": False, "ib": False, "nvl": False}
+_PLATFORM_PW_VERIFIED = {"eth": False, "spx": False, "ib": False, "nvl": False}
 _PLATFORM_AUTH_STATE_LOCK = Lock()
-_PLATFORM_FIRST_PW_LOCKS = {"eth": Lock(), "ib": Lock(), "nvl": Lock()}
+_PLATFORM_FIRST_PW_LOCKS = {"eth": Lock(), "spx": Lock(), "ib": Lock(), "nvl": Lock()}
 
 
 def _platform_password_slot(fmt):
     cleaned = str(fmt or "").strip().lower()
+    if cleaned in {"spx", "spx_leaf", "spx_spine"}:
+        return "spx"
     if cleaned == "ib":
         return "ib"
     if cleaned == "nvl":
@@ -116,7 +118,7 @@ def _platform_password_slot(fmt):
 def reset_platform_auth_state():
     with _PLATFORM_AUTH_STATE_LOCK:
         _PLATFORM_AUTH_HALTED.clear()
-        for slot in ("eth", "ib", "nvl"):
+        for slot in ("eth", "spx", "ib", "nvl"):
             _PLATFORM_PW_VERIFIED[slot] = False
 
 
@@ -178,7 +180,7 @@ BACKUP_RETENTION_CAP = 100
 _BACKUP_FAMILIES = frozenset({"eth", "spx", "ib", "nvl"})
 # 不做 YAML 备份的非交换机行：server_mgmt 是 server 的新写法；server_ufm 是 UFM，
 # 只填前 7 列（owner 2026-10-19..22）；eth_jump 只是跳板。
-_NON_SWITCH_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "eth_jump"})
+_NON_SWITCH_TYPES = frozenset({"server", "server_mgmt", "server_ufm", "server_bcm", "server_minerva", "eth_jump"})
 _CANONICAL_BATCH_RE = re.compile(
     r"^(?P<date>\d{8})_(?P<time>\d{4})-(?:(?P<environment>prod|air)-)?backup$"
 )
@@ -1703,7 +1705,7 @@ def _fallback_fmt(hostname):
 
 def _backup_category(fmt):
     """Map CSV device type to the stable backup directory contract."""
-    return "eth" if fmt in {"eth", "eth_spx", "air"} else fmt
+    return _platform_password_slot(fmt) if fmt in {"spx_leaf", "spx_spine", "eth_spx", "air"} else fmt
 
 def _load_committed_inventory_selection(path):
     """Return `(effective_bytes, identity_by_hostname)` when `path` belongs to a committed project."""
@@ -1912,7 +1914,7 @@ def load_devices_csv(path):
                 fmt = row[type_col].strip().lower()
                 if fmt in _NON_SWITCH_TYPES:
                     continue
-                if fmt not in ("eth", "eth_spx", "spx", "air", "ib", "nvl"):
+                if fmt not in ("eth", "eth_spx", "spx", "spx_leaf", "spx_spine", "air", "ib", "nvl"):
                     raise ValueError(
                         f"{os.path.basename(path)} 第 {lineno} 行 type={fmt!r} 无效"
                     )
@@ -1973,7 +1975,7 @@ def load_devices_csv(path):
     prod_alternates = {
         dev["eth0_ip"]: dev["alternate_ssh_ips"]
         for dev in devices
-        if dev["fmt"] in {"eth", "eth_spx", "spx"}
+        if dev["fmt"] in {"eth", "eth_spx", "spx", "spx_leaf", "spx_spine"}
         and dev["eth0_ip"] and dev["alternate_ssh_ips"]
     }
     for dev in devices:
@@ -3620,12 +3622,13 @@ def _has_device_identity_changed_since_start(dev, fallback_csv_paths=None):
     return False
 
 
-def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
+def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass, spx_pass=""):
     slot = _platform_password_slot(dev.get("fmt", "eth"))
     prev_slot = getattr(_SSH_TLS, "platform_slot", None)
     _SSH_TLS.platform_slot = slot
     try:
-        return _collect_device_impl(dev, out_dir, eth_pass, ib_pass, nvl_pass, slot)
+        cumulus_pass = spx_pass if slot == "spx" else eth_pass
+        return _collect_device_impl(dev, out_dir, cumulus_pass, ib_pass, nvl_pass, slot)
     finally:
         _SSH_TLS.platform_slot = prev_slot
 
@@ -4186,11 +4189,11 @@ def _read_passwords_json_fd(descriptor):
         raise ValueError("密码 JSON 格式无效") from exc
     if not isinstance(doc, dict):
         raise ValueError("密码 JSON 必须是对象")
-    unknown = set(doc) - {"eth", "ib", "nvl"}
+    unknown = set(doc) - {"eth", "spx", "ib", "nvl"}
     if unknown:
         raise ValueError(f"密码 JSON 含不支持的平台键：{sorted(unknown)}")
     normalized = {}
-    for key in ("eth", "ib", "nvl"):
+    for key in ("eth", "spx", "ib", "nvl"):
         raw_val = doc.get(key, "")
         if raw_val is None:
             raw_val = ""
@@ -4567,7 +4570,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
             devs = [dev for dev in devs if dev["fmt"] != "air"]
         eth_n = sum(1 for d in devs if d["fmt"] == "eth")
         eth_spx_n = sum(1 for d in devs if d["fmt"] == "eth_spx")
-        spx_n = sum(1 for d in devs if d["fmt"] == "spx")
+        spx_n = sum(1 for d in devs if _backup_category(d["fmt"]) == "spx")
         air_n = sum(1 for d in devs if d["fmt"] == "air")
         ib_n  = sum(1 for d in devs if d["fmt"] == "ib")
         nvl_n = sum(1 for d in devs if d["fmt"] == "nvl")
@@ -4595,7 +4598,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
 
     eth_n = sum(1 for d in all_devices if d["fmt"] == "eth")
     eth_spx_n = sum(1 for d in all_devices if d["fmt"] == "eth_spx")
-    spx_n = sum(1 for d in all_devices if d["fmt"] == "spx")
+    spx_n = sum(1 for d in all_devices if _backup_category(d["fmt"]) == "spx")
     air_n = sum(1 for d in all_devices if d["fmt"] == "air")
     ib_n  = sum(1 for d in all_devices if d["fmt"] == "ib")
     nvl_n = sum(1 for d in all_devices if d["fmt"] == "nvl")
@@ -4621,12 +4624,16 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
         else {}
     )
     eth_pass, ib_pass, nvl_pass = _resolve_backup_passwords(
-        eth_n + eth_spx_n + spx_n + air_n,
+        eth_n + eth_spx_n + air_n,
         ib_n,
         nvl_n,
         shared_password,
         **password_kwargs,
     )
+
+    spx_pass = (platform_passwords or {}).get("spx", "") or ""
+    if spx_n and platform_passwords is None and shared_password is None:
+        spx_pass = _ask_password(f"SPX 交换机（{DEFAULT_ETH_USER}）") or ""
 
     if not _confirm("\n[Y/n] 开始收集？"):
         print("已取消")
@@ -4662,7 +4669,8 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
     print()
 
     def worker(dev):
-        log, result = collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass)
+        log, result = collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass,
+                                     **({"spx_pass": spx_pass} if spx_n else {}))
         with log_lock:
             all_log.extend(log)
         return dev, result, log
@@ -4777,7 +4785,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
     reach_fail_n = len(all_devices) - len(info_rows)
     print(f"设备信息收集成功：{len(info_rows)} 台，不可达：{reach_fail_n} 台")
     print(f"YAML 备份成功：{yaml_ok_n} 台，备份失败：{yaml_fail_n} 台")
-    if yaml_fail_n and not any((eth_pass, ib_pass, nvl_pass)):
+    if yaml_fail_n and not any((eth_pass, spx_pass, ib_pass, nvl_pass)):
         print(
             "[HINT] 本次未输入密码；若 SSH 公钥登录正常但设备没有免密 sudo，"
             "请重新运行并输入对应设备类型的 SSH/sudo 共用密码。"

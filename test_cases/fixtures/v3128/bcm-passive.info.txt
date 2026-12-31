@@ -1,0 +1,16 @@
+# Server Type: BCM
+
+####################################################
+# Execute Command: cmha status
+####################################################
+Node Status: running in passive (a.k.a. "failover mode")
+
+bcm01* -> bcm02
+    mysql         [  OK  ]
+    ping          [  OK  ]
+    status        [  OK  ]
+
+bcm02 -> bcm01*
+    mysql         [  OK  ]
+    ping          [  OK  ]
+    status        [  OK  ]

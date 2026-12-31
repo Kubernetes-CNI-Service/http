@@ -200,7 +200,10 @@ def _plain_disk_text(disk_use: object) -> str:
 
 
 def _plain_bgp_text(sw: dict) -> str:
-    if sw.get("sw_type") != "ETH":
+    if sw.get("device_kind") == "bcm":
+        counts = sw.get("managed_nodes")
+        return f'{counts["up"]}/{counts["total"]}/*' if counts else "N/A"
+    if sw.get("sw_type") not in {"ETH", "SPX"}:
         return "N/A"
     total = int(sw.get("bgp_total") or 0)
     if not total:
@@ -394,11 +397,13 @@ def _resolve_nvl_ha_text(sw: dict) -> str:
 
 
 def _plain_bond_text(sw: dict) -> str:
+    if sw.get("device_kind") == "bcm":
+        return _ascii_cell_text(sw.get("ha_summary"), "N/A")
     if sw.get("device_kind") == "ufm":
         return _normalize_ufm_ha_text(sw.get("ha_summary"))
     if sw.get("sw_type") == "NVL":
         return _resolve_nvl_ha_text(sw)
-    if sw.get("sw_type") != "ETH":
+    if sw.get("sw_type") not in {"ETH", "SPX"}:
         return "N/A"
     parts = [
         f"{label} {int(sw.get(f'{prefix}_bond_up') or 0)}/{int(sw.get(f'{prefix}_bond_total') or 0)}"
@@ -483,7 +488,7 @@ def format_switch_xlsx_row(
         raw_down_cnt = int(sw.get("interfaces_down_count", len(downs)) or 0)
         planned = planned_ports_fn(sw, family, plans)[0] if planned_ports_fn is not None else None
         skey = str(sw.get("hostname") or "").strip().rstrip(".").split(".", 1)[0].casefold()
-        plan_ports_map = ((plans or {}).get(family) or {}).get("ports") if isinstance(plans, dict) and family in {"eth", "ib"} else None
+        plan_ports_map = ((plans or {}).get(family) or {}).get("ports") if isinstance(plans, dict) and family in {"eth", "spx", "ib"} else None
         raw_dev_plan = plan_ports_map.get(skey) if isinstance(plan_ports_map, dict) else None
         dev_plan_set = set(raw_dev_plan) if raw_dev_plan else None
         if dev_plan_set and planned is not None and len(downs) == raw_down_cnt:
@@ -501,6 +506,10 @@ def format_switch_xlsx_row(
     else:
         if_text = "-"
 
+    ubuntu = sw.get("device_kind") in {"bcm", "minerva"}
+    if ubuntu:
+        psu_cell = "N/A" if psu_cell == "-" else psu_cell
+        fan_cell = "N/A" if fan_cell == "-" else fan_cell
     cpu_val = sw.get("cpu_use")
     mem_val = sw.get("mem_use")
     ntp_val = sw.get("ntp_sync")
@@ -513,7 +522,9 @@ def format_switch_xlsx_row(
         _ascii_cell_text(sw.get("bios_version"), "-"),
         _ascii_cell_text(sw.get("ssd_version"), "-"),
         _ascii_cell_text(sw.get("asic_version"), "-"),
-        _plain_temperature_text(sw.get("asic_temperature_details", []), sw.get("asic_temperatures", [])),
+        _plain_temperature_text(sw.get("asic_temperature_details", []), sw.get("asic_temperatures", []))
+        if not ubuntu or sw.get("asic_temperature_details") or sw.get("asic_temperatures") else "N/A",
+        "N/A" if ubuntu and not sw.get("psu_temperature_details") and not sw.get("psu_temperatures") else
         "-" if sn2201_m else _plain_temperature_text(sw.get("psu_temperature_details", []), sw.get("psu_temperatures", [])),
         psu_cell,
         fan_cell,

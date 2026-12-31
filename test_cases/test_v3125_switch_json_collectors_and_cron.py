@@ -616,7 +616,7 @@ class CollectorCategoryAndV2EmitterR25Tests(unittest.TestCase):
                 "ethernet", "device", "ethernet/prod", seq=1, fake_epoch=1766600100, extra_cli=["--scope", "prod"]
             )
             self.assertEqual(0, r_dev.returncode, r_dev.stdout + r_dev.stderr)
-            self.assertFalse((root / "ethernet/monitor/spx-link").exists(), "Device-only must NEVER create spx-link dir or fake .link")
+            self.assertFalse((root / "ethernet/monitor/eth_spx-link").exists(), "Device-only must NEVER create spx-link dir or fake .link")
             ev_dev = json.loads((sidecar_dev / "evidence-manifest.json").read_text(encoding="utf-8"))
             ctx_dev = json.loads((sidecar_dev / "context.json").read_text(encoding="utf-8"))
             self.assertEqual("device", ev_dev["category"])
