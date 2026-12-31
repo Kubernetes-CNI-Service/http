@@ -3,7 +3,7 @@
 
 Covers:
 1. D-01: Retirement of `-v` / `--verbose` on `90-c2-generate_configs.py` (ETH + NVOS)
-   and `initial-setup.py` (IB + NVL), plus verification across all 50 operator CLIs
+   and `initial-setup.py` (IB + NVL), plus verification across all 60 operator CLIs
    that zero scripts accept `-v` / `--verbose` as a verbose logging flag.
 2. D-02: `DAY0-Prepare/template/01-global.yaml` (`[已支持·可选·v3.1.21 REQ-BIOS-AUTO]`,
    RFC 5737 documentation IPs in `servers: - ufm:`, default-enabled `rest:` & `telemetry:`
@@ -136,7 +136,7 @@ def _write_trace_enabled_project(day0_dir: Path, name: str = "proj-trace") -> Pa
 
 
 class D01RetireVerboseFlagsTests(unittest.TestCase):
-    """D-01: Retire `-v` / `--verbose` on `90-c2-generate_configs.py`, `initial-setup.py`, and all 50 CLIs."""
+    """D-01: Retire `-v` / `--verbose` on `90-c2-generate_configs.py`, `initial-setup.py`, and all 60 CLIs."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="v3123-d01-")
@@ -246,7 +246,15 @@ class D01RetireVerboseFlagsTests(unittest.TestCase):
                     self.assertEqual([], list(self.workdir.iterdir()))
 
     def test_zero_of_50_operator_scripts_accept_v_or_verbose(self) -> None:
-        self.assertEqual(54, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(60, len(REQUIRED_OPERATOR_CLIS))
+        self.assertTrue({
+            "ethernet/monitor/bcm-info.sh",
+            "spectrumX/monitor/cron.sh",
+            "spectrumX/monitor/sw-info.sh",
+            "spectrumX/monitor/sw-link.sh",
+            "spectrumX/monitor/minerva-info.sh",
+            "spectrumX/monitor/post-collect.py",
+        }.issubset(REQUIRED_OPERATOR_CLIS))
         self.assertIn("DAY0-Prepare/devices-classify.py", REQUIRED_OPERATOR_CLIS)
         self.assertIn("tools/helper-prepare-ssh.py", REQUIRED_OPERATOR_CLIS)
 
@@ -532,7 +540,8 @@ class D03ExecTraceCliWiringTests(unittest.TestCase):
             and not Path(rel).name.startswith("helper-")
             and rel != "tools/exec_trace.py"
         ]
-        self.assertEqual(44, len(py_operator_entries))
+        self.assertEqual(45, len(py_operator_entries))
+        self.assertIn("spectrumX/monitor/post-collect.py", py_operator_entries)
 
         for rel in (*py_operator_entries, *NEWLY_WIRED_TRACE_SCRIPTS):
             resolved = (ROOT / rel).resolve()
